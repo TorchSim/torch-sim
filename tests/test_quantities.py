@@ -14,6 +14,7 @@ from torch_sim.quantities import (
     calc_kT,
     calc_temperature,
     cell_volume,
+    get_pressure,
 )
 from torch_sim.units import MetalUnits
 
@@ -336,3 +337,13 @@ def test_cell_volume_handedness_invariant() -> None:
     volumes = cell_volume(cell)
     torch.testing.assert_close(volumes, torch.full((2,), 24.0))
     assert cell_volume(cell[0]).shape == ()
+
+
+def test_get_pressure_zero_volume() -> None:
+    """Zero-volume systems get no kinetic term; periodic systems keep theirs."""
+    stress = torch.diag_embed(torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))
+    kinetic_energy = torch.tensor([6.0, 6.0])
+    volume = torch.tensor([2.0, 0.0])
+    pressure = get_pressure(stress, kinetic_energy, volume)
+    # periodic: (2 * 6 / 2 - 6) / 3 = 0; zero volume: -15 / 3 = -5
+    torch.testing.assert_close(pressure, torch.tensor([0.0, -5.0]))

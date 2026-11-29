@@ -180,8 +180,13 @@ def get_pressure(
 
     The stress tensor is defined as 1/volume * dU/de_ij
     So the pressure is -1/volume * trace(dU/de_ij)
+
+    Systems with zero cell volume, such as molecules, get a zero kinetic term,
+    matching the zero stress that models return for them.
     """
-    return 1 / dim * ((2 * kinetic_energy / volume) - torch.einsum("...ii", stress))
+    has_volume = volume > 0
+    inv_volume = has_volume.to(volume.dtype) / torch.where(has_volume, volume, 1)
+    return 1 / dim * ((2 * kinetic_energy * inv_volume) - torch.einsum("...ii", stress))
 
 
 def compute_instantaneous_pressure_tensor(
