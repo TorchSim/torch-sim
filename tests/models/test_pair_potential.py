@@ -375,6 +375,45 @@ def test_no_retain_graph_frees_graph(nacl_sim_state: ts.SimState) -> None:
         torch.autograd.grad(out["energy"].sum(), A)
 
 
+@pytest.mark.parametrize("reduce_to_half_list", [False, True])
+def test_batched_atom_energies_unequal_system_sizes(*, reduce_to_half_list: bool) -> None:
+    """Atom energies sum to each system's total for unequal-sized systems."""
+    state = ts.SimState(
+        positions=torch.tensor(
+            [
+                [0.0, 0.0, 0.0],
+                [0.5, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.5, 0.0, 0.0],
+            ],
+            dtype=DTYPE,
+        ),
+        cell=(10 * torch.eye(3, dtype=DTYPE)).repeat(2, 1, 1),
+        pbc=False,
+        masses=torch.ones(5, dtype=DTYPE),
+        atomic_numbers=torch.ones(5, dtype=torch.long),
+        system_idx=torch.tensor([0, 0, 0, 1, 1]),
+    )
+    model = PairPotentialModel(
+        pair_fn=soft_sphere_pair,
+        cutoff=1.0,
+        dtype=DTYPE,
+        per_atom_energies=True,
+        reduce_to_half_list=reduce_to_half_list,
+    )
+    out = model(state)
+    # System 0 has two adjacent r=0.5 pairs; system 1 has one such pair.
+    torch.testing.assert_close(out["energy"], torch.tensor([0.25, 0.125], dtype=DTYPE))
+    torch.testing.assert_close(
+        out["energies"],
+        torch.tensor([0.0625, 0.125, 0.0625, 0.0625, 0.0625], dtype=DTYPE),
+    )
+    for system in range(state.n_systems):
+        atom_energy_sum = out["energies"][state.system_idx == system].sum()
+        torch.testing.assert_close(atom_energy_sum, out["energy"][system])
+
+
 @pytest.mark.parametrize("neighbor_list_fn", [torch_nl_n2, torchsim_nl])
 @pytest.mark.parametrize("reduce_to_half_list", [False, True])
 def test_isolated_pair_direct_forces(
