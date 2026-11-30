@@ -21,9 +21,9 @@ Idea & default parameters are from 10.1038/s41467-026-69586-8.
 from __future__ import annotations
 
 import time
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -286,6 +286,9 @@ class LoxodynamicsExecutor:
         skewencoder_config: Optional config; one is built from the descriptor if
             omitted.
         trajectory_reporter: Optional reporter recording every attempted step.
+            It receives the base ``model`` rather than the biased ``SumModel``,
+            so property calculators report unbiased quantities during biased
+            segments as well.
         checkpoint_dir: If set, write a Skewencoder checkpoint after each retrain
             to ``<checkpoint_dir>/skewencoder_iter<N>.pt`` (model weights, config,
             normalizer, latent stats, and training report). The directory is
@@ -296,7 +299,6 @@ class LoxodynamicsExecutor:
             under :class:`~torch_sim.models.interface.SumModel`.
         verbose: If True, print a progress hint before each segment/retrain and a
             timing summary at the end.
-        **init_kwargs: Extra arguments forwarded to ``nvt_langevin_init``.
     """
 
     def __init__(
@@ -323,7 +325,6 @@ class LoxodynamicsExecutor:
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
         verbose: bool = False,
-        **init_kwargs: Any,
     ) -> None:
         """Validate arguments and store configuration."""
         if max_steps < 1:
@@ -334,6 +335,23 @@ class LoxodynamicsExecutor:
             raise ValueError(f"{sample_stride=} must be >= 1")
         if min_local_samples < 1:
             raise ValueError(f"{min_local_samples=} must be >= 1")
+        n_initial = (
+            int(initial_unbiased_steps)
+            if initial_unbiased_steps is not None
+            else int(segment_steps)
+        )
+        if n_initial < 1:
+            raise ValueError(f"{initial_unbiased_steps=} must be >= 1")
+        # Every retrain needs min_local_samples descriptors from the segment just
+        # run, so check the segment lengths up front instead of after the first
+        # segment has been spent.
+        fewest_samples = min(n_initial, int(segment_steps)) // int(sample_stride)
+        if fewest_samples < min_local_samples:
+            raise ValueError(
+                f"a segment yields at most {fewest_samples} local samples "
+                f"(segment length // sample_stride) but {min_local_samples=}; "
+                "lengthen the segments or lower sample_stride / min_local_samples"
+            )
 
         if skewencoder_config is None:
             skewencoder_config = SkewencoderConfig(input_dim=descriptor.n_descriptors)
@@ -350,11 +368,7 @@ class LoxodynamicsExecutor:
         self.segment_steps = int(segment_steps)
         self.timestep = timestep
         self.temperature = temperature
-        self.initial_unbiased_steps = (
-            int(initial_unbiased_steps)
-            if initial_unbiased_steps is not None
-            else int(segment_steps)
-        )
+        self.initial_unbiased_steps = n_initial
         self.sample_stride = int(sample_stride)
         self.kappa = kappa
         self.wall_offset = wall_offset
@@ -368,7 +382,6 @@ class LoxodynamicsExecutor:
         self.verbose = bool(verbose)
         self._device = device or model.device
         self._dtype = dtype if dtype is not None else model.dtype
-        self.init_kwargs = init_kwargs
 
     def _run_segment(
         self,
@@ -378,7 +391,7 @@ class LoxodynamicsExecutor:
         step_offset: int,
         dt: torch.Tensor,
         kT: float,
-    ) -> tuple[MDState, list[torch.Tensor], int]:
+    ) -> tuple[MDState, list[torch.Tensor]]:
         """Run ``n_steps`` Langevin steps, collecting descriptors and reporting."""
         local: list[torch.Tensor] = []
         for i in range(n_steps):
@@ -387,7 +400,7 @@ class LoxodynamicsExecutor:
                 local.append(self.descriptor(state.positions).detach())
             if self.trajectory_reporter is not None:
                 self.trajectory_reporter.report(state, step_offset + i + 1, self.model)
-        return state, local, n_steps
+        return state, local
 
     def _extend_global(
         self, global_buf: list[torch.Tensor], new: list[torch.Tensor]
@@ -411,7 +424,7 @@ class LoxodynamicsExecutor:
             raise ValueError("checkpoint_dir is not set")
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         path = ckpt_dir / f"skewencoder_iter{iteration}.pt"
-        config = asdict(self.config) if is_dataclass(self.config) else self.config
+        config = asdict(self.config)
         torch.save(
             {
                 "iteration": iteration,
@@ -431,7 +444,7 @@ class LoxodynamicsExecutor:
         )
         return path
 
-    def run(self, state: SimState | MDState) -> LoxodynamicsResult:  # noqa: C901, PLR0915
+    def run(self, state: SimState) -> LoxodynamicsResult:  # noqa: C901, PLR0915
         """Execute the Loxodynamics loop and return the result."""
         if state.n_systems != 1:
             raise ValueError(
@@ -448,7 +461,7 @@ class LoxodynamicsExecutor:
         if self.seed is not None:
             state.rng = self.seed
         if not isinstance(state, MDState):
-            state = nvt_langevin_init(state, self.model, kT=kT, **self.init_kwargs)
+            state = nvt_langevin_init(state, self.model, kT=kT)
         if self.trajectory_reporter is not None:
             self.trajectory_reporter.report(state, 0, self.model)
 
@@ -471,13 +484,13 @@ class LoxodynamicsExecutor:
                 flush=True,
             )
         t_seg = time.perf_counter()
-        state, local, used = self._run_segment(state, self.model, n0, total_steps, dt, kT)
+        state, local = self._run_segment(state, self.model, n0, total_steps, dt, kT)
         segment_times.append(time.perf_counter() - t_seg)
-        total_steps += used
+        total_steps += n0
         self._extend_global(global_buf, local)
         if self.verbose:
             print(  # noqa: T201
-                f"[loxodynamics] unbiased segment done: {used} steps in "
+                f"[loxodynamics] unbiased segment done: {n0} steps in "
                 f"{segment_times[-1]:.1f} s",
                 flush=True,
             )
@@ -499,11 +512,11 @@ class LoxodynamicsExecutor:
                 )
             global_t = torch.stack(global_buf).to(self._device, self._dtype)
             local_t = torch.stack(local).to(self._device, self._dtype)
-            _normalizer, report = trainer.train(skewencoder, global_t, local_t)
+            normalizer, report = trainer.train(skewencoder, global_t, local_t)
             training_reports.append(report)
 
             with torch.no_grad():
-                latent = skewencoder.encode(_normalizer.transform(local_t)).reshape(-1)
+                latent = skewencoder.encode(normalizer.transform(local_t)).reshape(-1)
                 mu = latent.mean()
                 sigma = latent.std(unbiased=False)
                 skew = skewness_1d(latent, eps=self.config.eps)
@@ -511,7 +524,7 @@ class LoxodynamicsExecutor:
             wall = LoxodynamicsWallModel(
                 self.descriptor,
                 skewencoder,
-                _normalizer,
+                normalizer,
                 mu=mu,
                 sigma=sigma,
                 skewness=skew,
@@ -534,7 +547,7 @@ class LoxodynamicsExecutor:
             )
             if self.checkpoint_dir is not None:
                 ckpt_path = self._save_checkpoint(
-                    iteration, skewencoder, _normalizer, wall_stats[-1], report
+                    iteration, skewencoder, normalizer, wall_stats[-1], report
                 )
                 if self.verbose:
                     print(  # noqa: T201
@@ -558,16 +571,16 @@ class LoxodynamicsExecutor:
                 )
             biased_model = SumModel(self.model, wall)
             t_seg = time.perf_counter()
-            state, local, used = self._run_segment(
+            state, local = self._run_segment(
                 state, biased_model, seg, total_steps, dt, kT
             )
             segment_times.append(time.perf_counter() - t_seg)
-            total_steps += used
+            total_steps += seg
             self._extend_global(global_buf, local)
             if self.verbose:
                 print(  # noqa: T201
                     f"[loxodynamics] biased segment (iter {wall_stats[-1].iteration}) "
-                    f"done: {used} steps in {segment_times[-1]:.1f} s",
+                    f"done: {seg} steps in {segment_times[-1]:.1f} s",
                     flush=True,
                 )
 
@@ -620,7 +633,6 @@ def run_loxodynamics(
     trajectory_reporter: TrajectoryReporter | None = None,
     checkpoint_dir: str | Path | None = None,
     verbose: bool = False,
-    **init_kwargs: Any,
 ) -> LoxodynamicsResult:
     """Convenience wrapper: build a :class:`LoxodynamicsExecutor` and run it.
 
@@ -646,6 +658,5 @@ def run_loxodynamics(
         trajectory_reporter=trajectory_reporter,
         checkpoint_dir=checkpoint_dir,
         verbose=verbose,
-        **init_kwargs,
     )
     return executor.run(state)

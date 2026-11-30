@@ -180,6 +180,38 @@ class TestBoxedMDController:
         assert len(controller.floors) == 1
         assert controller.i == 0  # window counter reset for the next box
 
+    def test_run_epoch_rejects_multiple_systems(self) -> None:
+        two = ts.io.atoms_to_state([molecule("CH3CH2OH"), molecule("H2O")], DEVICE, DTYPE)
+        model = HarmonicModel(two.positions.clone(), k=2.0)
+        kT = 300 * ts.units.UnitSystem.metal.temperature
+        controller = BoxedMD(model, i_samp=3, dt=0.001, kT=kT)
+        with pytest.raises(ValueError, match="single system"):
+            controller.run_epoch(nvt_langevin_init(two, model, kT=kT), max_steps=1)
+
+    def test_rollback_restores_snapshot_and_extras(
+        self, harmonic_model: HarmonicModel, ethanol_state: ts.SimState
+    ) -> None:
+        md_state, kT, dt = self._init(harmonic_model, ethanol_state)
+        md_state.system_extras["tag"] = torch.tensor([0.0], dtype=DTYPE)
+        floor = md_state.energy.clone()
+
+        def step_below_floor(
+            state: MDState, _model: object, **_kwargs: object
+        ) -> MDState:
+            # every step crosses the boundary and overwrites the extra
+            state.energy = floor - 1.0
+            state.system_extras["tag"] = torch.tensor([1.0], dtype=DTYPE)
+            return state
+
+        controller = BoxedMD(
+            harmonic_model, i_samp=1, dt=dt, kT=kT, step_fn=step_below_floor
+        )
+        controller.v_bxde = floor
+        state, used, status = controller.run_epoch(md_state, max_steps=1)
+        assert (used, status, controller.n_inversions) == (1, BoxedMD.STEP_LIMIT, 1)
+        torch.testing.assert_close(state.energy, floor)
+        assert float(state.system_extras["tag"]) == 0.0
+
     def test_reset(
         self, harmonic_model: HarmonicModel, ethanol_state: ts.SimState
     ) -> None:

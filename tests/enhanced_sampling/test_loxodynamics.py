@@ -87,9 +87,9 @@ class TestLoxodynamicsWall:
         sample = torch.randn(20, 3, dtype=DTYPE).abs() + 1.0
         return desc, enc, fit_descriptor_normalizer(sample)
 
-    def _wall(self, *, offset: float) -> tuple[LoxodynamicsWallModel, int]:
+    def _wall(self, *, offset: float) -> LoxodynamicsWallModel:
         desc, enc, norm = self._components()
-        wall = LoxodynamicsWallModel(
+        return LoxodynamicsWallModel(
             desc,
             enc,
             norm,
@@ -101,30 +101,29 @@ class TestLoxodynamicsWall:
             device=DEVICE,
             dtype=DTYPE,
         )
-        return wall, 3
 
     def test_shapes(self, water_state: ts.SimState) -> None:
-        wall, _ = self._wall(offset=1.0)
+        wall = self._wall(offset=1.0)
         out = wall(water_state)
         assert out["energy"].shape == (1,)
         assert out["forces"].shape == (water_state.n_atoms, 3)
 
     def test_zero_beyond_wall(self, water_state: ts.SimState) -> None:
         # a very negative offset puts the CV beyond the wall -> no penalty
-        wall, _ = self._wall(offset=-1000.0)
+        wall = self._wall(offset=-1000.0)
         out = wall(water_state)
         assert out["energy"].item() == 0.0
         assert out["forces"].abs().max() == 0.0
 
     def test_positive_when_violating(self, water_state: ts.SimState) -> None:
         # a large positive offset forces a violation -> positive penalty
-        wall, _ = self._wall(offset=1000.0)
+        wall = self._wall(offset=1000.0)
         out = wall(water_state)
         assert out["energy"].item() > 0.0
 
     def test_rejects_multiple_systems(self) -> None:
         two = ts.io.atoms_to_state([molecule("H2O"), molecule("H2O")], DEVICE, DTYPE)
-        wall, _ = self._wall(offset=1.0)
+        wall = self._wall(offset=1.0)
         with pytest.raises(ValueError, match="single system"):
             wall(two)
 
@@ -220,6 +219,23 @@ class TestRunLoxodynamics:
         assert result.global_descriptors.shape[0] > 0
         assert len(result.wall_stats) == len(result.training_reports)
 
+    def test_rejects_segments_too_short_for_training(
+        self, water_state: ts.SimState
+    ) -> None:
+        model, desc, cfg = self._setup(water_state)
+        with pytest.raises(ValueError, match="local samples"):
+            run_loxodynamics(
+                water_state,
+                model,
+                descriptor=desc,
+                max_steps=20,
+                segment_steps=2,
+                timestep=0.0005,
+                temperature=300.0,
+                min_local_samples=3,
+                skewencoder_config=cfg,
+            )
+
     def test_rejects_multiple_systems(self) -> None:
         two = ts.io.atoms_to_state([molecule("H2O"), molecule("H2O")], DEVICE, DTYPE)
         model = HarmonicModel(two.positions.clone(), k=2.0)
@@ -258,7 +274,7 @@ class TestRunLoxodynamics:
         # one checkpoint per retrain/wall
         files = sorted(tmp_path.glob("skewencoder_iter*.pt"))
         assert len(files) == len(result.wall_stats) >= 1
-        ckpt = torch.load(files[0], weights_only=False)
+        ckpt = torch.load(files[0], weights_only=True)
         assert {
             "skewencoder_state_dict",
             "skewencoder_config",

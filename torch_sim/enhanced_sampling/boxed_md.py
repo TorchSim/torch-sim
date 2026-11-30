@@ -28,7 +28,7 @@ energy or forces and so is not a
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -183,7 +183,12 @@ class BoxedMD:
             attempted steps taken (each costs one model call, including rolled-back
             steps) and ``status`` is :attr:`NEW_BOUNDARY` if a boundary was placed
             or :attr:`STEP_LIMIT` if the budget was reached first.
+
+        Raises:
+            ValueError: If ``state`` contains more than one system.
         """
+        if state.n_systems != 1:
+            raise ValueError(f"BoxedMD supports a single system, got {state.n_systems}")
         used = 0
         while used < max_steps:
             floor_active = self.v_bxde is not None
@@ -193,6 +198,10 @@ class BoxedMD:
                 prev_momenta = state.momenta.clone()
                 prev_energy = state.energy.clone()
                 prev_forces = state.forces.clone()
+                prev_system_extras = {
+                    k: v.clone() for k, v in state.system_extras.items()
+                }
+                prev_atom_extras = {k: v.clone() for k, v in state.atom_extras.items()}
 
             state = self.step_fn(
                 state, self.model, dt=self.dt, kT=self.kT, gamma=self.gamma
@@ -209,6 +218,12 @@ class BoxedMD:
                 )
                 state.energy = prev_energy
                 state.forces = prev_forces
+                # the rejected step also overwrote the model extras (e.g. labelled
+                # bias energies); restore them with the rest of the snapshot
+                state.system_extras.clear()
+                state.system_extras.update(prev_system_extras)
+                state.atom_extras.clear()
+                state.atom_extras.update(prev_atom_extras)
                 self.n_inversions += 1
                 self._report(state)
                 continue
@@ -217,7 +232,7 @@ class BoxedMD:
             # the window is long enough and a fresh maximum is reached
             self.i += 1
             if bool(pe > self.pe_max):
-                if self.i > self.i_samp:
+                if self.i >= self.i_samp:
                     self.v_bxde = self.pe_max.clone()  # freeze at the running max
                     self.floors.push(self.v_bxde)
                     self._begin_new_window()
@@ -243,7 +258,6 @@ def run_boxed_md(
     floor_capacity: int = 10000,
     trajectory_reporter: TrajectoryReporter | None = None,
     unit_system: type[MetalUnits | RealUnits] = UnitSystem.metal,
-    **init_kwargs: Any,
 ) -> tuple[MDState, torch.Tensor]:
     """Run boxed molecular dynamics in energy space for a single system.
 
@@ -268,7 +282,6 @@ def run_boxed_md(
             lifecycle and is responsible for closing it.
         unit_system: Unit system for temperature/timestep conversion. Defaults
             to metal units (eV, Angstrom, ps).
-        **init_kwargs: Extra keyword arguments forwarded to ``nvt_langevin_init``.
 
     Returns:
         A tuple ``(final_state, floors)`` where ``floors`` is a 1-D tensor of the
@@ -288,7 +301,7 @@ def run_boxed_md(
     if seed is not None:
         state.rng = seed
     if not isinstance(state, MDState):
-        state = nvt_langevin_init(state, model, kT=kT, **init_kwargs)
+        state = nvt_langevin_init(state, model, kT=kT)
 
     controller = BoxedMD(
         model,
