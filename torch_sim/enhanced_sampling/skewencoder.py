@@ -79,19 +79,15 @@ class SkewencoderConfig:
 class ShiftedSoftplus(nn.Module):
     """Shifted softplus activation ``softplus(x) - log(2)``.
 
-    Matches the reference implementation: softplus shifted so that the output is
-    zero at the origin, giving a smooth, everywhere-differentiable nonlinearity.
+    The SchNet-style nonlinearity used by the reference Skewencoder: softplus
+    shifted so that it is zero at the origin. PyTorch provides
+    :func:`torch.nn.functional.softplus` but not the shifted form, so this
+    module only adds the constant shift.
     """
-
-    def __init__(self) -> None:
-        """Initialize the activation."""
-        super().__init__()
-        self._softplus = nn.Softplus()
-        self._shift = math.log(2.0)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply the shifted softplus."""
-        return self._softplus(x) - self._shift
+        return nn.functional.softplus(x) - math.log(2.0)
 
 
 def _make_activation(name: str) -> nn.Module:
@@ -248,11 +244,17 @@ def skewencoder_loss(
     return loss_total, diagnostics
 
 
-@dataclass
-class DescriptorNormalizer:
-    """Affine descriptor normalizer ``(x - mean) / std``.
+class DescriptorNormalizer(nn.Module):
+    """Per-descriptor standardization ``(x - mean) / std`` with fixed statistics.
 
-    Attributes:
+    A fit-once standardizer. The statistics are registered as buffers, so the
+    normalizer moves with :meth:`torch.nn.Module.to`, serializes through
+    ``state_dict`` and travels with any module that owns it (such as the
+    Loxodynamics wall). PyTorch has no fit-once standardizer of its own
+    (:class:`torch.nn.BatchNorm1d` tracks running statistics instead) and
+    scikit-learn is not a dependency, hence this small module.
+
+    Args:
         mean: Per-descriptor mean ``[input_dim]``.
         std: Per-descriptor standard deviation ``[input_dim]`` (clamped by eps).
         eps: Numerical-stability floor for the standard deviation.
@@ -260,7 +262,19 @@ class DescriptorNormalizer:
 
     mean: torch.Tensor
     std: torch.Tensor
-    eps: float = 1.0e-12
+
+    def __init__(
+        self, mean: torch.Tensor, std: torch.Tensor, eps: float = 1.0e-12
+    ) -> None:
+        """Store the statistics as buffers."""
+        super().__init__()
+        self.register_buffer("mean", mean.detach())
+        self.register_buffer("std", std.detach())
+        self.eps = float(eps)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalize ``x``; same as :meth:`transform`."""
+        return self.transform(x)
 
     def transform(self, x: torch.Tensor) -> torch.Tensor:
         """Normalize ``x`` to zero mean / unit variance per descriptor."""
@@ -269,14 +283,6 @@ class DescriptorNormalizer:
     def inverse_transform(self, x: torch.Tensor) -> torch.Tensor:
         """Invert :meth:`transform`."""
         return x * self.std + self.mean
-
-    def to(self, device: torch.device, dtype: torch.dtype) -> DescriptorNormalizer:
-        """Return a copy with the statistics moved to ``device``/``dtype``."""
-        return DescriptorNormalizer(
-            mean=self.mean.to(device, dtype),
-            std=self.std.to(device, dtype),
-            eps=self.eps,
-        )
 
 
 def fit_descriptor_normalizer(
