@@ -12,7 +12,22 @@ if TYPE_CHECKING:
     from torch_sim.optimizers import OptimState
 
 
-# @torch.jit.script
+def cell_volume(cell: torch.Tensor) -> torch.Tensor:
+    """Volume of one or more cells, positive for left- and right-handed cells.
+
+    ``det(cell)`` is negative for left-handed cells, which would flip the sign of
+    anything derived from it (pressure, barostat forces, scaled cells). Use this
+    helper rather than calling ``torch.det`` on a cell directly.
+
+    Args:
+        cell: Cell matrices with shape ``[..., 3, 3]``.
+
+    Returns:
+        Volumes with shape ``[...]``.
+    """
+    return torch.linalg.det(cell).abs()
+
+
 def calc_kT(  # noqa: N802
     *,
     masses: torch.Tensor,
@@ -20,6 +35,7 @@ def calc_kT(  # noqa: N802
     velocities: torch.Tensor | None = None,
     system_idx: torch.Tensor | None = None,
     dof_per_system: torch.Tensor | None = None,
+    n_systems: int | None = None,
 ) -> torch.Tensor:
     """Calculate temperature in energy units from momenta/velocities and masses.
 
@@ -27,10 +43,14 @@ def calc_kT(  # noqa: N802
         momenta (torch.Tensor): Particle momenta, shape (n_particles, n_dim)
         masses (torch.Tensor): Particle masses, shape (n_particles,)
         velocities (torch.Tensor | None): Particle velocities, shape (n_particles, n_dim)
-        system_idx (torch.Tensor | None): Optional tensor indicating system membership of
-        each particle
+        system_idx (torch.Tensor | None): Optional tensor indicating system membership
+            of each particle
         dof_per_system (torch.Tensor | None): Optional tensor indicating
-        degrees of freedom per system
+            degrees of freedom per system
+        n_systems (int | None): Number of systems. Passing it, e.g.
+            ``state.n_systems``, avoids reading it from ``system_idx``, which
+            synchronizes with the device. It must be at least
+            ``system_idx.max() + 1``; this is not checked.
 
     Returns:
         torch.Tensor: Scalar temperature value
@@ -54,14 +74,19 @@ def calc_kT(  # noqa: N802
     # Sum squared terms for each system
     flattened_squared = torch.sum(squared_term, dim=-1)
 
+    if n_systems is None:
+        n_systems = int(system_idx.max()) + 1
+
     # Count degrees of freedom per system
-    system_sizes = torch.bincount(system_idx)
     if dof_per_system is None:
+        system_sizes = system_idx.new_zeros(n_systems).index_add(
+            0, system_idx, torch.ones_like(system_idx)
+        )
         dof_per_system = system_sizes * squared_term.shape[-1]  # multiply by n_dimensions
 
     # Calculate temperature per system
-    system_sums = torch.segment_reduce(
-        flattened_squared, reduce="sum", lengths=system_sizes
+    system_sums = flattened_squared.new_zeros(n_systems).index_add(
+        0, system_idx, flattened_squared
     )
     return system_sums / dof_per_system
 
@@ -100,13 +125,13 @@ def calc_temperature(
     return kT / units
 
 
-# @torch.jit.script
 def calc_kinetic_energy(
     *,
     masses: torch.Tensor,
     momenta: torch.Tensor | None = None,
     velocities: torch.Tensor | None = None,
     system_idx: torch.Tensor | None = None,
+    n_systems: int | None = None,
 ) -> torch.Tensor:
     """Computes the kinetic energy of a system.
 
@@ -114,8 +139,12 @@ def calc_kinetic_energy(
         momenta (torch.Tensor): Particle momenta, shape (n_particles, n_dim)
         masses (torch.Tensor): Particle masses, shape (n_particles,)
         velocities (torch.Tensor | None): Particle velocities, shape (n_particles, n_dim)
-        system_idx (torch.Tensor | None): Optional tensor indicating system membership of
-        each particle
+        system_idx (torch.Tensor | None): Optional tensor indicating system membership
+            of each particle
+        n_systems (int | None): Number of systems. Passing it, e.g.
+            ``state.n_systems``, avoids reading it from ``system_idx``, which
+            synchronizes with the device. It must be at least
+            ``system_idx.max() + 1``; this is not checked.
 
     Returns:
         If system_idx is None: Scalar tensor containing the total kinetic energy
@@ -134,8 +163,10 @@ def calc_kinetic_energy(
     if system_idx is None:
         return 0.5 * torch.sum(squared_term)
     flattened_squared = torch.sum(squared_term, dim=-1)
-    return 0.5 * torch.segment_reduce(
-        flattened_squared, reduce="sum", lengths=torch.bincount(system_idx)
+    if n_systems is None:
+        n_systems = int(system_idx.max()) + 1
+    return 0.5 * flattened_squared.new_zeros(n_systems).index_add(
+        0, system_idx, flattened_squared
     )
 
 
@@ -250,14 +281,13 @@ def calc_heat_flux(
     Returns:
         Heat flux vector of shape (3,) or (n_systems, 3)
     """
-    if momenta is not None and velocities is not None:
-        raise ValueError("Must pass either momenta or velocities, not both")
-    if momenta is None and velocities is None:
-        raise ValueError("Must pass either momenta or velocities")
-
     # Deduce velocities
     if velocities is None:
+        if momenta is None:
+            raise ValueError("Must pass either momenta or velocities")
         velocities = momenta / masses.unsqueeze(-1)
+    elif momenta is not None:
+        raise ValueError("Must pass either momenta or velocities, not both")
 
     convective_flux = energies.unsqueeze(-1) * velocities
 

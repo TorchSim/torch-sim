@@ -2,14 +2,18 @@ import traceback
 
 import pytest
 import torch
+from ase.build import bulk
+from ase.spacegroup import crystal
 
 import torch_sim as ts
-from tests.conftest import DEVICE
+from tests.conftest import DEVICE, DTYPE
 from torch_sim.elastic import (
     calculate_elastic_moduli,
     calculate_elastic_tensor,
     get_bravais_type,
     get_cart_deformed_cell,
+    get_elastic_coeffs,
+    get_elastic_tensor_from_coeffs,
     get_elementary_deformations,
     get_strain,
 )
@@ -254,6 +258,29 @@ def test_get_elementary_deformations_strain_consistency(
             assert torch.abs(strain[strain_idx]) <= max_strain_shear / 2 + 1e-12
 
 
+@pytest.mark.parametrize("bravais_type", list(BravaisType))
+def test_get_elastic_coeffs_pressure_correction(
+    cu_sim_state: ts.SimState, bravais_type: BravaisType
+) -> None:
+    """Test that the pressure correction is applied to the right elastic constants."""
+    pressure = torch.tensor(1.0, device=DEVICE, dtype=DTYPE)
+    deformed_states = get_elementary_deformations(cu_sim_state, bravais_type=bravais_type)
+    stresses = torch.zeros((len(deformed_states), 6), device=DEVICE, dtype=DTYPE)
+
+    Cij, (Bij, *_) = get_elastic_coeffs(
+        cu_sim_state, deformed_states, stresses, pressure, bravais_type
+    )
+    correction = get_elastic_tensor_from_coeffs(Cij - Bij, bravais_type)
+
+    # C11 = B11 + p, C12 = B12 - p and C44 = B44 + p for every direction, and the
+    # constants that couple a shear to another component are unchanged
+    expected_correction = torch.zeros((6, 6), device=DEVICE, dtype=DTYPE)
+    expected_correction[:3, :3] = -pressure
+    expected_correction.diagonal().fill_(pressure)
+
+    torch.testing.assert_close(correction, expected_correction)
+
+
 @pytest.fixture
 def mace_model() -> MaceModel:
     """Create a MACE model fixture for testing."""
@@ -268,12 +295,22 @@ def mace_model() -> MaceModel:
     )
 
 
+@pytest.fixture
+def sb_hexagonal_sim_state() -> ts.SimState:
+    """R-3m antimony in the hexagonal setting."""
+    atoms = crystal(
+        "Sb", [(0, 0, 0.2336)], spacegroup=166, cellpar=[4.31, 4.31, 11.27, 90, 90, 120]
+    )
+    return ts.io.atoms_to_state(atoms, DEVICE, DTYPE)
+
+
 @pytest.mark.parametrize(
     ("sim_state_name", "expected_bravais_type", "atol"),
     [
         ("cu_sim_state", BravaisType.CUBIC, 2e-1),
         ("mg_sim_state", BravaisType.HEXAGONAL, 5e-1),
         ("sb_sim_state", BravaisType.TRIGONAL, 5e-1),
+        ("sb_hexagonal_sim_state", BravaisType.TRIGONAL, 5e-1),
         ("tio2_sim_state", BravaisType.TETRAGONAL, 5e-1),
         ("ga_sim_state", BravaisType.ORTHORHOMBIC, 5e-1),
         ("niti_sim_state", BravaisType.MONOCLINIC, 5e-1),
@@ -356,6 +393,9 @@ def test_copper_elastic_properties(
     mace_model: MaceModel, cu_sim_state: ts.SimState
 ) -> None:
     """Test calculation of elastic properties for copper."""
+    # The primitive cell's 3-fold axis isn't along z
+    primitive = ts.io.atoms_to_state(bulk("Cu", "fcc", a=3.58), DEVICE, DTYPE)
+    assert get_bravais_type(primitive) == BravaisType.TRICLINIC
 
     # Relax positions and cell
     state = ts.fire_init(

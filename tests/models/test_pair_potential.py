@@ -4,7 +4,7 @@ import functools
 
 import pytest
 import torch
-from ase.build import bulk
+from ase.build import bulk, molecule
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
@@ -252,6 +252,25 @@ def test_stress_tensor_symmetry(
         assert torch.allclose(stress, stress.T, atol=1e-10)
 
 
+def test_zero_volume_stress() -> None:
+    """A molecule has no cell volume, so its stress and its gradient are zero."""
+    state = io.atoms_to_state(molecule("H2O"), device=DEVICE, dtype=DTYPE)
+    state.positions.requires_grad_()
+    model = LennardJonesModel(
+        cutoff=5.0,
+        dtype=DTYPE,
+        device=DEVICE,
+        compute_stress=True,
+        per_atom_stresses=True,
+        retain_graph=True,
+    )
+    out = model(state)
+    for key in ("stress", "stresses"):
+        torch.testing.assert_close(out[key], torch.zeros_like(out[key]))
+        (grad,) = torch.autograd.grad(out[key].sum(), state.positions, retain_graph=True)
+        torch.testing.assert_close(grad, torch.zeros_like(grad))
+
+
 def test_multi_system(ar_double_sim_state: ts.SimState) -> None:
     """Multi-system batched evaluation matches single-system evaluation."""
     model = LennardJonesModel(
@@ -353,3 +372,42 @@ def test_no_retain_graph_frees_graph(nacl_sim_state: ts.SimState) -> None:
     out = model(nacl_sim_state)
     with pytest.raises(RuntimeError, match="does not require grad"):
         torch.autograd.grad(out["energy"].sum(), A)
+
+
+@pytest.mark.parametrize("reduce_to_half_list", [False, True])
+def test_batched_atom_energies_unequal_system_sizes(*, reduce_to_half_list: bool) -> None:
+    """Atom energies sum to each system's total for unequal-sized systems."""
+    state = ts.SimState(
+        positions=torch.tensor(
+            [
+                [0.0, 0.0, 0.0],
+                [0.5, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.5, 0.0, 0.0],
+            ],
+            dtype=DTYPE,
+        ),
+        cell=(10 * torch.eye(3, dtype=DTYPE)).repeat(2, 1, 1),
+        pbc=False,
+        masses=torch.ones(5, dtype=DTYPE),
+        atomic_numbers=torch.ones(5, dtype=torch.long),
+        system_idx=torch.tensor([0, 0, 0, 1, 1]),
+    )
+    model = PairPotentialModel(
+        pair_fn=soft_sphere_pair,
+        cutoff=1.0,
+        dtype=DTYPE,
+        per_atom_energies=True,
+        reduce_to_half_list=reduce_to_half_list,
+    )
+    out = model(state)
+    # System 0 has two adjacent r=0.5 pairs; system 1 has one such pair.
+    torch.testing.assert_close(out["energy"], torch.tensor([0.25, 0.125], dtype=DTYPE))
+    torch.testing.assert_close(
+        out["energies"],
+        torch.tensor([0.0625, 0.125, 0.0625, 0.0625, 0.0625], dtype=DTYPE),
+    )
+    for system in range(state.n_systems):
+        atom_energy_sum = out["energies"][state.system_idx == system].sum()
+        torch.testing.assert_close(atom_energy_sum, out["energy"][system])
