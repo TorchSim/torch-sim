@@ -358,7 +358,21 @@ class RMSDCVModel(ModelInterface):
 
         Args:
             state: Simulation state whose (masked) positions are stored.
+
+        Raises:
+            ValueError: If ``atom_mask`` selects no atom in some system of the
+                batch; such a system has no centre of mass to align to.
         """
+        if self.atom_mask is not None:
+            counts = torch.bincount(
+                state.system_idx[self.atom_mask], minlength=state.n_systems
+            )
+            if bool((counts == 0).any()):
+                empty = torch.nonzero(counts == 0).flatten().tolist()
+                raise ValueError(
+                    f"atom_mask selects no atoms in system(s) {empty}; every system "
+                    "needs at least one biased atom"
+                )
         self.history.push(self._centered(state))
 
     def _centered(self, state: SimState) -> torch.Tensor:

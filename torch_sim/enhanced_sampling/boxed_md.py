@@ -213,8 +213,9 @@ class BoxedMD:
             if floor_active and bool(pe < self.v_bxde):
                 # crossed below the boundary: revert to t and invert the velocity
                 state.positions = prev_positions
-                state.momenta = velocity_inversion(
-                    prev_momenta, prev_forces, state.masses
+                # through the constraint hooks, so FixCom/FixAtoms still hold
+                state.set_constrained_momenta(
+                    velocity_inversion(prev_momenta, prev_forces, state.masses)
                 )
                 state.energy = prev_energy
                 state.forces = prev_forces
@@ -318,6 +319,8 @@ def run_boxed_md(
     if trajectory_reporter is not None:
         trajectory_reporter.report(state, 0, model)  # initial frame
 
+    if n_steps < 0:
+        raise ValueError(f"{n_steps=} must be >= 0")
     remaining = n_steps
     while remaining > 0:
         state, used, status = controller.run_epoch(state, remaining)

@@ -4,6 +4,7 @@ from ase.build import molecule
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
+from torch_sim.constraints import FixCom
 from torch_sim.enhanced_sampling.boxed_md import BoxedMD, run_boxed_md, velocity_inversion
 from torch_sim.integrators.md import MDState
 from torch_sim.integrators.nvt import nvt_langevin_init
@@ -54,6 +55,19 @@ class TestRunBoxedMD:
                 two,
                 harmonic_model,
                 n_steps=10,
+                i_samp=2,
+                timestep=0.001,
+                temperature=300,
+            )
+
+    def test_rejects_negative_step_budget(
+        self, harmonic_model: ModelInterface, ethanol_state: ts.SimState
+    ) -> None:
+        with pytest.raises(ValueError, match="n_steps"):
+            run_boxed_md(
+                ethanol_state,
+                harmonic_model,
+                n_steps=-1,
                 i_samp=2,
                 timestep=0.001,
                 temperature=300,
@@ -144,16 +158,28 @@ class TestBoxedMDController:
     def test_rollback_restores_snapshot_and_extras(
         self, harmonic_model: ModelInterface, ethanol_state: ts.SimState
     ) -> None:
+        # start off-centre so the well exerts a net force and the reflection
+        # actually changes the momenta
+        ethanol_state.positions = ethanol_state.positions + 0.3
         md_state, kT, dt = self._init(harmonic_model, ethanol_state)
         md_state.system_extras["tag"] = torch.tensor([0.0], dtype=DTYPE)
+        md_state.atom_extras["flag"] = torch.zeros(md_state.n_atoms, dtype=DTYPE)
+        prev = {
+            k: getattr(md_state, k).clone()
+            for k in ("positions", "momenta", "forces", "energy", "masses")
+        }
         floor = md_state.energy.clone()
 
         def step_below_floor(
             state: MDState, _model: object, **_kwargs: object
         ) -> MDState:
-            # every step crosses the boundary and overwrites the extra
+            # every step crosses the boundary and scribbles over the whole snapshot
+            state.positions = state.positions + 1.0
+            state.momenta = state.momenta * 2.0
+            state.forces = state.forces * 3.0
             state.energy = floor - 1.0
             state.system_extras["tag"] = torch.tensor([1.0], dtype=DTYPE)
+            state.atom_extras["flag"] = torch.ones(state.n_atoms, dtype=DTYPE)
             return state
 
         controller = BoxedMD(
@@ -162,8 +188,43 @@ class TestBoxedMDController:
         controller.v_bxde = floor
         state, used, status = controller.run_epoch(md_state, max_steps=1)
         assert (used, status, controller.n_inversions) == (1, BoxedMD.STEP_LIMIT, 1)
-        torch.testing.assert_close(state.energy, floor)
+        torch.testing.assert_close(state.positions, prev["positions"])
+        torch.testing.assert_close(state.forces, prev["forces"])
+        torch.testing.assert_close(state.energy, prev["energy"])
+        expected_momenta = velocity_inversion(
+            prev["momenta"], prev["forces"], prev["masses"]
+        )
+        torch.testing.assert_close(state.momenta, expected_momenta)
         assert float(state.system_extras["tag"]) == 0.0
+        assert state.atom_extras["flag"].abs().max() == 0
+
+    def test_rollback_applies_momentum_constraints(
+        self, harmonic_model: ModelInterface, ethanol_state: ts.SimState
+    ) -> None:
+        ethanol_state.positions = ethanol_state.positions + 0.3  # net force != 0
+        md_state, kT, dt = self._init(harmonic_model, ethanol_state)
+        md_state.constraints = [FixCom([0])]
+        floor = md_state.energy.clone()
+        # the bare reflection would give the molecule a net momentum ...
+        bare = velocity_inversion(md_state.momenta, md_state.forces, md_state.masses)
+        assert bare.sum(dim=0).abs().max() > 1e-6
+
+        def step_below_floor(
+            state: MDState, _model: object, **_kwargs: object
+        ) -> MDState:
+            state.energy = floor - 1.0
+            return state
+
+        controller = BoxedMD(
+            harmonic_model, i_samp=1, dt=dt, kT=kT, step_fn=step_below_floor
+        )
+        controller.v_bxde = floor
+        state, _used, _status = controller.run_epoch(md_state, max_steps=1)
+        assert controller.n_inversions == 1
+        # ... which the rollback removes by going through the constraint hooks
+        torch.testing.assert_close(
+            state.momenta.sum(dim=0), torch.zeros(3, dtype=DTYPE), atol=1e-10, rtol=0
+        )
 
     def test_reset(
         self, harmonic_model: ModelInterface, ethanol_state: ts.SimState

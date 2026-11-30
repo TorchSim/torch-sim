@@ -205,6 +205,24 @@ class TestRunLoxodynamics:
                 skewencoder_config=cfg,
             )
 
+    def test_rejects_empty_global_buffer(
+        self, water_state: ts.SimState, make_harmonic_model: type[ModelInterface]
+    ) -> None:
+        model, desc, cfg = self._setup(water_state, make_harmonic_model)
+        with pytest.raises(ValueError, match="global_buffer_capacity"):
+            run_loxodynamics(
+                water_state,
+                model,
+                descriptor=desc,
+                max_steps=20,
+                segment_steps=5,
+                timestep=0.0005,
+                temperature=300.0,
+                min_local_samples=3,
+                global_buffer_capacity=0,
+                skewencoder_config=cfg,
+            )
+
     def test_rejects_multiple_systems(
         self, make_harmonic_model: type[ModelInterface]
     ) -> None:

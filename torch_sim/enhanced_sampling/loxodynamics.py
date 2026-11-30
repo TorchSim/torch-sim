@@ -293,10 +293,6 @@ class LoxodynamicsExecutor:
             to ``<checkpoint_dir>/skewencoder_iter<N>.pt`` (model weights, config,
             normalizer, latent stats, and training report). The directory is
             created if needed.
-        device: Computation device. Defaults to ``model.device``.
-        dtype: Working dtype for the Skewencoder, wall, and descriptor buffers.
-            Defaults to ``model.dtype`` so the wall composes with the base model
-            under :class:`~torch_sim.models.interface.SumModel`.
         verbose: If True, print a progress hint before each segment/retrain and a
             timing summary at the end.
     """
@@ -322,8 +318,6 @@ class LoxodynamicsExecutor:
         skewencoder_config: SkewencoderConfig | None = None,
         trajectory_reporter: TrajectoryReporter | None = None,
         checkpoint_dir: str | Path | None = None,
-        device: torch.device | None = None,
-        dtype: torch.dtype | None = None,
         verbose: bool = False,
     ) -> None:
         """Validate arguments and store configuration."""
@@ -335,6 +329,8 @@ class LoxodynamicsExecutor:
             raise ValueError(f"{sample_stride=} must be >= 1")
         if min_local_samples < 1:
             raise ValueError(f"{min_local_samples=} must be >= 1")
+        if global_buffer_capacity < 1:
+            raise ValueError(f"{global_buffer_capacity=} must be >= 1")
         n_initial = (
             int(initial_unbiased_steps)
             if initial_unbiased_steps is not None
@@ -380,8 +376,10 @@ class LoxodynamicsExecutor:
         self.trajectory_reporter = trajectory_reporter
         self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir is not None else None
         self.verbose = bool(verbose)
-        self._device = device or model.device
-        self._dtype = dtype if dtype is not None else model.dtype
+        # The Skewencoder, wall and descriptor buffers follow the base model, as
+        # SumModel requires its children to share device and dtype.
+        self._device = model.device
+        self._dtype = model.dtype
 
     def _run_segment(
         self,

@@ -166,6 +166,13 @@ class TestRMSDCV:
         assert output["forces"][:3].abs().max() == 0
         assert output["forces"][3:].abs().max() > 0
 
+    def test_mask_must_cover_every_system(self, ragged_state: ts.SimState) -> None:
+        mask = torch.ones(ragged_state.n_atoms, dtype=torch.bool)
+        mask[ragged_state.system_idx == 1] = False
+        bias = RMSDCVModel(atom_mask=mask, device=DEVICE, dtype=DTYPE)
+        with pytest.raises(ValueError, match="selects no atoms"):
+            bias(ragged_state)
+
     def test_reset(self, ethanol_state: ts.SimState) -> None:
         bias = RMSDCVModel(device=DEVICE, dtype=DTYPE)
         bias(ethanol_state)

@@ -74,6 +74,9 @@ class SkewencoderConfig:
             raise ValueError(f"{self.input_dim=} must be >= 1")
         if self.activation not in _ACTIVATIONS:
             raise ValueError(f"{self.activation=} must be one of {_ACTIVATIONS}")
+        for name in ("batch_size", "max_epochs", "early_stopping_patience"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name}={getattr(self, name)} must be >= 1")
 
 
 class ShiftedSoftplus(nn.Module):
@@ -269,7 +272,7 @@ class DescriptorNormalizer(nn.Module):
         """Store the statistics as buffers."""
         super().__init__()
         self.register_buffer("mean", mean.detach())
-        self.register_buffer("std", std.detach())
+        self.register_buffer("std", std.detach().clamp_min(eps))
         self.eps = float(eps)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

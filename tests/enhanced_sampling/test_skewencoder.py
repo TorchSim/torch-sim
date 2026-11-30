@@ -56,6 +56,13 @@ class TestSkewencoder:
         with pytest.raises(ValueError, match="latent_dim"):
             SkewencoderConfig(input_dim=4, latent_dim=2)
 
+    @pytest.mark.parametrize(
+        "name", ["batch_size", "max_epochs", "early_stopping_patience"]
+    )
+    def test_counts_must_be_positive(self, name: str) -> None:
+        with pytest.raises(ValueError, match="must be >= 1"):
+            SkewencoderConfig(input_dim=4, **{name: 0})
+
 
 class TestSkewencoderLoss:
     def test_finite_and_diagnostics(self) -> None:
@@ -86,6 +93,13 @@ class TestNormalizer:
             z.mean(dim=0), torch.zeros(4, dtype=DTYPE), atol=1e-6, rtol=0
         )
         torch.testing.assert_close(norm.inverse_transform(z), x, atol=1e-9, rtol=0)
+
+    def test_constant_descriptor_stays_finite(self) -> None:
+        # a directly constructed normalizer clamps std like the fitted one does
+        norm = DescriptorNormalizer(
+            mean=torch.zeros(2, dtype=DTYPE), std=torch.zeros(2, dtype=DTYPE)
+        )
+        assert torch.isfinite(norm.transform(torch.ones(3, 2, dtype=DTYPE))).all()
 
 
 class TestTrainer:
