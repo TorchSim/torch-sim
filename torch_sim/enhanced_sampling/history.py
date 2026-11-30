@@ -12,6 +12,8 @@ bookkeeping so each method only decides what to deposit and how to use it.
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 
 
@@ -21,9 +23,11 @@ class History(torch.nn.Module):
     Deposited values are stacked along a new leading axis, so every value
     passed to :meth:`push` must share the same trailing shape. The first
     ``capacity`` deposits grow the buffer; later deposits drop the oldest
-    entry. Stored values are detached and held in a registered buffer, so the
-    history moves with :meth:`~torch.nn.Module.to` and is captured by
-    ``state_dict`` for checkpoint/restart.
+    entry. Stored values are detached and kept as a buffer, so the history
+    moves with :meth:`~torch.nn.Module.to`; the entries and the deposition
+    counter travel through ``state_dict`` (as extra state) for
+    checkpoint/restart, so a fresh ``History`` with the same ``capacity`` and
+    ``stride`` can ``load_state_dict`` a saved one.
 
     A bias typically calls :meth:`maybe_push` once per forward pass and lets
     the configured ``stride`` decide when a deposit actually happens; use
@@ -48,6 +52,7 @@ class History(torch.nn.Module):
     """
 
     data: torch.Tensor | None
+    _anchor: torch.Tensor
 
     def __init__(
         self,
@@ -64,11 +69,15 @@ class History(torch.nn.Module):
             raise ValueError(f"{stride=} must be >= 1")
         self.capacity = int(capacity)
         self.stride = int(stride)
-        self._device = device or torch.device("cpu")
-        self._dtype = dtype
-        # registered (rather than a plain attribute) so it moves with .to() and
-        # is saved/restored via state_dict; starts None until the first deposit.
-        self.register_buffer("data", None)
+        # A persistent scalar anchor carries the buffer's device and dtype
+        # through Module.to(), including while `data` is still None.
+        self.register_buffer(
+            "_anchor", torch.zeros((), device=device or torch.device("cpu"), dtype=dtype)
+        )
+        # The entries live in a non-persistent buffer so they move with .to();
+        # they are saved and restored through get/set_extra_state instead,
+        # because a buffer that is None cannot be loaded into.
+        self.register_buffer("data", None, persistent=False)
         self._n_calls = 0
 
     @property
@@ -93,7 +102,7 @@ class History(torch.nn.Module):
                 history shaped to one batch cannot ingest a different one;
                 call :meth:`reset` before reusing it with another system.
         """
-        entry = value.detach().to(self._device, self._dtype).unsqueeze(0)
+        entry = value.detach().to(self._anchor.device, self._anchor.dtype).unsqueeze(0)
         if self.data is None:
             self.data = entry
             return
@@ -132,3 +141,16 @@ class History(torch.nn.Module):
         """Clear all stored entries and the deposition counter."""
         self.data = None
         self._n_calls = 0
+
+    def get_extra_state(self) -> dict[str, Any]:
+        """Return the entries and the deposition counter for ``state_dict``."""
+        data = None if self.data is None else self.data.detach().clone()
+        return {"data": data, "n_calls": self._n_calls}
+
+    def set_extra_state(self, state: dict[str, Any]) -> None:
+        """Restore the entries and counter saved by :meth:`get_extra_state`."""
+        data = state["data"]
+        self.data = (
+            None if data is None else data.to(self._anchor.device, self._anchor.dtype)
+        )
+        self._n_calls = int(state["n_calls"])
