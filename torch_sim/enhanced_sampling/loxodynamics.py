@@ -101,7 +101,7 @@ class LoxodynamicsWallStats:
     n_global_samples: int
 
 
-class LoxodynamicsWall(ModelInterface):
+class LoxodynamicsWallModel(ModelInterface):
     """Half-harmonic wall in the *standardized* 1-D latent CV.
 
     The wall acts on the standardized latent ``z = (s - mu) / sigma``, where
@@ -212,7 +212,7 @@ class LoxodynamicsWall(ModelInterface):
         """Compute wall energy ``[1]`` and forces ``[n_atoms, 3]`` from positions."""
         if state.n_systems != 1:
             raise ValueError(
-                f"LoxodynamicsWall supports a single system, got {state.n_systems}"
+                f"LoxodynamicsWallModel supports a single system, got {state.n_systems}"
             )
         with torch.enable_grad():
             pos = state.positions.detach().requires_grad_(requires_grad=True)
@@ -498,7 +498,7 @@ class LoxodynamicsExecutor:
                 sigma = latent.std(unbiased=False)
                 skew = skewness_1d(latent, eps=self.config.eps)
 
-            wall = LoxodynamicsWall(
+            wall = LoxodynamicsWallModel(
                 self.descriptor,
                 skewencoder,
                 _normalizer,

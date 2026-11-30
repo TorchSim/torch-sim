@@ -6,7 +6,7 @@ from ase.build import molecule
 
 import torch_sim as ts
 from torch_sim.enhanced_sampling.loxodynamics import (
-    LoxodynamicsWall,
+    LoxodynamicsWallModel,
     PairDistanceDescriptor,
     run_loxodynamics,
 )
@@ -85,9 +85,9 @@ class TestLoxodynamicsWall:
         sample = torch.randn(20, 3, dtype=DTYPE).abs() + 1.0
         return desc, enc, fit_descriptor_normalizer(sample)
 
-    def _wall(self, *, offset: float) -> tuple[LoxodynamicsWall, int]:
+    def _wall(self, *, offset: float) -> tuple[LoxodynamicsWallModel, int]:
         desc, enc, norm = self._components()
-        wall = LoxodynamicsWall(
+        wall = LoxodynamicsWallModel(
             desc,
             enc,
             norm,
@@ -129,7 +129,7 @@ class TestLoxodynamicsWall:
     def test_emits_latent_cv(self, water_state: ts.SimState) -> None:
         # the wall reports the raw (unsigned) latent CV under the "loxo_cv" key
         desc, enc, norm = self._components()
-        wall = LoxodynamicsWall(
+        wall = LoxodynamicsWallModel(
             desc,
             enc,
             norm,
@@ -163,7 +163,7 @@ class TestLoxodynamicsWall:
                 .item()
             )
         energies = [
-            LoxodynamicsWall(
+            LoxodynamicsWallModel(
                 desc,
                 enc,
                 norm,

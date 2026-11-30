@@ -7,7 +7,7 @@ forces on top of a base potential. Each bias is a
 (or classical potential) through
 :class:`~torch_sim.models.interface.SumModel`::
 
-    bias = RMSDCV(k_push=0.02, alpha_width=1.2)
+    bias = RMSDCVModel(k_push=0.02, alpha_width=1.2)
     biased_model = SumModel(mace_model, bias)
     final_state = ts.integrate(
         system=state,
@@ -99,7 +99,7 @@ def _segment_sum(
     return out.index_add(dim, system_idx, src)
 
 
-class LogfermiWall(ModelInterface):
+class LogfermiWallModel(ModelInterface):
     """Spherical confining potential with a smooth log-Fermi boundary.
 
     Holds the atoms of each system near a center point through the per-atom
@@ -132,7 +132,7 @@ class LogfermiWall(ModelInterface):
 
     Example::
 
-        wall = LogfermiWall(radius=8.0, device=model.device, dtype=model.dtype)
+        wall = LogfermiWallModel(radius=8.0, device=model.device, dtype=model.dtype)
         confined_model = SumModel(model, wall)
     """
 
@@ -197,7 +197,7 @@ class LogfermiWall(ModelInterface):
         return {"energy": energy, "forces": forces, self.energy_label: energy}
 
 
-class RMSDCV(ModelInterface):
+class RMSDCVModel(ModelInterface):
     """History-dependent Gaussian bias on an RMSD collective variable.
 
     Discourages the system from revisiting earlier geometries by summing a
@@ -253,11 +253,11 @@ class RMSDCV(ModelInterface):
 
     Example::
 
-        bias = RMSDCV(k_push=0.02, alpha_width=1.2, n_refs=20, update_interval=50)
+        bias = RMSDCVModel(k_push=0.02, alpha_width=1.2, n_refs=20, update_interval=50)
         metad_model = SumModel(mace_model, bias)
 
         # three replicas of one molecule, each with its own bias setting
-        bias = RMSDCV(
+        bias = RMSDCVModel(
             k_push=torch.tensor([0.03, 0.015, 0.0075]),
             alpha_width=torch.tensor([1.3, 0.78, 0.468]),
         )
