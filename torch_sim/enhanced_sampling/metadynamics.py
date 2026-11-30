@@ -108,8 +108,8 @@ class LogfermiWallModel(ModelInterface):
     negligible; once an atom crosses the radius the softplus turns linear, so
     the inward force saturates at ``k_wall * beta`` rather than diverging --
     a soft, leak-proof boundary for keeping fragments from drifting apart. This
-    is the log-Fermi restraint from Grimme's metadynamics-style biasing
-    (10.1021/acs.jctc.9b00143); the default parameters follow that reference.
+    is the log-Fermi restraint used alongside Grimme's metadynamics
+    (10.1021/acs.jctc.9b00143).
 
     Forces are computed analytically, so the model is safe to call under
     ``torch.no_grad()``.
@@ -207,21 +207,26 @@ class RMSDCVModel(ModelInterface):
     rotation that removes rigid-body orientation, averaged over the biased atoms
     and Cartesian components. As references accumulate along the trajectory the
     bias fills the basins already visited and steers the dynamics toward new
-    configurations. The functional form and default parameters follow Grimme's
-    RMSD-based metadynamics (10.1021/acs.jctc.9b00143).
+    configurations. The functional form follows Grimme's RMSD-based
+    metadynamics (10.1021/acs.jctc.9b00143).
 
     The references are held in a :class:`~torch_sim.enhanced_sampling.history.History`
     buffer, which owns the deposition cadence and capacity limit. The buffer is
-    seeded on the first call (which returns zero bias), and a new reference is
-    deposited every ``update_interval`` calls. TorchSim integrators evaluate the
+    seeded on the first call, which returns zero bias and does not advance the
+    deposition counter; after that a new reference is deposited every
+    ``update_interval`` calls, i.e. on calls ``1 + update_interval``,
+    ``1 + 2 * update_interval`` and so on. TorchSim integrators evaluate the
     model once per MD step (plus once at initialization), so calls correspond to
     MD steps. Use :meth:`push_reference` and :meth:`reset` for manual control of
     the buffer.
 
-    Forces are obtained by autograd through the alignment, so backprop through
-    the SVD requires non-degenerate singular values (generic for molecular
-    geometries). Because the buffer is shaped to the batch seen first, the
-    model must be re-:meth:`reset` before reuse with a different batch.
+    Forces are obtained by autograd with the Kabsch rotation held fixed: the
+    rotation minimises the RMSD, so its own derivative does not contribute
+    (envelope theorem), and linear molecules, whose covariance has repeated
+    singular values, are handled like any other. Because the buffer is shaped
+    to the batch seen first, the model must be :meth:`reset` before reuse with
+    a different batch, and it cannot be used under autobatching that re-chunks
+    systems between calls; pass a fixed batch instead.
 
     Both ``k_push`` and ``alpha_width`` accept either a scalar, shared by every
     system in the batch, or one value per system. Per-system values let a single
@@ -231,11 +236,12 @@ class RMSDCVModel(ModelInterface):
     Args:
         k_push: Bias strength in Hartree (converted to eV internally). A float,
             sequence, or tensor; a scalar is shared by all systems, otherwise
-            the length must equal the batch's number of systems.
-            Defaults to 1.0.
+            the length must equal the batch's number of systems. This is the
+            total strength; xtb's ``kpush`` is specified per atom (total
+            ``kpush * n_atoms``), so scale accordingly. Defaults to 0.02.
         alpha_width: Gaussian width in 1/Bohr^2 (converted to 1/Angstrom^2
             internally). Same scalar-or-per-system convention as *k_push*.
-            Defaults to 1.0.
+            Defaults to 1.2.
         n_refs: Maximum number of stored references; oldest are dropped.
             Defaults to 10.
         update_interval: Deposit a new reference every this many calls.
@@ -265,8 +271,8 @@ class RMSDCVModel(ModelInterface):
 
     def __init__(
         self,
-        k_push: float | Sequence[float] | torch.Tensor = 1.0,
-        alpha_width: float | Sequence[float] | torch.Tensor = 1.0,
+        k_push: float | Sequence[float] | torch.Tensor = 0.02,
+        alpha_width: float | Sequence[float] | torch.Tensor = 1.2,
         n_refs: int = 10,
         update_interval: int = 1,
         atom_mask: torch.Tensor | None = None,
@@ -433,7 +439,11 @@ class RMSDCVModel(ModelInterface):
             com = _segment_sum(pos, system_idx, n_systems) / counts.unsqueeze(-1)
             rc = pos - com[system_idx]
 
-            rot = self._kabsch(rc, qc, system_idx, n_systems)  # (X, M, 3, 3)
+            # The optimal rotation is held fixed: it minimises the RMSD, so its
+            # derivative does not enter dE/dx, and keeping the SVD out of the
+            # backward pass keeps the forces finite for linear molecules.
+            with torch.no_grad():
+                rot = self._kabsch(rc, qc, system_idx, n_systems)  # (X, M, 3, 3)
             rc_rot = torch.einsum("xncd,nd->xnc", rot[:, system_idx], rc)
             diff = rc_rot - qc
             # squared deviation averaged over atoms AND coords (matches the xtb input

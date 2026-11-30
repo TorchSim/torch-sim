@@ -15,7 +15,7 @@ DTYPE = torch.float64
 
 @pytest.fixture
 def ethanol_state() -> ts.SimState:
-    """Single low-symmetry molecule (avoids degenerate Kabsch SVD)."""
+    """Single low-symmetry molecule."""
     return ts.io.atoms_to_state([molecule("CH3CH2OH")], DEVICE, DTYPE)
 
 
@@ -109,20 +109,26 @@ class TestRMSDCV:
         output = bias(moved)
         torch.testing.assert_close(output["energy"], reference_energy)
 
-    def test_forces_match_finite_difference(self, ethanol_state: ts.SimState) -> None:
+    @pytest.mark.parametrize("name", ["CH3CH2OH", "CO2"])
+    def test_forces_match_finite_difference(self, name: str) -> None:
+        # CO2 is linear: its Kabsch covariance has repeated singular values,
+        # which gave NaN forces while autograd still ran through the SVD.
+        state = ts.io.atoms_to_state([molecule(name)], DEVICE, DTYPE)
         bias = RMSDCVModel(
             k_push=0.02, alpha_width=1.0, update_interval=1000, device=DEVICE, dtype=DTYPE
         )
-        bias(ethanol_state)  # seed
-        perturbed = ethanol_state.clone()
+        bias(state)  # seed
+        perturbed = state.clone()
         torch.manual_seed(42)
         perturbed.positions = perturbed.positions + 0.1 * torch.randn_like(
             perturbed.positions
         )
         forces = bias(perturbed)["forces"]
+        assert torch.isfinite(forces).all()
 
         delta = 1e-6
-        for atom, coord in [(0, 0), (3, 1), (7, 2)]:
+        last = state.n_atoms - 1
+        for atom, coord in [(0, 0), (1, 1), (last, 2)]:
             plus = perturbed.clone()
             plus.positions[atom, coord] += delta
             minus = perturbed.clone()
@@ -141,12 +147,17 @@ class TestRMSDCV:
         assert bias.ref_buf is not None
         assert bias.ref_buf.shape[0] == 3
 
-    def test_update_interval_deposition(self, ethanol_state: ts.SimState) -> None:
+    @pytest.mark.parametrize(("n_calls", "n_expected"), [(3, 1), (4, 2), (6, 2), (7, 3)])
+    def test_update_interval_deposition(
+        self, ethanol_state: ts.SimState, n_calls: int, n_expected: int
+    ) -> None:
+        # The seed on call 1 does not advance the counter, so with
+        # update_interval=3 the deposits land on calls 4 and 7.
         bias = RMSDCVModel(n_refs=100, update_interval=3, device=DEVICE, dtype=DTYPE)
-        for _ in range(7):  # seed + deposits at calls 3 and 6
+        for _ in range(n_calls):
             bias(ethanol_state)
         assert bias.ref_buf is not None
-        assert bias.ref_buf.shape[0] == 3
+        assert bias.ref_buf.shape[0] == n_expected
 
     def test_atom_mask_zeroes_fixed_atom_forces(self, ethanol_state: ts.SimState) -> None:
         mask = torch.ones(ethanol_state.n_atoms, dtype=torch.bool)
@@ -204,3 +215,6 @@ class TestIntegrationWithSumModel:
         assert torch.isfinite(final_state.energy).all()
         assert bias.ref_buf is not None
         assert bias.ref_buf.shape[0] > 1
+        # the labelled energies survive SumModel and land on the state as extras
+        assert final_state.PE_FermiWall.shape == (1,)
+        assert final_state.PE_RMSDCV.shape == (1,)
