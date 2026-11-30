@@ -4,6 +4,7 @@ from ase.build import molecule
 
 import torch_sim as ts
 from torch_sim.enhanced_sampling.boxed_md import BoxedMD, run_boxed_md, velocity_inversion
+from torch_sim.integrators.md import MDState
 from torch_sim.integrators.nvt import nvt_langevin_init
 from torch_sim.models.interface import ModelInterface
 
@@ -20,6 +21,8 @@ class HarmonicModel(ModelInterface):
     outward and place a sequence of rising boundaries (unlike an unbound LJ
     cluster, which simply relaxes and never beats its initial energy).
     """
+
+    centers: torch.Tensor
 
     def __init__(
         self,
@@ -141,7 +144,7 @@ class TestRunBoxedMD:
 class TestBoxedMDController:
     def _init(
         self, model: HarmonicModel, state: ts.SimState
-    ) -> tuple[ts.SimState, float, torch.Tensor]:
+    ) -> tuple[MDState, float, float]:
         state.rng = 0
         kT = 300 * ts.units.UnitSystem.metal.temperature
         dt = 0.001 * ts.units.UnitSystem.metal.time

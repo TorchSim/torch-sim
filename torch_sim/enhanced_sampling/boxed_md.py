@@ -35,7 +35,7 @@ import torch
 from torch_sim.enhanced_sampling.history import History
 from torch_sim.integrators.md import MDState
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
-from torch_sim.units import UnitSystem
+from torch_sim.units import MetalUnits, RealUnits, UnitSystem
 
 
 if TYPE_CHECKING:
@@ -242,7 +242,7 @@ def run_boxed_md(
     seed: int | None = None,
     floor_capacity: int = 10000,
     trajectory_reporter: TrajectoryReporter | None = None,
-    unit_system: UnitSystem = UnitSystem.metal,
+    unit_system: type[MetalUnits | RealUnits] = UnitSystem.metal,
     **init_kwargs: Any,
 ) -> tuple[MDState, torch.Tensor]:
     """Run boxed molecular dynamics in energy space for a single system.

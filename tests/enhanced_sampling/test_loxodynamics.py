@@ -25,6 +25,8 @@ DTYPE = torch.float64
 class HarmonicModel(ModelInterface):
     """Per-atom harmonic well E = 1/2 k sum (x - x0)^2 (single bound system)."""
 
+    centers: torch.Tensor
+
     def __init__(
         self, centers: torch.Tensor, k: float = 1.0, dtype: torch.dtype = DTYPE
     ) -> None:

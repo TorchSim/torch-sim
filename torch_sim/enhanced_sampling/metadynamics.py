@@ -424,8 +424,11 @@ class RMSDCVModel(ModelInterface):
         counts = torch.bincount(system_idx, minlength=n_systems)
 
         with torch.enable_grad():
-            pos = masked_pos.detach().requires_grad_(requires_grad=True)  # (n_biased, 3)
-            qc = self.history.stack().to(pos)  # (X, n_biased, 3), already centered
+            pos = masked_pos.detach().requires_grad_()  # (n_biased, 3)
+            refs = self.history.stack()
+            if refs is None:
+                raise RuntimeError("RMSD history is empty")
+            qc = refs.to(pos)  # (X, n_biased, 3), already centered
 
             com = _segment_sum(pos, system_idx, n_systems) / counts.unsqueeze(-1)
             rc = pos - com[system_idx]

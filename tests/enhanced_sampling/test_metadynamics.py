@@ -52,7 +52,7 @@ class TestLogfermiWall:
         wall = LogfermiWallModel(radius=2.0, beta=3.0, device=DEVICE, dtype=DTYPE)
         analytic = wall(state)["forces"]
 
-        positions = state.positions.detach().clone().requires_grad_(requires_grad=True)
+        positions = state.positions.detach().clone().requires_grad_()
         dvec = positions
         r = torch.norm(dvec, dim=-1) + EPS
         v_atom = wall.k_wall * torch.nn.functional.softplus(wall.beta * (r - wall.radius))

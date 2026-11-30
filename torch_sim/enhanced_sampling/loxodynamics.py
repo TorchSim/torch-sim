@@ -13,7 +13,7 @@ and rebuilds the wall, iterating until the total step budget is spent.
 This first version is an iterative biasing/exploration executor only: no
 product-state detection, restart protocol, anti-backtracking, BXD boundaries,
 PMF reconstruction, or multi-walker swarms. It requires a single system
-(``state.n_systems == 1``). See ``instruction.md`` for the full scope.
+(``state.n_systems == 1``).
 
 Idea & default parameters are from 10.1038/s41467-026-69586-8.
 """
@@ -38,7 +38,7 @@ from torch_sim.enhanced_sampling.skewencoder import (
 from torch_sim.integrators.md import MDState
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.interface import ModelInterface, SumModel
-from torch_sim.units import UnitSystem
+from torch_sim.units import MetalUnits, RealUnits, UnitSystem
 
 
 if TYPE_CHECKING:
@@ -150,6 +150,13 @@ class LoxodynamicsWallModel(ModelInterface):
         dtype: Floating-point dtype. Defaults to ``torch.float64``.
     """
 
+    sign: torch.Tensor
+    mu: torch.Tensor
+    sigma: torch.Tensor
+    offset: torch.Tensor
+    boundary: torch.Tensor
+    kappa: torch.Tensor
+
     def __init__(
         self,
         descriptor: PairDistanceDescriptor,
@@ -215,7 +222,7 @@ class LoxodynamicsWallModel(ModelInterface):
                 f"LoxodynamicsWallModel supports a single system, got {state.n_systems}"
             )
         with torch.enable_grad():
-            pos = state.positions.detach().requires_grad_(requires_grad=True)
+            pos = state.positions.detach().requires_grad_()
             desc = self.descriptor(pos)
             norm_desc = self.normalizer.transform(desc)
             latent = self.skewencoder.encode(norm_desc.unsqueeze(0)).reshape(())
@@ -309,7 +316,7 @@ class LoxodynamicsExecutor:
         min_local_samples: int = 10,
         gamma: torch.Tensor | float | None = None,
         seed: int | None = None,
-        unit_system: UnitSystem = UnitSystem.metal,
+        unit_system: type[MetalUnits | RealUnits] = UnitSystem.metal,
         skewencoder_config: SkewencoderConfig | None = None,
         trajectory_reporter: TrajectoryReporter | None = None,
         checkpoint_dir: str | Path | None = None,
@@ -399,8 +406,11 @@ class LoxodynamicsExecutor:
         report: SkewencoderTrainingReport,
     ) -> Path:
         """Snapshot the (warm-started) Skewencoder and its context to disk."""
-        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        path = self.checkpoint_dir / f"skewencoder_iter{iteration}.pt"
+        ckpt_dir = self.checkpoint_dir
+        if ckpt_dir is None:
+            raise ValueError("checkpoint_dir is not set")
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        path = ckpt_dir / f"skewencoder_iter{iteration}.pt"
         config = asdict(self.config) if is_dataclass(self.config) else self.config
         torch.save(
             {
@@ -605,7 +615,7 @@ def run_loxodynamics(
     min_local_samples: int = 10,
     gamma: torch.Tensor | float | None = None,
     seed: int | None = None,
-    unit_system: UnitSystem = UnitSystem.metal,
+    unit_system: type[MetalUnits | RealUnits] = UnitSystem.metal,
     skewencoder_config: SkewencoderConfig | None = None,
     trajectory_reporter: TrajectoryReporter | None = None,
     checkpoint_dir: str | Path | None = None,

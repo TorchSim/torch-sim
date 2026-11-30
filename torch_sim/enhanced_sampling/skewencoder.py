@@ -367,7 +367,7 @@ class SkewencoderTrainer:
         # Re-enable grad in case a previous wall put the shared encoder in a
         # frozen/eval state; warm-start retraining needs trainable parameters.
         for param in model.parameters():
-            param.requires_grad_(requires_grad=True)
+            param.requires_grad_()
 
         optimizer = torch.optim.Adam(model.parameters(), lr=cfg.learning_rate)
         n_global = gx.shape[0]
