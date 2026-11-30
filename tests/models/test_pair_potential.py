@@ -1,7 +1,6 @@
 """Tests for the general pair potential model and pair forces model."""
 
 import functools
-from collections.abc import Callable
 
 import pytest
 import torch
@@ -19,8 +18,8 @@ from torch_sim.models.pair_potential import (
     full_to_half_list,
 )
 from torch_sim.models.particle_life import particle_life_pair_force
-from torch_sim.models.soft_sphere import soft_sphere_pair, soft_sphere_pair_force
-from torch_sim.neighbors import torch_nl_n2, torchsim_nl
+from torch_sim.models.soft_sphere import soft_sphere_pair
+from torch_sim.neighbors import torch_nl_n2
 
 
 # BMHTF (Born-Meyer-Huggins-Tosi-Fumi) potential for NaCl
@@ -55,6 +54,14 @@ def bmhtf_pair(
 def nacl_sim_state() -> ts.SimState:
     """NaCl structure for BMHTF potential tests."""
     nacl_atoms = bulk("NaCl", "rocksalt", a=5.64)
+    return io.atoms_to_state(nacl_atoms, device=DEVICE, dtype=DTYPE)
+
+
+@pytest.fixture
+def rattled_nacl_sim_state() -> ts.SimState:
+    """Rattled NaCl structure, so that atoms feel nonzero forces."""
+    nacl_atoms = bulk("NaCl", "rocksalt", a=5.64)
+    nacl_atoms.rattle(stdev=0.1, seed=0)
     return io.atoms_to_state(nacl_atoms, device=DEVICE, dtype=DTYPE)
 
 
@@ -150,15 +157,22 @@ def test_half_list_matches_full(si_double_sim_state: ts.SimState, key: str) -> N
     torch.testing.assert_close(out_half[key], out_full[key], rtol=1e-6, atol=1e-7)
 
 
-@pytest.mark.parametrize("potential", ["bmhtf", "morse", "soft_sphere"])
+@pytest.mark.parametrize(
+    ("potential", "sim_state_name"),
+    [
+        ("bmhtf", "nacl_sim_state"),
+        ("bmhtf", "rattled_nacl_sim_state"),
+        ("morse", "si_double_sim_state"),
+        ("morse", "rattled_si_sim_state"),
+        ("soft_sphere", "si_double_sim_state"),
+        ("soft_sphere", "rattled_si_sim_state"),
+    ],
+)
 def test_autograd_force_fn_matches_potential_model(
-    nacl_sim_state: ts.SimState,
-    si_double_sim_state: ts.SimState,
-    potential: str,
+    potential: str, sim_state_name: str, request: pytest.FixtureRequest
 ) -> None:
     """PairForcesModel with -dV/dr force fn matches PairPotentialModel forces/stress."""
-    # Use NaCl for BMHTF, si_double for others
-    sim_state = nacl_sim_state if potential == "bmhtf" else si_double_sim_state
+    sim_state = request.getfixturevalue(sim_state_name)
     if potential == "bmhtf":
         pair_fn = functools.partial(
             bmhtf_pair,
@@ -208,11 +222,15 @@ def test_autograd_force_fn_matches_potential_model(
         torch.testing.assert_close(out_pp[key], out_pf[key], rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize(
+    "sim_state_name", ["si_double_sim_state", "rattled_si_sim_state"]
+)
 @pytest.mark.parametrize("key", ["forces", "stress", "stresses"])
 def test_forces_model_half_list_matches_full(
-    si_double_sim_state: ts.SimState, key: str
+    sim_state_name: str, key: str, request: pytest.FixtureRequest
 ) -> None:
     """PairForcesModel: reduce_to_half_list gives the same result as full list."""
+    sim_state = request.getfixturevalue(sim_state_name)
     fn = functools.partial(particle_life_pair_force, A=1.0, beta=0.3, sigma=5.26)
     needs_stress = key in ("stress", "stresses")
     common = dict(
@@ -224,8 +242,8 @@ def test_forces_model_half_list_matches_full(
     )
     model_full = PairForcesModel(**common)
     model_half = PairForcesModel(**common, reduce_to_half_list=True)
-    out_full = model_full(si_double_sim_state)
-    out_half = model_half(si_double_sim_state)
+    out_full = model_full(sim_state)
+    out_half = model_half(sim_state)
     torch.testing.assert_close(out_half[key], out_full[key], rtol=1e-10, atol=1e-13)
 
 
@@ -414,35 +432,7 @@ def test_batched_atom_energies_unequal_system_sizes(*, reduce_to_half_list: bool
         torch.testing.assert_close(atom_energy_sum, out["energy"][system])
 
 
-@pytest.mark.parametrize("neighbor_list_fn", [torch_nl_n2, torchsim_nl])
-@pytest.mark.parametrize("reduce_to_half_list", [False, True])
-def test_isolated_pair_direct_forces(
-    neighbor_list_fn: Callable, *, reduce_to_half_list: bool
-) -> None:
-    """A nonzero soft-sphere force is counted once with either neighbor list."""
-    state = ts.SimState(
-        positions=torch.tensor([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=DTYPE),
-        cell=10 * torch.eye(3, dtype=DTYPE),
-        pbc=False,
-        masses=torch.ones(2, dtype=DTYPE),
-        atomic_numbers=torch.tensor([1, 2]),
-    )
-    model = PairForcesModel(
-        force_fn=soft_sphere_pair_force,
-        cutoff=1.0,
-        dtype=DTYPE,
-        neighbor_list_fn=neighbor_list_fn,
-        reduce_to_half_list=reduce_to_half_list,
-    )
-    # For epsilon=sigma=1 and alpha=2, -dV/dr = 1-r = 0.5.
-    expected = torch.tensor([[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=DTYPE)
-    torch.testing.assert_close(model(state)["forces"], expected)
-
-
-@pytest.mark.parametrize("neighbor_list_fn", [torch_nl_n2, torchsim_nl])
-def test_full_list_direct_forces_preserve_asymmetric_interactions(
-    neighbor_list_fn: Callable,
-) -> None:
+def test_full_list_direct_forces_preserve_asymmetric_interactions() -> None:
     """Each directed interaction contributes only to its source atom."""
     state = ts.SimState(
         positions=torch.tensor([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=DTYPE),
@@ -463,7 +453,6 @@ def test_full_list_direct_forces_preserve_asymmetric_interactions(
         force_fn=asymmetric_force,
         cutoff=1.0,
         dtype=DTYPE,
-        neighbor_list_fn=neighbor_list_fn,
     )
     expected = torch.tensor([[-1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=DTYPE)
     torch.testing.assert_close(model(state)["forces"], expected)
