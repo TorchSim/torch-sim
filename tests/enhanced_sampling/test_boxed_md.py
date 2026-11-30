@@ -3,60 +3,11 @@ import torch
 from ase.build import molecule
 
 import torch_sim as ts
+from tests.conftest import DEVICE, DTYPE
 from torch_sim.enhanced_sampling.boxed_md import BoxedMD, run_boxed_md, velocity_inversion
 from torch_sim.integrators.md import MDState
 from torch_sim.integrators.nvt import nvt_langevin_init
 from torch_sim.models.interface import ModelInterface
-
-
-DEVICE = torch.device("cpu")
-DTYPE = torch.float64
-
-
-class HarmonicModel(ModelInterface):
-    """Per-atom harmonic well E = 1/2 k sum (x - x0)^2.
-
-    A bound, stationary potential: the potential energy fluctuates around its
-    minimum and keeps producing fresh maxima, so BXDE can ratchet the system
-    outward and place a sequence of rising boundaries (unlike an unbound LJ
-    cluster, which simply relaxes and never beats its initial energy).
-    """
-
-    centers: torch.Tensor
-
-    def __init__(
-        self,
-        centers: torch.Tensor,
-        k: float = 1.0,
-        device: torch.device = DEVICE,
-        dtype: torch.dtype = DTYPE,
-    ) -> None:
-        super().__init__()
-        self._device = device
-        self._dtype = dtype
-        self._compute_forces = True
-        self._compute_stress = False
-        self.k = float(k)
-        self.register_buffer("centers", centers.to(device, dtype))
-
-    def forward(self, state: ts.SimState, **_kwargs) -> dict[str, torch.Tensor]:
-        disp = state.positions - self.centers
-        e_atom = 0.5 * self.k * disp.pow(2).sum(dim=-1)
-        energy = torch.zeros(
-            state.n_systems, device=self._device, dtype=self._dtype
-        ).index_add(0, state.system_idx, e_atom)
-        forces = -self.k * disp
-        return {"energy": energy, "forces": forces}
-
-
-@pytest.fixture
-def ethanol_state() -> ts.SimState:
-    return ts.io.atoms_to_state([molecule("CH3CH2OH")], DEVICE, DTYPE)
-
-
-@pytest.fixture
-def harmonic_model(ethanol_state: ts.SimState) -> HarmonicModel:
-    return HarmonicModel(ethanol_state.positions.clone(), k=2.0)
 
 
 class TestVelocityInversion:
@@ -96,7 +47,7 @@ class TestVelocityInversion:
 
 
 class TestRunBoxedMD:
-    def test_rejects_multiple_systems(self, harmonic_model: HarmonicModel) -> None:
+    def test_rejects_multiple_systems(self, harmonic_model: ModelInterface) -> None:
         two = ts.io.atoms_to_state([molecule("CH3CH2OH"), molecule("H2O")], DEVICE, DTYPE)
         with pytest.raises(ValueError, match="single system"):
             run_boxed_md(
@@ -109,7 +60,7 @@ class TestRunBoxedMD:
             )
 
     def test_runs_and_returns_finite_state(
-        self, harmonic_model: HarmonicModel, ethanol_state: ts.SimState
+        self, harmonic_model: ModelInterface, ethanol_state: ts.SimState
     ) -> None:
         final_state, floors = run_boxed_md(
             ethanol_state,
@@ -125,7 +76,7 @@ class TestRunBoxedMD:
         assert floors.ndim == 1
 
     def test_floors_monotonically_increase(
-        self, harmonic_model: HarmonicModel, ethanol_state: ts.SimState
+        self, harmonic_model: ModelInterface, ethanol_state: ts.SimState
     ) -> None:
         _, floors = run_boxed_md(
             ethanol_state,
@@ -143,7 +94,7 @@ class TestRunBoxedMD:
 
 class TestBoxedMDController:
     def _init(
-        self, model: HarmonicModel, state: ts.SimState
+        self, model: ModelInterface, state: ts.SimState
     ) -> tuple[MDState, float, float]:
         state.rng = 0
         kT = 300 * ts.units.UnitSystem.metal.temperature
@@ -151,7 +102,7 @@ class TestBoxedMDController:
         return nvt_langevin_init(state, model, kT=kT), kT, dt
 
     def test_step_limit_then_resume(
-        self, harmonic_model: HarmonicModel, ethanol_state: ts.SimState
+        self, harmonic_model: ModelInterface, ethanol_state: ts.SimState
     ) -> None:
         md_state, kT, dt = self._init(harmonic_model, ethanol_state)
         controller = BoxedMD(harmonic_model, i_samp=10_000, dt=dt, kT=kT)
@@ -169,7 +120,7 @@ class TestBoxedMDController:
         assert controller.i == 8
 
     def test_new_boundary_status_and_record(
-        self, harmonic_model: HarmonicModel, ethanol_state: ts.SimState
+        self, harmonic_model: ModelInterface, ethanol_state: ts.SimState
     ) -> None:
         md_state, kT, dt = self._init(harmonic_model, ethanol_state)
         controller = BoxedMD(harmonic_model, i_samp=3, dt=dt, kT=kT)
@@ -180,16 +131,18 @@ class TestBoxedMDController:
         assert len(controller.floors) == 1
         assert controller.i == 0  # window counter reset for the next box
 
-    def test_run_epoch_rejects_multiple_systems(self) -> None:
+    def test_run_epoch_rejects_multiple_systems(
+        self, make_harmonic_model: type[ModelInterface]
+    ) -> None:
         two = ts.io.atoms_to_state([molecule("CH3CH2OH"), molecule("H2O")], DEVICE, DTYPE)
-        model = HarmonicModel(two.positions.clone(), k=2.0)
+        model = make_harmonic_model(two.positions.clone(), k=2.0)
         kT = 300 * ts.units.UnitSystem.metal.temperature
         controller = BoxedMD(model, i_samp=3, dt=0.001, kT=kT)
         with pytest.raises(ValueError, match="single system"):
             controller.run_epoch(nvt_langevin_init(two, model, kT=kT), max_steps=1)
 
     def test_rollback_restores_snapshot_and_extras(
-        self, harmonic_model: HarmonicModel, ethanol_state: ts.SimState
+        self, harmonic_model: ModelInterface, ethanol_state: ts.SimState
     ) -> None:
         md_state, kT, dt = self._init(harmonic_model, ethanol_state)
         md_state.system_extras["tag"] = torch.tensor([0.0], dtype=DTYPE)
@@ -213,7 +166,7 @@ class TestBoxedMDController:
         assert float(state.system_extras["tag"]) == 0.0
 
     def test_reset(
-        self, harmonic_model: HarmonicModel, ethanol_state: ts.SimState
+        self, harmonic_model: ModelInterface, ethanol_state: ts.SimState
     ) -> None:
         md_state, kT, dt = self._init(harmonic_model, ethanol_state)
         controller = BoxedMD(harmonic_model, i_samp=3, dt=dt, kT=kT)

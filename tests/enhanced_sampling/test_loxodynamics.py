@@ -5,6 +5,7 @@ import torch
 from ase.build import molecule
 
 import torch_sim as ts
+from tests.conftest import DEVICE, DTYPE
 from torch_sim.enhanced_sampling.loxodynamics import (
     LoxodynamicsWallModel,
     PairDistanceDescriptor,
@@ -16,40 +17,6 @@ from torch_sim.enhanced_sampling.skewencoder import (
     fit_descriptor_normalizer,
 )
 from torch_sim.models.interface import ModelInterface
-
-
-DEVICE = torch.device("cpu")
-DTYPE = torch.float64
-
-
-class HarmonicModel(ModelInterface):
-    """Per-atom harmonic well E = 1/2 k sum (x - x0)^2 (single bound system)."""
-
-    centers: torch.Tensor
-
-    def __init__(
-        self, centers: torch.Tensor, k: float = 1.0, dtype: torch.dtype = DTYPE
-    ) -> None:
-        super().__init__()
-        self._device = DEVICE
-        self._dtype = dtype
-        self._compute_forces = True
-        self._compute_stress = False
-        self.k = float(k)
-        self.register_buffer("centers", centers.to(DEVICE, dtype))
-
-    def forward(self, state: ts.SimState, **_kwargs) -> dict[str, torch.Tensor]:
-        disp = state.positions - self.centers
-        e_atom = 0.5 * self.k * disp.pow(2).sum(dim=-1)
-        energy = torch.zeros(state.n_systems, device=DEVICE, dtype=self._dtype).index_add(
-            0, state.system_idx, e_atom
-        )
-        return {"energy": energy, "forces": -self.k * disp}
-
-
-@pytest.fixture
-def water_state() -> ts.SimState:
-    return ts.io.atoms_to_state([molecule("H2O")], DEVICE, DTYPE)
 
 
 def _all_pairs_3() -> torch.Tensor:
@@ -184,9 +151,9 @@ class TestLoxodynamicsWall:
 
 class TestRunLoxodynamics:
     def _setup(
-        self, water_state: ts.SimState
-    ) -> tuple[HarmonicModel, PairDistanceDescriptor, SkewencoderConfig]:
-        model = HarmonicModel(water_state.positions.clone(), k=2.0)
+        self, water_state: ts.SimState, make_harmonic_model: type[ModelInterface]
+    ) -> tuple[ModelInterface, PairDistanceDescriptor, SkewencoderConfig]:
+        model = make_harmonic_model(water_state.positions.clone(), k=2.0)
         desc = PairDistanceDescriptor(_all_pairs_3())
         cfg = SkewencoderConfig(
             input_dim=3,
@@ -197,8 +164,10 @@ class TestRunLoxodynamics:
         )
         return model, desc, cfg
 
-    def test_runs_to_budget(self, water_state: ts.SimState) -> None:
-        model, desc, cfg = self._setup(water_state)
+    def test_runs_to_budget(
+        self, water_state: ts.SimState, make_harmonic_model: type[ModelInterface]
+    ) -> None:
+        model, desc, cfg = self._setup(water_state, make_harmonic_model)
         result = run_loxodynamics(
             water_state,
             model,
@@ -220,9 +189,9 @@ class TestRunLoxodynamics:
         assert len(result.wall_stats) == len(result.training_reports)
 
     def test_rejects_segments_too_short_for_training(
-        self, water_state: ts.SimState
+        self, water_state: ts.SimState, make_harmonic_model: type[ModelInterface]
     ) -> None:
-        model, desc, cfg = self._setup(water_state)
+        model, desc, cfg = self._setup(water_state, make_harmonic_model)
         with pytest.raises(ValueError, match="local samples"):
             run_loxodynamics(
                 water_state,
@@ -236,9 +205,11 @@ class TestRunLoxodynamics:
                 skewencoder_config=cfg,
             )
 
-    def test_rejects_multiple_systems(self) -> None:
+    def test_rejects_multiple_systems(
+        self, make_harmonic_model: type[ModelInterface]
+    ) -> None:
         two = ts.io.atoms_to_state([molecule("H2O"), molecule("H2O")], DEVICE, DTYPE)
-        model = HarmonicModel(two.positions.clone(), k=2.0)
+        model = make_harmonic_model(two.positions.clone(), k=2.0)
         desc = PairDistanceDescriptor(_all_pairs_3())
         with pytest.raises(ValueError, match="single system"):
             run_loxodynamics(
@@ -253,9 +224,12 @@ class TestRunLoxodynamics:
             )
 
     def test_checkpoint_dir_saves_loadable_models(
-        self, water_state: ts.SimState, tmp_path: Path
+        self,
+        water_state: ts.SimState,
+        make_harmonic_model: type[ModelInterface],
+        tmp_path: Path,
     ) -> None:
-        model, desc, cfg = self._setup(water_state)
+        model, desc, cfg = self._setup(water_state, make_harmonic_model)
         result = run_loxodynamics(
             water_state,
             model,
@@ -288,12 +262,16 @@ class TestRunLoxodynamics:
 
 
 class TestExecutorDtype:
-    def test_float32_model_end_to_end(self) -> None:
+    def test_float32_model_end_to_end(
+        self, make_harmonic_model: type[ModelInterface]
+    ) -> None:
         # With no explicit dtype the executor adopts the model's dtype, so the
         # latent wall composes with a float32 model under SumModel and the whole
         # run stays in float32.
         f32_state = ts.io.atoms_to_state([molecule("H2O")], DEVICE, torch.float32)
-        model = HarmonicModel(f32_state.positions.clone(), k=2.0, dtype=torch.float32)
+        model = make_harmonic_model(
+            f32_state.positions.clone(), k=2.0, dtype=torch.float32
+        )
         cfg = SkewencoderConfig(
             input_dim=3,
             hidden_dims=(8, 4),

@@ -3,20 +3,11 @@ import torch
 from ase.build import molecule
 
 import torch_sim as ts
+from tests.conftest import DEVICE, DTYPE
 from torch_sim.enhanced_sampling.metadynamics import EPS, LogfermiWallModel, RMSDCVModel
 from torch_sim.models.interface import SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.units import UnitConversion
-
-
-DEVICE = torch.device("cpu")
-DTYPE = torch.float64
-
-
-@pytest.fixture
-def ethanol_state() -> ts.SimState:
-    """Single low-symmetry molecule."""
-    return ts.io.atoms_to_state([molecule("CH3CH2OH")], DEVICE, DTYPE)
 
 
 @pytest.fixture
@@ -187,6 +178,8 @@ class TestRMSDCV:
 class TestIntegrationWithSumModel:
     @pytest.fixture
     def lj_model(self) -> LennardJonesModel:
+        # molecule-scale parameters; the shared lj_model fixture is sized for
+        # argon and would blow a 1 A bonded molecule apart in a few steps
         return LennardJonesModel(
             sigma=2.0,
             epsilon=0.01,

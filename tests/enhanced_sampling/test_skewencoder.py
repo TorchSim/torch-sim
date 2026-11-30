@@ -1,6 +1,7 @@
 import pytest
 import torch
 
+from tests.conftest import DTYPE
 from torch_sim.enhanced_sampling.skewencoder import (
     DescriptorNormalizer,
     Skewencoder,
@@ -10,9 +11,6 @@ from torch_sim.enhanced_sampling.skewencoder import (
     skewencoder_loss,
     skewness_1d,
 )
-
-
-DTYPE = torch.float64
 
 
 def _small_config(input_dim: int = 4) -> SkewencoderConfig:
