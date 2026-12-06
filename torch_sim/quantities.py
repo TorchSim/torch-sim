@@ -28,7 +28,7 @@ def cell_volume(cell: torch.Tensor) -> torch.Tensor:
     return torch.linalg.det(cell).abs()
 
 
-def inverse_volume(volume: float | torch.Tensor) -> torch.Tensor:
+def inverse_volume(volume: torch.Tensor) -> torch.Tensor:
     """Inverse of one or more cell volumes, zero where the volume is zero.
 
     Zero-volume cells, such as molecules, get zero instead of ``inf``, so
@@ -36,12 +36,11 @@ def inverse_volume(volume: float | torch.Tensor) -> torch.Tensor:
     them. The gradient stays finite at zero volume.
 
     Args:
-        volume: Cell volumes, a float or a tensor of any shape.
+        volume: Cell volumes, a tensor of any shape.
 
     Returns:
         Inverse volumes with the same shape as ``volume``.
     """
-    volume = torch.as_tensor(volume)
     has_volume = volume > 0
     return has_volume.to(volume.dtype) / torch.where(has_volume, volume, 1)
 
@@ -191,7 +190,7 @@ def calc_kinetic_energy(
 def get_pressure(
     stress: torch.Tensor,
     kinetic_energy: float | torch.Tensor,
-    volume: float | torch.Tensor,
+    volume: torch.Tensor,
     dim: int = 3,
 ) -> torch.Tensor:
     """Compute the pressure from the stress tensor.
@@ -206,7 +205,7 @@ def get_pressure(
     Args:
         stress: Stress tensor with shape ``[..., dim, dim]``.
         kinetic_energy: Kinetic energy, a float or a tensor with shape ``[...]``.
-        volume: Cell volume, a float or a tensor with shape ``[...]``.
+        volume: Cell volume, a tensor with shape ``[...]``.
         dim: Number of spatial dimensions. Defaults to 3.
 
     Returns:
