@@ -490,7 +490,7 @@ def test_velocity_autocorrelation(mock_state_factory: Callable) -> None:
 
 @pytest.mark.parametrize("normalize", [False, True])
 def test_mass_weighted_velocity_autocorrelation(normalize) -> None:
-    """Test that atomic masses weight the raw ACF before normalization."""
+    """Test that atomic masses weight each atom's ACF."""
     window_size = 8
     masses = torch.tensor([1.0, 4.0], device=DEVICE)
     t = torch.arange(window_size, device=DEVICE)
@@ -517,11 +517,16 @@ def test_mass_weighted_velocity_autocorrelation(normalize) -> None:
             for lag in range(window_size)
         ]
     )
+    if normalize:
+        zero_lag = expected_acf[0:1]
+        expected_acf = torch.where(
+            zero_lag.abs() > 1e-10,
+            expected_acf / zero_lag,
+            expected_acf,
+        )
     expected = torch.sum(
         expected_acf.mean(dim=2) * masses.unsqueeze(0), dim=1
     ) / masses.sum()
-    if normalize:
-        expected = expected / expected[0]
 
     assert vacf_calc.vacf is not None
     assert torch.allclose(vacf_calc.vacf, expected, atol=1e-5)
