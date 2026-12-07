@@ -640,26 +640,22 @@ def test_single_batch_reporter(
 def test_multi_batch_reporter_filenames_none(
     si_double_sim_state: SimState, prop_calculators: dict
 ) -> None:
-    """Test TrajectoryReporter with multiple batches and no filenames."""
+    """In-memory reports select properties by each system's step or force."""
+    enabled = prop_calculators[1]
     reporter = TrajectoryReporter(
         None,
-        state_frequency=1,
-        prop_calculators=prop_calculators,
+        prop_calculators={2: enabled, 0: {"disabled": enabled["ones"]}},
     )
 
-    # Run several steps
-    all_props = []
-    for step in range(5):
-        props = reporter.report(si_double_sim_state, step)
-        all_props.append(props)
+    first, second = reporter.report(si_double_sim_state, 0)
+    assert first.keys() == second.keys() == enabled.keys()
 
-    # Check that the properties are the same
-    for props in all_props:
-        assert len(props) == 2  # Two batches
-        assert "ones" in props[0]
-        assert "center_of_mass" in props[0]
-        assert "ones" in props[1]
-        assert "center_of_mass" in props[1]
+    first, second = reporter.report(si_double_sim_state, [2, 3])
+    assert first.keys() == enabled.keys()
+    assert second == {}
+
+    first, second = reporter.report(si_double_sim_state, [3, 5], force=True)
+    assert first.keys() == second.keys() == enabled.keys()
 
 
 def test_multi_batch_reporter(
