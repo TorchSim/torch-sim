@@ -154,7 +154,9 @@ def test_group_idx_setter_validates_and_rejects_mismatched_group_attrs(
     with pytest.raises(ValueError, match="contiguous block of systems"):
         SimState.from_state(triple, group_idx=torch.tensor([1, 1, 0]))
     triple.group_idx = torch.tensor([0, 1, 1], device=state.device)
-    with pytest.raises(ValueError, match="interleave optimizer groups"):
+    with pytest.raises(
+        ValueError, match=r"interleave optimizer groups.*group_idx = None`$"
+    ):
         triple[[1, 0, 2]]
     triple.group_idx = None  # back to one group per system
     assert triple.group_idx.tolist() == [0, 1, 2]

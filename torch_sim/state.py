@@ -1267,7 +1267,8 @@ def _filter_attrs_by_index(  # noqa: C901
             if len(torch.unique(old_group_indices)) != len(old_group_indices):
                 raise ValueError(
                     "Selected systems interleave optimizer groups, select the systems "
-                    "of each group as one contiguous block" + _GROUP_LAYOUT_FIX
+                    "of each group as one contiguous block, or clear the groups first "
+                    "with `state.group_idx = None`"
                 )
 
     # select_constraint uses boolean masks (which lose ordering), so we must

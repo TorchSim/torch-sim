@@ -574,20 +574,38 @@ def test_optimize_counts_groups_and_systems_that_ran_out_of_steps() -> None:
         )
     initial, _ = endpoints(5, 20, 8)
     initial.positions[:2] += 0.1  # the third system already sits at its minimum
+    init_fn, fire_step = ts.OPTIM_REGISTRY[ts.Optimizer.fire]
     # max_steps not a multiple of steps_between_swaps retires systems after 9 steps,
-    # and a max_steps below steps_between_swaps still stops them at max_steps
-    for max_steps, steps_between_swaps in ((3, 1), (10, 3), (3, 100)):
+    # and a max_steps below steps_between_swaps still stops them at max_steps, also
+    # when the systems run one at a time
+    for max_steps, steps_between_swaps, per_batch, n_steps in (
+        (3, 1, 3, 3),
+        (10, 3, 3, 9),
+        (3, 100, 3, 3),
+        (3, 100, 1, 3 * 3),
+    ):
+        n_batches_stepped = 0
+
+        def counting_step(**kwargs: Any) -> Any:
+            nonlocal n_batches_stepped
+            n_batches_stepped += 1
+            return fire_step(**kwargs)
+
         with pytest.warns(
             UserWarning, match=r"^2 of 3 systems reached the maximum number"
         ):
             ts.optimize(
                 initial,
                 model,
-                optimizer=ts.Optimizer.fire,
+                optimizer=(init_fn, counting_step),
                 max_steps=max_steps,
                 steps_between_swaps=steps_between_swaps,
                 convergence_fn=ts.generate_force_convergence_fn(1e-6),
+                autobatcher=ts.InFlightAutoBatcher(
+                    model, memory_scales_with="n_atoms", max_memory_scaler=per_batch
+                ),
             )
+        assert n_batches_stepped == n_steps, (max_steps, steps_between_swaps)
 
 
 def test_run_neb_reports_every_image(tmp_path: Path) -> None:

@@ -817,7 +817,8 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                 )
             step[active_og_sys_idx] += 1
             exceeded_max_steps = step > step_limit
-            if exceeded_max_steps.all():
+            # systems outside the batch never step, so only the batch decides
+            if exceeded_max_steps[active_og_sys_idx].all():
                 break
 
         if last_energy is None:
