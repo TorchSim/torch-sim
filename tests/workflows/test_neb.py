@@ -1,324 +1,554 @@
+import io
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 import torch
 from ase import Atoms
+from ase.build import bulk
+from ase.calculators.calculator import Calculator, all_changes
+from ase.constraints import FixAtoms as ASEFixAtoms
 from ase.mep import NEB as ASENEB
 from ase.mep.neb import ImprovedTangentMethod, NEBState
+from ase.optimize import FIRE
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
 from torch_sim.constraints import FixAtoms
 from torch_sim.models.interface import ModelInterface
-from torch_sim.workflows.neb import (
-    NEB,
-    assemble_path,
-    calculate_neb_forces,
-    interpolate_path,
-    validate_endpoints,
-)
+from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.workflows.neb import interpolate_path, neb_forces, run_neb
 
 
-class HarmonicModel(ModelInterface):
+VALLEY_SCALE, VALLEY_CURVE = 5.0, 0.5
+
+
+class DoubleWellModel(ModelInterface):
+    """Curved double well with minima at x = ±1 and a saddle at (0, -VALLEY_CURVE, 0).
+
+    The barrier in eV is a tenth of the atomic number, so bands of different elements
+    have different barriers whatever their group or batch position.
+    """
+
     def __init__(self) -> None:
         super().__init__()
-        self._device = DEVICE
-        self._dtype = DTYPE
-        self._compute_forces = True
-        self._compute_stress = True
+        self._device, self._dtype = DEVICE, DTYPE
+        self._compute_forces, self._compute_stress = True, False
 
-    def forward(self, state: ts.SimState, **kwargs: object) -> dict[str, torch.Tensor]:
-        del kwargs
-        per_atom_energy = 0.5 * (state.positions**2).sum(dim=1)
-        energy = torch.zeros(state.n_systems, device=state.device, dtype=state.dtype)
-        energy.scatter_add_(0, state.system_idx, per_atom_energy)
+    def forward(self, state: ts.SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
+        x, y, z = state.positions.T
+        barrier = state.atomic_numbers.to(DTYPE) / 10
+        u = x**2 - 1
+        v = y - VALLEY_CURVE * u
+        atom_energy = barrier * u**2 + VALLEY_SCALE * v**2 + z**2
+        grad_x = 4 * barrier * x * u - 4 * VALLEY_SCALE * VALLEY_CURVE * x * v
+        forces = -torch.stack([grad_x, 2 * VALLEY_SCALE * v, 2 * z], dim=1)
+        energy = torch.zeros(state.n_systems, device=DEVICE, dtype=DTYPE)
         return {
-            "energy": energy,
-            "forces": -state.positions,
-            "stress": torch.zeros(
-                state.n_systems, 3, 3, device=state.device, dtype=state.dtype
-            ),
+            "energy": energy.index_add(0, state.system_idx, atom_energy),
+            "forces": forces,
         }
 
 
-class GroupIndexedModel(HarmonicModel):
-    def forward(self, state: ts.SimState, **kwargs: object) -> dict[str, torch.Tensor]:
-        if state.group_idx.max() >= 1:
-            raise AssertionError("NEB endpoint/path assembly should preserve one group.")
-        return super().forward(state, **kwargs)
-
-
-def _single_atom_state(position: float) -> ts.SimState:
-    return ts.SimState(
-        positions=torch.tensor([[position, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-        masses=torch.ones(1, device=DEVICE, dtype=DTYPE),
-        cell=torch.eye(3, device=DEVICE, dtype=DTYPE).unsqueeze(0) * 10.0,
-        pbc=False,
-        atomic_numbers=torch.tensor([18], device=DEVICE),
-        system_idx=torch.zeros(1, device=DEVICE, dtype=torch.long),
-    )
-
-
-def test_assemble_path_preserves_one_optimizer_group() -> None:
-    initial = _single_atom_state(0.0)
-    final = _single_atom_state(1.0)
-    movable = interpolate_path(initial, final, n_images=3)
-
-    path = assemble_path(initial, movable, final)
-
-    assert path.n_systems == 5
-    assert path.n_groups == 1
-    assert torch.equal(path.group_idx, torch.zeros(5, device=DEVICE, dtype=torch.long))
-
-
-def test_interpolate_path_uses_movable_images_only() -> None:
-    initial = _single_atom_state(0.0)
-    final = _single_atom_state(1.0)
-
-    path = interpolate_path(initial, final, n_images=3)
-
-    assert path.n_systems == 3
-    assert path.n_groups == 1
-    assert torch.equal(path.group_idx, torch.zeros(3, device=DEVICE, dtype=torch.long))
-    assert torch.allclose(
-        path.positions[:, 0],
-        torch.tensor([0.25, 0.5, 0.75], device=DEVICE, dtype=DTYPE),
-    )
-
-
-def test_calculate_neb_forces_matches_ase_step0_components() -> None:
-    n_images = 5
-    n_atoms = 2
-    spring_constant = 0.1
-    positions = torch.tensor(
-        [
-            [[0.0, 0.0, 0.0], [0.0, 0.8, 0.0]],
-            [[0.2, 0.1, 0.0], [0.1, 0.9, 0.0]],
-            [[0.5, 0.25, 0.0], [0.2, 1.0, 0.1]],
-            [[0.8, 0.35, 0.0], [0.25, 1.05, 0.2]],
-            [[1.0, 0.5, 0.0], [0.4, 1.2, 0.3]],
-        ],
-        device=DEVICE,
-        dtype=DTYPE,
-    )
-    energies = torch.tensor([0.0, 0.2, 0.7, 0.4, 0.1], device=DEVICE, dtype=DTYPE)
-    true_forces = torch.tensor(
-        [
-            [[0.1, -0.2, 0.0], [0.0, 0.3, -0.1]],
-            [[-0.2, 0.1, 0.2], [0.2, -0.1, 0.0]],
-            [[0.3, 0.0, -0.1], [-0.1, 0.2, 0.1]],
-        ],
-        device=DEVICE,
-        dtype=DTYPE,
-    )
-    path_state = ts.SimState(
-        positions=positions.reshape(-1, 3),
-        masses=torch.ones(n_images * n_atoms, device=DEVICE, dtype=DTYPE),
-        cell=torch.eye(3, device=DEVICE, dtype=DTYPE).unsqueeze(0).repeat(n_images, 1, 1)
-        * 10.0,
-        pbc=False,
-        atomic_numbers=torch.tensor([18, 18], device=DEVICE).repeat(n_images),
-        system_idx=torch.repeat_interleave(
-            torch.arange(n_images, device=DEVICE), repeats=n_atoms
-        ),
-    )
-
-    torch_forces = calculate_neb_forces(
-        path_state,
-        true_forces.reshape(-1, 3),
-        energies[1:-1],
-        energies[0],
-        energies[-1],
-        spring_constant=spring_constant,
-        use_climbing_image=True,
-    ).reshape(n_images - 2, n_atoms, 3)
-
-    ase_images = [
-        Atoms(
-            "Ar2",
-            positions=image_positions.detach().cpu().numpy(),
-            cell=np.eye(3) * 10.0,
-            pbc=False,
-        )
-        for image_positions in positions
-    ]
-    ase_neb = ASENEB(ase_images, k=spring_constant, climb=True, method="improvedtangent")
-    ase_state = NEBState(ase_neb, ase_neb.images, energies.detach().cpu().numpy())
-    tangent_method = ImprovedTangentMethod(ase_neb)
-    ase_forces = []
-    true_forces_np = true_forces.detach().cpu().numpy()
-    for image_index in range(1, n_images - 1):
-        spring1 = ase_state.spring(image_index - 1)
-        spring2 = ase_state.spring(image_index)
-        tangent = tangent_method.get_tangent(ase_state, spring1, spring2, image_index)
-        tangent_norm = np.linalg.norm(tangent)
-        if tangent_norm > 1e-15:
-            tangent = tangent / tangent_norm
-        force = true_forces_np[image_index - 1]
-        force_dot_tangent = np.vdot(force, tangent)
-        if ase_neb.climb and image_index == ase_state.imax:
-            ase_forces.append(force - 2 * force_dot_tangent * tangent)
-        else:
-            spring_force = (spring2.nt * spring2.k - spring1.nt * spring1.k) * tangent
-            ase_forces.append(force - force_dot_tangent * tangent + spring_force)
-
-    assert torch.allclose(
-        torch_forces,
-        torch.tensor(np.array(ase_forces), device=DEVICE, dtype=DTYPE),
-        atol=1e-12,
-        rtol=1e-12,
-    )
-
-
-def test_neb_run_uses_single_chain_optimize_without_moving_endpoints() -> None:
-    initial = _single_atom_state(0.0)
-    final = _single_atom_state(1.0)
-    neb = NEB(
-        model=HarmonicModel(),
-        n_images=1,
-        optimizer_type="gd",
-        optimizer_params={"pos_lr": 0.1},
-    )
-
-    result = neb.run(initial, final, max_steps=3, fmax=1e-12)
-
-    assert result.n_systems == 3
-    assert torch.allclose(
-        result.positions[:, 0],
-        torch.tensor([0.0, 0.5, 1.0], device=DEVICE, dtype=DTYPE),
-    )
-    assert result.n_groups == 1
-
-
-def test_neb_run_does_not_offset_endpoint_groups() -> None:
-    initial = _single_atom_state(0.0)
-    final = _single_atom_state(1.0)
-    neb = NEB(
-        model=GroupIndexedModel(),
-        n_images=1,
-        optimizer_type="gd",
-        optimizer_params={"pos_lr": 0.1},
-    )
-
-    result = neb.run(initial, final, max_steps=1, fmax=1e-12)
-
-    assert result.n_groups == 1
-
-
-def test_neb_gd_lr_alias() -> None:
-    initial = _single_atom_state(0.0)
-    initial.positions[0, 1] = 1.0
-    final = _single_atom_state(1.0)
-    final.positions[0, 1] = 1.0
-
-    neb_fast = NEB(
-        model=HarmonicModel(),
-        n_images=1,
-        optimizer_type="gd",
-        optimizer_params={"lr": 0.2},
-    )
-    neb_slow = NEB(
-        model=HarmonicModel(),
-        n_images=1,
-        optimizer_type="gd",
-        optimizer_params={"lr": 0.01},
-    )
-
-    fast_result = neb_fast.run(initial, final, max_steps=1, fmax=1e-12)
-    slow_result = neb_slow.run(initial, final, max_steps=1, fmax=1e-12)
-
-    fast_disp = abs(fast_result.positions[1, 1].item() - 1.0)
-    slow_disp = abs(slow_result.positions[1, 1].item() - 1.0)
-    assert fast_disp > slow_disp * 10
-
-
-def _two_atom_state(
-    pos0: list[float],
-    pos1: list[float],
+def make_state(
+    positions: list[list[float]],
+    atomic_number: int = 10,
+    *,
+    pbc: bool = False,
+    cell_length: float = 10.0,
     constraints: list[FixAtoms] | None = None,
 ) -> ts.SimState:
+    n_atoms = len(positions)
     state = ts.SimState(
-        positions=torch.tensor([pos0, pos1], device=DEVICE, dtype=DTYPE),
-        masses=torch.tensor([39.948, 39.948], device=DEVICE, dtype=DTYPE),
-        cell=torch.eye(3, device=DEVICE, dtype=DTYPE) * 10.0,
-        pbc=False,
-        atomic_numbers=torch.tensor([18, 18], device=DEVICE),
+        positions=torch.tensor(positions, device=DEVICE, dtype=DTYPE),
+        masses=torch.ones(n_atoms, device=DEVICE, dtype=DTYPE),
+        cell=torch.eye(3, device=DEVICE, dtype=DTYPE) * cell_length,
+        pbc=pbc,
+        atomic_numbers=torch.full((n_atoms,), atomic_number, device=DEVICE),
     )
-    if constraints:
-        state.constraints = constraints
+    state.constraints = constraints or []
     return state
 
 
-def test_neb_preserves_fix_atoms_constraints() -> None:
-    initial = _two_atom_state([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [FixAtoms([0])])
-    final = _two_atom_state([0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [FixAtoms([0])])
+def endpoints(*atomic_numbers: int) -> tuple[ts.SimState, ts.SimState]:
+    """Batched endpoints of the double well, one band per atomic number."""
+    initial, final = (
+        ts.concatenate_states([make_state([[x, 0.0, 0.0]], z) for z in atomic_numbers])
+        for x in (-1.0, 1.0)
+    )
+    return initial, final
 
-    path = interpolate_path(initial, final, n_images=3)
-    assert len(path.constraints) == 1
-    assert isinstance(path.constraints[0], FixAtoms)
-    assert torch.equal(
-        path.constraints[0].atom_idx,
-        torch.tensor([0, 2, 4], device=DEVICE),
+
+def test_interpolate_path_builds_one_group_per_band() -> None:
+    """Bands of different sizes are consecutive groups that keep their endpoints."""
+    initial = ts.concatenate_states(
+        [make_state([[0.0, 0.0, 0.0]]), make_state([[0.0, 1.0, 0.0], [2.0, 0, 0]])]
+    )
+    final = ts.concatenate_states(
+        [make_state([[1.0, 0.0, 0.0]]), make_state([[0.0, 1.0, 3.0], [2.0, 0, 6.0]])]
     )
 
-    neb = NEB(
-        model=HarmonicModel(),
+    bands = interpolate_path(initial, final, n_images=2)
+
+    assert bands.group_idx.tolist() == [0] * 4 + [1] * 4
+    assert bands.n_atoms_per_system.tolist() == [1] * 4 + [2] * 4
+    # fractions of 1/3 are inexact, so this also checks they are taken in float64
+    fractions = torch.tensor([0, 1 / 3, 2 / 3, 1], device=DEVICE, dtype=DTYPE)
+    torch.testing.assert_close(bands.positions[:4, 0], fractions, rtol=0, atol=0)
+    torch.testing.assert_close(
+        bands.positions[4:].view(4, 2, 3)[:, :, 2],
+        torch.stack([3 * fractions, 6 * fractions], dim=1),
+        rtol=0,
+        atol=1e-15,
+    )
+    # endpoints are copied exactly, not recomputed from the displacement
+    assert torch.equal(bands[[0, 4]].positions, initial.positions)
+    assert torch.equal(bands[[3, 7]].positions, final.positions)
+
+
+@pytest.mark.parametrize(("pbc", "image_x"), [(True, 10.0), (False, 5.0)])
+def test_interpolate_path_minimum_image(*, pbc: bool, image_x: float) -> None:
+    """Periodic bands cross the cell boundary instead of the whole cell."""
+    initial = make_state([[9.8, 0.0, 0.0]], pbc=pbc)
+    final = make_state([[0.2, 0.0, 0.0]], pbc=pbc)
+
+    bands = interpolate_path(initial, final, n_images=1)
+
+    assert bands.positions[1, 0].item() == pytest.approx(image_x, abs=1e-12)
+    # the final endpoint becomes the periodic image of final closest to initial
+    final_x = 10.2 if pbc else 0.2
+    assert bands.positions[2, 0].item() == pytest.approx(final_x, abs=1e-12)
+
+
+def test_interpolate_path_propagates_fix_atoms() -> None:
+    """Every image of every band fixes the same atoms as its endpoints."""
+    fixed = [FixAtoms(atom_idx=[0])]
+    initial = ts.concatenate_states(
+        [make_state([[0, 0, 0], [0, 1, 0]], constraints=fixed) for _ in range(2)]
+    )
+    final = ts.concatenate_states(
+        [make_state([[0, 0, 0], [1, 1, 0]], constraints=fixed) for _ in range(2)]
+    )
+
+    bands = interpolate_path(initial, final, n_images=3)
+
+    (constraint,) = bands.constraints
+    assert isinstance(constraint, FixAtoms)
+    assert sorted(constraint.atom_idx.tolist()) == list(range(0, 20, 2))
+
+
+def fixed_pair(
+    positions: tuple[tuple[float, ...], ...] = ((0, 0, 0), (1, 1, 1)),
+    fixed: tuple[int, ...] = (0,),
+    **kwargs: Any,
+) -> ts.SimState:
+    constraints = [FixAtoms(atom_idx=list(fixed))] if fixed else []
+    return make_state([list(pos) for pos in positions], constraints=constraints, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("final", "n_images", "match"),
+    [
+        (fixed_pair(), 0, "n_images must be at least 1"),
+        (fixed_pair(((0, 0, 0), (1, 1, 1), (2, 2, 2))), 1, "same atoms per system"),
+        (fixed_pair(atomic_number=18), 1, "same atom types"),
+        (fixed_pair(pbc=True), 1, "same PBC"),
+        (fixed_pair(cell_length=11.0), 1, "endpoint cells must match"),
+        (fixed_pair(fixed=()), 1, "matching constraints"),
+        (fixed_pair(fixed=(1,)), 1, "act on the same atoms"),
+        (fixed_pair(((0.5, 0, 0), (1, 1, 1))), 1, "Fixed atoms must sit"),
+    ],
+)
+def test_interpolate_path_rejects_invalid_endpoints(
+    final: ts.SimState, n_images: int, match: str
+) -> None:
+    """Endpoints that can't form a fixed-cell band fail fast."""
+    with pytest.raises(ValueError, match=match):
+        interpolate_path(fixed_pair(), final, n_images=n_images)
+
+
+def ase_neb_forces(
+    positions: np.ndarray,
+    energies: np.ndarray,
+    forces: np.ndarray,
+    *,
+    spring_constant: float,
+    climb: bool,
+) -> np.ndarray:
+    """NEB forces of ASE's improved-tangent NEB for one band, endpoints zero."""
+    images = [Atoms(f"Ar{positions.shape[1]}", positions=pos) for pos in positions]
+    neb = ASENEB(images, k=spring_constant, climb=climb, method="improvedtangent")
+    neb_state = NEBState(neb, images, energies)
+    tangent_method = ImprovedTangentMethod(neb)
+    neb_forces = np.zeros_like(forces)
+    for idx in range(1, len(images) - 1):
+        spring_minus, spring_plus = neb_state.spring(idx - 1), neb_state.spring(idx)
+        tangent = tangent_method.get_tangent(neb_state, spring_minus, spring_plus, idx)
+        tangent /= np.linalg.norm(tangent)
+        force_along = np.vdot(forces[idx], tangent)
+        if climb and idx == neb_state.imax:
+            neb_forces[idx] = forces[idx] - 2 * force_along * tangent
+        else:
+            spring = spring_plus.nt * spring_plus.k - spring_minus.nt * spring_minus.k
+            neb_forces[idx] = forces[idx] - force_along * tangent + spring * tangent
+    return neb_forces
+
+
+@pytest.mark.parametrize("climb", [True, False])
+def test_neb_forces_match_ase_per_band(*, climb: bool) -> None:
+    """Batched bands of different sizes each get ASE's NEB forces, without cross-talk.
+
+    The first band's highest image is its third, the second band's its first, and
+    the energies cover the uphill, downhill, maximum and minimum tangent cases.
+    """
+    rng = np.random.default_rng(seed=0)
+    band_specs = [(2, [0.0, 0.2, 0.7, 0.4, 0.5, 0.1]), (3, [0.3, 0.9, 0.2, 0.25, 0.0])]
+    states, energies, forces, expected = [], [], [], []
+    for n_atoms, band_energies in band_specs:
+        n_systems = len(band_energies)
+        positions = rng.normal(size=(n_systems, n_atoms, 3))
+        band_forces = rng.normal(size=(n_systems, n_atoms, 3))
+        states.extend(make_state(pos.tolist()) for pos in positions)
+        energies.append(torch.tensor(band_energies, device=DEVICE, dtype=DTYPE))
+        forces.append(torch.tensor(band_forces, device=DEVICE, dtype=DTYPE).view(-1, 3))
+        neb = ase_neb_forces(
+            positions,
+            np.array(band_energies),
+            band_forces,
+            spring_constant=0.3,
+            climb=climb,
+        )
+        expected.append(torch.tensor(neb, device=DEVICE, dtype=DTYPE).view(-1, 3))
+    bands = ts.concatenate_states(states)
+    bands.group_idx = torch.tensor([0] * 6 + [1] * 5, device=DEVICE)
+
+    got = neb_forces(
+        bands, torch.cat(energies), torch.cat(forces), spring_constant=0.3, climb=climb
+    )
+
+    # ASE does the same float64 arithmetic in a different order: a few ulp apart
+    torch.testing.assert_close(got, torch.cat(expected), rtol=1e-12, atol=1e-13)
+
+
+def test_neb_forces_climb_only_last_of_tied_images() -> None:
+    """Of two images tied for the highest energy, only the last one climbs, as in ASE."""
+    initial, final = endpoints(10)
+    bands = interpolate_path(initial, final, n_images=2)
+    energy = torch.tensor([0.0, 1.0, 1.0, 0.0], device=DEVICE, dtype=DTYPE)
+    forces = torch.tensor(
+        [[0.0, 0, 0], [0.3, 0.1, 0], [-0.3, 0.1, 0], [0, 0, 0]],
+        device=DEVICE,
+        dtype=DTYPE,
+    )
+
+    got = neb_forces(bands, energy, forces, spring_constant=0.1, climb=True)
+
+    # tangent along x for both images: the first gets no spring force from equal
+    # segments and drops its parallel force, the second inverts its parallel force
+    expected = torch.tensor(
+        [[0.0, 0, 0], [0, 0.1, 0], [0.3, 0.1, 0], [0, 0, 0]], device=DEVICE, dtype=DTYPE
+    )
+    torch.testing.assert_close(got, expected, rtol=0, atol=1e-15)
+
+
+def test_run_neb_finds_the_saddle_of_every_band() -> None:
+    """Climbing images of batched bands reach the analytic saddles and barriers."""
+    atomic_numbers = (8, 10, 13)
+    initial, final = endpoints(*atomic_numbers)
+
+    result = run_neb(initial, final, DoubleWellModel(), n_images=5, climb=True, fmax=1e-6)
+
+    energy = result.energy.view(3, 7)
+    climbers = energy.argmax(dim=1) + 7 * torch.arange(3, device=DEVICE)
+    # Force below fmax puts a climber within fmax / curvature (~1e-7 A) of the saddle,
+    # where the energy error is second order
+    saddles = torch.tensor([[0, -VALLEY_CURVE, 0]] * 3, device=DEVICE, dtype=DTYPE)
+    torch.testing.assert_close(result.positions[climbers], saddles, rtol=0, atol=1e-6)
+    barriers = torch.tensor(atomic_numbers, device=DEVICE, dtype=DTYPE) / 10
+    torch.testing.assert_close(energy.max(dim=1).values, barriers, rtol=0, atol=1e-12)
+    assert torch.equal(result[[0, 7, 14]].positions, initial.positions)
+    assert torch.equal(result[[6, 13, 20]].positions, final.positions)
+    assert ts.system_wise_max_force(result).max() < 1e-6
+
+
+class ModelCalculator(Calculator):
+    """ASE calculator for a TorchSim model."""
+
+    implemented_properties = ("energy", "forces")
+
+    def __init__(self, model: ModelInterface) -> None:
+        super().__init__()
+        self.model = model
+
+    def calculate(
+        self,
+        atoms: Atoms | None = None,
+        properties: list[str] | None = None,
+        system_changes: list[str] = all_changes,
+    ) -> None:
+        super().calculate(atoms, properties, system_changes)
+        output = self.model(ts.io.atoms_to_state(self.atoms, DEVICE, DTYPE))
+        self.results = {
+            "energy": output["energy"].item(),
+            "forces": output["forces"].cpu().numpy(),
+        }
+
+
+def ase_neb_positions(
+    start: Atoms, end: Atoms, model: ModelInterface, n_images: int, **run_kwargs: Any
+) -> np.ndarray:
+    """Positions of all images of ASE's climbing-image NEB relaxed with FIRE."""
+    images = [start.copy() for _ in range(n_images + 1)] + [end.copy()]
+    for image in images:
+        image.calc = ModelCalculator(model)
+    neb = ASENEB(images, k=0.1, climb=True, method="improvedtangent")
+    neb.interpolate(mic=True)
+    FIRE(neb, logfile=None).run(**run_kwargs)
+    return np.concatenate([image.positions for image in images])
+
+
+def test_run_neb_matches_ase_neb_with_fire() -> None:
+    """Batched bands take the same steps as ASE's NEB with FIRE, band by band."""
+    initial, final = endpoints(8, 13)
+    n_images, fmax = 4, 1e-3
+
+    result = run_neb(
+        initial, final, DoubleWellModel(), n_images=n_images, climb=True, fmax=fmax
+    )
+
+    for band_idx, (start, end) in enumerate(
+        zip(initial.to_atoms(), final.to_atoms(), strict=True)
+    ):
+        expected = ase_neb_positions(start, end, DoubleWellModel(), n_images, fmax=fmax)
+        band = result[band_idx * (n_images + 2) : (band_idx + 1) * (n_images + 2)]
+        # ASE does the same float64 steps in a different summation order
+        np.testing.assert_allclose(band.positions.numpy(), expected, rtol=0, atol=1e-12)
+
+
+def test_run_neb_matches_ase_for_a_periodic_vacancy_hop(
+    lj_model: LennardJonesModel,
+) -> None:
+    """A vacancy hop across the boundary of a triclinic cell, with fixed atoms, takes
+    the same steps as ASE's NEB."""
+    crystal = bulk("Ar", "fcc", a=5.26).repeat((2, 2, 2))
+    distances = crystal.get_distances(0, range(len(crystal)), mic=True)
+    raw_distances = np.linalg.norm(crystal.positions - crystal.positions[0], axis=1)
+    neighbors = np.flatnonzero(np.isclose(distances, distances[1:].min()))
+    hopper = neighbors[np.argmax(raw_distances[neighbors])]
+    assert raw_distances[hopper] > 1.5 * distances[hopper]  # hops across the boundary
+    start, end = crystal.copy(), crystal.copy()
+    end.positions[hopper] = crystal.positions[0]
+    start, end = start[1:], end[1:]
+    end.wrap()
+    fixed = [idx for idx in range(len(start)) if idx != hopper - 1][:3]
+    initial, final = (ts.initialize_state(atoms, DEVICE, DTYPE) for atoms in (start, end))
+    for state in (initial, final):
+        state.constraints = [FixAtoms(atom_idx=fixed)]
+    n_images, fmax, steps = 3, 0.01, 60
+
+    result = run_neb(
+        initial,
+        final,
+        lj_model,
+        n_images=n_images,
+        climb=True,
+        fmax=fmax,
+        max_steps=steps,
+    )
+
+    for atoms in (start, end):
+        atoms.set_constraint(ASEFixAtoms(fixed))
+    expected = ase_neb_positions(start, end, lj_model, n_images, fmax=fmax, steps=steps)
+    # run_neb unwraps the final endpoint to the periodic image closest to the initial
+    displacement = result.positions.cpu().numpy() - expected
+    fractional = np.linalg.solve(start.cell.array.T, displacement.T).T
+    lattice_shift = start.cell.array.T @ np.round(fractional).T
+    assert np.abs(lattice_shift).max() > 1  # the unwrapped final endpoint
+    # measured max deviation 9e-16: same float64 steps, different summation order
+    np.testing.assert_allclose(displacement - lattice_shift.T, 0, rtol=0, atol=1e-12)
+    barrier = result.energy.max() - result.energy[0]
+    # ASE's barrier too, the fixed atoms raise it from 0.031 eV without constraints
+    assert barrier.item() == pytest.approx(0.0825, abs=1e-4)
+
+
+@pytest.mark.parametrize("optimizer", [ts.Optimizer.fire, ts.Optimizer.gradient_descent])
+def test_run_neb_starts_from_relaxed_endpoints(optimizer: ts.Optimizer) -> None:
+    """Endpoints relaxed with ts.optimize start the bands like plain SimStates."""
+    model = DoubleWellModel()
+    initial, final = endpoints(5, 8)
+    initial.positions = initial.positions + 0.05
+    final.positions = final.positions - 0.05
+    relaxed = [
+        ts.optimize(
+            state,
+            model,
+            optimizer=optimizer,
+            convergence_fn=ts.generate_force_convergence_fn(1e-4),
+        )
+        for state in (initial, final)
+    ]
+    plain = [
+        ts.SimState(
+            positions=state.positions.clone(),
+            masses=state.masses,
+            cell=state.cell,
+            pbc=state.pbc,
+            atomic_numbers=state.atomic_numbers,
+            system_idx=state.system_idx,
+        )
+        for state in relaxed
+    ]
+    kwargs: dict[str, Any] = {"n_images": 3, "climb": True, "fmax": 1e-3}
+
+    result = run_neb(relaxed[0], relaxed[1], model, **kwargs)
+
+    expected = run_neb(plain[0], plain[1], model, **kwargs)
+    assert torch.equal(result.positions, expected.positions)
+
+
+def test_run_neb_batches_bands_one_after_another() -> None:
+    """With room for one band per batch, bands run in turn to the same result, the
+    progress bar counts each system once and the result feeds ts.static."""
+    model = DoubleWellModel()
+    kwargs: dict[str, Any] = {"n_images": 4, "climb": True, "fmax": 1e-3}
+    together = run_neb(*endpoints(5, 8, 13), model, **kwargs)
+    progress = io.StringIO()
+    one_band_at_a_time = ts.InFlightAutoBatcher(
+        model, memory_scales_with="n_atoms", max_memory_scaler=6
+    )
+
+    in_turn = run_neb(
+        *endpoints(5, 8, 13),
+        model,
+        autobatcher=one_band_at_a_time,
+        pbar={"file": progress, "disable": False},
+        **kwargs,
+    )
+
+    torch.testing.assert_close(in_turn.positions, together.positions, rtol=0, atol=1e-14)
+    # counts each of the 18 systems once, not every step a band's endpoints converge
+    assert " 18/18 " in progress.getvalue().split("\r")[-1]
+    binning = ts.BinningAutoBatcher(
+        model, memory_scales_with="n_atoms", max_memory_scaler=6
+    )
+    energies = [
+        props["potential_energy"]
+        for props in ts.static(in_turn, model, autobatcher=binning)
+    ]
+    assert torch.equal(torch.cat(energies), in_turn.energy)
+
+
+def test_run_neb_freezes_converged_bands() -> None:
+    """A band stops moving once converged, so batching it with a slower band doesn't
+    change its result, and without climbing its images share the path evenly."""
+    model = DoubleWellModel()
+    kwargs: dict[str, Any] = {"n_images": 4, "fmax": 1e-3, "spring_constant": 1.0}
+    alone = run_neb(*endpoints(5), model, **kwargs)
+    batched = run_neb(*endpoints(5, 15), model, **kwargs)
+
+    torch.testing.assert_close(batched[:6].positions, alone.positions, rtol=0, atol=1e-14)
+    segments = (alone.positions[1:] - alone.positions[:-1]).norm(dim=1)
+    # NEB forces below fmax bound the spring force imbalance between segments
+    torch.testing.assert_close(segments, segments.mean().expand(5), rtol=2e-3, atol=0)
+    # without a climbing image, no image of an even count sits on the saddle
+    assert alone.energy.max() < 0.5 - 1e-3
+
+
+@pytest.mark.parametrize(
+    "optimizer_kwargs",
+    [
+        {"optimizer": ts.Optimizer.fire, "fire_flavor": "ase_fire"},
+        {
+            "optimizer": ts.Optimizer.fire,
+            "init_kwargs": {"fire_flavor": "vv_fire"},
+            "fire_flavor": "vv_fire",
+        },
+        {"optimizer": ts.Optimizer.gradient_descent, "pos_lr": 0.05},
+    ],
+)
+def test_run_neb_keeps_fixed_atoms_and_endpoints(optimizer_kwargs: dict) -> None:
+    """Each optimizer moves the free atoms of the images only."""
+    fixed = [FixAtoms(atom_idx=[0])]
+    initial = make_state([[0.0, 0.3, 0.0], [-1.0, 0.0, 0.0]], constraints=fixed)
+    final = make_state([[0.0, 0.3, 0.0], [1.0, 0.0, 0.0]], constraints=fixed)
+
+    result = run_neb(
+        initial,
+        final,
+        DoubleWellModel(),
         n_images=3,
-        spring_constant=0.2,
-        optimizer_type="ase_fire",
+        fmax=1e-3,
+        max_steps=3000,
+        **optimizer_kwargs,
     )
-    result = neb.run(initial, final, max_steps=30, fmax=1e-4)
 
-    for img_idx in range(5):
-        atom0_pos = result.positions[img_idx * 2]
-        assert torch.allclose(atom0_pos, torch.zeros(3, device=DEVICE, dtype=DTYPE))
-    # Unconstrained atom 1 should have relaxed toward y=0 under HarmonicModel
-    mid_atom1_y = result.positions[2 * 2 + 1, 1].item()
-    assert mid_atom1_y < 0.9
-
-    mismatched_fixed_pos = _two_atom_state(
-        [0.5, 0.0, 0.0], [1.0, 1.0, 0.0], [FixAtoms([0])]
-    )
-    with pytest.raises(ValueError, match="Fixed atoms"):
-        validate_endpoints(initial, mismatched_fixed_pos)
-
-    mismatched_constraints = _two_atom_state([0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [])
-    with pytest.raises(ValueError, match="matching constraints"):
-        validate_endpoints(initial, mismatched_constraints)
+    assert torch.equal(result.positions[::2], initial.positions[:1].expand(5, 3))
+    free_ends = torch.stack([initial.positions[1], final.positions[1]])
+    assert torch.equal(result.positions[[1, 9]], free_ends)
+    assert ts.system_wise_max_force(result).max() < 1e-3
+    # the free atom leaves the straight line for the curved valley, y = 0.5 (x² - 1)
+    assert result.positions[5, 1].item() == pytest.approx(-0.5, abs=1e-2)
 
 
-def test_neb_vv_fire_uses_neb_forces() -> None:
-    initial = _single_atom_state(0.0)
-    final = _single_atom_state(1.0)
-    neb = NEB(
-        model=HarmonicModel(),
+def test_run_neb_reports_every_image(tmp_path: Path) -> None:
+    """A trajectory reporter writes one file per image, endpoints included."""
+    filenames = [tmp_path / f"image_{idx}.h5" for idx in range(5)]
+
+    run_neb(
+        *endpoints(10),
+        DoubleWellModel(),
         n_images=3,
-        spring_constant=0.2,
-        optimizer_type="fire",
-        optimizer_params={"fire_flavor": "vv_fire"},
+        max_steps=4,
+        trajectory_reporter={"filenames": filenames, "state_frequency": 1},
     )
 
-    result = neb.run(initial, final, max_steps=100, fmax=1e-4)
-
-    movable_x = result.positions[1:4, 0]
-    expected_x = torch.tensor([0.25, 0.5, 0.75], device=DEVICE, dtype=DTYPE)
-    assert torch.allclose(movable_x, expected_x, atol=1e-2)
+    for filename in filenames:
+        with ts.TorchSimTrajectory(filename, mode="r") as traj:
+            assert len(traj) == 5
 
 
-def test_neb_multi_image_with_trajectory_reporter(tmp_path: Path) -> None:
-    initial = _single_atom_state(0.0)
-    final = _single_atom_state(1.0)
-    traj_path = tmp_path / "neb.h5"
-    neb = NEB(
-        model=HarmonicModel(),
-        n_images=3,
-        optimizer_type="ase_fire",
-        trajectory_filename=str(traj_path),
-    )
+def forceless_model() -> DoubleWellModel:
+    model = DoubleWellModel()
+    model._compute_forces = False  # noqa: SLF001
+    return model
 
-    result = neb.run(initial, final, max_steps=5, fmax=1e-12)
 
-    assert result.n_systems == 5
-    for idx in range(3):
-        assert (tmp_path / f"neb_image_{idx}.h5").exists()
+def constrained_atoms() -> list[Atoms]:
+    atoms = endpoints(10)[0].to_atoms()
+    atoms[0].set_constraint(ASEFixAtoms([0]))
+    return atoms
+
+
+@pytest.mark.parametrize(
+    ("initial", "model", "kwargs", "match"),
+    [
+        (None, None, {"optimizer": ts.Optimizer.lbfgs}, "FIRE and gradient descent"),
+        (
+            None,
+            None,
+            {"init_kwargs": {"cell_filter": ts.CellFilter.frechet}},
+            "cell filters",
+        ),
+        (None, None, {"convergence_fn": lambda *_: None}, "set fmax instead"),
+        (None, forceless_model(), {}, "model that computes forces"),
+        (constrained_atoms(), None, {}, "constraints are dropped"),
+    ],
+)
+def test_run_neb_rejects_unsupported_settings(
+    initial: list[Atoms] | None,
+    model: ModelInterface | None,
+    kwargs: dict,
+    match: str,
+) -> None:
+    """Quasi-Newton optimizers, cell filters, custom convergence, models without
+    forces and ASE constraints fail fast."""
+    default_initial, final = endpoints(10)
+    with pytest.raises(ValueError, match=match):
+        run_neb(
+            default_initial if initial is None else initial,
+            final,
+            model or DoubleWellModel(),
+            n_images=1,
+            **kwargs,
+        )

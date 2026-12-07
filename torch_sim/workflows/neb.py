@@ -1,573 +1,294 @@
 """Nudged Elastic Band (NEB) workflow.
 
-Why NEB uses ``group_idx``
---------------------------
-NEB optimizes an entire chain of ``n_images`` movable intermediate images together as
-one coupled mechanical object: improved tangent vectors, parallel spring forces,
-climbing-image force inversion, and FIRE's power (``F · v``), velocity mixing, and
-step-size adaptation all couple every image along a reaction pathway.
+Each band is stored as consecutive systems ``[initial, image_1, ..., image_n, final]``
+that share one ``group_idx``, so FIRE couples all images of a band (power ``F · v``,
+velocity mixing and step size) and the autobatchers keep a band in one batch. Several
+bands with different reactions, atom counts or cells can be optimized together: every
+band adapts its own FIRE parameters and leaves the batch once it has converged.
 
-To preserve that path-level coupling inside TorchSim's batched execution model, each
-image stays a separate ``system_idx`` for model evaluation, while all movable images of a
-single path share one ``group_idx``. Single-chain runs therefore keep ``group_idx = 0``
-across all images, and batched multi-path workflows assign one ``group_idx`` per pathway
-so FIRE and the autobatchers adapt per pathway without cross-talk or splitting a band.
+The endpoints stay in the optimized state with zero NEB force, so the optimizers leave
+them in place and every batch carries the energies the tangents need. That costs two
+extra model evaluations per band and step.
 """
 
-import copy
-import inspect
-import logging
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
-from functools import partial
-from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import torch
 
-from torch_sim.constraints import AtomConstraint, FixAtoms, merge_constraints
+from torch_sim.constraints import AtomConstraint, FixAtoms
 from torch_sim.models.interface import ModelInterface
-from torch_sim.optimizers import (
-    OptimState,
-    fire_init,
-    fire_step,
-    gradient_descent_init,
-    gradient_descent_step,
-)
-from torch_sim.runners import optimize
+from torch_sim.optimizers import Optimizer, OptimState
+from torch_sim.runners import generate_force_convergence_fn, optimize
 from torch_sim.state import SimState, concatenate_states, initialize_state
 from torch_sim.transforms import minimum_image_displacement
 from torch_sim.typing import StateLike
 
 
-logger = logging.getLogger(__name__)
-
-_EPS = torch.finfo(torch.float64).eps
-
-OptimizerType = Literal["fire", "gd", "ase_fire"]
-
-
-def _extract_kwargs_from_params(
-    params: dict[str, Any], func: Callable[..., Any], exclude: set[str] | None = None
-) -> dict[str, Any]:
-    """Return the entries in ``params`` accepted by ``func``."""
-    exclude = exclude or {"state", "model"}
-    sig = inspect.signature(func)
-    return {k: v for k, v in params.items() if k in sig.parameters and k not in exclude}
-
-
-@dataclass(frozen=True)
-class _OptimizerConfig:
-    """Functional optimizer pair and argument modifiers."""
-
-    init_fn: Callable[..., OptimState]
-    step_fn: Callable[..., OptimState]
-    init_kwargs_modifier: Callable[[dict[str, Any]], dict[str, Any]] | None = None
-    step_kwargs_modifier: Callable[[dict[str, Any]], dict[str, Any]] | None = None
-
-
-_OPTIMIZER_REGISTRY: dict[OptimizerType, _OptimizerConfig] = {
-    "fire": _OptimizerConfig(init_fn=fire_init, step_fn=fire_step),
-    "gd": _OptimizerConfig(
-        init_fn=gradient_descent_init,
-        step_fn=gradient_descent_step,
-        step_kwargs_modifier=lambda kwargs: (
-            kwargs if "pos_lr" in kwargs else {**kwargs, "pos_lr": kwargs.get("lr", 0.01)}
-        ),
-    ),
-    "ase_fire": _OptimizerConfig(
-        init_fn=fire_init,
-        step_fn=fire_step,
-        init_kwargs_modifier=lambda kwargs: (
-            kwargs if "fire_flavor" in kwargs else {**kwargs, "fire_flavor": "ase_fire"}
-        ),
-        step_kwargs_modifier=lambda kwargs: (
-            kwargs if "fire_flavor" in kwargs else {**kwargs, "fire_flavor": "ase_fire"}
-        ),
-    ),
-}
-
-
-def _validate_endpoint_constraints(
-    initial_state: SimState, final_state: SimState
-) -> None:
-    """Validate that initial and final endpoints share compatible constraints."""
-    if [type(c) for c in initial_state.constraints] != [
-        type(c) for c in final_state.constraints
+def _validate_endpoints(initial: SimState, final: SimState) -> None:
+    """Check that two batches of endpoints define fixed-cell bands."""
+    if not torch.equal(initial.system_idx, final.system_idx):
+        raise ValueError("Initial and final states must have the same atoms per system.")
+    if not torch.equal(initial.atomic_numbers, final.atomic_numbers):
+        raise ValueError("Initial and final states must have the same atom types.")
+    if not torch.equal(initial.pbc, final.pbc):
+        raise ValueError("Initial and final states must have the same PBC setting.")
+    if not torch.allclose(initial.cell, final.cell):
+        raise ValueError("NEB keeps the cell fixed, so the endpoint cells must match.")
+    if [type(con) for con in initial.constraints] != [
+        type(con) for con in final.constraints
     ]:
         raise ValueError("Initial and final states must have matching constraints.")
-    for c_init, c_final in zip(
-        initial_state.constraints, final_state.constraints, strict=True
-    ):
-        if not (
-            isinstance(c_init, AtomConstraint) and isinstance(c_final, AtomConstraint)
+    for con_init, con_final in zip(initial.constraints, final.constraints, strict=True):
+        if isinstance(con_init, AtomConstraint) and not torch.equal(
+            con_init.atom_idx, con_final.atom_idx
         ):
-            continue
-        if not torch.equal(c_init.atom_idx, c_final.atom_idx):
-            raise ValueError(
-                "Initial and final AtomConstraints must target the same atom indices."
-            )
-        if isinstance(c_init, FixAtoms) and not torch.allclose(
-            initial_state.positions[c_init.atom_idx],
-            final_state.positions[c_final.atom_idx],
+            raise ValueError("Endpoint constraints must act on the same atoms.")
+        if isinstance(con_init, FixAtoms) and not torch.allclose(
+            initial.positions[con_init.atom_idx], final.positions[con_init.atom_idx]
         ):
-            raise ValueError(
-                "Fixed atoms must have identical positions in initial and final states."
-            )
+            raise ValueError("Fixed atoms must sit at the same positions in both ends.")
 
 
-def validate_endpoints(initial_state: SimState, final_state: SimState) -> None:
-    """Validate that endpoints define a fixed-cell single-chain NEB path."""
-    if initial_state.n_systems != 1 or final_state.n_systems != 1:
-        raise ValueError("Initial and final states must each contain one system.")
-    if initial_state.n_atoms != final_state.n_atoms:
-        raise ValueError(
-            f"Initial ({initial_state.n_atoms}) and final ({final_state.n_atoms}) "
-            "states must have the same number of atoms."
-        )
-    if not torch.equal(initial_state.atomic_numbers, final_state.atomic_numbers):
-        raise ValueError("Initial and final states must have the same atom types.")
-    if not torch.equal(initial_state.pbc, final_state.pbc):
-        raise ValueError("Initial and final states must have the same PBC setting.")
-    if not torch.allclose(initial_state.cell, final_state.cell):
-        raise ValueError("Fixed-cell NEB requires matching endpoint cells.")
-    _validate_endpoint_constraints(initial_state, final_state)
+def interpolate_path(initial: SimState, final: SimState, n_images: int) -> SimState:
+    """Linearly interpolate NEB bands between batched endpoints.
 
+    Args:
+        initial (SimState): Initial endpoints, one system per band. Only the
+            :class:`SimState` attributes are kept, so the output of
+            :func:`torch_sim.optimize` can be passed as is.
+        final (SimState): Final endpoints, matching ``initial`` system by system.
+        n_images (int): Number of movable images per band.
 
-def interpolate_path(
-    initial_state: SimState, final_state: SimState, n_images: int
-) -> SimState:
-    """Linearly interpolate movable NEB images using the minimum image convention."""
-    validate_endpoints(initial_state, final_state)
+    Returns:
+        SimState: Bands of ``n_images + 2`` consecutive systems each, one
+            ``group_idx`` per band. Images follow the minimum-image displacement
+            between the endpoints, so in periodic cells the final endpoint is stored
+            as the periodic image of ``final`` closest to ``initial``.
+    """
+    # Drop optimizer variables, forces and optimizer groups of relaxed endpoints
+    initial = SimState.from_state(initial, group_idx=None)
+    final = SimState.from_state(final, group_idx=None)
+    _validate_endpoints(initial, final)
     if n_images < 1:
-        raise ValueError("n_images must be at least 1.")
+        raise ValueError(f"n_images must be at least 1, got {n_images}")
 
-    n_atoms = initial_state.n_atoms
-    displacement = minimum_image_displacement(
-        dr=final_state.positions - initial_state.positions,
-        cell=initial_state.cell[0],
-        pbc=initial_state.pbc,
-    ).reshape(n_atoms, 3)
-    factors = torch.linspace(
-        0.0,
-        1.0,
-        steps=n_images + 2,
-        device=initial_state.device,
-        dtype=initial_state.dtype,
-    )[1:-1]
-    positions = (
-        initial_state.positions.unsqueeze(0)
-        + factors.view(-1, 1, 1) * displacement.unsqueeze(0)
-    ).reshape(-1, 3)
-    system_idx = torch.repeat_interleave(
-        torch.arange(n_images, device=initial_state.device, dtype=torch.int64),
-        repeats=n_atoms,
-    )
-    constraints = (
-        merge_constraints(
-            [copy.deepcopy(initial_state.constraints) for _ in range(n_images)],
-            torch.full(
-                (n_images,),
-                n_atoms,
-                device=initial_state.device,
-                dtype=torch.int64,
-            ),
-        )
-        if initial_state.constraints
-        else []
-    )
-    return SimState(
-        positions=positions,
-        masses=initial_state.masses.repeat(n_images),
-        cell=initial_state.cell.repeat(n_images, 1, 1),
-        pbc=initial_state.pbc,
-        atomic_numbers=initial_state.atomic_numbers.repeat(n_images),
-        system_idx=system_idx,
-        group_idx=torch.zeros(n_images, device=initial_state.device, dtype=torch.int64),
-        _constraints=constraints,
-    )
-
-
-def as_sim_state(state: SimState) -> SimState:
-    """Drop optimizer-only fields while preserving the atomistic state."""
-    return SimState.from_state(state)
-
-
-def assemble_path(
-    initial_state: SimState, movable_state: SimState, final_state: SimState
-) -> SimState:
-    """Return the full NEB path as endpoints plus movable images."""
-    path = concatenate_states(
+    raw_displacement = final.positions - initial.positions
+    displacement = torch.cat(
         [
-            as_sim_state(initial_state),
-            as_sim_state(movable_state),
-            as_sim_state(final_state),
+            minimum_image_displacement(dr=dr, cell=cell, pbc=initial.pbc)
+            for dr, cell in zip(
+                raw_displacement.split(initial.n_atoms_per_system.tolist()),
+                initial.cell,
+                strict=True,
+            )
         ]
     )
-    path.group_idx = torch.zeros(path.n_systems, device=path.device, dtype=torch.long)
-    return path
+    images = [initial.clone() for _ in range(n_images)]
+    for image_idx, image in enumerate(images, start=1):
+        fraction = image_idx / (n_images + 1)
+        image.positions = initial.positions + fraction * displacement
+    final = final.clone()
+    final.positions = final.positions + (displacement - raw_displacement)
 
-
-def compute_tangents(
-    all_positions: torch.Tensor,
-    all_energies: torch.Tensor,
-    cell: torch.Tensor,
-    *,
-    pbc: torch.Tensor,
-) -> torch.Tensor:
-    """Compute improved normalized tangents for the intermediate NEB images."""
-    n_total_images, n_atoms, _ = all_positions.shape
-    n_intermediate = n_total_images - 2
-    tangents = torch.zeros(
-        (n_intermediate, n_atoms, 3),
-        device=all_positions.device,
-        dtype=all_positions.dtype,
+    # concatenate_states orders systems image by image, reorder them band by band
+    n_bands, n_per_band = initial.n_systems, n_images + 2
+    band_order = torch.arange(n_per_band * n_bands, device=initial.device)
+    bands = concatenate_states([initial, *images, final])[
+        band_order.view(n_per_band, n_bands).T.flatten()
+    ]
+    bands.group_idx = torch.arange(n_bands, device=initial.device).repeat_interleave(
+        n_per_band
     )
-    displacements = minimum_image_displacement(
-        dr=all_positions[1:] - all_positions[:-1],
-        cell=cell,
-        pbc=pbc,
-    ).reshape(n_total_images - 1, n_atoms, 3)
-    dE_forward = all_energies[1:] - all_energies[:-1]
-
-    for i in range(n_intermediate):
-        image_idx = i + 1
-        dR_plus = displacements[image_idx]
-        dR_minus = displacements[image_idx - 1]
-        dE_plus = dE_forward[image_idx]
-        dE_minus = dE_forward[image_idx - 1]
-
-        if dE_plus > 0 and dE_minus > 0:
-            tangent = dR_plus
-        elif dE_plus < 0 and dE_minus < 0:
-            tangent = dR_minus
-        else:
-            abs_dE_plus = torch.abs(dE_plus)
-            abs_dE_minus = torch.abs(dE_minus)
-            delta_max = torch.maximum(abs_dE_plus, abs_dE_minus)
-            delta_min = torch.minimum(abs_dE_plus, abs_dE_minus)
-            if (dE_plus + dE_minus) > 0:
-                tangent = dR_plus * delta_max + dR_minus * delta_min
-            else:
-                tangent = dR_plus * delta_min + dR_minus * delta_max
-
-        norm = torch.linalg.norm(tangent)
-        if norm > _EPS:
-            tangents[i] = tangent / norm
-
-    return tangents
+    return bands
 
 
-def calculate_neb_forces(
-    path_state: SimState,
-    true_forces: torch.Tensor,
-    true_energies: torch.Tensor,
-    initial_energy: torch.Tensor,
-    final_energy: torch.Tensor,
+def neb_forces(
+    state: SimState,
+    energy: torch.Tensor,
+    forces: torch.Tensor,
     *,
     spring_constant: float,
-    use_climbing_image: bool,
+    climb: bool,
 ) -> torch.Tensor:
-    """Calculate NEB forces for the movable images in a single path."""
-    n_total_images = path_state.n_systems
-    n_intermediate = n_total_images - 2
-    if n_intermediate <= 0:
-        raise ValueError("A NEB path must include at least one movable image.")
-    if path_state.n_atoms % n_total_images != 0:
-        raise ValueError("NEB path images must contain the same number of atoms.")
-    if true_energies.shape[0] != n_intermediate:
-        raise ValueError(f"{true_energies.shape[0]=} does not match {n_intermediate=}.")
+    """Compute NEB forces for every band in a state.
 
-    n_atoms = path_state.n_atoms // n_total_images
-    all_positions = path_state.positions.reshape(n_total_images, n_atoms, 3)
-    all_energies = torch.cat(
-        [initial_energy.reshape(1), true_energies, final_energy.reshape(1)]
+    Uses the improved tangent of Henkelman and Jónsson, J. Chem. Phys. 113, 9978
+    (2000), springs of equal stiffness acting along the tangent only, and optionally
+    the climbing image of Henkelman, Uberuaga and Jónsson, J. Chem. Phys. 113, 9901
+    (2000), which is the highest-energy movable image of each band.
+
+    Args:
+        state (SimState): Bands as built by :func:`interpolate_path`: each group is
+            one band of consecutive systems that start and end with an endpoint.
+            Displacements between neighboring images are taken as is, without the
+            minimum-image convention.
+        energy (torch.Tensor): Energy of every system, shape ``(n_systems,)``.
+        forces (torch.Tensor): True forces, shape ``(n_atoms, 3)``.
+        spring_constant (float): Spring constant in eV/Å².
+        climb (bool): Whether the highest-energy image of each band climbs.
+
+    Returns:
+        torch.Tensor: NEB forces with shape ``(n_atoms, 3)``, zero on the endpoints.
+    """
+    system_idx, group_idx = state.system_idx, state.group_idx
+    n_systems, n_atoms = state.n_systems, state.n_atoms
+    system_range = torch.arange(n_systems, device=state.device)
+    is_endpoint = torch.ones(n_systems, dtype=torch.bool, device=state.device)
+    is_endpoint[1:-1] = (group_idx[1:-1] != group_idx[:-2]) | (
+        group_idx[1:-1] != group_idx[2:]
     )
-    true_forces_by_image = true_forces.reshape(n_intermediate, n_atoms, 3)
-    cell = path_state.cell[0]
 
-    tangents = compute_tangents(
-        all_positions,
-        all_energies,
-        cell,
-        pbc=path_state.pbc,
-    )
-    displacements = minimum_image_displacement(
-        dr=all_positions[1:] - all_positions[:-1],
-        cell=cell,
-        pbc=path_state.pbc,
-    ).reshape(n_total_images - 1, n_atoms, 3)
-    segment_lengths = torch.linalg.norm(displacements, dim=(-1, -2))
+    # Images of a band have equal atom counts, so an atom's copy in the next image
+    # sits one image's atom count further along
+    stride = state.n_atoms_per_system[system_idx]
+    atom_range = torch.arange(n_atoms, device=state.device)
+    positions = state.positions
+    dr_minus = positions - positions[(atom_range - stride).clamp(min=0)]
+    dr_plus = positions[(atom_range + stride).clamp(max=n_atoms - 1)] - positions
+    de_minus = energy - energy[(system_range - 1).clamp(min=0)]
+    de_plus = energy[(system_range + 1).clamp(max=n_systems - 1)] - energy
 
-    true_dot_tangent = (true_forces_by_image * tangents).sum(dim=(-1, -2), keepdim=True)
-    perpendicular_forces = true_forces_by_image - true_dot_tangent * tangents
-    spring_magnitude = spring_constant * (segment_lengths[1:] - segment_lengths[:-1])
-    spring_forces = spring_magnitude.view(-1, 1, 1) * tangents
-    neb_forces = perpendicular_forces + spring_forces
-
-    if use_climbing_image:
-        climbing_idx = int(torch.argmax(true_energies).item())
-        neb_forces[climbing_idx] = true_forces_by_image[climbing_idx] - (
-            2 * true_dot_tangent[climbing_idx] * tangents[climbing_idx]
+    def system_sum(atom_values: torch.Tensor) -> torch.Tensor:
+        return torch.zeros(n_systems, device=state.device, dtype=state.dtype).index_add(
+            0, system_idx, atom_values.sum(dim=-1)
         )
 
-    return neb_forces.reshape(-1, 3)
-
-
-def _endpoint_energies(
-    initial_state: SimState, final_state: SimState, model: ModelInterface
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return (
-        model(as_sim_state(initial_state))["energy"][0],
-        model(as_sim_state(final_state))["energy"][0],
+    # Improved tangent: the uphill neighbor at a slope, energy-weighted at extrema
+    de_max = torch.maximum(de_plus.abs(), de_minus.abs())
+    de_min = torch.minimum(de_plus.abs(), de_minus.abs())
+    rising = de_plus + de_minus > 0
+    uphill = (de_plus > 0) & (de_minus > 0)
+    downhill = (de_plus < 0) & (de_minus < 0)
+    weight_plus = torch.where(rising, de_max, de_min)
+    weight_plus = weight_plus.masked_fill(uphill, 1).masked_fill(downhill, 0)
+    weight_minus = torch.where(rising, de_min, de_max)
+    weight_minus = weight_minus.masked_fill(downhill, 1).masked_fill(uphill, 0)
+    tangent = (
+        weight_plus[system_idx, None] * dr_plus
+        + weight_minus[system_idx, None] * dr_minus
+    )
+    tangent_norm = system_sum(tangent**2).sqrt()
+    tangent = (
+        tangent / tangent_norm.clamp(min=torch.finfo(state.dtype).eps)[system_idx, None]
     )
 
+    force_along_tangent = system_sum(forces * tangent)
+    spring = spring_constant * (
+        system_sum(dr_plus**2).sqrt() - system_sum(dr_minus**2).sqrt()
+    )
+    tangent_coeff = spring - force_along_tangent
+    if climb:
+        image_energy = energy.masked_fill(is_endpoint, -torch.inf)
+        band_max = torch.full(
+            (state.n_groups,), -torch.inf, device=state.device, dtype=energy.dtype
+        ).scatter_reduce(0, group_idx, image_energy, reduce="amax")
+        # Of images tied for the highest energy, only the last climbs, as in ASE
+        candidates = torch.where(image_energy == band_max[group_idx], system_range, -1)
+        climber = torch.full_like(band_max, -1, dtype=torch.long).scatter_reduce(
+            0, group_idx, candidates, reduce="amax"
+        )
+        is_climber = system_range == climber[group_idx]
+        tangent_coeff = torch.where(is_climber, -2 * force_along_tangent, tangent_coeff)
 
-def _store_neb_force_metadata(state: OptimState, neb_forces: torch.Tensor) -> None:
-    state.forces = neb_forces
-    state.neb_forces = neb_forces
-    state.neb_max_force = torch.linalg.norm(neb_forces, dim=-1).max()
+    neb = forces + tangent_coeff[system_idx, None] * tangent
+    return neb.masked_fill(is_endpoint[system_idx, None], 0)
 
 
-class _NEBModelAdapter(ModelInterface):
-    """Wrap a force model so optimizers always observe constrained NEB forces.
+class _NEBModel(ModelInterface):
+    """Wrap a model to replace the true forces with NEB forces.
 
-    Optimizers such as Velocity-Verlet FIRE call ``model(state)`` mid-step and
-    immediately use ``model_output["forces"]`` for velocity updates, power checks,
-    mixing, and step-size adaptation. Returning NEB forces from ``forward`` ensures
-    all optimizer flavors operate directly on NEB forces rather than true forces.
+    Optimizers then work on NEB forces everywhere they use forces, including the
+    model calls in the middle of a velocity Verlet FIRE step.
     """
 
     def __init__(
-        self,
-        base_model: ModelInterface,
-        *,
-        initial_state: SimState,
-        final_state: SimState,
-        initial_energy: torch.Tensor,
-        final_energy: torch.Tensor,
-        spring_constant: float,
-        use_climbing_image: bool,
+        self, model: ModelInterface, *, spring_constant: float, climb: bool
     ) -> None:
         super().__init__()
-        self._base_model = base_model
-        self._device = base_model.device
-        self._dtype = base_model.dtype
-        self._compute_forces = base_model.compute_forces
-        self._compute_stress = base_model.compute_stress
-        self._initial_state = initial_state
-        self._final_state = final_state
-        self._initial_energy = initial_energy
-        self._final_energy = final_energy
-        self._spring_constant = spring_constant
-        self._use_climbing_image = use_climbing_image
-        self.last_true_forces: torch.Tensor | None = None
+        if not model.compute_forces:
+            raise ValueError("NEB needs a model that computes forces.")
+        self.model = model
+        self._device, self._dtype = model.device, model.dtype
+        self._compute_forces, self._compute_stress = True, model.compute_stress
+        self._memory_scales_with = model.memory_scales_with
+        self.spring_constant, self.climb = spring_constant, climb
 
     def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
-        raw_output = dict(self._base_model(state, **kwargs))
-        true_forces = raw_output["forces"].clone()
-        self.last_true_forces = true_forces
-        forces_for_neb = true_forces.clone()
-        for constraint in state.constraints:
-            constraint.adjust_forces(state, forces_for_neb)
-        full_path = assemble_path(self._initial_state, state, self._final_state)
-        raw_output["forces"] = calculate_neb_forces(
-            full_path,
-            forces_for_neb,
-            raw_output["energy"],
-            self._initial_energy,
-            self._final_energy,
-            spring_constant=self._spring_constant,
-            use_climbing_image=self._use_climbing_image,
+        output = self.model(state, **kwargs)
+        forces = neb_forces(
+            state,
+            output["energy"],
+            output["forces"],
+            spring_constant=self.spring_constant,
+            climb=self.climb,
         )
-        return raw_output
+        return {**output, "forces": forces}
 
 
-def neb_init(
-    state: SimState,
+def run_neb(
+    initial: StateLike,
+    final: StateLike,
     model: ModelInterface,
     *,
-    initial_state: SimState,
-    final_state: SimState,
-    initial_energy: torch.Tensor,
-    final_energy: torch.Tensor,
-    base_init_fn: Callable[..., OptimState],
-    base_init_kwargs: dict[str, Any] | None = None,
+    n_images: int,
     spring_constant: float = 0.1,
-    use_climbing_image: bool = False,
+    climb: bool = False,
+    fmax: float = 0.05,
+    optimizer: Optimizer = Optimizer.fire,
+    **optimize_kwargs: Any,
 ) -> OptimState:
-    """Initialize the base optimizer state and replace true forces with NEB forces."""
-    adapter = _NEBModelAdapter(
-        model,
-        initial_state=initial_state,
-        final_state=final_state,
-        initial_energy=initial_energy,
-        final_energy=final_energy,
-        spring_constant=spring_constant,
-        use_climbing_image=use_climbing_image,
-    )
-    opt_state = base_init_fn(state, adapter, **(base_init_kwargs or {}))
-    if adapter.last_true_forces is not None:
-        opt_state.true_forces = adapter.last_true_forces
-    _store_neb_force_metadata(opt_state, opt_state.forces)
-    return opt_state
+    """Optimize one or many NEB bands with :func:`torch_sim.optimize`.
 
+    Args:
+        initial (StateLike): Initial endpoints, one system per band.
+        final (StateLike): Final endpoints, matching ``initial`` system by system.
+        model (ModelInterface): Model for the true energies and forces.
+        n_images (int): Number of movable images per band.
+        spring_constant (float): Spring constant in eV/Å².
+        climb (bool): Whether the highest-energy image of each band climbs to the
+            saddle point.
+        fmax (float): A band converges once every atom's NEB force is below fmax.
+        optimizer (Optimizer): FIRE or gradient descent. The quasi-Newton optimizers
+            assume forces that are the gradient of the energy, which NEB forces are
+            not.
+        **optimize_kwargs: Passed to :func:`torch_sim.optimize`, e.g. ``max_steps``,
+            ``autobatcher``, optimizer settings, or ``trajectory_reporter`` with one
+            file per image. ``steps_between_swaps`` defaults to 1, so converged bands
+            stop moving right away. Cell filters and ``convergence_fn`` are not
+            supported.
 
-def neb_step(
-    state: OptimState,
-    model: ModelInterface,
-    *,
-    initial_state: SimState,
-    final_state: SimState,
-    initial_energy: torch.Tensor,
-    final_energy: torch.Tensor,
-    base_step_fn: Callable[..., OptimState],
-    base_step_kwargs: dict[str, Any] | None = None,
-    spring_constant: float = 0.1,
-    use_climbing_image: bool = False,
-) -> OptimState:
-    """Advance one NEB step by delegating position updates to a base optimizer."""
-    adapter = _NEBModelAdapter(
-        model,
-        initial_state=initial_state,
-        final_state=final_state,
-        initial_energy=initial_energy,
-        final_energy=final_energy,
-        spring_constant=spring_constant,
-        use_climbing_image=use_climbing_image,
-    )
-    state = base_step_fn(state, adapter, **(base_step_kwargs or {}))
-    if adapter.last_true_forces is not None:
-        state.true_forces = adapter.last_true_forces
-    _store_neb_force_metadata(state, state.forces)
-    return state
-
-
-def neb_convergence_fn(
-    state: OptimState, last_energy: torch.Tensor, *, fmax: float
-) -> torch.Tensor:
-    """Return all-or-nothing NEB convergence for the movable images."""
-    del last_energy
-    converged = torch.linalg.norm(state.forces, dim=-1).max() < fmax
-    return converged.expand(state.n_systems)
-
-
-@dataclass
-class NEB:
-    """Single-chain Nudged Elastic Band workflow.
-
-    Images along the band share a single ``group_idx`` inside :class:`SimState` so
-    path-coupled optimizers (such as FIRE) adapt their parameters for the whole band as
-    one unit while fixed endpoints remain outside the movable state.
+    Returns:
+        OptimState: The optimized bands as built by :func:`interpolate_path`, still
+            with one ``group_idx`` per band. Their ``energy`` is the true energy,
+            while ``forces`` holds the NEB forces, which are zero on the endpoints.
     """
-
-    model: ModelInterface
-    n_images: int
-    spring_constant: float = 0.1
-    use_climbing_image: bool = False
-    optimizer_type: OptimizerType = "ase_fire"
-    optimizer_params: dict[str, Any] = field(default_factory=dict)
-    trajectory_filename: str | Path | Sequence[str | Path] | None = None
-    device: torch.device | None = None
-    dtype: torch.dtype | None = None
-
-    def __post_init__(self) -> None:
-        """Initialize device, dtype, and optimizer configuration."""
-        if self.device is None:
-            self.device = self.model.device
-        if self.dtype is None:
-            self.dtype = self.model.dtype
-        if self.optimizer_type not in _OPTIMIZER_REGISTRY:
+    if optimizer not in (Optimizer.fire, Optimizer.gradient_descent):
+        raise ValueError(f"NEB supports FIRE and gradient descent, got {optimizer!r}.")
+    if "cell_filter" in (optimize_kwargs.get("init_kwargs") or {}):
+        raise ValueError("NEB keeps the cell fixed, so cell filters are not supported.")
+    if "convergence_fn" in optimize_kwargs:
+        raise ValueError("NEB converges on the NEB forces, set fmax instead.")
+    for endpoints in (initial, final):
+        items = endpoints if isinstance(endpoints, list | tuple) else [endpoints]
+        # ASE constraints are not converted, use torch_sim constraints instead
+        if any(
+            getattr(item, "constraints", None)
+            for item in items
+            if not isinstance(item, SimState)
+        ):
             raise ValueError(
-                f"Unsupported optimizer_type={self.optimizer_type!r}; expected one of "
-                f"{list(_OPTIMIZER_REGISTRY)}."
+                "Endpoint constraints are dropped when converting to a SimState. "
+                "Convert the endpoints with ts.initialize_state and add "
+                "torch_sim.constraints such as FixAtoms instead."
             )
-
-        config = _OPTIMIZER_REGISTRY[self.optimizer_type]
-        params = dict(self.optimizer_params)
-        if self.optimizer_type == "gd" and "lr" in params and "pos_lr" not in params:
-            params["pos_lr"] = params["lr"]
-        init_kwargs = _extract_kwargs_from_params(
-            params, config.init_fn, exclude={"state", "model"}
-        )
-        step_kwargs = _extract_kwargs_from_params(
-            params, config.step_fn, exclude={"state", "model"}
-        )
-        if config.init_kwargs_modifier is not None:
-            init_kwargs = config.init_kwargs_modifier(init_kwargs)
-        if config.step_kwargs_modifier is not None:
-            step_kwargs = config.step_kwargs_modifier(step_kwargs)
-
-        self._init_fn = config.init_fn
-        self._step_fn = config.step_fn
-        self._init_kwargs = init_kwargs
-        self._step_kwargs = step_kwargs
-
-    def run(
-        self,
-        initial_system: StateLike,
-        final_system: StateLike,
-        max_steps: int = 100,
-        fmax: float = 0.05,
-    ) -> SimState:
-        """Run a single-chain NEB optimization through ``ts.optimize``."""
-        logger.info("Starting NEB optimization")
-        initial_state = initialize_state(initial_system, self.device, self.dtype)
-        final_state = initialize_state(final_system, self.device, self.dtype)
-        validate_endpoints(initial_state, final_state)
-        initial_energy, final_energy = _endpoint_energies(
-            initial_state, final_state, self.model
-        )
-        movable_images = interpolate_path(initial_state, final_state, self.n_images)
-        logger.info(
-            "Running NEB for max %d steps or fmax < %.4f eV/Ang.",
-            max_steps,
-            fmax,
-        )
-
-        endpoint_kwargs: dict[str, Any] = {
-            "initial_state": as_sim_state(initial_state),
-            "final_state": as_sim_state(final_state),
-            "initial_energy": initial_energy,
-            "final_energy": final_energy,
-            "spring_constant": self.spring_constant,
-            "use_climbing_image": self.use_climbing_image,
-        }
-        trajectory_reporter: dict[str, Any] | None = None
-        if self.trajectory_filename is not None:
-            if isinstance(self.trajectory_filename, (str, Path)):
-                if self.n_images == 1:
-                    filenames: str | Path | list[Path] = self.trajectory_filename
-                else:
-                    base = Path(self.trajectory_filename)
-                    filenames = [
-                        base.with_name(f"{base.stem}_image_{i}{base.suffix}")
-                        for i in range(self.n_images)
-                    ]
-            else:
-                filenames = [Path(f) for f in self.trajectory_filename]
-            trajectory_reporter = {"filenames": filenames}
-        opt_state = optimize(
-            movable_images,
-            self.model,
-            optimizer=(neb_init, neb_step),
-            convergence_fn=partial(neb_convergence_fn, fmax=fmax),
-            max_steps=max_steps,
-            steps_between_swaps=1,
-            trajectory_reporter=trajectory_reporter,
-            autobatcher=False,
-            init_kwargs={
-                **endpoint_kwargs,
-                "base_init_fn": self._init_fn,
-                "base_init_kwargs": self._init_kwargs,
-            },
-            **endpoint_kwargs,
-            base_step_fn=self._step_fn,
-            base_step_kwargs=self._step_kwargs,
-        )
-        final_neb_max_force = torch.linalg.norm(opt_state.forces, dim=-1).max()
-        if final_neb_max_force >= fmax:
-            logger.warning("NEB optimization did not converge within max_steps.")
-        else:
-            logger.info("NEB optimization converged.")
-        return assemble_path(initial_state, opt_state, final_state)
+    initial_state = initialize_state(initial, model.device, model.dtype)
+    final_state = initialize_state(final, model.device, model.dtype)
+    bands = interpolate_path(initial_state, final_state, n_images)
+    neb_model = _NEBModel(model, spring_constant=spring_constant, climb=climb)
+    return optimize(
+        bands,
+        neb_model,
+        optimizer=optimizer,
+        convergence_fn=generate_force_convergence_fn(fmax),
+        **{"steps_between_swaps": 1, **optimize_kwargs},
+    )
