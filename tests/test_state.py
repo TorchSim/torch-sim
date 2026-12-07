@@ -149,7 +149,7 @@ def test_group_idx_setter_validates_and_rejects_mismatched_group_attrs(
     with pytest.raises(TypeError, match="Group indices must be integers"):
         state.group_idx = torch.tensor([0.0, 0.7], device=state.device)
     triple = ts.concatenate_states([state, state[0]])
-    with pytest.raises(ValueError, match="contiguous block of systems"):
+    with pytest.raises(ValueError, match=r"contiguous block of systems.*reorder them"):
         triple.group_idx = torch.tensor([0, 1, 0], device=state.device)
     with pytest.raises(ValueError, match="contiguous block of systems"):
         SimState.from_state(triple, group_idx=torch.tensor([1, 1, 0]))

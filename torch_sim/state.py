@@ -76,6 +76,15 @@ def require_system_idx(system_idx: torch.Tensor | None) -> torch.Tensor:
     return system_idx
 
 
+# Appended to group-layout errors: how to build valid groups from arbitrary labels
+_GROUP_LAYOUT_FIX = (
+    ". To group systems by arbitrary labels, reorder them first: "
+    "`_, groups = torch.unique(labels, return_inverse=True); "
+    "order = torch.argsort(groups, stable=True); state = state[order]; "
+    "state.group_idx = groups[order]`"
+)
+
+
 def _validate_group_idx(value: torch.Tensor, n_systems: int) -> int:
     """Validate ``group_idx`` and return ``n_groups``.
 
@@ -97,7 +106,7 @@ def _validate_group_idx(value: torch.Tensor, n_systems: int) -> int:
     if first != 0 or bad:
         raise ValueError(
             "Group indices must be consecutive integers starting from 0, with each "
-            "group a contiguous block of systems"
+            "group a contiguous block of systems" + _GROUP_LAYOUT_FIX
         )
     return last + 1
 
@@ -1258,7 +1267,7 @@ def _filter_attrs_by_index(  # noqa: C901
             if len(torch.unique(old_group_indices)) != len(old_group_indices):
                 raise ValueError(
                     "Selected systems interleave optimizer groups, select the systems "
-                    "of each group as one contiguous block"
+                    "of each group as one contiguous block" + _GROUP_LAYOUT_FIX
                 )
 
     # select_constraint uses boolean masks (which lose ordering), so we must
