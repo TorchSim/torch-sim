@@ -6,7 +6,7 @@ RMSD to earlier structures. Both are
 :class:`~torch_sim.models.interface.ModelInterface` subclasses, so they layer
 onto any model through :class:`~torch_sim.models.interface.SumModel`::
 
-    bias = RMSDCVModel(k_push=0.5, alpha=1.5)
+    bias = RMSDBiasModel(k_push=0.5, alpha=1.5)
     biased_model = SumModel(mace_model, bias)
 
 Parameters use TorchSim's units (eV, Angstrom). To reuse xtb/CREST inputs given
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from torch_sim.state import SimState
 
 
-class LogfermiWallModel(ModelInterface):
+class LogFermiWallModel(ModelInterface):
     """Spherical confining wall with a log-Fermi profile.
 
     Each atom feels ``k_wall * log(1 + exp(beta * (r - radius)))``, where ``r``
@@ -54,7 +54,7 @@ class LogfermiWallModel(ModelInterface):
             default; pass the center of mass for xtb's ``center=mass``.
         energy_label: Extra output key that also carries this wall's energy, so
             it survives SumModel and lands on the state (e.g.
-            ``state.PE_FermiWall``). Defaults to "PE_FermiWall".
+            ``state.PE_LogFermiWall``). Defaults to "PE_LogFermiWall".
         device: Device for computations. Defaults to CPU.
         dtype: Floating-point dtype. Defaults to torch.float64.
     """
@@ -66,7 +66,7 @@ class LogfermiWallModel(ModelInterface):
         k_wall: float | Sequence[float] | torch.Tensor,
         beta: float | Sequence[float] | torch.Tensor,
         center: torch.Tensor | Sequence[float] | Sequence[Sequence[float]] | None = None,
-        energy_label: str = "PE_FermiWall",
+        energy_label: str = "PE_LogFermiWall",
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
     ) -> None:
@@ -166,7 +166,7 @@ def _kabsch(
     return v_mat @ u_mat.mT
 
 
-class RMSDCVModel(ModelInterface):
+class RMSDBiasModel(ModelInterface):
     """History-dependent Gaussian bias on the RMSD to earlier structures.
 
     Each system feels ``E = sum_i k_push * exp(-alpha * RMSD_i^2)``, where
@@ -205,7 +205,7 @@ class RMSDCVModel(ModelInterface):
             biased atoms; every system needs at least one. Unselected atoms feel
             no bias. Defaults to all atoms.
         energy_label: Extra output key that also carries this bias's energy.
-            Defaults to "PE_RMSDCV".
+            Defaults to "PE_RMSDBias".
         device: Device for computations. Defaults to CPU.
         dtype: Floating-point dtype. Defaults to torch.float64.
 
@@ -224,7 +224,7 @@ class RMSDCVModel(ModelInterface):
         n_refs: int = 10,
         update_interval: int = 1,
         atom_mask: torch.Tensor | None = None,
-        energy_label: str = "PE_RMSDCV",
+        energy_label: str = "PE_RMSDBias",
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
     ) -> None:

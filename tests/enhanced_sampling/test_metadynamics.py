@@ -8,7 +8,7 @@ from scipy.spatial.transform import Rotation
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
-from torch_sim.enhanced_sampling.metadynamics import LogfermiWallModel, RMSDCVModel
+from torch_sim.enhanced_sampling.metadynamics import LogFermiWallModel, RMSDBiasModel
 from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
 
@@ -54,7 +54,7 @@ def test_wall_energy_and_forces(
     """Wall energy follows the log-Fermi formula and forces are its gradient."""
     state = _states("CH3CH2OH", "H2O")
     state.positions = state.positions + torch.tensor([1.0, -0.5, 0.3], dtype=DTYPE)
-    wall = LogfermiWallModel(radius=radius, k_wall=k_wall, beta=beta, center=center)
+    wall = LogFermiWallModel(radius=radius, k_wall=k_wall, beta=beta, center=center)
     out = wall(state)
 
     positions = state.positions.clone().requires_grad_()
@@ -70,13 +70,13 @@ def test_wall_energy_and_forces(
     # analytic and autograd paths share the formula, so only round-off separates them
     torch.testing.assert_close(out["energy"], expected, rtol=1e-13, atol=0)
     torch.testing.assert_close(out["forces"], -grad, rtol=1e-12, atol=1e-14)
-    assert out["PE_FermiWall"] is out["energy"]
+    assert out["PE_LogFermiWall"] is out["energy"]
 
 
 def test_wall_negligible_inside_and_restoring_outside() -> None:
     """Atoms well inside feel nothing; atoms outside are pulled back to the center."""
     state = _states("CH3CH2OH")
-    wall = LogfermiWallModel(radius=10.0, k_wall=0.5, beta=20.0)
+    wall = LogFermiWallModel(radius=10.0, k_wall=0.5, beta=20.0)
     inside = wall(state)
     # beta * (r - radius) <= -150 for every atom, so exp(-150) bounds the energy
     assert inside["energy"].item() < 1e-60
@@ -108,7 +108,7 @@ def test_rmsd_energy_matches_independent_alignment() -> None:
     mask = torch.ones(base.n_atoms, dtype=torch.bool)
     mask[[0, 2, 9]] = False
     k_push, alpha = [0.3, 0.1], [1.3, 0.5]
-    bias = RMSDCVModel(k_push, alpha, n_refs=5, update_interval=1, atom_mask=mask)
+    bias = RMSDBiasModel(k_push, alpha, n_refs=5, update_interval=1, atom_mask=mask)
     seq = [_perturbed(base, seed) for seed in range(3)]
     # the mirror image of ethanol cannot be rotated onto it: an alignment that
     # allowed reflections would report RMSD 0 and the full k_push
@@ -150,7 +150,7 @@ def test_rmsd_forces_match_finite_differences(
     mask[0] = not mask_first
     k_push = [0.3, 0.1][: base.n_systems]
     # update_interval far above the number of calls: no deposits during the FD sweep
-    bias = RMSDCVModel(k_push, 1.0, n_refs=3, update_interval=10_000, atom_mask=mask)
+    bias = RMSDBiasModel(k_push, 1.0, n_refs=3, update_interval=10_000, atom_mask=mask)
     bias(base)
     bias.push_reference(_perturbed(base, 1))
     state = _perturbed(base, 2, scale=0.1)
@@ -166,7 +166,7 @@ def test_rmsd_forces_match_finite_differences(
 def test_rmsd_full_bias_and_invariance_at_reference() -> None:
     """At a reference (moved rigidly) each system feels exactly its own k_push."""
     state = _states("CH3CH2OH", "H2O")
-    bias = RMSDCVModel([0.3, 0.1], 2.0, update_interval=10_000)
+    bias = RMSDBiasModel([0.3, 0.1], 2.0, update_interval=10_000)
     bias(state)
     rot = torch.tensor(Rotation.from_euler("xyz", [0.3, -1.2, 2.0]).as_matrix())
     moved = state.clone()
@@ -192,7 +192,7 @@ def test_rmsd_deposition_schedule(
 ) -> None:
     """References are deposited on the documented calls, capped at n_refs and saved."""
     base = _states("CH3CH2OH")
-    bias = RMSDCVModel(0.1, 1.0, n_refs=n_refs, update_interval=update_interval)
+    bias = RMSDBiasModel(0.1, 1.0, n_refs=n_refs, update_interval=update_interval)
     states = [_perturbed(base, seed) for seed in range(n_calls)]
     for state in states:
         bias(state)
@@ -205,14 +205,14 @@ def test_rmsd_deposition_schedule(
     )
     torch.testing.assert_close(bias.refs, expected, rtol=0, atol=1e-15)
     # state_dict carries the references and the deposition phase
-    restored = RMSDCVModel(0.1, 1.0, n_refs=n_refs, update_interval=update_interval)
+    restored = RMSDBiasModel(0.1, 1.0, n_refs=n_refs, update_interval=update_interval)
     restored.load_state_dict(bias.state_dict())
     for probe in (_perturbed(base, 100 + idx) for idx in range(update_interval)):
         torch.testing.assert_close(restored(probe), bias(probe), rtol=0, atol=0)
     assert restored.n_calls == bias.n_calls
     assert torch.equal(restored.refs, bias.refs)
     # a model keeping fewer references loads only the newest
-    newest = RMSDCVModel(0.1, 1.0, n_refs=1)
+    newest = RMSDBiasModel(0.1, 1.0, n_refs=1)
     newest.load_state_dict(bias.state_dict())
     assert torch.equal(newest.refs, bias.refs[-1:])
 
@@ -222,9 +222,9 @@ def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
     state = _states("CH3CH2OH", "H2O")
     mask = state.system_idx == 0
     with pytest.raises(ValueError, match=r"selects no atoms in system\(s\) \[1\]"):
-        RMSDCVModel(0.1, 1.0, atom_mask=mask)(state)
+        RMSDBiasModel(0.1, 1.0, atom_mask=mask)(state)
 
-    bias = RMSDCVModel(0.1, 1.0)
+    bias = RMSDBiasModel(0.1, 1.0)
     bias(state)
     # fewer atoms, the same 12 atoms split 6 + 6, and the systems swapped
     for names in (("H2O",), ("C2H4", "C2H4"), ("H2O", "CH3CH2OH")):
@@ -232,37 +232,37 @@ def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
             bias(_states(*names))
     bias.reset()
     assert (bias.refs, bias.n_calls) == (None, 0)
-    fresh, moved = RMSDCVModel(0.1, 1.0), _perturbed(_states("H2O"), 0)
+    fresh, moved = RMSDBiasModel(0.1, 1.0), _perturbed(_states("H2O"), 0)
     for model in (bias, fresh):
         assert model(_states("H2O"))["energy"].item() == 0  # (re-)seeds
     torch.testing.assert_close(bias(moved), fresh(moved), rtol=0, atol=0)
 
     for kwargs in ({"n_refs": 0}, {"update_interval": 0}):
         with pytest.raises(ValueError, match="must be >= 1"):
-            RMSDCVModel(0.1, 1.0, **kwargs)
+            RMSDBiasModel(0.1, 1.0, **kwargs)
 
 
 @pytest.mark.parametrize(
     ("make_model", "match"),
     [
-        (lambda: RMSDCVModel(0.1, -1.0), "alpha must be positive"),
-        (lambda: RMSDCVModel(-0.1, 1.0), "k_push must be positive"),
-        (lambda: RMSDCVModel([0.1, float("nan")], 1.0), "k_push must be positive"),
-        (lambda: LogfermiWallModel(1.0, k_wall=-0.3, beta=4.0), "k_wall must be"),
-        (lambda: LogfermiWallModel(1.0, k_wall=0.3, beta=[4.0, 0.0]), "beta must be"),
-        (lambda: LogfermiWallModel(0.0, k_wall=0.3, beta=4.0), "radius must be"),
+        (lambda: RMSDBiasModel(0.1, -1.0), "alpha must be positive"),
+        (lambda: RMSDBiasModel(-0.1, 1.0), "k_push must be positive"),
+        (lambda: RMSDBiasModel([0.1, float("nan")], 1.0), "k_push must be positive"),
+        (lambda: LogFermiWallModel(1.0, k_wall=-0.3, beta=4.0), "k_wall must be"),
+        (lambda: LogFermiWallModel(1.0, k_wall=0.3, beta=[4.0, 0.0]), "beta must be"),
+        (lambda: LogFermiWallModel(0.0, k_wall=0.3, beta=4.0), "radius must be"),
         *[
             (
-                lambda center=center: LogfermiWallModel(
+                lambda center=center: LogFermiWallModel(
                     1.0, k_wall=0.3, beta=4.0, center=center
                 ),
                 r"center must have shape \[3\] or \[n_systems, 3\]",
             )
             for center in ([0, 0, 0, 9, 9, 9], torch.zeros(1, 2, 3))
         ],
-        (lambda: RMSDCVModel([0.1, 0.2], 1.0)(_states("H2O")), "k_push has 2 values"),
+        (lambda: RMSDBiasModel([0.1, 0.2], 1.0)(_states("H2O")), "k_push has 2 values"),
         (
-            lambda: LogfermiWallModel([1.0, 2.0], k_wall=0.3, beta=4.0)(_states("H2O")),
+            lambda: LogFermiWallModel([1.0, 2.0], k_wall=0.3, beta=4.0)(_states("H2O")),
             "radius has 2 values for 1 systems",
         ),
     ],
@@ -276,8 +276,8 @@ def test_bias_parameters_are_validated(make_model: Callable, match: str) -> None
 @pytest.mark.parametrize(
     "make_model",
     [
-        lambda: LogfermiWallModel(radius=1.0, k_wall=0.3, beta=4.0),
-        lambda: RMSDCVModel([0.2, 0.1, 0.3], [1.5, 0.7, 1.0], update_interval=1),
+        lambda: LogFermiWallModel(radius=1.0, k_wall=0.3, beta=4.0),
+        lambda: RMSDBiasModel([0.2, 0.1, 0.3], [1.5, 0.7, 1.0], update_interval=1),
     ],
     ids=["wall", "rmsd"],
 )
@@ -293,7 +293,7 @@ def test_batched_matches_single_systems(make_model) -> None:
     batched = last_output(make_model(), None)
     for idx in range(3):
         model = make_model()
-        if isinstance(model, RMSDCVModel):  # keep each system's own parameters
+        if isinstance(model, RMSDBiasModel):  # keep each system's own parameters
             model.k_push = model.k_push[idx : idx + 1]
             model.alpha = model.alpha[idx : idx + 1]
         single = last_output(model, idx)
@@ -305,8 +305,8 @@ def test_batched_matches_single_systems(make_model) -> None:
 def test_nvt_with_wall_and_rmsd_bias(ethanol_state: ts.SimState) -> None:
     """Under SumModel the state energy is the sum of the labelled bias energies."""
     lj_model = LennardJonesModel(sigma=2.0, epsilon=0.01, cutoff=5.0)
-    wall = LogfermiWallModel(radius=1.5, k_wall=0.3, beta=10.0)
-    bias = RMSDCVModel(0.1, 1.5, update_interval=2)
+    wall = LogFermiWallModel(radius=1.5, k_wall=0.3, beta=10.0)
+    bias = RMSDBiasModel(0.1, 1.5, update_interval=2)
     ethanol_state.rng = 0
     final = ts.integrate(
         system=ethanol_state,
@@ -319,8 +319,9 @@ def test_nvt_with_wall_and_rmsd_bias(ethanol_state: ts.SimState) -> None:
     # init + 10 steps = 11 calls: seed, then deposits on calls 2, 4, ..., 10
     assert bias.refs is not None
     assert len(bias.refs) == 6
-    assert final.PE_RMSDCV.item() > 0
-    torch.testing.assert_close(final.PE_FermiWall, wall(final)["energy"])
+    assert final.PE_RMSDBias.item() > 0
+    torch.testing.assert_close(final.PE_LogFermiWall, wall(final)["energy"])
     torch.testing.assert_close(
-        final.energy, lj_model(final)["energy"] + final.PE_FermiWall + final.PE_RMSDCV
+        final.energy,
+        lj_model(final)["energy"] + final.PE_LogFermiWall + final.PE_RMSDBias,
     )

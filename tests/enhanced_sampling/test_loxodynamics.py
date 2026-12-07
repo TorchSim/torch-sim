@@ -66,11 +66,12 @@ def test_wall_energy_and_forces(
         skewness=skew_value,
         kappa=kappa,
         offset=offset,
+        energy_label="PE_custom",
     )
     out = wall(water_state)
     violation = max(sigma + offset - skew_value * (latent - mu), 0.0)
     assert out["energy"].item() == pytest.approx(kappa * violation**2, rel=1e-12)
-    assert out["PE_LoxodynamicsWall"] is out["energy"]
+    assert out["PE_custom"] is out["energy"]
     assert out["loxo_cv"].item() == pytest.approx(latent, rel=1e-14)
 
     delta, fd_forces = 1e-6, torch.zeros_like(water_state.positions)

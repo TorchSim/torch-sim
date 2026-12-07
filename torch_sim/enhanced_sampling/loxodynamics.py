@@ -78,7 +78,7 @@ class LoxodynamicsWallModel(ModelInterface):
     wall energy stays below ``kappa * (2 + sigma + offset)^2`` over the
     sampled region and its force stays bounded as ``sigma`` shrinks.
 
-    The outputs carry the wall energy also as ``PE_LoxodynamicsWall`` and the
+    The outputs carry the wall energy also under ``energy_label`` and the
     latent as ``loxo_cv``, which SumModel passes through to the state.
 
     Args:
@@ -94,6 +94,8 @@ class LoxodynamicsWallModel(ModelInterface):
             other models' (``cpu`` and ``cpu:0`` differ). Defaults to the
             encoder's.
         dtype: Dtype reported to SumModel. Defaults to the encoder's.
+        energy_label: Extra output key that also carries the wall energy.
+            Defaults to "PE_LoxodynamicsWall".
     """
 
     def __init__(
@@ -108,6 +110,7 @@ class LoxodynamicsWallModel(ModelInterface):
         offset: float,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
+        energy_label: str = "PE_LoxodynamicsWall",
     ) -> None:
         """Build the wall from a trained encoder and latent statistics."""
         super().__init__()
@@ -124,6 +127,7 @@ class LoxodynamicsWallModel(ModelInterface):
         self.sign = 1.0 if skewness >= 0 else -1.0
         self.kappa = kappa
         self.offset = offset
+        self.energy_label = energy_label
 
     def forward(self, state: SimState, **_kwargs) -> dict[str, torch.Tensor]:
         """Return the wall energy [1], forces [n_atoms, 3] and latent CV [1]."""
@@ -140,7 +144,7 @@ class LoxodynamicsWallModel(ModelInterface):
         return {
             "energy": energy,
             "forces": -grad,
-            "PE_LoxodynamicsWall": energy,
+            self.energy_label: energy,
             "loxo_cv": latent,
         }
 
@@ -232,10 +236,11 @@ def _check_stiffness(
     if not omega_dt < 2:
         raise ValueError(
             f"the new wall's frequency times the timestep is {omega_dt:.3g} >= 2, "
-            "beyond the integrator's stability limit: lower kappa (the frequency "
-            "grows like sqrt(kappa)), sample more steps per segment (the latent "
-            "spans [-1, 1] over the explored descriptors, so a small explored "
-            "range makes the wall steep) or shorten the timestep"
+            "beyond the integrator's stability limit. Raise initial_unbiased_steps "
+            "(and segment_steps): the latent spans [-1, 1] over the explored "
+            "descriptors, so the first walls, trained on the fewest samples, are the "
+            "steepest. Otherwise lower kappa (the frequency grows like sqrt(kappa)) "
+            "or shorten the timestep"
         )
 
 
@@ -247,7 +252,7 @@ def _swap_wall(
     """Replace the old wall's share of the state's energy and forces by the new's.
 
     Only the walls are evaluated, so the base model, which may carry history
-    such as an RMSDCVModel, is called exactly once per MD step. The wall's
+    such as an RMSDBiasModel, is called exactly once per MD step. The wall's
     extras on the state are left for the next step to refresh.
     """
     energy, forces = state.energy + new["energy"], state.forces + new["forces"]

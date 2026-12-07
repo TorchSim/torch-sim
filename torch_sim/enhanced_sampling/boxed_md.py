@@ -23,6 +23,7 @@ sticking to it, since the physical force always points below it.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -68,6 +69,20 @@ def velocity_inversion(
     return momenta - 2 * f_dot_v / f_minv_f.clamp_min(1e-30) * forces
 
 
+@dataclass
+class BoxedMDResult:
+    """Outcome of :func:`run_boxed_md`.
+
+    Attributes:
+        final_state: State after the last step.
+        floors: Placed boundaries [n_boundaries] in eV, in placement order, which
+            is non-decreasing.
+    """
+
+    final_state: MDState
+    floors: torch.Tensor
+
+
 def run_boxed_md(
     state: SimState,
     model: ModelInterface,
@@ -79,13 +94,13 @@ def run_boxed_md(
     gamma: float | None = None,
     seed: int | None = None,
     trajectory_reporter: TrajectoryReporter | None = None,
-) -> tuple[MDState, torch.Tensor]:
+) -> BoxedMDResult:
     """Run BXDE Langevin dynamics on a single system.
 
     Units follow :func:`~torch_sim.runners.integrate` (metal: ps, K, 1/ps).
     Every attempted step calls ``model`` once, undone steps included, so a
     history-dependent bias such as
-    :class:`~torch_sim.enhanced_sampling.metadynamics.RMSDCVModel` also counts
+    :class:`~torch_sim.enhanced_sampling.metadynamics.RMSDBiasModel` also counts
     (and may store) the rejected configurations.
 
     Args:
@@ -104,8 +119,7 @@ def run_boxed_md(
             after every attempted step. The caller closes it.
 
     Returns:
-        ``(final_state, floors)`` where ``floors`` [n_boundaries] holds the
-        placed boundaries in eV in placement order, which is non-decreasing.
+        BoxedMDResult: The final state and the placed boundaries.
 
     Raises:
         ValueError: If ``state`` holds more than one system, ``n_steps < 0``,
@@ -147,4 +161,5 @@ def run_boxed_md(
                 window_max = energy
         if trajectory_reporter is not None:
             trajectory_reporter.report(state, step, model)
-    return state, torch.tensor(floors, device=state.device, dtype=state.dtype)
+    floors_tensor = torch.tensor(floors, device=state.device, dtype=state.dtype)
+    return BoxedMDResult(final_state=state, floors=floors_tensor)

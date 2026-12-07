@@ -59,7 +59,7 @@ def test_run_boxed_md_ratchets_the_floor(
     i_samp: int,
 ) -> None:
     """Real dynamics place rising finite floors that the energy never drops below."""
-    final, floors = run_boxed_md(
+    result = run_boxed_md(
         ethanol_state,
         harmonic_model,
         n_steps=300,
@@ -69,6 +69,7 @@ def test_run_boxed_md_ratchets_the_floor(
         seed=2,
         trajectory_reporter=reporter,
     )
+    final, floors = result.final_state, result.floors
     assert reporter.steps == list(range(301))
     # a rejected step reports the restored state, so its positions repeat
     n_rejected = sum(
@@ -127,7 +128,7 @@ def test_run_boxed_md_places_floors_and_rolls_back(
         return state
 
     monkeypatch.setattr(boxed_md, "nvt_langevin_step", scripted_step)
-    final, floors = run_boxed_md(
+    result = run_boxed_md(
         state,
         harmonic_model,
         n_steps=8,
@@ -136,6 +137,7 @@ def test_run_boxed_md_places_floors_and_rolls_back(
         temperature=300,
         trajectory_reporter=reporter,
     )
+    final, floors = result.final_state, result.floors
     assert floors.tolist() == [2.0, 3.5]
     assert final.energy.item() == 3.5
     before, rolled = reporter.states[5], reporter.states[6]
