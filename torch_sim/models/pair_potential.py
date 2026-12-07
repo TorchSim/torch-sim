@@ -74,7 +74,7 @@ import torch
 
 from torch_sim.models.interface import ModelInterface
 from torch_sim.neighbors import torchsim_nl
-from torch_sim.quantities import cell_volume
+from torch_sim.quantities import cell_volume, inverse_volume
 from torch_sim.transforms import compute_cell_shifts
 
 
@@ -226,9 +226,7 @@ def _virial_stress(
         inv_volumes ``[n_systems]``. Zero-volume cells get zero inverse volume
         and therefore zero stress.
     """
-    volumes = cell_volume(row_cell)
-    has_volume = volumes > 0
-    inv_volumes = has_volume.to(volumes.dtype) / torch.where(has_volume, volumes, 1)
+    inv_volumes = inverse_volume(cell_volume(row_cell))
     stress_per_pair = torch.einsum("...i,...j->...ij", dr_vec, force_vectors)
     stress = torch.zeros((n_systems, 3, 3), dtype=dtype, device=device)
     stress = stress.index_add(0, system_mapping, -stress_per_pair)
