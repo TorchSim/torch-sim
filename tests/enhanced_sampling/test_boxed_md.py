@@ -107,8 +107,8 @@ def test_run_boxed_md_places_floors_and_rolls_back(
     state = nvt_langevin_init(ethanol_state, harmonic_model, kT=0.03)
     state.constraints = [constraint]
     state.set_constrained_momenta(state.momenta)
-    state.system_extras["tag"] = torch.tensor([0.0], dtype=DTYPE)
-    state.atom_extras["flag"] = torch.zeros(state.n_atoms, dtype=DTYPE)
+    state.system_extras["tag"] = state.positions.new_zeros(1)
+    state.atom_extras["flag"] = state.positions.new_zeros(state.n_atoms)
     # with i_samp=2 a window must accept 2 steps, the step that placed the last
     # floor included, before a new maximum places a floor at the window maximum:
     # steps 3 and 5 place floors 2.0 and 3.5, step 6 (energy 1.0) crosses 3.5
@@ -118,11 +118,11 @@ def test_run_boxed_md_places_floors_and_rolls_back(
     noise: list[float] = []
 
     def scripted_step(state: MDState, _model: object, **_kwargs: object) -> MDState:
-        noise.append(torch.rand(1, generator=state.rng).item())
+        noise.append(torch.rand(1, generator=state.rng, device=state.device).item())
         state.positions = state.positions + 1.0
         state.momenta = state.momenta * 2.0
         state.forces = state.forces * 3.0
-        state.energy = torch.tensor([next(energies)], dtype=DTYPE)
+        state.energy = state.positions.new_tensor([next(energies)])
         state.system_extras["tag"] = state.system_extras["tag"] + 1
         state.atom_extras["flag"] = state.atom_extras["flag"] + 1
         return state

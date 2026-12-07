@@ -19,7 +19,7 @@ def _states(*names: str) -> ts.SimState:
 
 def _perturbed(state: ts.SimState, seed: int, scale: float = 0.15) -> ts.SimState:
     gen = torch.Generator().manual_seed(seed)
-    noise = torch.randn(state.positions.shape, generator=gen, dtype=DTYPE)
+    noise = torch.randn(state.positions.shape, generator=gen, dtype=DTYPE).to(DEVICE)
     out = state.clone()
     out.positions = out.positions + scale * noise
     return out
@@ -53,15 +53,17 @@ def test_wall_energy_and_forces(
 ) -> None:
     """Wall energy follows the log-Fermi formula and forces are its gradient."""
     state = _states("CH3CH2OH", "H2O")
-    state.positions = state.positions + torch.tensor([1.0, -0.5, 0.3], dtype=DTYPE)
-    wall = LogFermiWallModel(radius=radius, k_wall=k_wall, beta=beta, center=center)
+    state.positions = state.positions + state.positions.new_tensor([1.0, -0.5, 0.3])
+    wall = LogFermiWallModel(
+        radius=radius, k_wall=k_wall, beta=beta, center=center, device=DEVICE
+    )
     out = wall(state)
 
     positions = state.positions.clone().requires_grad_()
-    center_t = torch.tensor(center or [0.0, 0.0, 0.0], dtype=DTYPE).reshape(-1, 3)
+    center_t = state.positions.new_tensor(center or [0.0, 0.0, 0.0]).reshape(-1, 3)
     dist = (positions - center_t.expand(2, 3)[state.system_idx]).norm(dim=-1)
     radius_t, k_wall_t, beta_t = (
-        torch.tensor(param, dtype=DTYPE).expand(2)[state.system_idx]
+        state.positions.new_tensor(param).expand(2)[state.system_idx]
         for param in (radius, k_wall, beta)
     )
     atom_energy = k_wall_t * torch.log1p(torch.exp(beta_t * (dist - radius_t)))
@@ -76,13 +78,13 @@ def test_wall_energy_and_forces(
 def test_wall_negligible_inside_and_restoring_outside() -> None:
     """Atoms well inside feel nothing; atoms outside are pulled back to the center."""
     state = _states("CH3CH2OH")
-    wall = LogFermiWallModel(radius=10.0, k_wall=0.5, beta=20.0)
+    wall = LogFermiWallModel(radius=10.0, k_wall=0.5, beta=20.0, device=DEVICE)
     inside = wall(state)
     # beta * (r - radius) <= -150 for every atom, so exp(-150) bounds the energy
     assert inside["energy"].item() < 1e-60
     assert inside["forces"].abs().max() < 1e-60
 
-    state.positions = state.positions + torch.tensor([20.0, 0.0, 0.0], dtype=DTYPE)
+    state.positions = state.positions + state.positions.new_tensor([20.0, 0.0, 0.0])
     outside = wall(state)["forces"]
     # deep outside the force saturates at k_wall * beta along -r_hat
     r_hat = state.positions / state.positions.norm(dim=-1, keepdim=True)
@@ -94,9 +96,9 @@ def _rmsd_oracle(
 ) -> float:
     """Bias energy of one system via scipy's proper-rotation alignment."""
     energy = 0.0
-    cur = (current - current.mean(dim=0)).numpy()
+    cur = (current - current.mean(dim=0)).cpu().numpy()
     for ref in refs:
-        ref_c = (ref - ref.mean(dim=0)).numpy()
+        ref_c = (ref - ref.mean(dim=0)).cpu().numpy()
         _, rssd = Rotation.align_vectors(ref_c, cur)
         energy += k_push * np.exp(-alpha * rssd**2 / len(cur))
     return energy
@@ -105,10 +107,12 @@ def _rmsd_oracle(
 def test_rmsd_energy_matches_independent_alignment() -> None:
     """Energy matches a scipy Kabsch oracle, incl. mirror images, masks and batches."""
     base = _states("CH3CH2OH", "H2O")
-    mask = torch.ones(base.n_atoms, dtype=torch.bool)
+    mask = torch.ones(base.n_atoms, dtype=torch.bool, device=DEVICE)
     mask[[0, 2, 9]] = False
     k_push, alpha = [0.3, 0.1], [1.3, 0.5]
-    bias = RMSDBiasModel(k_push, alpha, n_refs=5, update_interval=1, atom_mask=mask)
+    bias = RMSDBiasModel(
+        k_push, alpha, n_refs=5, update_interval=1, atom_mask=mask, device=DEVICE
+    )
     seq = [_perturbed(base, seed) for seed in range(3)]
     # the mirror image of ethanol cannot be rotated onto it: an alignment that
     # allowed reflections would report RMSD 0 and the full k_push
@@ -146,11 +150,13 @@ def test_rmsd_forces_match_finite_differences(
     atoms stay biased, since any two atoms are collinear.
     """
     base = _states(*names)
-    mask = torch.ones(base.n_atoms, dtype=torch.bool)
+    mask = torch.ones(base.n_atoms, dtype=torch.bool, device=DEVICE)
     mask[0] = not mask_first
     k_push = [0.3, 0.1][: base.n_systems]
     # update_interval far above the number of calls: no deposits during the FD sweep
-    bias = RMSDBiasModel(k_push, 1.0, n_refs=3, update_interval=10_000, atom_mask=mask)
+    bias = RMSDBiasModel(
+        k_push, 1.0, n_refs=3, update_interval=10_000, atom_mask=mask, device=DEVICE
+    )
     bias(base)
     bias.push_reference(_perturbed(base, 1))
     state = _perturbed(base, 2, scale=0.1)
@@ -166,13 +172,17 @@ def test_rmsd_forces_match_finite_differences(
 def test_rmsd_full_bias_and_invariance_at_reference() -> None:
     """At a reference (moved rigidly) each system feels exactly its own k_push."""
     state = _states("CH3CH2OH", "H2O")
-    bias = RMSDBiasModel([0.3, 0.1], 2.0, update_interval=10_000)
+    bias = RMSDBiasModel([0.3, 0.1], 2.0, update_interval=10_000, device=DEVICE)
     bias(state)
-    rot = torch.tensor(Rotation.from_euler("xyz", [0.3, -1.2, 2.0]).as_matrix())
+    rot = state.positions.new_tensor(
+        Rotation.from_euler("xyz", [0.3, -1.2, 2.0]).as_matrix()
+    )
     moved = state.clone()
-    moved.positions = moved.positions @ rot.T + torch.tensor([1.0, -2.0, 3.0])
+    moved.positions = moved.positions @ rot.T + state.positions.new_tensor(
+        [1.0, -2.0, 3.0]
+    )
     out = bias(moved)
-    torch.testing.assert_close(out["energy"], torch.tensor([0.3, 0.1], dtype=DTYPE))
+    torch.testing.assert_close(out["energy"], state.positions.new_tensor([0.3, 0.1]))
     # RMSD = 0 is a stationary point of the bias
     assert out["forces"].abs().max() < 1e-12
 
@@ -192,7 +202,9 @@ def test_rmsd_deposition_schedule(
 ) -> None:
     """References are deposited on the documented calls, capped at n_refs and saved."""
     base = _states("CH3CH2OH")
-    bias = RMSDBiasModel(0.1, 1.0, n_refs=n_refs, update_interval=update_interval)
+    bias = RMSDBiasModel(
+        0.1, 1.0, n_refs=n_refs, update_interval=update_interval, device=DEVICE
+    )
     states = [_perturbed(base, seed) for seed in range(n_calls)]
     for state in states:
         bias(state)
@@ -205,14 +217,16 @@ def test_rmsd_deposition_schedule(
     )
     torch.testing.assert_close(bias.refs, expected, rtol=0, atol=1e-15)
     # state_dict carries the references and the deposition phase
-    restored = RMSDBiasModel(0.1, 1.0, n_refs=n_refs, update_interval=update_interval)
+    restored = RMSDBiasModel(
+        0.1, 1.0, n_refs=n_refs, update_interval=update_interval, device=DEVICE
+    )
     restored.load_state_dict(bias.state_dict())
     for probe in (_perturbed(base, 100 + idx) for idx in range(update_interval)):
         torch.testing.assert_close(restored(probe), bias(probe), rtol=0, atol=0)
     assert restored.n_calls == bias.n_calls
     assert torch.equal(restored.refs, bias.refs)
     # a model keeping fewer references loads only the newest
-    newest = RMSDBiasModel(0.1, 1.0, n_refs=1)
+    newest = RMSDBiasModel(0.1, 1.0, n_refs=1, device=DEVICE)
     newest.load_state_dict(bias.state_dict())
     assert torch.equal(newest.refs, bias.refs[-1:])
 
@@ -222,9 +236,9 @@ def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
     state = _states("CH3CH2OH", "H2O")
     mask = state.system_idx == 0
     with pytest.raises(ValueError, match=r"selects no atoms in system\(s\) \[1\]"):
-        RMSDBiasModel(0.1, 1.0, atom_mask=mask)(state)
+        RMSDBiasModel(0.1, 1.0, atom_mask=mask, device=DEVICE)(state)
 
-    bias = RMSDBiasModel(0.1, 1.0)
+    bias = RMSDBiasModel(0.1, 1.0, device=DEVICE)
     bias(state)
     # fewer atoms, the same 12 atoms split 6 + 6, and the systems swapped
     for names in (("H2O",), ("C2H4", "C2H4"), ("H2O", "CH3CH2OH")):
@@ -232,7 +246,7 @@ def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
             bias(_states(*names))
     bias.reset()
     assert (bias.refs, bias.n_calls) == (None, 0)
-    fresh, moved = RMSDBiasModel(0.1, 1.0), _perturbed(_states("H2O"), 0)
+    fresh, moved = RMSDBiasModel(0.1, 1.0, device=DEVICE), _perturbed(_states("H2O"), 0)
     for model in (bias, fresh):
         assert model(_states("H2O"))["energy"].item() == 0  # (re-)seeds
     torch.testing.assert_close(bias(moved), fresh(moved), rtol=0, atol=0)
@@ -260,9 +274,14 @@ def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
             )
             for center in ([0, 0, 0, 9, 9, 9], torch.zeros(1, 2, 3))
         ],
-        (lambda: RMSDBiasModel([0.1, 0.2], 1.0)(_states("H2O")), "k_push has 2 values"),
         (
-            lambda: LogFermiWallModel([1.0, 2.0], k_wall=0.3, beta=4.0)(_states("H2O")),
+            lambda: RMSDBiasModel([0.1, 0.2], 1.0, device=DEVICE)(_states("H2O")),
+            "k_push has 2 values",
+        ),
+        (
+            lambda: LogFermiWallModel([1.0, 2.0], k_wall=0.3, beta=4.0, device=DEVICE)(
+                _states("H2O")
+            ),
             "radius has 2 values for 1 systems",
         ),
     ],
@@ -276,8 +295,10 @@ def test_bias_parameters_are_validated(make_model: Callable, match: str) -> None
 @pytest.mark.parametrize(
     "make_model",
     [
-        lambda: LogFermiWallModel(radius=1.0, k_wall=0.3, beta=4.0),
-        lambda: RMSDBiasModel([0.2, 0.1, 0.3], [1.5, 0.7, 1.0], update_interval=1),
+        lambda: LogFermiWallModel(radius=1.0, k_wall=0.3, beta=4.0, device=DEVICE),
+        lambda: RMSDBiasModel(
+            [0.2, 0.1, 0.3], [1.5, 0.7, 1.0], update_interval=1, device=DEVICE
+        ),
     ],
     ids=["wall", "rmsd"],
 )
@@ -304,9 +325,9 @@ def test_batched_matches_single_systems(make_model) -> None:
 
 def test_nvt_with_wall_and_rmsd_bias(ethanol_state: ts.SimState) -> None:
     """Under SumModel the state energy is the sum of the labelled bias energies."""
-    lj_model = LennardJonesModel(sigma=2.0, epsilon=0.01, cutoff=5.0)
-    wall = LogFermiWallModel(radius=1.5, k_wall=0.3, beta=10.0)
-    bias = RMSDBiasModel(0.1, 1.5, update_interval=2)
+    lj_model = LennardJonesModel(sigma=2.0, epsilon=0.01, cutoff=5.0, device=DEVICE)
+    wall = LogFermiWallModel(radius=1.5, k_wall=0.3, beta=10.0, device=DEVICE)
+    bias = RMSDBiasModel(0.1, 1.5, update_interval=2, device=DEVICE)
     ethanol_state.rng = 0
     final = ts.integrate(
         system=ethanol_state,

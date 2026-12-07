@@ -2,6 +2,7 @@ import pytest
 import torch
 
 import torch_sim as ts
+from tests.conftest import DEVICE
 from tests.enhanced_sampling.conftest import HarmonicModel, RecordingReporter
 from torch_sim.enhanced_sampling.boxed_md import run_boxed_md
 from torch_sim.enhanced_sampling.loxodynamics import (
@@ -45,7 +46,7 @@ def test_unbiased_steps_match_integrate(
         run_loxodynamics(
             water_state,
             model,
-            PairDistanceDescriptor(torch.tensor([[0, 1], [0, 2], [1, 2]])),
+            PairDistanceDescriptor(torch.tensor([[0, 1], [0, 2], [1, 2]], device=DEVICE)),
             n_steps=12,
             segment_steps=12,
             kappa=1.0,

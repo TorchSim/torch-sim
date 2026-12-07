@@ -18,7 +18,7 @@ from torch_sim.integrators.md import MDState
 from torch_sim.models.interface import ModelInterface
 
 
-PAIRS = torch.tensor([[0, 1], [0, 2], [1, 2]])
+PAIRS = torch.tensor([[0, 1], [0, 2], [1, 2]], device=DEVICE)
 
 
 def _config(**kwargs: object) -> SkewencoderConfig:
@@ -30,13 +30,14 @@ def test_pair_distance_descriptor() -> None:
     """Distances and their gradients (unit vectors) are exact; bad pairs raise."""
     positions = torch.tensor(
         [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 4.0, 0.0]],
+        device=DEVICE,
         dtype=DTYPE,
         requires_grad=True,
     )
     dist = PairDistanceDescriptor(PAIRS)(positions)
-    torch.testing.assert_close(dist, torch.tensor([3.0, 4.0, 5.0], dtype=DTYPE))
+    torch.testing.assert_close(dist, positions.new_tensor([3.0, 4.0, 5.0]))
     (grad,) = torch.autograd.grad(dist[2], positions)
-    expected = torch.tensor([[0, 0, 0], [0.6, -0.8, 0], [-0.6, 0.8, 0]], dtype=DTYPE)
+    expected = positions.new_tensor([[0, 0, 0], [0.6, -0.8, 0], [-0.6, 0.8, 0]])
     torch.testing.assert_close(grad, expected)
     for bad in (torch.tensor([0, 1]), torch.zeros(0, 2), torch.zeros(2, 3)):
         with pytest.raises(ValueError, match="n_pairs"):
@@ -46,7 +47,7 @@ def test_pair_distance_descriptor() -> None:
 @pytest.fixture
 def encoder() -> Skewencoder:
     torch.manual_seed(0)
-    return Skewencoder(_config()).to(DTYPE)
+    return Skewencoder(_config()).to(DEVICE, DTYPE)
 
 
 @pytest.mark.parametrize(("skew_value", "offset"), [(1.0, 0.5), (-1.0, 0.5), (1.0, -50)])
@@ -220,7 +221,7 @@ def test_run_loxodynamics(  # noqa: PLR0915
     ]
     ckpt = torch.load(files[-1], weights_only=True)
     assert ckpt["iteration"]["mu"] == result.iterations[-1].mu
-    restored = Skewencoder(SkewencoderConfig(**ckpt["config"])).to(DTYPE)
+    restored = Skewencoder(SkewencoderConfig(**ckpt["config"])).to(DEVICE, DTYPE)
     restored.load_state_dict(ckpt["state_dict"])
     for key, value in result.skewencoder.state_dict().items():
         assert torch.equal(restored.state_dict()[key], value)
@@ -276,7 +277,7 @@ def test_run_loxodynamics_float32_is_reproducible() -> None:
             run_loxodynamics(
                 state,
                 model,
-                PairDistanceDescriptor(PAIRS),
+                PairDistanceDescriptor(PAIRS.to(device)),
                 n_steps=15,
                 segment_steps=5,
                 timestep=0.0005,
