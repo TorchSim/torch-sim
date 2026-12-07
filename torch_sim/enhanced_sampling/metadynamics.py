@@ -237,7 +237,7 @@ class RMSDCVModel(ModelInterface):
         self._compute_forces = True
         self._compute_stress = False
         self._memory_scales_with = "n_atoms"
-        self.k_push = torch.as_tensor(k_push, device=device, dtype=dtype).reshape(-1)
+        self.k_push = _positive(k_push, "k_push", device, dtype)
         self.alpha = _positive(alpha, "alpha", device, dtype)
         self.n_refs = n_refs
         self.update_interval = update_interval

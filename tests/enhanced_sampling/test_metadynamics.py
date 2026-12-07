@@ -132,17 +132,22 @@ def test_rmsd_energy_matches_independent_alignment() -> None:
 
 
 @pytest.mark.parametrize(
-    "names", [("CH3CH2OH", "H2O"), ("CO2",)], ids=["batch", "bent-CO2"]
+    ("names", "mask_first"),
+    [(("CH3CH2OH", "H2O"), True), (("CO2",), False)],
+    ids=["batch-masked", "bent-CO2"],
 )
-def test_rmsd_forces_match_finite_differences(names: tuple[str, ...]) -> None:
+def test_rmsd_forces_match_finite_differences(
+    names: tuple[str, ...], *, mask_first: bool
+) -> None:
     """Forces are -dE/dx for every coordinate and zero on masked atoms.
 
     The structures are perturbed, so CO2 is bent: an exactly linear CO2 has a
-    kink in its RMSD, where finite differences and forces disagree.
+    kink in its RMSD, where finite differences and forces disagree. All three CO2
+    atoms stay biased, since any two atoms are collinear.
     """
     base = _states(*names)
     mask = torch.ones(base.n_atoms, dtype=torch.bool)
-    mask[0] = False
+    mask[0] = not mask_first
     k_push = [0.3, 0.1][: base.n_systems]
     # update_interval far above the number of calls: no deposits during the FD sweep
     bias = RMSDCVModel(k_push, 1.0, n_refs=3, update_interval=10_000, atom_mask=mask)
@@ -150,7 +155,10 @@ def test_rmsd_forces_match_finite_differences(names: tuple[str, ...]) -> None:
     bias.push_reference(_perturbed(base, 1))
     state = _perturbed(base, 2, scale=0.1)
     forces = bias(state)["forces"]
-    assert forces[0].abs().max() == 0  # masked atom feels no bias
+    if mask_first:
+        assert forces[0].abs().max() == 0  # masked atom feels no bias
+    else:  # all three CO2 atoms carry a bias force
+        assert (forces.norm(dim=1) > 0).all()
     # central differences with delta=1e-5 carry ~1e-10 truncation error
     torch.testing.assert_close(forces, _fd_forces(bias, state), atol=1e-9, rtol=0)
 
@@ -238,6 +246,8 @@ def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
     ("make_model", "match"),
     [
         (lambda: RMSDCVModel(0.1, -1.0), "alpha must be positive"),
+        (lambda: RMSDCVModel(-0.1, 1.0), "k_push must be positive"),
+        (lambda: RMSDCVModel([0.1, float("nan")], 1.0), "k_push must be positive"),
         (lambda: LogfermiWallModel(1.0, k_wall=-0.3, beta=4.0), "k_wall must be"),
         (lambda: LogfermiWallModel(1.0, k_wall=0.3, beta=[4.0, 0.0]), "beta must be"),
         (lambda: LogfermiWallModel(0.0, k_wall=0.3, beta=4.0), "radius must be"),

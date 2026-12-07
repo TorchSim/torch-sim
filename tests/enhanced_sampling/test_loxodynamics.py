@@ -233,6 +233,7 @@ def test_run_loxodynamics(  # noqa: PLR0915
     [
         ({"segment_steps": 2}, "segment yields only 2"),
         ({"global_buffer_capacity": 0}, "global_buffer_capacity"),
+        ({"global_buffer_capacity": 1}, "must hold at least"),
         ({"n_steps": 4}, "shorter than the unbiased segment"),
         ({"skewencoder_config": _config(input_dim=4)}, "input_dim"),
         ({"state": "two"}, "single system"),

@@ -197,6 +197,11 @@ def _check_budget(**counts: int) -> None:
     min_local_samples = counts["min_local_samples"]
     if min_local_samples < 3:
         raise ValueError(f"{min_local_samples=} must be >= 3 to define a skewness")
+    if counts["global_buffer_capacity"] < min_local_samples:
+        raise ValueError(
+            f"global_buffer_capacity={counts['global_buffer_capacity']} must hold at "
+            f"least {min_local_samples=} samples"
+        )
     if n_steps < n_initial:
         raise ValueError(f"{n_steps=} is shorter than the unbiased segment ({n_initial})")
     n_samples = min(n_initial, counts["segment_steps"]) // counts["sample_stride"]
