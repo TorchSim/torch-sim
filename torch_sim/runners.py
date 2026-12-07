@@ -10,7 +10,6 @@ import logging
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from itertools import chain
 from typing import Any
 
 import torch
@@ -421,15 +420,8 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         outer_pbar_kwargs.setdefault("disable", None)
         tqdm_pbar = tqdm(total=initial_state.n_systems, **outer_pbar_kwargs)
 
-    group_to_og_sys_idx: list[list[int]] = [[] for _ in range(initial_state.n_groups)]
-    for sys_i, grp_i in enumerate(initial_state.group_idx.tolist()):
-        group_to_og_sys_idx[grp_i].append(sys_i)
-
     # Handle both BinningAutoBatcher and list of tuples
-    for state, group_indices in batch_iterator:
-        system_indices = [
-            sys_i for grp_i in group_indices for sys_i in group_to_og_sys_idx[grp_i]
-        ]
+    for state, system_indices in batch_iterator:
         # Pass correct parameters based on integrator type
         batch_kT = (
             kTs[:, system_indices] if (system_indices and len(kTs.shape) == 2) else kTs
@@ -750,9 +742,6 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             max_memory_padding=autobatcher.max_memory_padding,
         )
     autobatcher.load_states(state)
-    group_to_og_sys_idx: list[list[int]] = [[] for _ in range(state.n_groups)]
-    for sys_i, grp_i in enumerate(state.group_idx.tolist()):
-        group_to_og_sys_idx[grp_i].append(sys_i)
     if trajectory_reporter is not None:
         trajectory_reporter = _configure_reporter(
             trajectory_reporter, properties=["potential_energy"]
@@ -779,45 +768,30 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     while True:
         result = autobatcher.next_batch(state, convergence_tensor)
         newly_converged = result[1]
-        # og group indices of the states that just converged, in the same order
-        newly_converged_group_idx = (
-            autobatcher.completed_idx_og_order[-len(newly_converged) :]
-            if newly_converged
-            else []
-        )
-        # Flatten converged groups into single-system states paired with original system
-        # indices so the trajectory reporter writes each system's final frame.
-        newly_converged_sys_states: list[SimState] = []
-        newly_converged_og_sys_idx: list[int] = []
-        for grp_idx, grp_state in zip(
-            newly_converged_group_idx, newly_converged, strict=True
-        ):
-            sys_states = (
-                [grp_state] if grp_state.n_systems == 1 else grp_state.split_systems()
+        if tqdm_pbar:
+            tqdm_pbar.update(sum(group.n_systems for group in newly_converged))
+        if trajectory_reporter is not None and newly_converged:
+            # og indices of the systems that just converged, in the same order
+            newly_converged_og_idx = autobatcher.system_indices(
+                autobatcher.completed_idx_og_order[-len(newly_converged) :]
             )
-            newly_converged_sys_states.extend(sys_states)
-            newly_converged_og_sys_idx.extend(group_to_og_sys_idx[grp_idx])
-        # must happen before reopen_trajectories, while the reporter still holds
-        # open handles to the batch these systems converged out of
-        _write_final_states_for_converged(
-            trajectory_reporter,
-            newly_converged_sys_states,
-            newly_converged_og_sys_idx,
-            og_filenames,
-            model,
-            step,
-        )
+            # must happen before reopen_trajectories, while the reporter still holds
+            # open handles to the batch these systems converged out of
+            _write_final_states_for_converged(
+                trajectory_reporter,
+                [system for group in newly_converged for system in group.split()],
+                newly_converged_og_idx,
+                og_filenames,
+                model,
+                step,
+            )
         if result[0] is None:
             # All states have converged, collect the final converged states
             all_converged_states.extend(result[1])
             break
         state, converged_states = result
         all_converged_states.extend(converged_states)
-        active_og_sys_idx = [
-            sys_i
-            for grp_i in autobatcher.current_idx
-            for sys_i in group_to_og_sys_idx[grp_i]
-        ]
+        active_og_sys_idx = autobatcher.system_indices(autobatcher.current_idx)
 
         # need to update the trajectory reporter if any states have converged
         if (
@@ -853,9 +827,6 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         convergence_tensor = convergence_fn(state, last_energy)  # ty:ignore[invalid-argument-type]
         # Mark states that exceeded max steps as converged to remove them from batch
         convergence_tensor = convergence_tensor | exceeded_max_steps[active_og_sys_idx]
-        if tqdm_pbar:
-            # assume convergence_tensor shape is correct
-            tqdm_pbar.update(torch.count_nonzero(convergence_tensor).item())
 
     if trajectory_reporter:
         trajectory_reporter.finish()
@@ -951,8 +922,10 @@ def static(  # noqa: C901
         pbar_kwargs.setdefault("disable", None)
         tqdm_pbar = tqdm(total=state.n_systems, **pbar_kwargs)
 
+    original_indices: list[int] = []
     # Handle both BinningAutoBatcher and list of tuples
     for sub_state, system_indices in batch_iterator:
+        original_indices.extend(system_indices)
         # set up trajectory reporters
         if autobatcher and trajectory_reporter and og_filenames is not None:
             # we must remake the trajectory reporter for each system
@@ -1003,7 +976,6 @@ def static(  # noqa: C901
 
     if isinstance(batch_iterator, BinningAutoBatcher):
         # reorder properties to match original order of states
-        original_indices = list(chain.from_iterable(batch_iterator.index_bins))
         indexed_props = list(zip(original_indices, all_props, strict=True))
         return [prop for _, prop in sorted(indexed_props, key=lambda x: x[0])]
 

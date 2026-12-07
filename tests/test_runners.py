@@ -407,23 +407,28 @@ def test_integrate_with_autobatcher(
     torch.testing.assert_close(runs[0], runs[1])
 
 
+@pytest.mark.parametrize("group_idx", [None, [0, 1, 1]])
 def test_integrate_with_autobatcher_and_reporting(
     ar_supercell_sim_state: SimState,
     fe_supercell_sim_state: SimState,
     lj_model: LennardJonesModel,
     tmp_path: Path,
+    group_idx: list[int] | None,
 ) -> None:
-    """Test integration with autobatcher."""
+    """Each system's trajectory ends in its final state, also when optimizer groups
+    span several systems."""
     states = [ar_supercell_sim_state, fe_supercell_sim_state, ar_supercell_sim_state]
     triple_state = ts.initialize_state(
         states,
         lj_model.device,
         lj_model.dtype,
     )
+    if group_idx is not None:
+        triple_state.group_idx = torch.tensor(group_idx, device=triple_state.device)
     autobatcher = BinningAutoBatcher(
         model=lj_model,
         memory_scales_with="n_atoms",
-        max_memory_scaler=260,
+        max_memory_scaler=300,
     )
     trajectory_files = [
         tmp_path / f"nvt_{sys_idx}.h5md" for sys_idx in range(triple_state.n_systems)
@@ -451,9 +456,11 @@ def test_integrate_with_autobatcher_and_reporting(
         assert torch.all(final_state.atomic_numbers == init_state.atomic_numbers)
         assert torch.any(final_state.positions != init_state.positions)
 
-    for init_state, traj_file in zip(states, trajectory_files, strict=False):
+    for init_state, final_state, traj_file in zip(
+        states, final_states.split(), trajectory_files, strict=True
+    ):
         with TorchSimTrajectory(traj_file) as traj:
-            final_state = traj.get_state(
+            traj_state = traj.get_state(
                 -1, device=init_state.device, dtype=init_state.dtype
             )
             energies = traj.get_array("pe")
@@ -461,8 +468,11 @@ def test_integrate_with_autobatcher_and_reporting(
             assert len(energies) == 11  # includes initial state at step 0, hence 10 + 1
             assert len(energy_steps) == 11
 
-        assert torch.all(final_state.atomic_numbers == init_state.atomic_numbers)
-        assert torch.any(final_state.positions != init_state.positions)
+        # trajectories store float32: a few ulp of 10 A coordinates
+        torch.testing.assert_close(
+            traj_state.positions, final_state.positions, rtol=0, atol=1e-5
+        )
+        assert torch.any(traj_state.positions != init_state.positions)
 
 
 def test_optimize_fire(
@@ -611,13 +621,16 @@ def test_optimize_with_autobatcher(
         assert torch.any(final_state.positions != init_state.positions)
 
 
+@pytest.mark.parametrize("group_idx", [None, [0, 1, 1]])
 def test_optimize_with_autobatcher_and_reporting(
     ar_supercell_sim_state: SimState,
     fe_supercell_sim_state: SimState,
     lj_model: LennardJonesModel,
     tmp_path: Path,
+    group_idx: list[int] | None,
 ) -> None:
-    """Test optimize with autobatcher and reporting."""
+    """Each system's trajectory ends in its converged state, also when optimizer
+    groups span several systems."""
     states = [ar_supercell_sim_state, fe_supercell_sim_state, ar_supercell_sim_state]
     triple_state = ts.initialize_state(
         states,
@@ -625,19 +638,22 @@ def test_optimize_with_autobatcher_and_reporting(
         lj_model.dtype,
     )
     triple_state.positions += torch.randn_like(triple_state.positions) * 0.1
+    if group_idx is not None:
+        triple_state.group_idx = torch.tensor(group_idx, device=triple_state.device)
 
     autobatcher = InFlightAutoBatcher(
         model=lj_model,
         memory_scales_with="n_atoms",
-        max_memory_scaler=260,
+        max_memory_scaler=300,
     )
 
     trajectory_files = [
         tmp_path / f"opt_{sys_idx}.h5md" for sys_idx in range(triple_state.n_systems)
     ]
+    # off the cadence, final states come from the write for newly converged systems
     reporter = TrajectoryReporter(
         filenames=trajectory_files,
-        state_frequency=1,
+        state_frequency=1000,
         prop_calculators={1: {"pe": lambda state: state.energy}},
     )
 
@@ -659,7 +675,9 @@ def test_optimize_with_autobatcher_and_reporting(
         assert torch.any(final_state.positions != init_state.positions)
         assert torch.all(final_state.forces < 1e-1)
 
-    for init_state, traj_file in zip(states, trajectory_files, strict=False):
+    for init_state, final_state, traj_file in zip(
+        states, final_states.split(), trajectory_files, strict=True
+    ):
         with TorchSimTrajectory(traj_file) as traj:
             traj_state = traj.get_state(
                 -1, device=init_state.device, dtype=init_state.dtype
@@ -671,7 +689,10 @@ def test_optimize_with_autobatcher_and_reporting(
             # Check that energy decreases during optimization
             assert energies[0] > energies[-1]
 
-        assert torch.all(traj_state.atomic_numbers == init_state.atomic_numbers)
+        # trajectories store float32: a few ulp of 10 A coordinates
+        torch.testing.assert_close(
+            traj_state.positions, final_state.positions, rtol=0, atol=1e-5
+        )
         assert torch.any(traj_state.positions != init_state.positions)
 
 
@@ -848,12 +869,17 @@ def test_static_with_autobatcher(
     assert not torch.allclose(props[0]["potential_energy"], props[1]["potential_energy"])
 
 
+@pytest.mark.parametrize(
+    ("group_idx", "max_memory_scaler"), [(None, 10), ([0, 1, 2, 2], 12)]
+)
 def test_static_with_autobatcher_and_reporting(
-    lj_model: LennardJonesModel,  # Changed type from Any, removed unused fixtures
+    lj_model: LennardJonesModel,
     tmp_path: Path,
+    group_idx: list[int] | None,
+    max_memory_scaler: float,
 ) -> None:
     """Test static calculation with autobatcher, trajectory reporting, and robust
-    reordering."""
+    reordering, also of multi-system optimizer groups."""
     from ase.build import bulk
 
     # 1. Create diverse SimState objects for robust binning test
@@ -876,6 +902,8 @@ def test_static_with_autobatcher_and_reporting(
     batched_initial_state = ts.initialize_state(
         initial_sim_states, lj_model.device, lj_model.dtype
     )
+    if group_idx is not None:
+        batched_initial_state.group_idx = torch.tensor(group_idx)
     split_initial_states = batched_initial_state.split()
 
     # 2. Pre-calculate expected potential energies
@@ -890,12 +918,12 @@ def test_static_with_autobatcher_and_reporting(
     )
 
     # 3. Configure BinningAutoBatcher to force multiple batches
-    # Atom counts: 4, 8, 8, 4. LennardJonesModel memory_scales_with="n_atoms" by default.
-    # max_memory_scaler=10 should force batches like [4,4], [8], [8] or similar.
+    # Atom counts: 4, 8, 8, 4, so systems are batched like [4,4], [8], [8] and the
+    # groups of 4, 8 and 12 atoms like [12], [8, 4], a bin that reverses their order
     autobatcher = BinningAutoBatcher(
         model=lj_model,
         memory_scales_with="n_atoms",
-        max_memory_scaler=10,
+        max_memory_scaler=max_memory_scaler,
     )
 
     # 4. Call ts.static with trajectory reporting

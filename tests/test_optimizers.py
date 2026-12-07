@@ -9,7 +9,7 @@ import torch
 from ase.build import bulk
 
 import torch_sim as ts
-from tests.conftest import make_left_handed
+from tests.conftest import DEVICE, DTYPE, make_left_handed
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import BFGSState, FireFlavor, FireState, LBFGSState, OptimState
 from torch_sim.optimizers.cell_filters import CellLBFGSState, CellOptimState, deform_grad
@@ -183,34 +183,101 @@ def test_fire_optimization(
     )
 
 
+class AtomwiseWellModel(ModelInterface):
+    """Every atom sits in its own anharmonic well, so its force doesn't depend on
+    which system holds it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._device, self._dtype = DEVICE, DTYPE
+        self._compute_forces, self._compute_stress = True, False
+
+    def forward(self, state: SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
+        radius_sq = (state.positions**2).sum(dim=1)
+        energy = torch.zeros(state.n_systems, device=DEVICE, dtype=DTYPE)
+        return {
+            "energy": energy.index_add(0, state.system_idx, (radius_sq - 1) ** 2),
+            "forces": -4 * (radius_sq - 1).unsqueeze(-1) * state.positions,
+        }
+
+
 @pytest.mark.parametrize("fire_flavor", get_args(FireFlavor))
-def test_fire_uses_group_scoped_adaptive_state(
-    ar_double_sim_state: SimState, lj_model: ModelInterface, fire_flavor: FireFlavor
+@pytest.mark.parametrize("group_idx", [[0, 0, 1], [0, 1, 1], [0, 0, 0]])
+def test_fire_steps_each_group_as_one_system(
+    fire_flavor: FireFlavor, group_idx: list[int]
 ) -> None:
-    ar_double_sim_state.group_idx = torch.zeros(
-        ar_double_sim_state.n_systems,
-        device=ar_double_sim_state.device,
-        dtype=torch.int64,
+    """FIRE moves a group of systems like one system holding all their atoms, and
+    differently from ungrouped systems."""
+    positions = torch.tensor(
+        [[1.6, 0.2, 0.0], [0.1, 0.3, -1.4], [0.5, 0.5, 0.6]], device=DEVICE, dtype=DTYPE
     )
+    masses = torch.tensor([1.0, 2.0, 3.0], device=DEVICE, dtype=DTYPE)
 
-    state = ts.fire_init(
-        ar_double_sim_state,
-        lj_model,
-        fire_flavor=fire_flavor,
-        dt_start=0.1,
-        alpha_start=0.1,
-    )
+    def make_state(atom_idx: list[int], system_idx: list[int]) -> SimState:
+        return SimState(
+            positions=positions[atom_idx],
+            masses=masses[atom_idx],
+            cell=torch.eye(3, device=DEVICE, dtype=DTYPE).repeat(
+                max(system_idx) + 1, 1, 1
+            ),
+            pbc=False,
+            atomic_numbers=torch.ones(len(atom_idx), device=DEVICE, dtype=torch.long),
+            system_idx=torch.tensor(system_idx, device=DEVICE),
+        )
 
-    assert state.n_groups == 1
-    assert state.dt.shape == (1,)
-    assert state.alpha.shape == (1,)
-    assert state.n_pos.shape == (1,)
+    def relax(state: SimState) -> torch.Tensor:
+        state = ts.fire_init(state, model, fire_flavor=fire_flavor)
+        for _ in range(20):
+            state = ts.fire_step(state, model, fire_flavor=fire_flavor)
+        return state.positions
 
-    updated = ts.fire_step(state=state, model=lj_model, dt_max=0.3)
+    model = AtomwiseWellModel()
+    grouped = make_state([0, 1, 2], [0, 1, 2])
+    grouped.group_idx = torch.tensor(group_idx, device=DEVICE)
 
-    assert updated.dt.shape == (1,)
-    assert updated.alpha.shape == (1,)
-    assert updated.n_pos.shape == (1,)
+    relaxed = relax(grouped)
+
+    for group in set(group_idx):
+        atom_idx = [idx for idx, grp in enumerate(group_idx) if grp == group]
+        merged = relax(make_state(atom_idx, [0] * len(atom_idx)))
+        # same arithmetic up to the order of the group sums: a few ulp
+        torch.testing.assert_close(relaxed[atom_idx], merged, rtol=0, atol=1e-14)
+    ungrouped = relax(make_state([0, 1, 2], [0, 1, 2]))
+    assert (relaxed - ungrouped).abs().max() > 1e-3
+
+
+@pytest.mark.parametrize("fire_flavor", get_args(FireFlavor))
+@pytest.mark.parametrize("cell_filter", [ts.CellFilter.unit, ts.CellFilter.frechet])
+def test_fire_group_of_copies_relaxes_like_one_copy(
+    ar_supercell_sim_state: SimState,
+    lj_model: ModelInterface,
+    fire_flavor: FireFlavor,
+    cell_filter: ts.CellFilter,
+) -> None:
+    """With the cell relaxed too, a group of identical systems moves like one of them:
+    every group sum, atoms and cell alike, doubles together."""
+    state = ar_supercell_sim_state.clone()
+    state.positions = state.positions + 0.1 * torch.randn(
+        state.positions.shape, generator=torch.Generator().manual_seed(0), dtype=DTYPE
+    ).to(DEVICE)
+    state.cell = state.cell * 1.05
+    pair = ts.concatenate_states([state, state])
+    pair.group_idx = torch.zeros(2, device=DEVICE, dtype=torch.long)
+
+    def relax(init_state: SimState) -> SimState:
+        opt_state = ts.fire_init(
+            init_state, lj_model, fire_flavor=fire_flavor, cell_filter=cell_filter
+        )
+        for _ in range(10):
+            opt_state = ts.fire_step(opt_state, lj_model, fire_flavor=fire_flavor)
+        return opt_state
+
+    single, grouped = relax(state), relax(pair)
+
+    for copy_idx in range(2):
+        copy = grouped[copy_idx]
+        torch.testing.assert_close(copy.positions, single.positions, rtol=0, atol=1e-12)
+        torch.testing.assert_close(copy.cell, single.cell, rtol=0, atol=1e-12)
 
 
 def test_fire_group_attributes_roundtrip_through_split_groups(
@@ -240,6 +307,10 @@ def test_fire_group_attributes_roundtrip_through_split_groups(
     assert torch.allclose(roundtrip.alpha, state.alpha)
     assert torch.equal(roundtrip.n_pos, state.n_pos)
     assert torch.equal(roundtrip.group_idx, grouped.group_idx)
+    # splitting by system hands every system its group's row
+    assert [system.dt.item() for system in state.split()] == pytest.approx(
+        [0.1, 0.1, 0.2]
+    )
 
 
 def test_bfgs_optimization(

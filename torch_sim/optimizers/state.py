@@ -31,7 +31,8 @@ class OptimState(SimState):
         self.forces = new_forces
 
     def __post_init__(self) -> None:
-        """Post-initialization to ensure SimState setup."""
+        """Validate the state and constrain the forces."""
+        super().__post_init__()
         self.set_constrained_forces(self.forces)
 
 

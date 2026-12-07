@@ -102,6 +102,18 @@ def test_group_idx_setter_validates_and_rejects_mismatched_group_attrs(
     state = si_double_sim_state.clone()
     with pytest.raises(ValueError, match="consecutive integers"):
         state.group_idx = torch.tensor([0, 2], device=state.device)
+    with pytest.raises(ValueError, match="consecutive integers"):
+        state[0].group_idx = torch.tensor([1], device=state.device)
+    with pytest.raises(TypeError, match="Group indices must be integers"):
+        state.group_idx = torch.tensor([0.0, 0.7], device=state.device)
+    triple = ts.concatenate_states([state, state[0]])
+    with pytest.raises(ValueError, match="contiguous block of systems"):
+        triple.group_idx = torch.tensor([0, 1, 0], device=state.device)
+    with pytest.raises(ValueError, match="contiguous block of systems"):
+        SimState.from_state(triple, group_idx=torch.tensor([1, 1, 0]))
+    triple.group_idx = torch.tensor([0, 1, 1], device=state.device)
+    with pytest.raises(ValueError, match="interleave optimizer groups"):
+        triple[[1, 0, 2]]
     with pytest.raises(ValueError, match="Group indices must have shape"):
         state.group_idx = torch.tensor([0], device=state.device)
 
@@ -416,66 +428,31 @@ def test_split_many_states(
     assert len(states) == 3
 
 
-def test_split_by_group_matches_systems_for_default_groups(
+@pytest.mark.parametrize("group_idx", [[0, 1, 2], [0, 0, 1], [0, 1, 1], [0, 0, 0]])
+def test_split_groups_keeps_each_group_together(
     si_sim_state: SimState,
     ar_supercell_sim_state: SimState,
     fe_supercell_sim_state: SimState,
+    group_idx: list[int],
 ) -> None:
-    """With default single-system groups, split(by='group') == split(by='system')."""
-    concatenated = ts.concatenate_states(
-        [si_sim_state, ar_supercell_sim_state, fe_supercell_sim_state]
-    )
-    by_system = concatenated.split_systems()
-    by_group = concatenated.split_groups()
-    assert len(by_system) == len(by_group) == 3
-    for sys_state, group_state in zip(by_system, by_group, strict=True):
-        assert torch.allclose(sys_state.positions, group_state.positions)
-        assert torch.allclose(sys_state.system_idx, group_state.system_idx)
-        assert group_state.n_groups == 1
+    """split_groups returns one state per group with its systems in order."""
+    systems = [si_sim_state, ar_supercell_sim_state, fe_supercell_sim_state]
+    concatenated = ts.concatenate_states(systems)
+    concatenated.group_idx = torch.tensor(group_idx, device=concatenated.device)
+    groups = concatenated.split_groups()
 
-
-def test_split_by_group_keeps_multi_system_groups_together(
-    si_sim_state: SimState,
-    ar_supercell_sim_state: SimState,
-    fe_supercell_sim_state: SimState,
-) -> None:
-    """split(by='group') returns one state per group with systems intact."""
-    concatenated = ts.concatenate_states(
-        [si_sim_state, ar_supercell_sim_state, fe_supercell_sim_state]
-    )
-    # group 0 = {si, ar}, group 1 = {fe}
-    concatenated.group_idx = torch.tensor(
-        [0, 0, 1], device=concatenated.device, dtype=torch.long
-    )
-    groups = concatenated.split(by="group")
-
-    assert len(groups) == 2
-    assert groups[0].n_systems == 2
-    assert groups[1].n_systems == 1
-    assert groups[0].n_groups == groups[1].n_groups == 1
-    # first group holds si + ar atoms with locally re-based system_idx
-    assert groups[0].n_atoms == si_sim_state.n_atoms + ar_supercell_sim_state.n_atoms
-    assert torch.equal(
-        torch.unique(groups[0].system_idx),
-        torch.tensor([0, 1], device=concatenated.device),
-    )
-    assert torch.allclose(groups[1].positions, fe_supercell_sim_state.positions)
-
-
-def test_split_by_group_rejects_non_contiguous_groups(
-    si_sim_state: SimState,
-    ar_supercell_sim_state: SimState,
-    fe_supercell_sim_state: SimState,
-) -> None:
-    """Non-decreasing group_idx is required for splitting by group."""
-    concatenated = ts.concatenate_states(
-        [si_sim_state, ar_supercell_sim_state, fe_supercell_sim_state]
-    )
-    concatenated.group_idx = torch.tensor(
-        [0, 1, 0], device=concatenated.device, dtype=torch.long
-    )
-    with pytest.raises(ValueError, match="non-decreasing group_idx"):
-        concatenated.split_groups()
+    assert [group.n_systems for group in groups] == torch.bincount(
+        concatenated.group_idx
+    ).tolist()
+    assert all(group.n_groups == 1 for group in groups)
+    for group in groups:
+        assert torch.equal(group.system_idx.unique(), torch.arange(group.n_systems))
+    rejoined = ts.concatenate_states(groups)
+    for attr in ("positions", "cell", "atomic_numbers", "system_idx", "group_idx"):
+        assert torch.equal(getattr(rejoined, attr), getattr(concatenated, attr))
+    if group_idx == [0, 1, 2]:  # one group per system is the same as split()
+        for group, system in zip(groups, concatenated.split(), strict=True):
+            assert torch.equal(group.positions, system.positions)
 
 
 def test_pop_states(
