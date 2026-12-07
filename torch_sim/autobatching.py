@@ -236,7 +236,8 @@ def determine_max_batch_size(
     Raises:
         RuntimeError: If a RuntimeError occurs that is not a
             torch.cuda.OutOfMemoryError and doesn't match any of the specified
-            OOM error messages.
+            OOM error messages, or if the first batch size already runs out of
+            memory.
 
     Example::
 
@@ -278,6 +279,11 @@ def determine_max_batch_size(
                 if isinstance(exc, torch.cuda.OutOfMemoryError) or any(
                     msg in exc_str for msg in oom_error_message
                 ):
+                    if sys_idx == 0:
+                        raise RuntimeError(
+                            f"A batch of {n_systems} system(s) with "
+                            f"{concat_state.n_atoms} atoms does not fit on the device."
+                        ) from exc
                     safe_size = sizes[max(0, sys_idx - 2)]
                     logger.debug(
                         "OOM at %d systems (%d atoms), returning safe batch size %d",
@@ -520,6 +526,7 @@ def estimate_max_memory_scaler(
         to find a conservative estimate that works across varying system sizes.
         The returned value will be the minimum of the two estimates.
     """
+    # with the float32 default, a single system's limit could round below its own metric
     metric_tensor = torch.as_tensor(metric_values, dtype=torch.float64)
 
     # metric_values may be per-group (e.g. from _group_memory_scalers) or per-system
@@ -558,9 +565,12 @@ def estimate_max_memory_scaler(
         f"and {max_state.n_systems} batches, and smallest system has "
         f"{min_state.n_atoms} atoms and {min_state.n_systems} batches.",
     )
+
     # determine_max_batch_size releases the caching allocator on its way out, so
     # the device is already handed back before the real optimization run starts.
     min_state_max_batches = determine_max_batch_size(min_state, model, **kwargs)
+    if max_idx == min_idx:
+        return min_state_max_batches * min_metric.item()
     max_state_max_batches = determine_max_batch_size(max_state, model, **kwargs)
 
     return min(
@@ -711,7 +721,11 @@ class BinningAutoBatcher[T: SimState]:
                 scale_factor=self.memory_scaling_factor,
                 oom_error_message=self.oom_error_message,
             )
-            self.max_memory_scaler = self.max_memory_scaler * self.max_memory_padding
+            # The probe of the largest system fit at least one copy of it, so the
+            # padding must not bring the limit below that system
+            self.max_memory_scaler = max(
+                self.max_memory_scaler * self.max_memory_padding, *self.memory_scalers
+            )
             logger.debug("Estimated max memory scaler: %.3g", self.max_memory_scaler)
 
         # verify that no systems are too large
@@ -1033,8 +1047,9 @@ class InFlightAutoBatcher[T: SimState]:
             states (list[SimState] | Iterator[SimState] | SimState): Collection of
                 states to batch. Can be a list of individual SimState objects, an
                 iterator yielding SimState objects, or a single batched SimState.
-                Inputs are normalized to one batched state and sliced lazily by
-                optimizer group.
+                A list or batched state is concatenated into one state, sized up
+                front and sliced lazily by optimizer group. An iterator is consumed
+                lazily, one item at a time as batch room frees up.
 
         Raises:
             ValueError: If any individual state has a memory scaling metric greater
@@ -1055,15 +1070,34 @@ class InFlightAutoBatcher[T: SimState]:
             This method resets the current state indices and completed state tracking,
             so any ongoing processing will be restarted when this method is called.
         """
-        if isinstance(states, SimState):
-            self._batched: T | None = states
+        if isinstance(states, SimState | Sequence):
+            batched = (
+                states if isinstance(states, SimState) else ts.concatenate_states(states)
+            )
+            self._batched: T | None = batched
             self._states_iterator: Iterator[T] | None = None
             self._buffered_groups: deque[tuple[int, float, T]] = deque()
             self.memory_scalers = _group_memory_scalers(
-                states, self.memory_scales_with, self.cutoff
+                batched, self.memory_scales_with, self.cutoff
             )
-            self._pending_group_ids: deque[int] = deque(range(states.n_groups))
-            self.iteration_count = [0] * states.n_groups
+            self._pending_group_ids: deque[int] = deque(range(batched.n_groups))
+            self.iteration_count = [0] * batched.n_groups
+            # When all the states are known, estimate the limit over them as
+            # BinningAutoBatcher does. Lazy iterators instead probe the first group.
+            if not self.max_memory_scaler:
+                max_memory_scaler = estimate_max_memory_scaler(
+                    batched,
+                    self.model,
+                    self.memory_scalers,
+                    max_atoms=self.max_atoms_to_try,
+                    scale_factor=self.memory_scaling_factor,
+                    oom_error_message=self.oom_error_message,
+                )
+                # The probe of the largest group fit at least one copy of it, so the
+                # padding must not bring the limit below that group
+                self.max_memory_scaler = max(
+                    max_memory_scaler * self.max_memory_padding, *self.memory_scalers
+                )
         else:
             self._batched = None
             self._states_iterator = iter(states)
@@ -1199,29 +1233,25 @@ class InFlightAutoBatcher[T: SimState]:
         Returns:
             T: first batch of states.
         """
-        has_max_metric = bool(self.max_memory_scaler)
         if self._batched is not None:
-            if not self._pending_group_ids:
+            group_ids = self._pull_group_ids()
+            if not group_ids:
                 raise ValueError("Cannot batch an empty state")
-            first_group_id = self._pending_group_ids.popleft()
-            first_metric = self.memory_scalers[first_group_id]
-            first_state = self._materialize_groups([first_group_id])
-        else:
-            if self._peek_streamed_group() is None:
-                raise ValueError("Cannot batch an empty collection of states")
-            first_group_id, first_metric, first_state = self._buffered_groups.popleft()
-
-        self.current_scalers += [first_metric]
-        self.current_idx += [first_group_id]
-
-        # if max_metric is not set, estimate it
-        if has_max_metric and first_metric > self.max_memory_scaler:
-            raise ValueError(
-                f"State {first_metric=} is greater than max_metric "
-                f"{self.max_memory_scaler}, please set a larger max_metric or run "
-                "smaller systems metric."
+            logger.info(
+                "InFlightAutoBatcher: starting with %d group unit(s) in first batch",
+                len(group_ids),
             )
-        if not has_max_metric:
+            return self._materialize_groups(group_ids)
+
+        peeked = self._peek_streamed_group()
+        if peeked is None:
+            raise ValueError("Cannot batch an empty collection of states")
+        if self.max_memory_scaler:
+            all_states = self._pull_streamed_groups()
+        else:
+            # A lazy iterator can't be surveyed up front: probe the first group to
+            # size the first batch, then refine the limit over the admitted groups.
+            _, first_metric, first_state = peeked
             n_systems = determine_max_batch_size(
                 first_state,
                 self.model,
@@ -1229,35 +1259,10 @@ class InFlightAutoBatcher[T: SimState]:
                 scale_factor=self.memory_scaling_factor,
                 oom_error_message=self.oom_error_message,
             )
-            self.max_memory_scaler = n_systems * first_metric * 0.8
-
-        if self._batched is not None:
-            group_ids = [first_group_id, *self._pull_group_ids()]
-            if not has_max_metric:
-                self.max_memory_scaler = estimate_max_memory_scaler(
-                    self._batched,
-                    self.model,
-                    self.memory_scalers,
-                    max_atoms=self.max_atoms_to_try,
-                    scale_factor=self.memory_scaling_factor,
-                    oom_error_message=self.oom_error_message,
-                )
-                self.max_memory_scaler = self.max_memory_scaler * self.max_memory_padding
-                group_ids.extend(self._pull_group_ids())
-                logger.debug(
-                    "InFlightAutoBatcher: estimated max_memory_scaler=%.3g",
-                    self.max_memory_scaler,
-                )
-
-            logger.info(
-                "InFlightAutoBatcher: starting with %d group unit(s) in first batch",
-                len(group_ids),
-            )
-            return self._materialize_groups(group_ids)
-
-        all_states = [first_state, *self._pull_streamed_groups()]
-        if not has_max_metric:
-            self.max_memory_scaler = estimate_max_memory_scaler(
+            # At least one copy of the first state fit
+            self.max_memory_scaler = max(n_systems * first_metric * 0.8, first_metric)
+            all_states = self._pull_streamed_groups()
+            max_memory_scaler = estimate_max_memory_scaler(
                 all_states,
                 self.model,
                 self.current_scalers,
@@ -1265,7 +1270,11 @@ class InFlightAutoBatcher[T: SimState]:
                 scale_factor=self.memory_scaling_factor,
                 oom_error_message=self.oom_error_message,
             )
-            self.max_memory_scaler = self.max_memory_scaler * self.max_memory_padding
+            # The probe of the largest group fit at least one copy of it, so the
+            # padding must not bring the limit below that group
+            self.max_memory_scaler = max(
+                max_memory_scaler * self.max_memory_padding, *self.current_scalers
+            )
             all_states.extend(self._pull_streamed_groups())
             logger.debug(
                 "InFlightAutoBatcher: estimated max_memory_scaler=%.3g",

@@ -74,7 +74,7 @@ import torch
 
 from torch_sim.models.interface import ModelInterface
 from torch_sim.neighbors import torchsim_nl
-from torch_sim.quantities import cell_volume
+from torch_sim.quantities import cell_volume, inverse_volume
 from torch_sim.transforms import compute_cell_shifts
 
 
@@ -226,9 +226,7 @@ def _virial_stress(
         inv_volumes ``[n_systems]``. Zero-volume cells get zero inverse volume
         and therefore zero stress.
     """
-    volumes = cell_volume(row_cell)
-    has_volume = volumes > 0
-    inv_volumes = has_volume.to(volumes.dtype) / torch.where(has_volume, volumes, 1)
+    inv_volumes = inverse_volume(cell_volume(row_cell))
     stress_per_pair = torch.einsum("...i,...j->...ij", dr_vec, force_vectors)
     stress = torch.zeros((n_systems, 3, 3), dtype=dtype, device=device)
     stress = stress.index_add(0, system_mapping, -stress_per_pair)
@@ -416,8 +414,13 @@ class PairPotentialModel(ModelInterface):
             atom_energies = torch.zeros(
                 positions.shape[0], dtype=dtype, device=self._device
             )
-            atom_energies = atom_energies.index_add(0, mapping[0], ew * pair_energies)
-            atom_energies = atom_energies.index_add(0, mapping[1], ew * pair_energies)
+            # Divide each weighted pair energy equally between its endpoints.
+            atom_energies = atom_energies.index_add(
+                0, mapping[0], 0.5 * ew * pair_energies
+            )
+            atom_energies = atom_energies.index_add(
+                0, mapping[1], 0.5 * ew * pair_energies
+            )
             results["energies"] = atom_energies
 
         if need_grad:
@@ -476,8 +479,8 @@ class PairForcesModel(ModelInterface):
     This covers asymmetric or non-conservative interactions such as the particle-life
     potential where no scalar energy exists.
 
-    Forces are accumulated as:
-        F_i += -f_ij * r̂_ij,  F_j += +f_ij * r̂_ij
+    Each full-list entry contributes F_i += -f_ij * r̂_ij to its source atom.
+    For a half list, the same entry also contributes F_j += +f_ij * r̂_ij.
 
     Note:
         Unlike :class:`PairPotentialModel`, this class does not compute energies
@@ -588,7 +591,8 @@ class PairForcesModel(ModelInterface):
 
         forces = torch.zeros_like(positions)
         forces = forces.index_add(0, mapping[0], -force_vectors)
-        forces = forces.index_add(0, mapping[1], force_vectors)
+        if half:
+            forces = forces.index_add(0, mapping[1], force_vectors)
 
         results: dict[str, torch.Tensor] = {
             "energy": torch.zeros(n_systems, dtype=dtype, device=self._device),

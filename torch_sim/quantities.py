@@ -28,6 +28,23 @@ def cell_volume(cell: torch.Tensor) -> torch.Tensor:
     return torch.linalg.det(cell).abs()
 
 
+def inverse_volume(volume: torch.Tensor) -> torch.Tensor:
+    """Inverse of one or more cell volumes, zero where the volume is zero.
+
+    Zero-volume cells, such as molecules, get zero instead of ``inf``, so
+    anything scaled by the inverse volume (stress, kinetic pressure) is zero for
+    them. The gradient stays finite at zero volume.
+
+    Args:
+        volume: Cell volumes, a tensor of any shape.
+
+    Returns:
+        Inverse volumes with the same shape as ``volume``.
+    """
+    has_volume = volume > 0
+    return has_volume.to(volume.dtype) / torch.where(has_volume, volume, 1)
+
+
 def calc_kT(  # noqa: N802
     *,
     masses: torch.Tensor,
@@ -35,6 +52,7 @@ def calc_kT(  # noqa: N802
     velocities: torch.Tensor | None = None,
     system_idx: torch.Tensor | None = None,
     dof_per_system: torch.Tensor | None = None,
+    n_systems: int | None = None,
 ) -> torch.Tensor:
     """Calculate temperature in energy units from momenta/velocities and masses.
 
@@ -42,10 +60,14 @@ def calc_kT(  # noqa: N802
         momenta (torch.Tensor): Particle momenta, shape (n_particles, n_dim)
         masses (torch.Tensor): Particle masses, shape (n_particles,)
         velocities (torch.Tensor | None): Particle velocities, shape (n_particles, n_dim)
-        system_idx (torch.Tensor | None): Optional tensor indicating system membership of
-        each particle
+        system_idx (torch.Tensor | None): Optional tensor indicating system membership
+            of each particle
         dof_per_system (torch.Tensor | None): Optional tensor indicating
-        degrees of freedom per system
+            degrees of freedom per system
+        n_systems (int | None): Number of systems. Passing it, e.g.
+            ``state.n_systems``, avoids reading it from ``system_idx``, which
+            synchronizes with the device. It must be at least
+            ``system_idx.max() + 1``; this is not checked.
 
     Returns:
         torch.Tensor: Scalar temperature value
@@ -69,13 +91,18 @@ def calc_kT(  # noqa: N802
     # Sum squared terms for each system
     flattened_squared = torch.sum(squared_term, dim=-1)
 
+    if n_systems is None:
+        n_systems = int(system_idx.max()) + 1
+
     # Count degrees of freedom per system
-    system_sizes = torch.bincount(system_idx)
     if dof_per_system is None:
+        system_sizes = system_idx.new_zeros(n_systems).index_add(
+            0, system_idx, torch.ones_like(system_idx)
+        )
         dof_per_system = system_sizes * squared_term.shape[-1]  # multiply by n_dimensions
 
     # Calculate temperature per system
-    system_sums = flattened_squared.new_zeros(len(system_sizes)).index_add(
+    system_sums = flattened_squared.new_zeros(n_systems).index_add(
         0, system_idx, flattened_squared
     )
     return system_sums / dof_per_system
@@ -121,6 +148,7 @@ def calc_kinetic_energy(
     momenta: torch.Tensor | None = None,
     velocities: torch.Tensor | None = None,
     system_idx: torch.Tensor | None = None,
+    n_systems: int | None = None,
 ) -> torch.Tensor:
     """Computes the kinetic energy of a system.
 
@@ -128,8 +156,12 @@ def calc_kinetic_energy(
         momenta (torch.Tensor): Particle momenta, shape (n_particles, n_dim)
         masses (torch.Tensor): Particle masses, shape (n_particles,)
         velocities (torch.Tensor | None): Particle velocities, shape (n_particles, n_dim)
-        system_idx (torch.Tensor | None): Optional tensor indicating system membership of
-        each particle
+        system_idx (torch.Tensor | None): Optional tensor indicating system membership
+            of each particle
+        n_systems (int | None): Number of systems. Passing it, e.g.
+            ``state.n_systems``, avoids reading it from ``system_idx``, which
+            synchronizes with the device. It must be at least
+            ``system_idx.max() + 1``; this is not checked.
 
     Returns:
         If system_idx is None: Scalar tensor containing the total kinetic energy
@@ -148,7 +180,8 @@ def calc_kinetic_energy(
     if system_idx is None:
         return 0.5 * torch.sum(squared_term)
     flattened_squared = torch.sum(squared_term, dim=-1)
-    n_systems = int(system_idx.max()) + 1
+    if n_systems is None:
+        n_systems = int(system_idx.max()) + 1
     return 0.5 * flattened_squared.new_zeros(n_systems).index_add(
         0, system_idx, flattened_squared
     )
@@ -164,8 +197,22 @@ def get_pressure(
 
     The stress tensor is defined as 1/volume * dU/de_ij
     So the pressure is -1/volume * trace(dU/de_ij)
+
+    Systems with zero cell volume, such as molecules, get a zero kinetic term.
+    This follows the convention of TorchSim's built-in models, which return zero
+    stress for zero-volume cells.
+
+    Args:
+        stress: Stress tensor with shape ``[..., dim, dim]``.
+        kinetic_energy: Kinetic energy, a float or a tensor with shape ``[...]``.
+        volume: Cell volume, a tensor with shape ``[...]``.
+        dim: Number of spatial dimensions. Defaults to 3.
+
+    Returns:
+        Pressure with shape ``[...]``.
     """
-    return 1 / dim * ((2 * kinetic_energy / volume) - torch.einsum("...ii", stress))
+    kinetic_term = 2 * kinetic_energy * inverse_volume(volume)
+    return 1 / dim * (kinetic_term - torch.einsum("...ii", stress))
 
 
 def compute_instantaneous_pressure_tensor(
@@ -185,13 +232,14 @@ def compute_instantaneous_pressure_tensor(
         masses (torch.Tensor): Particle masses, shape (n_particles,)
         system_idx (torch.Tensor): Tensor indicating system membership of each particle
         stress (torch.Tensor): Stress tensor of the system, shape (n_systems, 3, 3)
-        volumes (torch.Tensor): Volumes of the systems, shape (n_systems,)
+        volumes (torch.Tensor): Volumes of the systems, shape (n_systems,).
+            Zero-volume systems get no kinetic contribution.
 
     Returns:
         torch.Tensor: Instanteneous internal pressure tesnor [n_systems, 3, 3]
     """
     # Reshape for broadcasting
-    volumes = volumes.view(-1, 1, 1)  # shape: (n_systems, 1, 1)
+    inv_volumes = inverse_volume(volumes).view(-1, 1, 1)  # shape: (n_systems, 1, 1)
 
     # Calculate virials: 2/V * (K_{tensor} - Virial_{tensor})
     twice_kinetic_energy_tensor = torch.einsum(
@@ -210,7 +258,7 @@ def compute_instantaneous_pressure_tensor(
         system_idx.unsqueeze(-1).unsqueeze(-1).expand_as(twice_kinetic_energy_tensor),
         twice_kinetic_energy_tensor,
     )
-    return twice_kinetic_energy_tensor / volumes - stress
+    return twice_kinetic_energy_tensor * inv_volumes - stress
 
 
 def calc_heat_flux(
