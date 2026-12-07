@@ -70,7 +70,7 @@ def test_wall_energy_and_forces(
     # analytic and autograd paths share the formula, so only round-off separates them
     torch.testing.assert_close(out["energy"], expected, rtol=1e-13, atol=0)
     torch.testing.assert_close(out["forces"], -grad, rtol=1e-12, atol=1e-14)
-    assert out["PE_LogFermiWall"] is out["energy"]
+    assert out["log_fermi_wall_energy"] is out["energy"]
 
 
 def test_wall_negligible_inside_and_restoring_outside() -> None:
@@ -319,9 +319,9 @@ def test_nvt_with_wall_and_rmsd_bias(ethanol_state: ts.SimState) -> None:
     # init + 10 steps = 11 calls: seed, then deposits on calls 2, 4, ..., 10
     assert bias.refs is not None
     assert len(bias.refs) == 6
-    assert final.PE_RMSDBias.item() > 0
-    torch.testing.assert_close(final.PE_LogFermiWall, wall(final)["energy"])
+    assert final.rmsd_bias_energy.item() > 0
+    torch.testing.assert_close(final.log_fermi_wall_energy, wall(final)["energy"])
     torch.testing.assert_close(
         final.energy,
-        lj_model(final)["energy"] + final.PE_LogFermiWall + final.PE_RMSDBias,
+        lj_model(final)["energy"] + final.log_fermi_wall_energy + final.rmsd_bias_energy,
     )

@@ -72,7 +72,7 @@ def test_wall_energy_and_forces(
     violation = max(sigma + offset - skew_value * (latent - mu), 0.0)
     assert out["energy"].item() == pytest.approx(kappa * violation**2, rel=1e-12)
     assert out["PE_custom"] is out["energy"]
-    assert out["loxo_cv"].item() == pytest.approx(latent, rel=1e-14)
+    assert out["loxodynamics_cv"].item() == pytest.approx(latent, rel=1e-14)
 
     delta, fd_forces = 1e-6, torch.zeros_like(water_state.positions)
     for atom in range(3):
@@ -190,8 +190,8 @@ def test_run_loxodynamics(  # noqa: PLR0915
     for step, state in enumerate(reporter.states[51:], start=51):
         it = result.iterations[(step - 1) // 50 - 1]
         sign = 1.0 if it.skewness >= 0 else -1.0
-        depth = it.sigma + offset - sign * (state.loxo_cv.item() - it.mu)
-        wall_energies.append(state.PE_LoxodynamicsWall.item())
+        depth = it.sigma + offset - sign * (state.loxodynamics_cv.item() - it.mu)
+        wall_energies.append(state.loxodynamics_wall_energy.item())
         assert wall_energies[-1] == pytest.approx(
             kappa * max(depth, 0) ** 2, rel=1e-12, abs=1e-15
         )
@@ -200,7 +200,7 @@ def test_run_loxodynamics(  # noqa: PLR0915
     final = result.final_state
     with torch.no_grad():
         latent = result.skewencoder(descriptor(final.positions)[None])
-    torch.testing.assert_close(final.loxo_cv, latent.reshape(1))
+    torch.testing.assert_close(final.loxodynamics_cv, latent.reshape(1))
     wall = LoxodynamicsWallModel(
         result.skewencoder,
         descriptor,

@@ -79,7 +79,7 @@ class LoxodynamicsWallModel(ModelInterface):
     sampled region and its force stays bounded as ``sigma`` shrinks.
 
     The outputs carry the wall energy also under ``energy_label`` and the
-    latent as ``loxo_cv``, which SumModel passes through to the state.
+    latent as ``loxodynamics_cv``, which SumModel passes through to the state.
 
     Args:
         skewencoder: Trained Skewencoder.
@@ -95,7 +95,7 @@ class LoxodynamicsWallModel(ModelInterface):
             encoder's.
         dtype: Dtype reported to SumModel. Defaults to the encoder's.
         energy_label: Extra output key that also carries the wall energy.
-            Defaults to "PE_LoxodynamicsWall".
+            Defaults to "loxodynamics_wall_energy".
     """
 
     def __init__(
@@ -110,7 +110,7 @@ class LoxodynamicsWallModel(ModelInterface):
         offset: float,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
-        energy_label: str = "PE_LoxodynamicsWall",
+        energy_label: str = "loxodynamics_wall_energy",
     ) -> None:
         """Build the wall from a trained encoder and latent statistics."""
         super().__init__()
@@ -145,7 +145,7 @@ class LoxodynamicsWallModel(ModelInterface):
             "energy": energy,
             "forces": -grad,
             self.energy_label: energy,
-            "loxo_cv": latent,
+            "loxodynamics_cv": latent,
         }
 
 
@@ -329,7 +329,7 @@ def run_loxodynamics(  # noqa: C901
             after every step with the unbiased ``model`` as its model argument.
             Properties it computes from that model exclude the wall, but
             ``state.energy`` and ``state.forces`` include it, and the state
-            carries the wall's ``PE_LoxodynamicsWall`` and ``loxo_cv`` extras
+            carries the wall's ``loxodynamics_wall_energy`` and ``loxodynamics_cv`` extras
             once the first wall is up.
         checkpoint_dir: If set, save the encoder's ``state_dict``, its config
             and the iteration record to ``skewencoder_iter<N>.pt`` after each

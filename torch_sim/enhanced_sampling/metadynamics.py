@@ -54,7 +54,7 @@ class LogFermiWallModel(ModelInterface):
             default; pass the center of mass for xtb's ``center=mass``.
         energy_label: Extra output key that also carries this wall's energy, so
             it survives SumModel and lands on the state (e.g.
-            ``state.PE_LogFermiWall``). Defaults to "PE_LogFermiWall".
+            ``state.log_fermi_wall_energy``). Defaults to "log_fermi_wall_energy".
         device: Device for computations. Defaults to CPU.
         dtype: Floating-point dtype. Defaults to torch.float64.
     """
@@ -66,7 +66,7 @@ class LogFermiWallModel(ModelInterface):
         k_wall: float | Sequence[float] | torch.Tensor,
         beta: float | Sequence[float] | torch.Tensor,
         center: torch.Tensor | Sequence[float] | Sequence[Sequence[float]] | None = None,
-        energy_label: str = "PE_LogFermiWall",
+        energy_label: str = "log_fermi_wall_energy",
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
     ) -> None:
@@ -205,7 +205,7 @@ class RMSDBiasModel(ModelInterface):
             biased atoms; every system needs at least one. Unselected atoms feel
             no bias. Defaults to all atoms.
         energy_label: Extra output key that also carries this bias's energy.
-            Defaults to "PE_RMSDBias".
+            Defaults to "rmsd_bias_energy".
         device: Device for computations. Defaults to CPU.
         dtype: Floating-point dtype. Defaults to torch.float64.
 
@@ -224,7 +224,7 @@ class RMSDBiasModel(ModelInterface):
         n_refs: int = 10,
         update_interval: int = 1,
         atom_mask: torch.Tensor | None = None,
-        energy_label: str = "PE_RMSDBias",
+        energy_label: str = "rmsd_bias_energy",
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
     ) -> None:
