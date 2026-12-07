@@ -544,15 +544,38 @@ def test_velocity_autocorrelation_batched(
     torch.testing.assert_close(batched_calc.vacf, expected)
 
 
+@pytest.mark.parametrize("n_systems", [1, 2])
+@pytest.mark.parametrize("normalize", [False, True])
+@pytest.mark.parametrize("use_running_average", [False, True])
 def test_heat_flux_autocorrelation(
-    lj_model: LennardJonesModel, ar_double_sim_state: ts.SimState
+    lj_model: LennardJonesModel,
+    ar_double_sim_state: ts.SimState,
+    n_systems: int,
+    *,
+    normalize: bool,
+    use_running_average: bool,
 ) -> None:
-    """HFACF runs one model forward per update and yields a normalized HFACF."""
+    """HFACF preserves independent systems and runs one forward per update."""
     window_size = 4
     hfacf_calc = HeatFluxAutoCorrelation(
-        model=lj_model, window_size=window_size, device=DEVICE
+        model=lj_model,
+        window_size=window_size,
+        device=DEVICE,
+        normalize=normalize,
+        use_running_average=use_running_average,
     )
-    state = ts.nve_init(ar_double_sim_state, lj_model, kT=0.01)
+    sim_state = ar_double_sim_state if n_systems == 2 else ar_double_sim_state.split()[0]
+    state = ts.nve_init(sim_state, lj_model, kT=0.01)
+    single_calcs = [
+        HeatFluxAutoCorrelation(
+            model=lj_model,
+            window_size=window_size,
+            device=DEVICE,
+            normalize=normalize,
+            use_running_average=use_running_average,
+        )
+        for _ in range(n_systems)
+    ]
     heat_flux = hfacf_calc.corr_calc.properties["heat_flux"](state)
     assert heat_flux.shape == (state.n_systems, 3)
     assert heat_flux.abs().sum() > 0
@@ -563,13 +586,27 @@ def test_heat_flux_autocorrelation(
         nonlocal n_forward_calls
         n_forward_calls += 1
 
-    lj_model.register_forward_hook(count_forward)
-    for _ in range(window_size):
+    hook = lj_model.register_forward_hook(count_forward)
+    for step in range(2 * window_size):
         state.momenta = torch.randn_like(state.momenta)
+        calls_before = n_forward_calls
         n_windows = hfacf_calc(state)
+        assert n_forward_calls == calls_before + 1
+        for calc, single_state in zip(single_calcs, state.split(), strict=True):
+            calc(single_state)
 
-    assert n_forward_calls == window_size
-    assert n_windows.tolist() == [1]
-    assert hfacf_calc.hfacf.shape == (window_size,)
+        if (step + 1) % window_size == 0:
+            expected = torch.stack([calc.hfacf for calc in single_calcs])
+            if n_systems == 1:
+                expected = expected.squeeze(0)
+            assert hfacf_calc.hfacf.shape == expected.shape
+            assert hfacf_calc.hfacf.dtype == heat_flux.dtype
+            torch.testing.assert_close(hfacf_calc.hfacf, expected)
+
+    hook.remove()
+    assert n_windows.tolist() == [2]
     assert torch.isfinite(hfacf_calc.hfacf).all()
-    assert hfacf_calc.hfacf[0] == pytest.approx(1.0)
+    if normalize:
+        torch.testing.assert_close(
+            hfacf_calc.hfacf[..., 0], torch.ones_like(hfacf_calc.hfacf[..., 0])
+        )

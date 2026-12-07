@@ -493,8 +493,10 @@ class VelocityAutoCorrelation:
 class HeatFluxAutoCorrelation:
     """Calculator for heat flux autocorrelation function (HFACF).
 
-    Computes HFACF by averaging over atoms and dimensions, with optional
-    running average across correlation windows.
+    Computes HFACF by averaging the Cartesian components of each system's
+    heat-flux correlation, with optional running average across windows.
+    Batched systems are kept separate: ``hfacf`` has shape
+    ``(n_systems, window_size)``, or ``(window_size,)`` for a single system.
 
 
     Using ``HeatFluxAutoCorrelation`` with
@@ -571,18 +573,20 @@ class HeatFluxAutoCorrelation:
             _: Unused model argument (required property calculator interface)
 
         Returns:
-            Tensor containing average HFACF
+            Number of completed correlation windows, shape (1,)
         """
         self.corr_calc.update(state)
 
         if self.corr_calc.buffers["heat_flux"].count == self.corr_calc.window_size:
             correlations = self.corr_calc.get_auto_correlations()
-            # dims: (ndims, 1)
-            hfacf = torch.mean(correlations["heat_flux"], dim=(1, 2))
+            # (window_size, n_systems, 3) -> (n_systems, window_size)
+            hfacf = correlations["heat_flux"].mean(dim=2).T
+            if state.n_systems == 1:
+                hfacf = hfacf.squeeze(0)
 
             self._window_count += 1
 
-            if self.use_running_average:
+            if self.use_running_average and self._window_count > 1:
                 factor = 1.0 / self._window_count
                 self._avg += (hfacf - self._avg) * factor
             else:
@@ -594,5 +598,11 @@ class HeatFluxAutoCorrelation:
 
     @property
     def hfacf(self) -> torch.Tensor:
-        """Current HFACF result."""
+        """Current HFACF result.
+
+        Shape ``(n_systems, window_size)`` for a batched state and
+        ``(window_size,)`` for a single system. Zeros of shape ``(window_size,)``
+        until the first window is complete. Completed windows retain the
+        heat-flux dtype, including when using the running average.
+        """
         return self._avg
