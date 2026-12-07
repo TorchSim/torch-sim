@@ -715,6 +715,9 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         )
 
     max_iterations = max_steps // steps_between_swaps
+    # the autobatcher retires groups after max(max_iterations, 1) swaps, which is
+    # before max_steps when max_steps isn't a multiple of steps_between_swaps
+    step_limit = min(max_steps, max(max_iterations, 1) * steps_between_swaps)
     autobatcher = _configure_in_flight_autobatcher(
         initial_state, model, autobatcher=autobatcher, max_iterations=max_iterations
     )
@@ -813,9 +816,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                     state, step[active_og_sys_idx].tolist(), model=model
                 )
             step[active_og_sys_idx] += 1
-            # the autobatcher retires groups after max_iterations swaps, which is
-            # before max_steps when max_steps isn't a multiple of steps_between_swaps
-            exceeded_max_steps = step > max_iterations * steps_between_swaps
+            exceeded_max_steps = step > step_limit
             if exceeded_max_steps.all():
                 break
 
@@ -855,7 +856,25 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     )
 
 
-def static(  # noqa: C901
+def _add_extra_model_outputs(
+    props: list[dict[str, torch.Tensor]],
+    model_outputs: dict[str, torch.Tensor],
+    state: SimState,
+) -> None:
+    """Add per-atom and per-system extra model outputs to each system's props."""
+    extra_keys = {key for key in model_outputs if key not in _CANONICAL_MODEL_KEYS}
+    for sys_idx, sys_props in enumerate(props):
+        for key in extra_keys:
+            val = model_outputs[key]
+            if not isinstance(val, torch.Tensor) or val.ndim == 0:
+                continue
+            if val.shape[0] == state.n_atoms:
+                sys_props[key] = val[state.system_idx == sys_idx]
+            elif val.shape[0] == state.n_systems:
+                sys_props[key] = val[sys_idx : sys_idx + 1]
+
+
+def static(
     system: StateLike,
     model: ModelInterface,
     *,
@@ -969,22 +988,7 @@ def static(  # noqa: C901
         static_state.store_model_extras(model_outputs)
 
         props = trajectory_reporter.report(static_state, 0, model=model)
-
-        # Merge extra model outputs into per-system property dicts
-        # TODO: this should be cleaner?
-        extra_keys = {k for k in model_outputs if k not in _CANONICAL_MODEL_KEYS}
-        if extra_keys:
-            for sys_idx, sys_props in enumerate(props):
-                for key in extra_keys:
-                    val = model_outputs[key]
-                    if not isinstance(val, torch.Tensor) or val.ndim == 0:
-                        continue
-                    if val.shape[0] == static_state.n_atoms:
-                        mask = static_state.system_idx == sys_idx
-                        sys_props[key] = val[mask]
-                    elif val.shape[0] == static_state.n_systems:
-                        sys_props[key] = val[sys_idx : sys_idx + 1]
-
+        _add_extra_model_outputs(props, model_outputs, static_state)
         all_props.extend(props)
 
         if tqdm_pbar:

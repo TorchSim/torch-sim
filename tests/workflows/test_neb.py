@@ -574,8 +574,9 @@ def test_optimize_counts_groups_and_systems_that_ran_out_of_steps() -> None:
         )
     initial, _ = endpoints(5, 20, 8)
     initial.positions[:2] += 0.1  # the third system already sits at its minimum
-    # max_steps not a multiple of steps_between_swaps retires systems after 9 steps
-    for max_steps, steps_between_swaps in ((3, 1), (10, 3)):
+    # max_steps not a multiple of steps_between_swaps retires systems after 9 steps,
+    # and a max_steps below steps_between_swaps still stops them at max_steps
+    for max_steps, steps_between_swaps in ((3, 1), (10, 3), (3, 100)):
         with pytest.warns(
             UserWarning, match=r"^2 of 3 systems reached the maximum number"
         ):
