@@ -255,29 +255,43 @@ def test_fire_group_of_copies_relaxes_like_one_copy(
     cell_filter: ts.CellFilter,
 ) -> None:
     """With the cell relaxed too, a group of identical systems moves like one of them:
-    every group sum, atoms and cell alike, doubles together."""
-    state = ar_supercell_sim_state.clone()
-    state.positions = state.positions + 0.1 * torch.randn(
-        state.positions.shape, generator=torch.Generator().manual_seed(0), dtype=DTYPE
-    ).to(DEVICE)
-    state.cell = state.cell * 1.05
-    pair = ts.concatenate_states([state, state])
-    pair.group_idx = torch.zeros(2, device=DEVICE, dtype=torch.long)
+    every group sum, atoms and cell alike, doubles together. Two such groups with
+    different starting step sizes batched together keep them apart."""
+    generator = torch.Generator().manual_seed(0)
+    states = []
+    for scale in (1.05, 1.02):
+        state = ar_supercell_sim_state.clone()
+        noise = torch.randn(state.positions.shape, generator=generator, dtype=DTYPE)
+        state.positions = state.positions + 0.1 * noise.to(DEVICE)
+        state.cell = state.cell * scale
+        states.append(state)
+    pairs = ts.concatenate_states([states[0], states[0], states[1], states[1]])
+    pairs.group_idx = torch.tensor([0, 0, 1, 1], device=DEVICE, dtype=torch.long)
 
-    def relax(init_state: SimState) -> SimState:
+    dt_starts = (0.1, 0.05)
+
+    def relax(init_state: SimState, dt_start: float | torch.Tensor) -> SimState:
         opt_state = ts.fire_init(
-            init_state, lj_model, fire_flavor=fire_flavor, cell_filter=cell_filter
+            init_state,
+            lj_model,
+            dt_start=dt_start,
+            fire_flavor=fire_flavor,
+            cell_filter=cell_filter,
         )
         for _ in range(10):
             opt_state = ts.fire_step(opt_state, lj_model, fire_flavor=fire_flavor)
         return opt_state
 
-    single, grouped = relax(state), relax(pair)
+    grouped = relax(pairs, torch.tensor(dt_starts, device=DEVICE, dtype=DTYPE))
 
-    for copy_idx in range(2):
-        copy = grouped[copy_idx]
-        torch.testing.assert_close(copy.positions, single.positions, rtol=0, atol=1e-12)
-        torch.testing.assert_close(copy.cell, single.cell, rtol=0, atol=1e-12)
+    for group_idx, (state, dt_start) in enumerate(zip(states, dt_starts, strict=True)):
+        single = relax(state, dt_start)
+        for copy_idx in (2 * group_idx, 2 * group_idx + 1):
+            copy = grouped[copy_idx]
+            torch.testing.assert_close(
+                copy.positions, single.positions, rtol=0, atol=1e-12
+            )
+            torch.testing.assert_close(copy.cell, single.cell, rtol=0, atol=1e-12)
 
 
 def test_fire_group_attributes_roundtrip_through_split_groups(

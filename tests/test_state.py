@@ -21,6 +21,7 @@ from torch_sim.state import (
     _normalize_system_indices,
     _pop_states,
     _slice_state,
+    _slice_system_range,
     coerce_prng,
     get_attrs_for_scope,
 )
@@ -94,6 +95,47 @@ def test_slice_remaps_group_idx(
         reordered.dt,
         torch.tensor([20.0, 10.0], device=reordered.device, dtype=reordered.dtype),
     )
+    # resetting group_idx re-checks group attributes against one group per system
+    with pytest.raises(ValueError, match="leading dim must be n_groups=3, got 2"):
+        fire_triple.group_idx = None
+
+
+@pytest.mark.parametrize(("start", "stop"), [(0, 1), (1, 3), (2, 4), (0, 5), (4, 5)])
+def test_slice_system_range_matches_indexing(
+    si_sim_state: SimState, start: int, stop: int
+) -> None:
+    """Range slicing gives the same state as indexing the same systems."""
+    from torch_sim.constraints import FixAtoms
+
+    state = ts.concatenate_states([si_sim_state] * 5)
+    n_systems, n_atoms, device, dtype = 5, state.n_atoms, state.device, state.dtype
+    fire = ts.FireState.from_state(
+        state,
+        forces=torch.randn_like(state.positions),
+        energy=torch.randn(n_systems, device=device, dtype=dtype),
+        stress=torch.randn((n_systems, 3, 3), device=device, dtype=dtype),
+        velocities=torch.randn_like(state.positions),
+        dt=torch.arange(3, device=device, dtype=dtype),
+        alpha=torch.arange(3, device=device, dtype=dtype),
+        n_pos=torch.arange(3, device=device, dtype=torch.int32),
+        group_idx=torch.tensor([0, 1, 1, 2, 2], device=device),
+        charges=torch.randn(n_atoms, device=device, dtype=dtype),
+        dipole=torch.randn(n_systems, 3, device=device, dtype=dtype),
+    )
+    fire.constraints = [FixAtoms(atom_idx=torch.tensor([0, 9, 17, 33], device=device))]
+    offsets = [0, *torch.cumsum(fire.n_atoms_per_system, 0).tolist()]
+    sliced = _slice_system_range(fire, start, stop, offsets)
+    expected = fire[list(range(start, stop))]
+    for name, val in vars(expected).items():
+        if isinstance(val, torch.Tensor):
+            assert torch.equal(getattr(sliced, name), val), name
+    for key in ("_system_extras", "_atom_extras"):
+        assert getattr(sliced, key).keys() == getattr(expected, key).keys()
+        for extra, val in getattr(expected, key).items():
+            assert torch.equal(getattr(sliced, key)[extra], val), extra
+    assert len(sliced.constraints) == len(expected.constraints)
+    for got, want in zip(sliced.constraints, expected.constraints, strict=True):
+        assert torch.equal(got.atom_idx, want.atom_idx)
 
 
 def test_group_idx_setter_validates_and_rejects_mismatched_group_attrs(
@@ -114,6 +156,10 @@ def test_group_idx_setter_validates_and_rejects_mismatched_group_attrs(
     triple.group_idx = torch.tensor([0, 1, 1], device=state.device)
     with pytest.raises(ValueError, match="interleave optimizer groups"):
         triple[[1, 0, 2]]
+    triple.group_idx = None  # back to one group per system
+    assert triple.group_idx.tolist() == [0, 1, 2]
+    assert triple.n_groups == 3
+    assert triple[[1, 0, 2]].n_groups == 3
     with pytest.raises(ValueError, match="Group indices must have shape"):
         state.group_idx = torch.tensor([0], device=state.device)
 

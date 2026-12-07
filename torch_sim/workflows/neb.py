@@ -20,8 +20,40 @@ from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import Optimizer, OptimState
 from torch_sim.runners import generate_force_convergence_fn, optimize
 from torch_sim.state import SimState, concatenate_states, initialize_state
-from torch_sim.transforms import minimum_image_displacement
 from torch_sim.typing import StateLike
+
+
+def _minimum_image(
+    dr: torch.Tensor, cell: torch.Tensor, pbc: torch.Tensor
+) -> torch.Tensor:
+    """Shortest periodic images of displacements, exact in any cell.
+
+    Rounding fractional coordinates is only exact in reduced cells, so every lattice
+    shift that could still shorten a displacement is tried.
+
+    Args:
+        dr (torch.Tensor): Displacements with shape ``(n, 3)``.
+        cell (torch.Tensor): Cell with the lattice vectors as columns, ``(3, 3)``.
+        pbc (torch.Tensor): Periodicity of each lattice vector, ``(3,)``.
+
+    Returns:
+        torch.Tensor: The displacements' shortest periodic images.
+    """
+    if not pbc.any() or len(dr) == 0:
+        return dr
+    inverse = torch.linalg.inv(cell)
+    fractional = dr @ inverse.mT
+    dr = dr - (torch.round(fractional) * pbc) @ cell.mT
+    # A shorter image d + shift has |shift| <= 2 |d|, which bounds the shift's
+    # fractional coordinates by 2 |d| times the norms of the inverse cell's rows
+    max_length = torch.linalg.vector_norm(dr, dim=1).max()
+    bounds = (2 * max_length * torch.linalg.vector_norm(inverse, dim=1)).ceil() * pbc
+    shifts = torch.cartesian_prod(
+        *(torch.arange(-int(bound), int(bound) + 1, device=dr.device) for bound in bounds)
+    ).to(dr.dtype)
+    images = dr[:, None] + (shifts @ cell.mT)[None]
+    shortest = torch.linalg.vector_norm(images, dim=2).argmin(dim=1)
+    return images[torch.arange(len(dr), device=dr.device), shortest]
 
 
 def _validate_endpoints(initial: SimState, final: SimState) -> None:
@@ -40,13 +72,9 @@ def _validate_endpoints(initial: SimState, final: SimState) -> None:
         raise ValueError("Initial and final states must have matching constraints.")
     for con_init, con_final in zip(initial.constraints, final.constraints, strict=True):
         if isinstance(con_init, AtomConstraint) and not torch.equal(
-            con_init.atom_idx, con_final.atom_idx
+            con_init.atom_idx.sort().values, con_final.atom_idx.sort().values
         ):
             raise ValueError("Endpoint constraints must act on the same atoms.")
-        if isinstance(con_init, FixAtoms) and not torch.allclose(
-            initial.positions[con_init.atom_idx], final.positions[con_init.atom_idx]
-        ):
-            raise ValueError("Fixed atoms must sit at the same positions in both ends.")
 
 
 def interpolate_path(initial: SimState, final: SimState, n_images: int) -> SimState:
@@ -69,13 +97,13 @@ def interpolate_path(initial: SimState, final: SimState, n_images: int) -> SimSt
     initial = SimState.from_state(initial, group_idx=None)
     final = SimState.from_state(final, group_idx=None)
     _validate_endpoints(initial, final)
-    if n_images < 1:
-        raise ValueError(f"n_images must be at least 1, got {n_images}")
+    if isinstance(n_images, bool) or not isinstance(n_images, int) or n_images < 1:
+        raise ValueError(f"n_images must be a positive integer, got {n_images!r}")
 
     raw_displacement = final.positions - initial.positions
     displacement = torch.cat(
         [
-            minimum_image_displacement(dr=dr, cell=cell, pbc=initial.pbc)
+            _minimum_image(dr, cell, initial.pbc)
             for dr, cell in zip(
                 raw_displacement.split(initial.n_atoms_per_system.tolist()),
                 initial.cell,
@@ -83,6 +111,13 @@ def interpolate_path(initial: SimState, final: SimState, n_images: int) -> SimSt
             )
         ]
     )
+    for con in initial.constraints:
+        fixed = con.atom_idx if isinstance(con, FixAtoms) else None
+        # compare positions, so tolerances scale like those of the endpoints
+        if fixed is not None and not torch.allclose(
+            initial.positions[fixed] + displacement[fixed], initial.positions[fixed]
+        ):
+            raise ValueError("Fixed atoms must sit at the same positions in both ends.")
     images = [initial.clone() for _ in range(n_images)]
     for image_idx, image in enumerate(images, start=1):
         fraction = image_idx / (n_images + 1)
@@ -266,6 +301,10 @@ def run_neb(
         raise ValueError(f"NEB supports FIRE and gradient descent, got {optimizer!r}.")
     if "cell_filter" in (optimize_kwargs.get("init_kwargs") or {}):
         raise ValueError("NEB keeps the cell fixed, so cell filters are not supported.")
+    if spring_constant < 0:
+        raise ValueError(f"spring_constant must not be negative, got {spring_constant}")
+    if fmax <= 0:
+        raise ValueError(f"fmax must be positive, got {fmax}")
     if "convergence_fn" in optimize_kwargs:
         raise ValueError("NEB converges on the NEB forces, set fmax instead.")
     for endpoints in (initial, final):

@@ -9,6 +9,7 @@ from ase import Atoms
 from ase.build import bulk
 from ase.calculators.calculator import Calculator, all_changes
 from ase.constraints import FixAtoms as ASEFixAtoms
+from ase.geometry import find_mic
 from ase.mep import NEB as ASENEB
 from ase.mep.neb import ImprovedTangentMethod, NEBState
 from ase.optimize import FIRE
@@ -107,18 +108,56 @@ def test_interpolate_path_builds_one_group_per_band() -> None:
     assert torch.equal(bands[[3, 7]].positions, final.positions)
 
 
-@pytest.mark.parametrize(("pbc", "image_x"), [(True, 10.0), (False, 5.0)])
-def test_interpolate_path_minimum_image(*, pbc: bool, image_x: float) -> None:
-    """Periodic bands cross the cell boundary instead of the whole cell."""
-    initial = make_state([[9.8, 0.0, 0.0]], pbc=pbc)
-    final = make_state([[0.2, 0.0, 0.0]], pbc=pbc)
+def test_interpolate_path_ignores_endpoint_groups() -> None:
+    """Endpoints grouped for a joint relaxation still give one group per band."""
+    initial, final = endpoints(5, 8)
+    expected = interpolate_path(initial, final, n_images=2)
+    for state in (initial, final):
+        state.group_idx = torch.zeros(2, dtype=torch.int64, device=DEVICE)
 
-    bands = interpolate_path(initial, final, n_images=1)
+    bands = interpolate_path(initial, final, n_images=2)
 
-    assert bands.positions[1, 0].item() == pytest.approx(image_x, abs=1e-12)
+    assert bands.group_idx.tolist() == [0] * 4 + [1] * 4
+    assert torch.equal(bands.positions, expected.positions)
+
+
+SKEWED_CELL = [[5.0, 0, 0], [15.0, 5.0, 0], [0, -10.0, 5.0]]  # rows, not reduced
+
+
+@pytest.mark.parametrize(
+    ("cell", "pbc", "fractional_ends"),
+    [
+        (np.eye(3) * 10, True, [(0.98, 0, 0), (0.02, 0, 0)]),
+        (np.eye(3) * 10, False, [(0.98, 0, 0), (0.02, 0, 0)]),
+        # rounding fractional coordinates gives 4.6 and 5.0 A here, ASE 2.5 and 2.3 A
+        (SKEWED_CELL, True, [(0.1, 0.2, 0.3), (0.6, 0.7, 0.9)]),
+        (SKEWED_CELL, True, [(0, 0, 0), (0.9, 0.1, 0.6)]),
+    ],
+)
+def test_interpolate_path_minimum_image(
+    cell: list[list[float]], *, pbc: bool, fractional_ends: list[tuple[float, ...]]
+) -> None:
+    """Bands follow the shortest periodic image, as ASE's find_mic, in any cell."""
+    cell = np.asarray(cell)
+    initial_pos, final_pos = np.asarray(fractional_ends) @ cell
+    ends = [
+        ts.SimState(
+            positions=torch.tensor(pos[None], device=DEVICE, dtype=DTYPE),
+            masses=torch.ones(1, device=DEVICE, dtype=DTYPE),
+            cell=torch.tensor(cell.T, device=DEVICE, dtype=DTYPE),
+            pbc=pbc,
+            atomic_numbers=torch.tensor([18], device=DEVICE),
+        )
+        for pos in (initial_pos, final_pos)
+    ]
+
+    bands = interpolate_path(*ends, n_images=1)
+
+    expected, _ = find_mic(final_pos - initial_pos, cell, pbc=pbc)
+    positions = bands.positions.cpu().numpy()
     # the final endpoint becomes the periodic image of final closest to initial
-    final_x = 10.2 if pbc else 0.2
-    assert bands.positions[2, 0].item() == pytest.approx(final_x, abs=1e-12)
+    np.testing.assert_allclose(positions[2] - positions[0], expected, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(positions[1], initial_pos + expected / 2, atol=1e-12)
 
 
 def test_interpolate_path_propagates_fix_atoms() -> None:
@@ -150,7 +189,9 @@ def fixed_pair(
 @pytest.mark.parametrize(
     ("final", "n_images", "match"),
     [
-        (fixed_pair(), 0, "n_images must be at least 1"),
+        (fixed_pair(), 0, "n_images must be a positive integer"),
+        (fixed_pair(), True, "n_images must be a positive integer"),
+        (fixed_pair(), 1.5, "n_images must be a positive integer"),
         (fixed_pair(((0, 0, 0), (1, 1, 1), (2, 2, 2))), 1, "same atoms per system"),
         (fixed_pair(atomic_number=18), 1, "same atom types"),
         (fixed_pair(pbc=True), 1, "same PBC"),
@@ -161,11 +202,22 @@ def fixed_pair(
     ],
 )
 def test_interpolate_path_rejects_invalid_endpoints(
-    final: ts.SimState, n_images: int, match: str
+    final: ts.SimState, n_images: object, match: str
 ) -> None:
     """Endpoints that can't form a fixed-cell band fail fast."""
     with pytest.raises(ValueError, match=match):
         interpolate_path(fixed_pair(), final, n_images=n_images)
+
+
+def test_interpolate_path_accepts_equivalent_fixed_atoms() -> None:
+    """Fixed atoms listed in another order or moved by a lattice vector are the same."""
+    initial = fixed_pair(((0, 0, 0), (1, 1, 1)), fixed=(0, 1), pbc=True)
+    final = fixed_pair(((10, 0, 0), (1, 1, 1)), fixed=(1, 0), pbc=True)
+
+    bands = interpolate_path(initial, final, n_images=1)
+
+    assert torch.equal(bands.positions[:2], bands.positions[2:4])
+    assert torch.equal(bands.positions[:2], bands.positions[4:])
 
 
 def ase_neb_forces(
@@ -250,6 +302,20 @@ def test_neb_forces_climb_only_last_of_tied_images() -> None:
         [[0.0, 0, 0], [0, 0.1, 0], [0.3, 0.1, 0], [0, 0, 0]], device=DEVICE, dtype=DTYPE
     )
     torch.testing.assert_close(got, expected, rtol=0, atol=1e-15)
+
+
+@pytest.mark.parametrize("climb", [True, False])
+def test_neb_forces_keep_true_forces_where_images_coincide(*, climb: bool) -> None:
+    """Coincident images have no tangent, so they keep their true forces, not NaN."""
+    initial, _ = endpoints(10)
+    bands = interpolate_path(initial, initial, n_images=3)
+    energy = torch.tensor([0.0, 0.2, 0.5, 0.1, 0.0], device=DEVICE, dtype=DTYPE)
+    forces = torch.randn(5, 3, device=DEVICE, dtype=DTYPE)
+
+    got = neb_forces(bands, energy, forces, spring_constant=0.1, climb=climb)
+
+    assert torch.equal(got[1:4], forces[1:4])
+    assert not got[[0, 4]].any()
 
 
 def test_run_neb_finds_the_saddle_of_every_band() -> None:
@@ -408,27 +474,32 @@ def test_run_neb_starts_from_relaxed_endpoints(optimizer: ts.Optimizer) -> None:
 
 
 def test_run_neb_batches_bands_one_after_another() -> None:
-    """With room for one band per batch, bands run in turn to the same result, the
-    progress bar counts each system once and the result feeds ts.static."""
+    """With room for two bands per batch, each band of five with different barriers
+    ends exactly as when run alone, the progress bar counts each system once and the
+    result feeds ts.static."""
     model = DoubleWellModel()
+    atomic_numbers = (5, 8, 11, 13, 15)
     kwargs: dict[str, Any] = {"n_images": 4, "climb": True, "fmax": 1e-3}
-    together = run_neb(*endpoints(5, 8, 13), model, **kwargs)
     progress = io.StringIO()
-    one_band_at_a_time = ts.InFlightAutoBatcher(
-        model, memory_scales_with="n_atoms", max_memory_scaler=6
+    two_bands_at_a_time = ts.InFlightAutoBatcher(
+        model, memory_scales_with="n_atoms", max_memory_scaler=12
     )
 
     in_turn = run_neb(
-        *endpoints(5, 8, 13),
+        *endpoints(*atomic_numbers),
         model,
-        autobatcher=one_band_at_a_time,
+        autobatcher=two_bands_at_a_time,
         pbar={"file": progress, "disable": False},
         **kwargs,
     )
 
-    torch.testing.assert_close(in_turn.positions, together.positions, rtol=0, atol=1e-14)
-    # counts each of the 18 systems once, not every step a band's endpoints converge
-    assert " 18/18 " in progress.getvalue().split("\r")[-1]
+    # bands share no arithmetic, so neither batching nor order changes a bit
+    for band_idx, atomic_number in enumerate(atomic_numbers):
+        alone = run_neb(*endpoints(atomic_number), model, **kwargs)
+        band = in_turn[list(range(6 * band_idx, 6 * band_idx + 6))]
+        assert torch.equal(band.positions, alone.positions), atomic_number
+    # counts each of the 30 systems once, not every step a band's endpoints converge
+    assert " 30/30 " in progress.getvalue().split("\r")[-1]
     binning = ts.BinningAutoBatcher(
         model, memory_scales_with="n_atoms", max_memory_scaler=6
     )
@@ -491,6 +562,28 @@ def test_run_neb_keeps_fixed_atoms_and_endpoints(optimizer_kwargs: dict) -> None
     assert result.positions[5, 1].item() == pytest.approx(-0.5, abs=1e-2)
 
 
+def test_optimize_counts_groups_and_systems_that_ran_out_of_steps() -> None:
+    """Bands or systems retired at max_steps are counted in a warning, converged ones
+    aren't."""
+    model = DoubleWellModel()
+    with pytest.warns(
+        UserWarning, match=r"^1 of 2 optimizer groups reached the maximum number"
+    ):
+        run_neb(
+            *endpoints(5, 20), model, n_images=3, climb=True, fmax=1e-4, max_steps=100
+        )
+    initial, _ = endpoints(5, 20, 8)
+    initial.positions[:2] += 0.1  # the third system already sits at its minimum
+    with pytest.warns(UserWarning, match=r"^2 of 3 systems reached the maximum number"):
+        ts.optimize(
+            initial,
+            model,
+            optimizer=ts.Optimizer.fire,
+            max_steps=3,
+            convergence_fn=ts.generate_force_convergence_fn(1e-6),
+        )
+
+
 def test_run_neb_reports_every_image(tmp_path: Path) -> None:
     """A trajectory reporter writes one file per image, endpoints included."""
     filenames = [tmp_path / f"image_{idx}.h5" for idx in range(5)]
@@ -533,6 +626,8 @@ def constrained_atoms() -> list[Atoms]:
         (None, None, {"convergence_fn": lambda *_: None}, "set fmax instead"),
         (None, forceless_model(), {}, "model that computes forces"),
         (constrained_atoms(), None, {}, "constraints are dropped"),
+        (None, None, {"spring_constant": -1.0}, "spring_constant must not be negative"),
+        (None, None, {"fmax": 0.0}, "fmax must be positive"),
     ],
 )
 def test_run_neb_rejects_unsupported_settings(

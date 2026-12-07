@@ -199,8 +199,11 @@ class SimState:
           as the images of a Nudged Elastic Band path) into a single optimizer and
           autobatching unit. Optimizers like FIRE adapt velocities and step sizes
           per group, and autobatchers keep all systems of a group together while
-          batching independent groups simultaneously. Defaults to one group per
-          system (``0..n_systems-1``).
+          batching independent groups simultaneously. Gradient descent, BFGS and
+          L-BFGS still step each system on its own: a group only converges and
+          batches together, so a system that converged early keeps stepping until
+          its whole group has. Defaults to one group per system
+          (``0..n_systems-1``).
 
     Examples:
         >>> state = initialize_state(
@@ -295,8 +298,10 @@ class SimState:
                 steps = value.diff()
                 if value[0] != 0 or ((steps < 0) | (steps > 1)).any():
                     raise ValueError("System indices must be unique consecutive integers")
-        elif name == "group_idx" and value is not None:
-            if not isinstance(value, torch.Tensor):
+        elif name == "group_idx" and (value is not None or "_n_groups" in self.__dict__):
+            if value is None:  # back to the default of one group per system
+                value = torch.arange(self.n_systems, device=self.device)
+            elif not isinstance(value, torch.Tensor):
                 value = torch.as_tensor(value, device=self.__dict__["positions"].device)
             if (
                 value.is_floating_point()
@@ -1419,6 +1424,65 @@ def _split_state[T: SimState](
         states.append(type(state)(**attrs))
 
     return states
+
+
+def _select_systems[T: SimState](state: T, system_mask: torch.Tensor) -> T:
+    """Copy the systems where ``system_mask`` is True, in their order, as a new state."""
+    atom_indices = torch.where(system_mask[state.system_idx])[0]
+    system_indices = torch.where(system_mask)[0]
+    return type(state)(**_filter_attrs_by_index(state, atom_indices, system_indices))
+
+
+def _slice_system_range[T: SimState](
+    state: T, start: int, stop: int, system_atom_offsets: Sequence[int]
+) -> T:
+    """Copy the consecutive systems ``start`` to ``stop - 1`` of a state.
+
+    Unlike indexing, the cost depends only on the size of the slice, not the state.
+
+    Args:
+        state (SimState): The state to slice.
+        start (int): First system of the slice.
+        stop (int): System after the last one of the slice.
+        system_atom_offsets (Sequence[int]): First atom of every system of
+            ``state``, followed by ``n_atoms``.
+
+    Returns:
+        SimState: The systems as a new state, with groups numbered from 0.
+    """
+    atom_start, atom_stop = system_atom_offsets[start], system_atom_offsets[stop]
+    first_group, last_group = state.group_idx[[start, stop - 1]].tolist()
+
+    def take(values: Any, first: int, last: int) -> Any:
+        if isinstance(values, torch.Tensor):
+            return values[first:last].clone()
+        return _map_tensor_fields(
+            values, lambda t: t[first:last].clone() if t.ndim else t
+        )
+
+    attrs: dict[str, Any] = dict(get_attrs_for_scope(state, "global"))
+    for name, val in get_attrs_for_scope(state, "per-atom"):
+        if name not in state.atom_extras:
+            attrs[name] = take(val, atom_start, atom_stop)
+    for name, val in get_attrs_for_scope(state, "per-system"):
+        if name not in state.system_extras:
+            attrs[name] = take(val, start, stop)
+    for name, val in get_attrs_for_scope(state, "per-group"):
+        attrs[name] = take(val, first_group, last_group + 1)
+    attrs["system_idx"] -= start
+    attrs["group_idx"] -= first_group
+    attrs["_system_extras"] = {
+        key: take(val, start, stop) for key, val in state.system_extras.items()
+    }
+    attrs["_atom_extras"] = {
+        key: take(val, atom_start, atom_stop) for key, val in state.atom_extras.items()
+    }
+    attrs["_constraints"] = (
+        _split_constraints(state, range(start, stop), system_atom_offsets)
+        if state.constraints
+        else []
+    )
+    return type(state)(**attrs)
 
 
 def _split_constraints(

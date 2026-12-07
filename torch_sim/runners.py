@@ -765,6 +765,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         pbar_kwargs.setdefault("disable", None)
         tqdm_pbar = tqdm(total=initial_state.n_systems, **pbar_kwargs)
 
+    n_unconverged = 0
     while True:
         result = autobatcher.next_batch(state, convergence_tensor)
         newly_converged = result[1]
@@ -785,12 +786,11 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                 model,
                 step,
             )
-        if result[0] is None:
-            # All states have converged, collect the final converged states
-            all_converged_states.extend(result[1])
-            break
-        state, converged_states = result
+        next_state, converged_states = result
         all_converged_states.extend(converged_states)
+        if next_state is None:  # all states have converged
+            break
+        state = next_state
         active_og_sys_idx = autobatcher.system_indices(autobatcher.current_idx)
 
         # need to update the trajectory reporter if any states have converged
@@ -815,21 +815,31 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             step[active_og_sys_idx] += 1
             exceeded_max_steps = step > max_steps
             if exceeded_max_steps.all():
-                msg = (
-                    f"All systems have reached the maximum number of steps: {max_steps}."
-                )
-                warnings.warn(msg, stacklevel=2)
-                logger.warning(msg)
                 break
 
         if last_energy is None:
             raise ValueError("last_energy cannot be None")
-        convergence_tensor = convergence_fn(state, last_energy)  # ty:ignore[invalid-argument-type]
-        # Mark states that exceeded max steps as converged to remove them from batch
-        convergence_tensor = convergence_tensor | exceeded_max_steps[active_og_sys_idx]
+        convergence_tensor = convergence_fn(state, last_energy)
+        # Retire systems that exceeded max steps from the batch, counting the
+        # groups that retire unconverged
+        exceeded = exceeded_max_steps[active_og_sys_idx]
+        unconverged = torch.zeros(state.n_groups, device=state.device).index_add(
+            0, state.group_idx, (exceeded & ~convergence_tensor).to(torch.float32)
+        )
+        n_unconverged += int((unconverged > 0).sum())
+        convergence_tensor = convergence_tensor | exceeded
 
     if trajectory_reporter:
         trajectory_reporter.finish()
+    if n_unconverged:
+        grouped = initial_state.n_groups < initial_state.n_systems
+        msg = (
+            f"{n_unconverged} of {initial_state.n_groups} "
+            f"{'optimizer groups' if grouped else 'systems'} reached the maximum "
+            f"number of steps ({max_steps}) without converging."
+        )
+        warnings.warn(msg, stacklevel=2)
+        logger.warning(msg)
 
     if autobatcher:
         final_states_ordered = autobatcher.restore_original_order(all_converged_states)

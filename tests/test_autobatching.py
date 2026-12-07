@@ -4,6 +4,7 @@ import pytest
 import torch
 
 import torch_sim as ts
+from tests.conftest import DEVICE, DTYPE
 from torch_sim.autobatching import (
     BinningAutoBatcher,
     InFlightAutoBatcher,
@@ -538,6 +539,11 @@ def test_binning_auto_batcher_keeps_the_order_of_each_bin(
     restored = ts.concatenate_states(batcher.restore_original_order([batch]))
     assert torch.equal(restored.positions, grouped.positions)
     assert torch.equal(restored.group_idx, grouped.group_idx)
+    too_small = BinningAutoBatcher(
+        model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=1.0
+    )
+    with pytest.raises(ValueError, match=f"optimizer group with index {expected_bin[0]}"):
+        too_small.load_states(grouped)
 
 
 def test_in_flight_auto_batcher_restore_order_with_grouped_state(
@@ -1027,34 +1033,91 @@ def test_in_flight_max_iterations(
         assert batcher.iteration_count[idx] == max_iterations
 
 
-def test_in_flight_max_iterations_completes_whole_group(
-    si_double_sim_state: ts.SimState,
-    lj_model: LennardJonesModel,
+def test_in_flight_max_iterations_counts_each_group(
+    si_sim_state: ts.SimState, lj_model: LennardJonesModel
 ) -> None:
-    grouped_state = si_double_sim_state.clone()
-    grouped_state.group_idx = torch.zeros(
-        grouped_state.n_systems, device=grouped_state.device, dtype=torch.long
-    )
+    """Groups that join a batch later get their own iteration count, so with room for
+    two groups each unconverged group stops after max_iterations of its own."""
+    states = []
+    for idx in range(4):
+        state = si_sim_state.clone()
+        state.positions = state.positions + 0.01 * idx
+        states.append(state)
     batcher = InFlightAutoBatcher(
         model=lj_model,
         memory_scales_with="n_atoms",
-        max_memory_scaler=800.0,
-        max_iterations=1,
+        max_memory_scaler=2 * si_sim_state.n_atoms,
+        max_iterations=3,
     )
-    batcher.load_states(grouped_state)
+    batcher.load_states(states)
 
-    state, [] = batcher.next_batch(None, None)
-    assert state is not None
-    assert state.n_systems == grouped_state.n_systems
-    assert state.n_groups == 1
+    batch, completed = batcher.next_batch(None, None)
+    batches = []
+    while batch is not None and len(batches) < 10:  # max_iterations must end it
+        batches.append(list(batcher.current_idx))
+        converged = torch.zeros(batch.n_systems, dtype=torch.bool)
+        converged[0] = len(batches) == 1  # only group 0 converges, after 1 iteration
+        batch, newly_completed = batcher.next_batch(batch, converged)
+        completed.extend(newly_completed)
 
-    convergence_tensor = torch.zeros(state.n_systems, dtype=torch.bool)
-    next_state, completed_states = batcher.next_batch(state, convergence_tensor)
+    assert batch is None
+    assert batches == [[0, 1], [1, 2], [1, 2], [2, 3], [3], [3]]
+    assert batcher.iteration_count == [1, 3, 3, 3]
+    assert batcher.completed_idx_og_order == [0, 1, 2, 3]
+    restored = batcher.restore_original_order(completed)
+    for state, expected in zip(restored, states, strict=True):
+        assert torch.equal(state.positions, expected.positions)
 
-    assert next_state is None
-    assert len(completed_states) == 1
-    assert completed_states[0].n_systems == grouped_state.n_systems
-    assert completed_states[0].n_groups == 1
+
+@pytest.mark.parametrize("source", ["iterator", "list", "batched"])
+@pytest.mark.parametrize("max_memory_scaler", [4, 5, 8])
+def test_in_flight_restores_mixed_groups_with_random_convergence(
+    lj_model: LennardJonesModel, source: str, max_memory_scaler: int
+) -> None:
+    """Multi-system groups and single systems come back in their original order
+    however the batch fills and drains."""
+    group_sizes = [3, 1, 1, 1, 4, 2]
+    items = []
+    for item_idx, n_systems in enumerate([3, 2, 1, 4, 2]):
+        positions = [
+            [float(item_idx), float(sys_idx), 0.0] for sys_idx in range(n_systems)
+        ]
+        item = ts.SimState(
+            positions=torch.tensor(positions, device=DEVICE, dtype=DTYPE),
+            masses=torch.ones(n_systems, device=DEVICE, dtype=DTYPE),
+            cell=torch.eye(3, device=DEVICE, dtype=DTYPE).repeat(n_systems, 1, 1),
+            pbc=False,
+            atomic_numbers=torch.full((n_systems,), 18, device=DEVICE),
+            system_idx=torch.arange(n_systems, device=DEVICE),
+        )
+        if item_idx in (0, 3, 4):  # one group of all systems, else one per system
+            item.group_idx = torch.zeros(n_systems, dtype=torch.long, device=DEVICE)
+        items.append(item)
+    loaded = ts.concatenate_states(items)
+    assert torch.bincount(loaded.group_idx).tolist() == group_sizes
+    batcher = InFlightAutoBatcher(
+        model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=max_memory_scaler
+    )
+    batcher.load_states(
+        {"iterator": iter(items), "list": items, "batched": loaded}[source]
+    )
+    generator = torch.Generator().manual_seed(0)
+
+    batch, completed = batcher.next_batch(None, None)
+    while batch is not None:
+        # each batch lists its groups in the order of current_idx
+        group_ids = batcher.current_idx
+        assert batch.n_groups == len(group_ids)
+        assert torch.bincount(batch.group_idx).tolist() == [
+            group_sizes[group_id] for group_id in group_ids
+        ]
+        converged = torch.rand(batch.n_systems, generator=generator) < 0.5
+        batch, newly_completed = batcher.next_batch(batch, converged)
+        completed.extend(newly_completed)
+
+    restored = ts.concatenate_states(batcher.restore_original_order(completed))
+    assert torch.equal(restored.positions, loaded.positions)
+    assert torch.equal(restored.group_idx, loaded.group_idx)
 
 
 @pytest.mark.parametrize(

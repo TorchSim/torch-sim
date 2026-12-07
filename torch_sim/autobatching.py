@@ -31,7 +31,12 @@ import torch
 import torch_sim as ts
 from torch_sim.models.interface import ModelInterface
 from torch_sim.neighbors import torchsim_nl
-from torch_sim.state import SimState, detach_state_graph
+from torch_sim.state import (
+    SimState,
+    _select_systems,
+    _slice_system_range,
+    detach_state_graph,
+)
 from torch_sim.typing import MemoryScaling
 
 
@@ -703,7 +708,7 @@ class BinningAutoBatcher[T: SimState]:
         max_metric_idx = self.memory_scalers.index(max_metric_value)
         if max_metric_value > self.max_memory_scaler:
             raise ValueError(
-                f"Max metric of system with index {max_metric_idx} in states: "
+                f"Max metric of optimizer group with index {max_metric_idx} in states: "
                 f"{max(self.memory_scalers)} is greater than max_metric "
                 f"{self.max_memory_scaler}, please set a larger max_metric "
                 f"or run smaller systems metric."
@@ -1021,6 +1026,10 @@ class InFlightAutoBatcher[T: SimState]:
                 batched, self.memory_scales_with, self.cutoff
             )
             self._group_offsets = _group_system_offsets(batched)
+            self._system_atom_offsets = [
+                0,
+                *accumulate(batched.n_atoms_per_system.tolist()),
+            ]
             self._pending.extend(
                 (group_id, scaler, None)
                 for group_id, scaler in enumerate(self.memory_scalers)
@@ -1114,7 +1123,15 @@ class InFlightAutoBatcher[T: SimState]:
             if group_state is not None:
                 new_states.append(group_state)
         if self._batched is not None and new_idx:
-            return [self._batched[self.system_indices(new_idx)]]
+            # pending groups are admitted in order, so they are consecutive systems
+            return [
+                _slice_system_range(
+                    self._batched,
+                    self._group_offsets[new_idx[0]],
+                    self._group_offsets[new_idx[-1] + 1],
+                    self._system_atom_offsets,
+                )
+            ]
         return new_states
 
     def _delete_old_states(self, completed_idx: list[int]) -> None:
@@ -1276,9 +1293,9 @@ class InFlightAutoBatcher[T: SimState]:
         remaining: T | None = updated_state
         if completed_idx:
             system_done = group_done[group_idx]
-            completed_states = updated_state[torch.where(system_done)[0]].split_groups()
+            completed_states = _select_systems(updated_state, system_done).split_groups()
             remaining = (
-                updated_state[torch.where(~system_done)[0]]
+                _select_systems(updated_state, ~system_done)
                 if len(completed_idx) < updated_state.n_groups
                 else None
             )
