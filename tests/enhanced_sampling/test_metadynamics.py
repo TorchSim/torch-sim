@@ -1,220 +1,262 @@
+import numpy as np
 import pytest
 import torch
 from ase.build import molecule
+from scipy.spatial.transform import Rotation
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
-from torch_sim.enhanced_sampling.metadynamics import EPS, LogfermiWallModel, RMSDCVModel
-from torch_sim.models.interface import SumModel
+from torch_sim.enhanced_sampling.metadynamics import LogfermiWallModel, RMSDCVModel
+from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
-from torch_sim.units import UnitConversion
 
 
-@pytest.fixture
-def ragged_state() -> ts.SimState:
-    """Two molecules with different atom counts in one batch."""
-    return ts.io.atoms_to_state([molecule("CH3CH2OH"), molecule("H2O")], DEVICE, DTYPE)
+def _states(*names: str) -> ts.SimState:
+    return ts.io.atoms_to_state([molecule(name) for name in names], DEVICE, DTYPE)
 
 
-class TestLogfermiWall:
-    def test_output_shapes(self, ragged_state: ts.SimState) -> None:
-        wall = LogfermiWallModel(radius=10.0, device=DEVICE, dtype=DTYPE)
-        output = wall(ragged_state)
-        assert output["energy"].shape == (2,)
-        assert output["forces"].shape == (ragged_state.n_atoms, 3)
-
-    def test_energy_negligible_deep_inside(self, ethanol_state: ts.SimState) -> None:
-        wall = LogfermiWallModel(radius=50.0, device=DEVICE, dtype=DTYPE)
-        output = wall(ethanol_state)
-        assert output["energy"].abs().max() < 1e-10
-        assert output["forces"].abs().max() < 1e-10
-
-    def test_restoring_force_outside_wall(self, ethanol_state: ts.SimState) -> None:
-        state = ethanol_state
-        state.positions = state.positions + torch.tensor([20.0, 0.0, 0.0])
-        wall = LogfermiWallModel(radius=5.0, device=DEVICE, dtype=DTYPE)
-        output = wall(state)
-        assert output["energy"].min() > 0
-        # all atoms sit at x ~ 20 > radius, so forces must point back toward origin
-        assert (output["forces"][:, 0] < 0).all()
-
-    def test_forces_match_autograd(self, ragged_state: ts.SimState) -> None:
-        state = ragged_state
-        wall = LogfermiWallModel(radius=2.0, beta=3.0, device=DEVICE, dtype=DTYPE)
-        analytic = wall(state)["forces"]
-
-        positions = state.positions.detach().clone().requires_grad_()
-        dvec = positions
-        r = torch.norm(dvec, dim=-1) + EPS
-        v_atom = wall.k_wall * torch.nn.functional.softplus(wall.beta * (r - wall.radius))
-        expected = -torch.autograd.grad(v_atom.sum(), positions)[0]
-        torch.testing.assert_close(analytic, expected, atol=1e-10, rtol=1e-8)
-
-    def test_per_system_center(self, ragged_state: ts.SimState) -> None:
-        # centering the wall on each molecule's first atom changes nothing
-        # qualitatively, but exercises the (n_systems, 3) center branch
-        first_atom_idx = torch.tensor([0, ragged_state.system_idx.tolist().count(0)])
-        center = ragged_state.positions[first_atom_idx]
-        wall = LogfermiWallModel(radius=5.0, center=center, device=DEVICE, dtype=DTYPE)
-        output = wall(ragged_state)
-        assert torch.isfinite(output["energy"]).all()
-        assert torch.isfinite(output["forces"]).all()
+def _perturbed(state: ts.SimState, seed: int, scale: float = 0.15) -> ts.SimState:
+    gen = torch.Generator().manual_seed(seed)
+    noise = torch.randn(state.positions.shape, generator=gen, dtype=DTYPE)
+    out = state.clone()
+    out.positions = out.positions + scale * noise
+    return out
 
 
-class TestRMSDCV:
-    def test_first_call_seeds_and_returns_zero(self, ragged_state: ts.SimState) -> None:
-        bias = RMSDCVModel(device=DEVICE, dtype=DTYPE)
-        output = bias(ragged_state)
-        assert output["energy"].abs().max() == 0
-        assert output["forces"].abs().max() == 0
-        assert bias.ref_buf is not None
-        assert bias.ref_buf.shape == (1, ragged_state.n_atoms, 3)
+def _fd_forces(model: ModelInterface, state: ts.SimState, delta: float = 1e-5):
+    """Central-difference forces -dE/dx over every coordinate."""
+    forces = torch.zeros_like(state.positions)
+    for atom in range(state.n_atoms):
+        for coord in range(3):
+            shifted = []
+            for sign in (1, -1):
+                moved = state.clone()
+                moved.positions[atom, coord] += sign * delta
+                shifted.append(model(moved)["energy"].sum())
+            forces[atom, coord] = -(shifted[0] - shifted[1]) / (2 * delta)
+    return forces
 
-    def test_unmoved_state_feels_full_bias(self, ragged_state: ts.SimState) -> None:
-        k_push = 0.02
-        bias = RMSDCVModel(
-            k_push=k_push, update_interval=1000, device=DEVICE, dtype=DTYPE
+
+@pytest.mark.parametrize(
+    "center",
+    [None, [0.2, 0.1, -0.3], [[0.2, 0.1, -0.3], [1.0, 0.0, 0.5]]],
+    ids=["origin", "shared", "per-system"],
+)
+def test_wall_energy_and_forces(center: list | None) -> None:
+    """Wall energy follows the log-Fermi formula and forces are its gradient."""
+    state = _states("CH3CH2OH", "H2O")
+    state.positions = state.positions + torch.tensor([1.0, -0.5, 0.3], dtype=DTYPE)
+    wall = LogfermiWallModel(radius=1.2, k_wall=0.4, beta=5.0, center=center)
+    out = wall(state)
+
+    positions = state.positions.clone().requires_grad_()
+    center_t = torch.tensor(center or [0.0, 0.0, 0.0], dtype=DTYPE).reshape(-1, 3)
+    dist = (positions - center_t.expand(2, 3)[state.system_idx]).norm(dim=-1)
+    atom_energy = 0.4 * torch.log1p(torch.exp(5.0 * (dist - 1.2)))
+    expected = torch.stack([atom_energy[state.system_idx == idx].sum() for idx in (0, 1)])
+    (grad,) = torch.autograd.grad(expected.sum(), positions)
+    # analytic and autograd paths share the formula, so only round-off separates them
+    torch.testing.assert_close(out["energy"], expected, rtol=1e-13, atol=0)
+    torch.testing.assert_close(out["forces"], -grad, rtol=1e-12, atol=1e-14)
+    assert out["PE_FermiWall"] is out["energy"]
+
+
+def test_wall_negligible_inside_and_restoring_outside() -> None:
+    """Atoms well inside feel nothing; atoms outside are pulled back to the center."""
+    state = _states("CH3CH2OH")
+    wall = LogfermiWallModel(radius=10.0, k_wall=0.5, beta=20.0)
+    inside = wall(state)
+    # beta * (r - radius) <= -150 for every atom, so exp(-150) bounds the energy
+    assert inside["energy"].item() < 1e-60
+    assert inside["forces"].abs().max() < 1e-60
+
+    state.positions = state.positions + torch.tensor([20.0, 0.0, 0.0], dtype=DTYPE)
+    outside = wall(state)["forces"]
+    # deep outside the force saturates at k_wall * beta along -r_hat
+    r_hat = state.positions / state.positions.norm(dim=-1, keepdim=True)
+    torch.testing.assert_close(outside, -0.5 * 20.0 * r_hat, rtol=1e-12, atol=0)
+
+
+def _rmsd_oracle(
+    current: torch.Tensor, refs: list[torch.Tensor], k_push: float, alpha: float
+) -> float:
+    """Bias energy of one system via scipy's proper-rotation alignment."""
+    energy = 0.0
+    cur = (current - current.mean(dim=0)).numpy()
+    for ref in refs:
+        ref_c = (ref - ref.mean(dim=0)).numpy()
+        _, rssd = Rotation.align_vectors(ref_c, cur)
+        energy += k_push * np.exp(-alpha * rssd**2 / len(cur))
+    return energy
+
+
+def test_rmsd_energy_matches_independent_alignment() -> None:
+    """Energy matches a scipy Kabsch oracle, incl. mirror images, masks and batches."""
+    base = _states("CH3CH2OH", "H2O")
+    mask = torch.ones(base.n_atoms, dtype=torch.bool)
+    mask[[0, 2, 9]] = False
+    k_push, alpha = [0.3, 0.1], [1.3, 0.5]
+    bias = RMSDCVModel(k_push, alpha, n_refs=5, update_interval=1, atom_mask=mask)
+    seq = [_perturbed(base, seed) for seed in range(3)]
+    # the mirror image of ethanol cannot be rotated onto it: an alignment that
+    # allowed reflections would report RMSD 0 and the full k_push
+    mirrored = _perturbed(base, 3)
+    mirrored.positions[:, 0] *= -1
+    for state in seq:
+        bias(state)
+    out = bias(mirrored)
+
+    refs = [state.positions[mask] for state in seq]
+    idx = base.system_idx[mask]
+    for sys_idx in range(2):
+        expected = _rmsd_oracle(
+            mirrored.positions[mask][idx == sys_idx],
+            [ref[idx == sys_idx] for ref in refs],
+            k_push[sys_idx],
+            alpha[sys_idx],
         )
-        bias(ragged_state)  # seed
-        output = bias(ragged_state)
-        expected = k_push * UnitConversion.Hartree_to_eV
-        torch.testing.assert_close(
-            output["energy"],
-            torch.full((2,), expected, device=DEVICE, dtype=DTYPE),
-        )
-        # rmsd^2 = 0 is a stationary point of the bias, so forces vanish
-        assert output["forces"].abs().max() < 1e-8
-
-    def test_rotation_translation_invariance(self, ethanol_state: ts.SimState) -> None:
-        bias = RMSDCVModel(k_push=0.02, update_interval=1000, device=DEVICE, dtype=DTYPE)
-        bias(ethanol_state)  # seed
-        reference_energy = bias(ethanol_state)["energy"]
-
-        angle = torch.tensor(0.3, dtype=DTYPE)
-        cos_a, sin_a = torch.cos(angle), torch.sin(angle)
-        rot = torch.tensor(
-            [[cos_a, -sin_a, 0.0], [sin_a, cos_a, 0.0], [0.0, 0.0, 1.0]], dtype=DTYPE
-        )
-        moved = ethanol_state.clone()
-        moved.positions = moved.positions @ rot.T + torch.tensor([1.0, -2.0, 3.0])
-        output = bias(moved)
-        torch.testing.assert_close(output["energy"], reference_energy)
-
-    @pytest.mark.parametrize("name", ["CH3CH2OH", "CO2"])
-    def test_forces_match_finite_difference(self, name: str) -> None:
-        # CO2 is linear: its Kabsch covariance has repeated singular values,
-        # which gave NaN forces while autograd still ran through the SVD.
-        state = ts.io.atoms_to_state([molecule(name)], DEVICE, DTYPE)
-        bias = RMSDCVModel(
-            k_push=0.02, alpha_width=1.0, update_interval=1000, device=DEVICE, dtype=DTYPE
-        )
-        bias(state)  # seed
-        perturbed = state.clone()
-        torch.manual_seed(42)
-        perturbed.positions = perturbed.positions + 0.1 * torch.randn_like(
-            perturbed.positions
-        )
-        forces = bias(perturbed)["forces"]
-        assert torch.isfinite(forces).all()
-
-        delta = 1e-6
-        last = state.n_atoms - 1
-        for atom, coord in [(0, 0), (1, 1), (last, 2)]:
-            plus = perturbed.clone()
-            plus.positions[atom, coord] += delta
-            minus = perturbed.clone()
-            minus.positions[atom, coord] -= delta
-            e_plus = bias(plus)["energy"].sum()
-            e_minus = bias(minus)["energy"].sum()
-            numerical = -(e_plus - e_minus) / (2 * delta)
-            torch.testing.assert_close(
-                forces[atom, coord], numerical, atol=1e-6, rtol=1e-4
-            )
-
-    def test_buffer_capped_at_n_refs(self, ethanol_state: ts.SimState) -> None:
-        bias = RMSDCVModel(n_refs=3, update_interval=1, device=DEVICE, dtype=DTYPE)
-        for _ in range(6):
-            bias(ethanol_state)
-        assert bias.ref_buf is not None
-        assert bias.ref_buf.shape[0] == 3
-
-    @pytest.mark.parametrize(("n_calls", "n_expected"), [(3, 1), (4, 2), (6, 2), (7, 3)])
-    def test_update_interval_deposition(
-        self, ethanol_state: ts.SimState, n_calls: int, n_expected: int
-    ) -> None:
-        # The seed on call 1 does not advance the counter, so with
-        # update_interval=3 the deposits land on calls 4 and 7.
-        bias = RMSDCVModel(n_refs=100, update_interval=3, device=DEVICE, dtype=DTYPE)
-        for _ in range(n_calls):
-            bias(ethanol_state)
-        assert bias.ref_buf is not None
-        assert bias.ref_buf.shape[0] == n_expected
-
-    def test_atom_mask_zeroes_fixed_atom_forces(self, ethanol_state: ts.SimState) -> None:
-        mask = torch.ones(ethanol_state.n_atoms, dtype=torch.bool)
-        mask[:3] = False
-        bias = RMSDCVModel(
-            atom_mask=mask, update_interval=1000, device=DEVICE, dtype=DTYPE
-        )
-        bias(ethanol_state)  # seed
-        perturbed = ethanol_state.clone()
-        torch.manual_seed(7)
-        perturbed.positions = perturbed.positions + 0.2 * torch.randn_like(
-            perturbed.positions
-        )
-        output = bias(perturbed)
-        assert output["forces"][:3].abs().max() == 0
-        assert output["forces"][3:].abs().max() > 0
-
-    def test_mask_must_cover_every_system(self, ragged_state: ts.SimState) -> None:
-        mask = torch.ones(ragged_state.n_atoms, dtype=torch.bool)
-        mask[ragged_state.system_idx == 1] = False
-        bias = RMSDCVModel(atom_mask=mask, device=DEVICE, dtype=DTYPE)
-        with pytest.raises(ValueError, match="selects no atoms"):
-            bias(ragged_state)
-
-    def test_reset(self, ethanol_state: ts.SimState) -> None:
-        bias = RMSDCVModel(device=DEVICE, dtype=DTYPE)
-        bias(ethanol_state)
-        bias.reset()
-        assert bias.ref_buf is None
-        output = bias(ethanol_state)  # re-seeds without error
-        assert output["energy"].abs().max() == 0
+        assert out["energy"][sys_idx].item() == pytest.approx(expected, rel=1e-12)
+    assert out["energy"][0] < k_push[0] * 0.9  # mirror image is not superimposable
 
 
-class TestIntegrationWithSumModel:
-    @pytest.fixture
-    def lj_model(self) -> LennardJonesModel:
-        # molecule-scale parameters; the shared lj_model fixture is sized for
-        # argon and would blow a 1 A bonded molecule apart in a few steps
-        return LennardJonesModel(
-            sigma=2.0,
-            epsilon=0.01,
-            device=DEVICE,
-            dtype=DTYPE,
-            compute_forces=True,
-            cutoff=5.0,
-        )
+@pytest.mark.parametrize("names", [("CH3CH2OH", "H2O"), ("CO2",)])
+def test_rmsd_forces_match_finite_differences(names: tuple[str, ...]) -> None:
+    """Forces are -dE/dx for every coordinate, incl. linear CO2 and masked atoms."""
+    base = _states(*names)
+    mask = torch.ones(base.n_atoms, dtype=torch.bool)
+    mask[0] = False
+    k_push = [0.3, 0.1][: base.n_systems]
+    # update_interval far above the number of calls: no deposits during the FD sweep
+    bias = RMSDCVModel(k_push, 1.0, n_refs=3, update_interval=10_000, atom_mask=mask)
+    bias(base)
+    bias.push_reference(_perturbed(base, 1))
+    state = _perturbed(base, 2, scale=0.1)
+    forces = bias(state)["forces"]
+    assert forces[0].abs().max() == 0  # masked atom feels no bias
+    # central differences with delta=1e-5 carry ~1e-10 truncation error
+    torch.testing.assert_close(forces, _fd_forces(bias, state), atol=1e-9, rtol=0)
 
-    def test_nvt_with_wall_and_rmsd_bias(
-        self, lj_model: LennardJonesModel, ethanol_state: ts.SimState
-    ) -> None:
-        wall = LogfermiWallModel(radius=6.0, device=DEVICE, dtype=DTYPE)
-        bias = RMSDCVModel(k_push=0.005, update_interval=2, device=DEVICE, dtype=DTYPE)
-        model = SumModel(lj_model, wall, bias)
 
-        final_state = ts.integrate(
-            system=ethanol_state,
-            model=model,
-            integrator=ts.Integrator.nvt_langevin,
-            n_steps=10,
-            timestep=0.001,
-            temperature=300,
-        )
-        assert torch.isfinite(final_state.positions).all()
-        assert torch.isfinite(final_state.energy).all()
-        assert bias.ref_buf is not None
-        assert bias.ref_buf.shape[0] > 1
-        # the labelled energies survive SumModel and land on the state as extras
-        assert final_state.PE_FermiWall.shape == (1,)
-        assert final_state.PE_RMSDCV.shape == (1,)
+def test_rmsd_full_bias_and_invariance_at_reference() -> None:
+    """At a reference (moved rigidly) each system feels exactly its own k_push."""
+    state = _states("CH3CH2OH", "H2O")
+    bias = RMSDCVModel([0.3, 0.1], 2.0, update_interval=10_000)
+    bias(state)
+    rot = torch.tensor(Rotation.from_euler("xyz", [0.3, -1.2, 2.0]).as_matrix())
+    moved = state.clone()
+    moved.positions = moved.positions @ rot.T + torch.tensor([1.0, -2.0, 3.0])
+    out = bias(moved)
+    torch.testing.assert_close(out["energy"], torch.tensor([0.3, 0.1], dtype=DTYPE))
+    # RMSD = 0 is a stationary point of the bias
+    assert out["forces"].abs().max() < 1e-12
+
+
+@pytest.mark.parametrize(
+    ("n_refs", "update_interval", "n_calls", "deposit_calls"),
+    [
+        (10, 1, 4, [0, 1, 2, 3]),
+        (2, 1, 4, [2, 3]),  # oldest references drop out first
+        (10, 3, 7, [0, 3, 6]),  # the seeding call 0 does not count toward the phase
+        (10, 3, 6, [0, 3]),
+        (2, 2, 7, [4, 6]),
+    ],
+)
+def test_rmsd_deposition_schedule(
+    n_refs: int, update_interval: int, n_calls: int, deposit_calls: list[int]
+) -> None:
+    """References are deposited on the documented calls, capped at n_refs and saved."""
+    base = _states("CH3CH2OH")
+    bias = RMSDCVModel(0.1, 1.0, n_refs=n_refs, update_interval=update_interval)
+    states = [_perturbed(base, seed) for seed in range(n_calls)]
+    for state in states:
+        bias(state)
+    assert bias.refs is not None
+    expected = torch.stack(
+        [
+            states[idx].positions - states[idx].positions.mean(dim=0)
+            for idx in deposit_calls
+        ]
+    )
+    torch.testing.assert_close(bias.refs, expected, rtol=0, atol=1e-15)
+    # state_dict carries the references and the deposition phase
+    restored = RMSDCVModel(0.1, 1.0, n_refs=n_refs, update_interval=update_interval)
+    restored.load_state_dict(bias.state_dict())
+    for probe in (_perturbed(base, 100 + idx) for idx in range(update_interval)):
+        torch.testing.assert_close(restored(probe), bias(probe), rtol=0, atol=0)
+    assert restored.n_calls == bias.n_calls
+    assert torch.equal(restored.refs, bias.refs)
+
+
+def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
+    """Empty per-system masks, a new batch without reset and counts < 1 raise."""
+    state = _states("CH3CH2OH", "H2O")
+    mask = state.system_idx == 0
+    with pytest.raises(ValueError, match=r"selects no atoms in system\(s\) \[1\]"):
+        RMSDCVModel(0.1, 1.0, atom_mask=mask)(state)
+
+    bias = RMSDCVModel(0.1, 1.0)
+    bias(state)
+    with pytest.raises(ValueError, match="call reset"):
+        bias(_states("H2O"))
+    bias.reset()
+    assert (bias.refs, bias.n_calls) == (None, 0)
+    fresh, moved = RMSDCVModel(0.1, 1.0), _perturbed(_states("H2O"), 0)
+    for model in (bias, fresh):
+        assert model(_states("H2O"))["energy"].item() == 0  # (re-)seeds
+    torch.testing.assert_close(bias(moved), fresh(moved), rtol=0, atol=0)
+
+    for kwargs in ({"n_refs": 0}, {"update_interval": 0}):
+        with pytest.raises(ValueError, match="must be >= 1"):
+            RMSDCVModel(0.1, 1.0, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "make_model",
+    [
+        lambda: LogfermiWallModel(radius=1.0, k_wall=0.3, beta=4.0),
+        lambda: RMSDCVModel([0.2, 0.1, 0.3], [1.5, 0.7, 1.0], update_interval=1),
+    ],
+    ids=["wall", "rmsd"],
+)
+def test_batched_matches_single_systems(make_model) -> None:
+    """A batch gives each system the energy and forces it gets on its own."""
+    moves = [_perturbed(_states("CH3CH2OH", "H2O", "CO2"), seed) for seed in range(3)]
+
+    def last_output(model: ModelInterface, idx: int | None) -> dict[str, torch.Tensor]:
+        for moved in moves:
+            out = model(moved if idx is None else moved[idx])
+        return out
+
+    batched = last_output(make_model(), None)
+    for idx in range(3):
+        model = make_model()
+        if isinstance(model, RMSDCVModel):  # keep each system's own parameters
+            model.k_push, model.alpha = model.k_push[idx], model.alpha[idx]
+        single = last_output(model, idx)
+        atoms = moves[0].system_idx == idx
+        torch.testing.assert_close(single["energy"], batched["energy"][idx : idx + 1])
+        torch.testing.assert_close(single["forces"], batched["forces"][atoms])
+
+
+def test_nvt_with_wall_and_rmsd_bias(ethanol_state: ts.SimState) -> None:
+    """Under SumModel the state energy is the sum of the labelled bias energies."""
+    lj_model = LennardJonesModel(sigma=2.0, epsilon=0.01, cutoff=5.0)
+    wall = LogfermiWallModel(radius=1.5, k_wall=0.3, beta=10.0)
+    bias = RMSDCVModel(0.1, 1.5, update_interval=2)
+    ethanol_state.rng = 0
+    final = ts.integrate(
+        system=ethanol_state,
+        model=SumModel(lj_model, wall, bias),
+        integrator=ts.Integrator.nvt_langevin,
+        n_steps=10,
+        timestep=0.001,
+        temperature=300,
+    )
+    # init + 10 steps = 11 calls: seed, then deposits on calls 2, 4, ..., 10
+    assert bias.refs is not None
+    assert len(bias.refs) == 6
+    assert final.PE_RMSDCV.item() > 0
+    torch.testing.assert_close(final.PE_FermiWall, wall(final)["energy"])
+    torch.testing.assert_close(
+        final.energy, lj_model(final)["energy"] + final.PE_FermiWall + final.PE_RMSDCV
+    )

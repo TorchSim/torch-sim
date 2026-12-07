@@ -6,6 +6,7 @@ from ase.build import molecule
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
+from torch_sim.integrators.md import MDState
 from torch_sim.models.interface import ModelInterface
 
 
@@ -63,7 +64,19 @@ def harmonic_model(ethanol_state: ts.SimState) -> HarmonicModel:
     return HarmonicModel(ethanol_state.positions.clone(), k=2.0)
 
 
+class RecordingReporter:
+    """Duck-typed TrajectoryReporter that keeps a copy of every reported state."""
+
+    def __init__(self) -> None:
+        self.steps: list[int] = []
+        self.states: list[MDState] = []
+
+    def report(self, state: MDState, step: int, _model: ModelInterface) -> None:
+        self.steps.append(step)
+        self.states.append(state.clone())
+
+
 @pytest.fixture
-def make_harmonic_model() -> type[HarmonicModel]:
-    """The harmonic-well class, for tests that need wells on other geometries."""
-    return HarmonicModel
+def reporter() -> RecordingReporter:
+    """Reporter that records every reported step and state."""
+    return RecordingReporter()
