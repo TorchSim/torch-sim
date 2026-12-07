@@ -57,9 +57,12 @@ def test_loss_terms() -> None:
     target = (global_x - 4.0) / 2.0
     expected_recon = (model.decoder(model.encoder(target)) - target).pow(2).mean()
     latent = model.encoder((local_x - 4.0) / 2.0)
-    expected_skew = torch.log1p(torch.exp(-skewness(latent).pow(2)))
+    # skewness is shift and scale invariant, but rescaling the latent changes its
+    # rounding by up to ~2e-14 relative, so take it of the scaled latent loss() uses
+    expected_skew = torch.log1p(torch.exp(-skewness((latent - 0.3) / 0.5).pow(2)))
     torch.testing.assert_close(reconstruction, expected_recon, rtol=1e-14, atol=0)
-    torch.testing.assert_close(skew_loss, expected_skew, rtol=1e-14, atol=0)
+    # log1p(exp(x)) and softplus(x) agree to within one ulp here
+    torch.testing.assert_close(skew_loss, expected_skew, rtol=1e-15, atol=0)
     torch.testing.assert_close(total, reconstruction + 0.7 * skew_loss)
     # the forward pass standardizes raw descriptors and scales the latent
     torch.testing.assert_close(model(local_x), (latent - 0.3) / 0.5)
