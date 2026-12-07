@@ -1003,6 +1003,11 @@ def test_in_flight_max_iterations(
     state, [] = batcher.next_batch(None, None)
     assert state is not None
 
+    # flags are rejected unless boolean: ~1 == -2 would never complete a group
+    for dtype in (torch.long, torch.float32):
+        with pytest.raises(TypeError, match=f"must be boolean, got {dtype}"):
+            batcher.next_batch(state, torch.zeros(state.n_systems, dtype=dtype))
+
     # Create a convergence tensor that never converges
     convergence_tensor = torch.zeros(state.n_systems, dtype=torch.bool)
 
@@ -1014,6 +1019,8 @@ def test_in_flight_max_iterations(
         iteration_count += 1
         state, completed_states = batcher.next_batch(state, convergence_tensor)
         all_completed_states.extend(completed_states)
+        # retiring groups at max_iterations leaves the caller's flags as they are
+        assert not convergence_tensor.any()
 
         # Update convergence tensor for next iteration (still all False)
         if state is not None:

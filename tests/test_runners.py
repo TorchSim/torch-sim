@@ -944,14 +944,15 @@ def test_static_with_autobatcher_and_reporting(
         initial_sim_states, lj_model.device, lj_model.dtype
     )
     if group_idx is not None:
-        batched_initial_state.group_idx = torch.tensor(group_idx)
+        batched_initial_state.group_idx = torch.tensor(
+            group_idx, device=batched_initial_state.device
+        )
     split_initial_states = batched_initial_state.split()
 
     # 2. Pre-calculate expected potential energies
-    expected_energies: list[float] = []
-    for s_init in split_initial_states:
-        energy = lj_model(s_init)["energy"]
-        expected_energies.append(energy)
+    expected_energies = [
+        lj_model(state)["energy"].item() for state in split_initial_states
+    ]
 
     uniq_energies = set(expected_energies)
     assert len(uniq_energies) == len(expected_energies), (
@@ -995,7 +996,7 @@ def test_static_with_autobatcher_and_reporting(
 
     for idx in range(len(expected_energies)):
         # Check returned properties list order
-        actual_energy = returned_props[idx]["potential_energy"]
+        actual_energy = returned_props[idx]["potential_energy"].cpu()
         err_msg = f"Energy mismatch in returned props for original state {idx}"
         np.testing.assert_allclose(
             actual_energy, expected_energies[idx], rtol=1e-5, err_msg=err_msg
@@ -1019,7 +1020,7 @@ def test_static_with_autobatcher_and_reporting(
             saved_atomic_numbers = traj.get_array("atomic_numbers")[0]
             np.testing.assert_equal(
                 saved_atomic_numbers,
-                original_state_for_traj.atomic_numbers[0],
+                original_state_for_traj.atomic_numbers[0].cpu(),
                 err_msg=f"Atomic numbers mismatch for state {idx} in {file_name=}",
             )
 

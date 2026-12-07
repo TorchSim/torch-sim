@@ -152,7 +152,9 @@ def test_group_idx_setter_validates_and_rejects_mismatched_group_attrs(
     with pytest.raises(ValueError, match=r"contiguous block of systems.*reorder them"):
         triple.group_idx = torch.tensor([0, 1, 0], device=state.device)
     with pytest.raises(ValueError, match="contiguous block of systems"):
-        SimState.from_state(triple, group_idx=torch.tensor([1, 1, 0]))
+        SimState.from_state(
+            triple, group_idx=torch.tensor([1, 1, 0], device=state.device)
+        )
     triple.group_idx = torch.tensor([0, 1, 1], device=state.device)
     with pytest.raises(
         ValueError, match=r"interleave optimizer groups.*group_idx = None`$"
@@ -494,7 +496,9 @@ def test_split_groups_keeps_each_group_together(
     ).tolist()
     assert all(group.n_groups == 1 for group in groups)
     for group in groups:
-        assert torch.equal(group.system_idx.unique(), torch.arange(group.n_systems))
+        assert torch.equal(
+            group.system_idx.unique(), torch.arange(group.n_systems, device=DEVICE)
+        )
     rejoined = ts.concatenate_states(groups)
     for attr in ("positions", "cell", "atomic_numbers", "system_idx", "group_idx"):
         assert torch.equal(getattr(rejoined, attr), getattr(concatenated, attr))

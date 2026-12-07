@@ -162,7 +162,7 @@ def test_interpolate_path_minimum_image(
 
 def test_interpolate_path_propagates_fix_atoms() -> None:
     """Every image of every band fixes the same atoms as its endpoints."""
-    fixed = [FixAtoms(atom_idx=[0])]
+    fixed = [FixAtoms(atom_idx=torch.tensor([0], device=DEVICE))]
     initial = ts.concatenate_states(
         [make_state([[0, 0, 0], [0, 1, 0]], constraints=fixed) for _ in range(2)]
     )
@@ -182,7 +182,7 @@ def fixed_pair(
     fixed: tuple[int, ...] = (0,),
     **kwargs: Any,
 ) -> ts.SimState:
-    constraints = [FixAtoms(atom_idx=list(fixed))] if fixed else []
+    constraints = [FixAtoms(atom_idx=torch.tensor(fixed, device=DEVICE))] if fixed else []
     return make_state([list(pos) for pos in positions], constraints=constraints, **kwargs)
 
 
@@ -389,7 +389,9 @@ def test_run_neb_matches_ase_neb_with_fire() -> None:
         expected = ase_neb_positions(start, end, DoubleWellModel(), n_images, fmax=fmax)
         band = result[band_idx * (n_images + 2) : (band_idx + 1) * (n_images + 2)]
         # ASE does the same float64 steps in a different summation order
-        np.testing.assert_allclose(band.positions.numpy(), expected, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(
+            band.positions.cpu().numpy(), expected, rtol=0, atol=1e-12
+        )
 
 
 def test_run_neb_matches_ase_for_a_periodic_vacancy_hop(
@@ -410,7 +412,7 @@ def test_run_neb_matches_ase_for_a_periodic_vacancy_hop(
     fixed = [idx for idx in range(len(start)) if idx != hopper - 1][:3]
     initial, final = (ts.initialize_state(atoms, DEVICE, DTYPE) for atoms in (start, end))
     for state in (initial, final):
-        state.constraints = [FixAtoms(atom_idx=fixed)]
+        state.constraints = [FixAtoms(atom_idx=torch.tensor(fixed, device=DEVICE))]
     n_images, fmax, steps = 3, 0.01, 60
 
     result = run_neb(
@@ -540,7 +542,7 @@ def test_run_neb_freezes_converged_bands() -> None:
 )
 def test_run_neb_keeps_fixed_atoms_and_endpoints(optimizer_kwargs: dict) -> None:
     """Each optimizer moves the free atoms of the images only."""
-    fixed = [FixAtoms(atom_idx=[0])]
+    fixed = [FixAtoms(atom_idx=torch.tensor([0], device=DEVICE))]
     initial = make_state([[0.0, 0.3, 0.0], [-1.0, 0.0, 0.0]], constraints=fixed)
     final = make_state([[0.0, 0.3, 0.0], [1.0, 0.0, 0.0]], constraints=fixed)
 

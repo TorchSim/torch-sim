@@ -1219,8 +1219,9 @@ class InFlightAutoBatcher[T: SimState]:
                 for the first call. Contains shape information specific to the SimState
                 instance.
             convergence_tensor (torch.Tensor | None): Boolean tensor with shape
-                [n_systems] indicating which states have converged (True) or not
-                (False). Should be None only for the first call.
+                [n_systems] on any device indicating which states have converged
+                (True) or not (False). Should be None only for the first call. It is
+                read, never modified.
 
         Returns:
             tuple[SimState | None, list[SimState]]: (next_batch, completed_states)
@@ -1228,8 +1229,8 @@ class InFlightAutoBatcher[T: SimState]:
                 and completed_states is a list of SimState objects.
 
         Raises:
-            AssertionError: If convergence_tensor doesn't match the expected shape or
-                if other validation checks fail.
+            ValueError: If the state or convergence_tensor is missing or misshapen.
+            TypeError: If convergence_tensor is not boolean.
 
         Example::
 
@@ -1273,21 +1274,28 @@ class InFlightAutoBatcher[T: SimState]:
             raise ValueError(f"{len(convergence_tensor.shape)=} != 1")
         if updated_state.n_systems <= 0:
             raise ValueError(f"{updated_state.n_systems=} <= 0")
-
-        # Increment attempt counters and check for max attempts in a single loop
-        for cur_idx, abs_idx in enumerate(self.current_idx):
+        if convergence_tensor.dtype != torch.bool:
+            raise TypeError(
+                f"convergence_tensor must be boolean, got {convergence_tensor.dtype}"
+            )
+        for abs_idx in self.current_idx:
             self.iteration_count[abs_idx] += 1
-            if self.max_iterations is not None and (
-                self.iteration_count[abs_idx] >= self.max_iterations
-            ):
-                convergence_tensor[updated_state.group_idx == cur_idx] = True
 
-        # A group completes once all of its systems have converged
-        group_idx = updated_state.group_idx
+        # A group completes once all of its systems have converged or once it has
+        # run max_iterations times (current_idx lists the groups in batch order)
+        group_idx, device = updated_state.group_idx, updated_state.device
         n_unconverged = torch.zeros(
-            updated_state.n_groups, device=updated_state.device, dtype=torch.int64
-        ).index_add(0, group_idx, (~convergence_tensor).long())
+            updated_state.n_groups, device=device, dtype=torch.int64
+        ).index_add(0, group_idx, (~convergence_tensor.to(device)).long())
         group_done = n_unconverged == 0
+        if self.max_iterations is not None:
+            group_done |= torch.tensor(
+                [
+                    self.iteration_count[idx] >= self.max_iterations
+                    for idx in self.current_idx
+                ],
+                device=device,
+            )
         completed_idx = torch.where(group_done)[0].tolist()
         completed_states: list[T] = []
         remaining: T | None = updated_state
