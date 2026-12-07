@@ -58,6 +58,14 @@ def nacl_sim_state() -> ts.SimState:
 
 
 @pytest.fixture
+def rattled_nacl_sim_state() -> ts.SimState:
+    """Rattled NaCl structure, so that atoms feel nonzero forces."""
+    nacl_atoms = bulk("NaCl", "rocksalt", a=5.64)
+    nacl_atoms.rattle(stdev=0.1, seed=0)
+    return io.atoms_to_state(nacl_atoms, device=DEVICE, dtype=DTYPE)
+
+
+@pytest.fixture
 def bmhtf_model_pp() -> PairPotentialModel:
     """BMHTF model using PairPotentialModel to test general case."""
     return PairPotentialModel(
@@ -149,15 +157,22 @@ def test_half_list_matches_full(si_double_sim_state: ts.SimState, key: str) -> N
     torch.testing.assert_close(out_half[key], out_full[key], rtol=1e-6, atol=1e-7)
 
 
-@pytest.mark.parametrize("potential", ["bmhtf", "morse", "soft_sphere"])
+@pytest.mark.parametrize(
+    ("potential", "sim_state_name"),
+    [
+        ("bmhtf", "nacl_sim_state"),
+        ("bmhtf", "rattled_nacl_sim_state"),
+        ("morse", "si_double_sim_state"),
+        ("morse", "rattled_si_sim_state"),
+        ("soft_sphere", "si_double_sim_state"),
+        ("soft_sphere", "rattled_si_sim_state"),
+    ],
+)
 def test_autograd_force_fn_matches_potential_model(
-    nacl_sim_state: ts.SimState,
-    si_double_sim_state: ts.SimState,
-    potential: str,
+    potential: str, sim_state_name: str, request: pytest.FixtureRequest
 ) -> None:
     """PairForcesModel with -dV/dr force fn matches PairPotentialModel forces/stress."""
-    # Use NaCl for BMHTF, si_double for others
-    sim_state = nacl_sim_state if potential == "bmhtf" else si_double_sim_state
+    sim_state = request.getfixturevalue(sim_state_name)
     if potential == "bmhtf":
         pair_fn = functools.partial(
             bmhtf_pair,
@@ -207,11 +222,15 @@ def test_autograd_force_fn_matches_potential_model(
         torch.testing.assert_close(out_pp[key], out_pf[key], rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize(
+    "sim_state_name", ["si_double_sim_state", "rattled_si_sim_state"]
+)
 @pytest.mark.parametrize("key", ["forces", "stress", "stresses"])
 def test_forces_model_half_list_matches_full(
-    si_double_sim_state: ts.SimState, key: str
+    sim_state_name: str, key: str, request: pytest.FixtureRequest
 ) -> None:
     """PairForcesModel: reduce_to_half_list gives the same result as full list."""
+    sim_state = request.getfixturevalue(sim_state_name)
     fn = functools.partial(particle_life_pair_force, A=1.0, beta=0.3, sigma=5.26)
     needs_stress = key in ("stress", "stresses")
     common = dict(
@@ -223,8 +242,8 @@ def test_forces_model_half_list_matches_full(
     )
     model_full = PairForcesModel(**common)
     model_half = PairForcesModel(**common, reduce_to_half_list=True)
-    out_full = model_full(si_double_sim_state)
-    out_half = model_half(si_double_sim_state)
+    out_full = model_full(sim_state)
+    out_half = model_half(sim_state)
     torch.testing.assert_close(out_half[key], out_full[key], rtol=1e-10, atol=1e-13)
 
 
@@ -411,3 +430,29 @@ def test_batched_atom_energies_unequal_system_sizes(*, reduce_to_half_list: bool
     for system in range(state.n_systems):
         atom_energy_sum = out["energies"][state.system_idx == system].sum()
         torch.testing.assert_close(atom_energy_sum, out["energy"][system])
+
+
+def test_full_list_direct_forces_preserve_asymmetric_interactions() -> None:
+    """Each directed interaction contributes only to its source atom."""
+    state = ts.SimState(
+        positions=torch.tensor([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=DTYPE),
+        cell=10 * torch.eye(3, dtype=DTYPE),
+        pbc=False,
+        masses=torch.ones(2, dtype=DTYPE),
+        atomic_numbers=torch.tensor([1, 2]),
+    )
+
+    def asymmetric_force(
+        dr: torch.Tensor,
+        zi: torch.Tensor,
+        zj: torch.Tensor,  # noqa: ARG001
+    ) -> torch.Tensor:
+        return zi.to(dr)
+
+    model = PairForcesModel(
+        force_fn=asymmetric_force,
+        cutoff=1.0,
+        dtype=DTYPE,
+    )
+    expected = torch.tensor([[-1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=DTYPE)
+    torch.testing.assert_close(model(state)["forces"], expected)
