@@ -813,7 +813,9 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                     state, step[active_og_sys_idx].tolist(), model=model
                 )
             step[active_og_sys_idx] += 1
-            exceeded_max_steps = step > max_steps
+            # the autobatcher retires groups after max_iterations swaps, which is
+            # before max_steps when max_steps isn't a multiple of steps_between_swaps
+            exceeded_max_steps = step > max_iterations * steps_between_swaps
             if exceeded_max_steps.all():
                 break
 
@@ -826,7 +828,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         unconverged = torch.zeros(state.n_groups, device=state.device).index_add(
             0, state.group_idx, (exceeded & ~convergence_tensor).to(torch.float32)
         )
-        n_unconverged += int((unconverged > 0).sum())
+        n_unconverged = n_unconverged + (unconverged > 0).sum()  # stays on device
         convergence_tensor = convergence_tensor | exceeded
 
     if trajectory_reporter:
@@ -834,7 +836,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     if n_unconverged:
         grouped = initial_state.n_groups < initial_state.n_systems
         msg = (
-            f"{n_unconverged} of {initial_state.n_groups} "
+            f"{int(n_unconverged)} of {initial_state.n_groups} "
             f"{'optimizer groups' if grouped else 'systems'} reached the maximum "
             f"number of steps ({max_steps}) without converging."
         )

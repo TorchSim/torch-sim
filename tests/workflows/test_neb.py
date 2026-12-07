@@ -574,14 +574,19 @@ def test_optimize_counts_groups_and_systems_that_ran_out_of_steps() -> None:
         )
     initial, _ = endpoints(5, 20, 8)
     initial.positions[:2] += 0.1  # the third system already sits at its minimum
-    with pytest.warns(UserWarning, match=r"^2 of 3 systems reached the maximum number"):
-        ts.optimize(
-            initial,
-            model,
-            optimizer=ts.Optimizer.fire,
-            max_steps=3,
-            convergence_fn=ts.generate_force_convergence_fn(1e-6),
-        )
+    # max_steps not a multiple of steps_between_swaps retires systems after 9 steps
+    for max_steps, steps_between_swaps in ((3, 1), (10, 3)):
+        with pytest.warns(
+            UserWarning, match=r"^2 of 3 systems reached the maximum number"
+        ):
+            ts.optimize(
+                initial,
+                model,
+                optimizer=ts.Optimizer.fire,
+                max_steps=max_steps,
+                steps_between_swaps=steps_between_swaps,
+                convergence_fn=ts.generate_force_convergence_fn(1e-6),
+            )
 
 
 def test_run_neb_reports_every_image(tmp_path: Path) -> None:
@@ -626,8 +631,11 @@ def constrained_atoms() -> list[Atoms]:
         (None, None, {"convergence_fn": lambda *_: None}, "set fmax instead"),
         (None, forceless_model(), {}, "model that computes forces"),
         (constrained_atoms(), None, {}, "constraints are dropped"),
-        (None, None, {"spring_constant": -1.0}, "spring_constant must not be negative"),
-        (None, None, {"fmax": 0.0}, "fmax must be positive"),
+        (None, None, {"spring_constant": -1.0}, "spring_constant must be finite"),
+        (None, None, {"spring_constant": float("nan")}, "spring_constant must be finite"),
+        (None, None, {"fmax": 0.0}, "fmax must be finite and positive"),
+        (None, None, {"fmax": float("nan")}, "fmax must be finite and positive"),
+        (None, None, {"fmax": float("inf")}, "fmax must be finite and positive"),
     ],
 )
 def test_run_neb_rejects_unsupported_settings(

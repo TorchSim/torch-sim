@@ -11,6 +11,7 @@ them in place and every batch carries the energies the tangents need. That costs
 extra model evaluations per band and step.
 """
 
+import math
 from typing import Any
 
 import torch
@@ -301,10 +302,12 @@ def run_neb(
         raise ValueError(f"NEB supports FIRE and gradient descent, got {optimizer!r}.")
     if "cell_filter" in (optimize_kwargs.get("init_kwargs") or {}):
         raise ValueError("NEB keeps the cell fixed, so cell filters are not supported.")
-    if spring_constant < 0:
-        raise ValueError(f"spring_constant must not be negative, got {spring_constant}")
-    if fmax <= 0:
-        raise ValueError(f"fmax must be positive, got {fmax}")
+    if not (math.isfinite(spring_constant) and spring_constant >= 0):
+        raise ValueError(
+            f"spring_constant must be finite and >= 0, got {spring_constant}"
+        )
+    if not (math.isfinite(fmax) and fmax > 0):
+        raise ValueError(f"fmax must be finite and positive, got {fmax}")
     if "convergence_fn" in optimize_kwargs:
         raise ValueError("NEB converges on the NEB forces, set fmax instead.")
     for endpoints in (initial, final):
