@@ -4,7 +4,7 @@ import functools
 
 import pytest
 import torch
-from ase.build import bulk
+from ase.build import bulk, molecule
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
@@ -54,6 +54,14 @@ def bmhtf_pair(
 def nacl_sim_state() -> ts.SimState:
     """NaCl structure for BMHTF potential tests."""
     nacl_atoms = bulk("NaCl", "rocksalt", a=5.64)
+    return io.atoms_to_state(nacl_atoms, device=DEVICE, dtype=DTYPE)
+
+
+@pytest.fixture
+def rattled_nacl_sim_state() -> ts.SimState:
+    """Rattled NaCl structure, so that atoms feel nonzero forces."""
+    nacl_atoms = bulk("NaCl", "rocksalt", a=5.64)
+    nacl_atoms.rattle(stdev=0.1, seed=0)
     return io.atoms_to_state(nacl_atoms, device=DEVICE, dtype=DTYPE)
 
 
@@ -149,15 +157,22 @@ def test_half_list_matches_full(si_double_sim_state: ts.SimState, key: str) -> N
     torch.testing.assert_close(out_half[key], out_full[key], rtol=1e-6, atol=1e-7)
 
 
-@pytest.mark.parametrize("potential", ["bmhtf", "morse", "soft_sphere"])
+@pytest.mark.parametrize(
+    ("potential", "sim_state_name"),
+    [
+        ("bmhtf", "nacl_sim_state"),
+        ("bmhtf", "rattled_nacl_sim_state"),
+        ("morse", "si_double_sim_state"),
+        ("morse", "rattled_si_sim_state"),
+        ("soft_sphere", "si_double_sim_state"),
+        ("soft_sphere", "rattled_si_sim_state"),
+    ],
+)
 def test_autograd_force_fn_matches_potential_model(
-    nacl_sim_state: ts.SimState,
-    si_double_sim_state: ts.SimState,
-    potential: str,
+    potential: str, sim_state_name: str, request: pytest.FixtureRequest
 ) -> None:
     """PairForcesModel with -dV/dr force fn matches PairPotentialModel forces/stress."""
-    # Use NaCl for BMHTF, si_double for others
-    sim_state = nacl_sim_state if potential == "bmhtf" else si_double_sim_state
+    sim_state = request.getfixturevalue(sim_state_name)
     if potential == "bmhtf":
         pair_fn = functools.partial(
             bmhtf_pair,
@@ -207,11 +222,15 @@ def test_autograd_force_fn_matches_potential_model(
         torch.testing.assert_close(out_pp[key], out_pf[key], rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize(
+    "sim_state_name", ["si_double_sim_state", "rattled_si_sim_state"]
+)
 @pytest.mark.parametrize("key", ["forces", "stress", "stresses"])
 def test_forces_model_half_list_matches_full(
-    si_double_sim_state: ts.SimState, key: str
+    sim_state_name: str, key: str, request: pytest.FixtureRequest
 ) -> None:
     """PairForcesModel: reduce_to_half_list gives the same result as full list."""
+    sim_state = request.getfixturevalue(sim_state_name)
     fn = functools.partial(particle_life_pair_force, A=1.0, beta=0.3, sigma=5.26)
     needs_stress = key in ("stress", "stresses")
     common = dict(
@@ -223,8 +242,8 @@ def test_forces_model_half_list_matches_full(
     )
     model_full = PairForcesModel(**common)
     model_half = PairForcesModel(**common, reduce_to_half_list=True)
-    out_full = model_full(si_double_sim_state)
-    out_half = model_half(si_double_sim_state)
+    out_full = model_full(sim_state)
+    out_half = model_half(sim_state)
     torch.testing.assert_close(out_half[key], out_full[key], rtol=1e-10, atol=1e-13)
 
 
@@ -250,6 +269,25 @@ def test_stress_tensor_symmetry(
     for i in range(nacl_sim_state.n_systems):
         stress = out["stress"][i]
         assert torch.allclose(stress, stress.T, atol=1e-10)
+
+
+def test_zero_volume_stress() -> None:
+    """A molecule has no cell volume, so its stress and its gradient are zero."""
+    state = io.atoms_to_state(molecule("H2O"), device=DEVICE, dtype=DTYPE)
+    state.positions.requires_grad_()
+    model = LennardJonesModel(
+        cutoff=5.0,
+        dtype=DTYPE,
+        device=DEVICE,
+        compute_stress=True,
+        per_atom_stresses=True,
+        retain_graph=True,
+    )
+    out = model(state)
+    for key in ("stress", "stresses"):
+        torch.testing.assert_close(out[key], torch.zeros_like(out[key]))
+        (grad,) = torch.autograd.grad(out[key].sum(), state.positions, retain_graph=True)
+        torch.testing.assert_close(grad, torch.zeros_like(grad))
 
 
 def test_multi_system(ar_double_sim_state: ts.SimState) -> None:
@@ -353,3 +391,68 @@ def test_no_retain_graph_frees_graph(nacl_sim_state: ts.SimState) -> None:
     out = model(nacl_sim_state)
     with pytest.raises(RuntimeError, match="does not require grad"):
         torch.autograd.grad(out["energy"].sum(), A)
+
+
+@pytest.mark.parametrize("reduce_to_half_list", [False, True])
+def test_batched_atom_energies_unequal_system_sizes(*, reduce_to_half_list: bool) -> None:
+    """Atom energies sum to each system's total for unequal-sized systems."""
+    state = ts.SimState(
+        positions=torch.tensor(
+            [
+                [0.0, 0.0, 0.0],
+                [0.5, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.5, 0.0, 0.0],
+            ],
+            dtype=DTYPE,
+        ),
+        cell=(10 * torch.eye(3, dtype=DTYPE)).repeat(2, 1, 1),
+        pbc=False,
+        masses=torch.ones(5, dtype=DTYPE),
+        atomic_numbers=torch.ones(5, dtype=torch.long),
+        system_idx=torch.tensor([0, 0, 0, 1, 1]),
+    )
+    model = PairPotentialModel(
+        pair_fn=soft_sphere_pair,
+        cutoff=1.0,
+        dtype=DTYPE,
+        per_atom_energies=True,
+        reduce_to_half_list=reduce_to_half_list,
+    )
+    out = model(state)
+    # System 0 has two adjacent r=0.5 pairs; system 1 has one such pair.
+    torch.testing.assert_close(out["energy"], torch.tensor([0.25, 0.125], dtype=DTYPE))
+    torch.testing.assert_close(
+        out["energies"],
+        torch.tensor([0.0625, 0.125, 0.0625, 0.0625, 0.0625], dtype=DTYPE),
+    )
+    for system in range(state.n_systems):
+        atom_energy_sum = out["energies"][state.system_idx == system].sum()
+        torch.testing.assert_close(atom_energy_sum, out["energy"][system])
+
+
+def test_full_list_direct_forces_preserve_asymmetric_interactions() -> None:
+    """Each directed interaction contributes only to its source atom."""
+    state = ts.SimState(
+        positions=torch.tensor([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=DTYPE),
+        cell=10 * torch.eye(3, dtype=DTYPE),
+        pbc=False,
+        masses=torch.ones(2, dtype=DTYPE),
+        atomic_numbers=torch.tensor([1, 2]),
+    )
+
+    def asymmetric_force(
+        dr: torch.Tensor,
+        zi: torch.Tensor,
+        zj: torch.Tensor,  # noqa: ARG001
+    ) -> torch.Tensor:
+        return zi.to(dr)
+
+    model = PairForcesModel(
+        force_fn=asymmetric_force,
+        cutoff=1.0,
+        dtype=DTYPE,
+    )
+    expected = torch.tensor([[-1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=DTYPE)
+    torch.testing.assert_close(model(state)["forces"], expected)

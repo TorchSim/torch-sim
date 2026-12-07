@@ -260,7 +260,7 @@ class CorrelationCalculator[S: SimState]:
                     acf = acf.reshape(original_shape)
             else:
                 # Single dimension case
-                dim_data = data - data.mean()
+                dim_data = data.reshape(-1) - data.mean()
 
                 n_fft = 2 * len(dim_data)
                 fft = torch.fft.rfft(dim_data, n=n_fft)
@@ -270,7 +270,7 @@ class CorrelationCalculator[S: SimState]:
                 if self.normalize and corr[0] > 1e-10:
                     corr = corr / corr[0]
 
-                acf = corr
+                acf = corr.reshape(original_shape)
 
             self.correlations[name] = acf
 
@@ -391,8 +391,10 @@ class CorrelationCalculator[S: SimState]:
 class VelocityAutoCorrelation:
     """Calculator for velocity autocorrelation function (VACF).
 
-    Computes VACF by averaging over atoms and dimensions, with optional
-    mass weighting and running average across correlation windows.
+    Computes the VACF of each system by averaging over its atoms and dimensions,
+    with optional running average across correlation windows. Systems in a
+    batched state are kept separate: ``vacf`` has shape ``(n_systems, window_size)``,
+    or ``(window_size,)`` if the state holds a single system.
 
 
     Using ``VelocityAutoCorrelation`` with
@@ -451,34 +453,30 @@ class VelocityAutoCorrelation:
         """Update VACF with new state.
 
         Args:
-            state: Current simulation state
+            state: Current simulation state, possibly with several systems
             _: Unused model argument (required property calculator interface)
 
         Returns:
-            Tensor containing average VACF
+            Number of completed correlation windows, shape (1,)
         """
         self.corr_calc.update(state)
 
         if self.corr_calc.buffers["velocity"].count == self.corr_calc.window_size:
             correlations = self.corr_calc.get_auto_correlations()
-            velocity_acf = correlations["velocity"]
-            # velocity_acf shape: (window_size, n_atoms, n_dimensions)
-            if self.mass_weighted:
-                masses = state.masses.to(
-                    device=velocity_acf.device, dtype=velocity_acf.dtype
-                )
-                atom_vacf = torch.mean(velocity_acf, dim=2)
-                vacf = torch.sum(atom_vacf * masses.unsqueeze(0), dim=1) / torch.sum(
-                    masses
-                )
-                if self.normalize and vacf[0] > 1e-10:
-                    vacf = vacf / vacf[0]
-            else:
-                vacf = torch.mean(velocity_acf, dim=(1, 2))
+            # dims: (window_size, n_atoms, 3) -> per-atom ACF (n_atoms, window_size)
+            acf = correlations["velocity"].mean(dim=2).T
+            # average over the atoms of each system -> (n_systems, window_size)
+            system_idx = state.system_idx.to(acf.device)
+            n_atoms_per_system = torch.bincount(system_idx, minlength=state.n_systems)
+            vacf = acf.new_zeros(state.n_systems, acf.shape[1]).index_add(
+                0, system_idx, acf
+            ) / n_atoms_per_system.unsqueeze(1)
+            if state.n_systems == 1:  # keep the single-system shape (window_size,)
+                vacf = vacf.squeeze(0)
 
             self._window_count += 1
 
-            if self.use_running_average:
+            if self.use_running_average and self._window_count > 1:
                 factor = 1.0 / self._window_count
                 self._avg += (vacf - self._avg) * factor
             else:
@@ -490,15 +488,22 @@ class VelocityAutoCorrelation:
 
     @property
     def vacf(self) -> torch.Tensor | None:
-        """Current VACF result."""
+        """Current VACF result.
+
+        Shape ``(n_systems, window_size)`` for a batched state and ``(window_size,)``
+        for a single system. Zeros of shape ``(window_size,)`` until the first
+        window is complete.
+        """
         return self._avg
 
 
 class HeatFluxAutoCorrelation:
     """Calculator for heat flux autocorrelation function (HFACF).
 
-    Computes HFACF by averaging over atoms and dimensions, with optional
-    running average across correlation windows.
+    Computes HFACF by averaging the Cartesian components of each system's
+    heat-flux correlation, with optional running average across windows.
+    Batched systems are kept separate: ``hfacf`` has shape
+    ``(n_systems, window_size)``, or ``(window_size,)`` for a single system.
 
 
     Using ``HeatFluxAutoCorrelation`` with
@@ -575,18 +580,20 @@ class HeatFluxAutoCorrelation:
             _: Unused model argument (required property calculator interface)
 
         Returns:
-            Tensor containing average HFACF
+            Number of completed correlation windows, shape (1,)
         """
         self.corr_calc.update(state)
 
         if self.corr_calc.buffers["heat_flux"].count == self.corr_calc.window_size:
             correlations = self.corr_calc.get_auto_correlations()
-            # dims: (ndims, 1)
-            hfacf = torch.mean(correlations["heat_flux"], dim=(1, 2))
+            # (window_size, n_systems, 3) -> (n_systems, window_size)
+            hfacf = correlations["heat_flux"].mean(dim=2).T
+            if state.n_systems == 1:
+                hfacf = hfacf.squeeze(0)
 
             self._window_count += 1
 
-            if self.use_running_average:
+            if self.use_running_average and self._window_count > 1:
                 factor = 1.0 / self._window_count
                 self._avg += (hfacf - self._avg) * factor
             else:
@@ -598,5 +605,11 @@ class HeatFluxAutoCorrelation:
 
     @property
     def hfacf(self) -> torch.Tensor:
-        """Current HFACF result."""
+        """Current HFACF result.
+
+        Shape ``(n_systems, window_size)`` for a batched state and
+        ``(window_size,)`` for a single system. Zeros of shape ``(window_size,)``
+        until the first window is complete. Completed windows retain the
+        heat-flux dtype, including when using the running average.
+        """
         return self._avg

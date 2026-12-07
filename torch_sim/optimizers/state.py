@@ -31,7 +31,8 @@ class OptimState(SimState):
         self.forces = new_forces
 
     def __post_init__(self) -> None:
-        """Post-initialization to ensure SimState setup."""
+        """Validate the state and constrain the forces."""
+        super().__post_init__()
         self.set_constrained_forces(self.forces)
 
 
@@ -48,7 +49,7 @@ class FireState(OptimState):
     n_pos: torch.Tensor
 
     _atom_attributes = OptimState._atom_attributes | {"velocities"}  # noqa: SLF001
-    _system_attributes = OptimState._system_attributes | {"dt", "alpha", "n_pos"}  # noqa: SLF001
+    _group_attributes = OptimState._group_attributes | {"dt", "alpha", "n_pos"}  # noqa: SLF001
 
 
 @dataclass(kw_only=True)

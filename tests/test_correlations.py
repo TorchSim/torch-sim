@@ -143,6 +143,44 @@ class TestCorrelationCalculator:
     autocorrelation functions for idealized signals with known properties.
     """
 
+    @pytest.mark.parametrize("shape", [(), (1,), (1, 1)])
+    @pytest.mark.parametrize("normalize", [False, True])
+    @pytest.mark.parametrize(
+        "device",
+        [
+            "cpu",
+            pytest.param(
+                "cuda",
+                marks=pytest.mark.skipif(
+                    not torch.cuda.is_available(), reason="CUDA is not available"
+                ),
+            ),
+        ],
+    )
+    def test_single_component_autocorrelation(
+        self, shape: tuple[int, ...], device: str, *, normalize: bool
+    ) -> None:
+        """A single component retains its shape and correlates along time."""
+        calc = CorrelationCalculator(
+            window_size=4,
+            properties={"value": lambda state: state},
+            device=torch.device(device),
+            normalize=normalize,
+        )
+        values = torch.tensor([1, 2, 4, 8, 16], dtype=torch.float64, device=device)
+        for value in values:
+            calc.update(value.reshape(shape))
+
+        centered = values[-4:] - values[-4:].mean()
+        expected = torch.stack(
+            [(centered[lag:] * centered[: len(centered) - lag]).sum() for lag in range(4)]
+        )
+        if normalize:
+            expected = expected / expected[0]
+        actual = calc.get_auto_correlations()["value"]
+        assert actual.shape == (4, *shape)
+        torch.testing.assert_close(actual.reshape(-1), expected)
+
     def test_initialization(self, corr_calc: CorrelationCalculator) -> None:
         """Test that calculator is initialized with correct properties."""
         assert corr_calc.window_size == 5
@@ -492,14 +530,8 @@ def test_mass_weighted_velocity_autocorrelation(normalize) -> None:
 def test_velocity_autocorrelation_with_trajectory_reporter(
     mock_state_factory: Callable,
 ) -> None:
-    """Test VelocityAutoCorrelation integration with TrajectoryReporter.
-
-    This test verifies that:
-    1. ``VelocityAutoCorrelation`` as a property calculator
-    2. ``TrajectoryReporter`` calls correctly
-    """
-
-    window_size = 20
+    """Only scheduled reports advance the VACF window."""
+    window_size = 4
     vacf_calc = VelocityAutoCorrelation(
         window_size=window_size, device=DEVICE, use_running_average=True
     )
@@ -519,24 +551,76 @@ def test_velocity_autocorrelation_with_trajectory_reporter(
 
         props = reporter.report(state, step)
 
-        # Check if VACF was calculated
         if step % 5 == 0:
-            assert "vacf" in props[0]
             assert isinstance(props[0]["vacf"], torch.Tensor)
             assert props[0]["vacf"].shape == (1,)
+            n_samples = step // 5 + 1  # Includes step zero.
+            assert props[0]["vacf"].item() == n_samples // window_size
+        else:
+            assert props == [{}]
 
     reporter.close()
 
 
-def test_heat_flux_autocorrelation(
-    lj_model: LennardJonesModel, ar_double_sim_state: ts.SimState
+def test_velocity_autocorrelation_batched(
+    lj_model: LennardJonesModel,
+    si_sim_state: ts.SimState,
+    ar_supercell_sim_state: ts.SimState,
 ) -> None:
-    """HFACF runs one model forward per update and yields a normalized HFACF."""
+    """Batched VACF matches the VACFs of each system computed separately."""
+    window_size = 8
+    batched_state = ts.concatenate_states([si_sim_state, ar_supercell_sim_state])
+    state = ts.nve_init(batched_state, lj_model, kT=0.01)
+    batched_calc = VelocityAutoCorrelation(window_size=window_size, device=DEVICE)
+    single_calcs = [
+        VelocityAutoCorrelation(window_size=window_size, device=DEVICE)
+        for _ in range(state.n_systems)
+    ]
+
+    for _ in range(2 * window_size):  # two windows to cover the running average
+        state.momenta = torch.randn_like(state.momenta)
+        batched_calc(state)
+        for calc, single_state in zip(single_calcs, state.split(), strict=True):
+            calc(single_state)
+
+    expected = torch.stack([calc.vacf for calc in single_calcs])
+    assert expected.shape == (state.n_systems, window_size)
+    assert batched_calc.vacf.shape == (state.n_systems, window_size)
+    torch.testing.assert_close(batched_calc.vacf, expected)
+
+
+@pytest.mark.parametrize("n_systems", [1, 2])
+@pytest.mark.parametrize("normalize", [False, True])
+@pytest.mark.parametrize("use_running_average", [False, True])
+def test_heat_flux_autocorrelation(
+    lj_model: LennardJonesModel,
+    ar_double_sim_state: ts.SimState,
+    n_systems: int,
+    *,
+    normalize: bool,
+    use_running_average: bool,
+) -> None:
+    """HFACF preserves independent systems and runs one forward per update."""
     window_size = 4
     hfacf_calc = HeatFluxAutoCorrelation(
-        model=lj_model, window_size=window_size, device=DEVICE
+        model=lj_model,
+        window_size=window_size,
+        device=DEVICE,
+        normalize=normalize,
+        use_running_average=use_running_average,
     )
-    state = ts.nve_init(ar_double_sim_state, lj_model, kT=0.01)
+    sim_state = ar_double_sim_state if n_systems == 2 else ar_double_sim_state.split()[0]
+    state = ts.nve_init(sim_state, lj_model, kT=0.01)
+    single_calcs = [
+        HeatFluxAutoCorrelation(
+            model=lj_model,
+            window_size=window_size,
+            device=DEVICE,
+            normalize=normalize,
+            use_running_average=use_running_average,
+        )
+        for _ in range(n_systems)
+    ]
     heat_flux = hfacf_calc.corr_calc.properties["heat_flux"](state)
     assert heat_flux.shape == (state.n_systems, 3)
     assert heat_flux.abs().sum() > 0
@@ -547,13 +631,27 @@ def test_heat_flux_autocorrelation(
         nonlocal n_forward_calls
         n_forward_calls += 1
 
-    lj_model.register_forward_hook(count_forward)
-    for _ in range(window_size):
+    hook = lj_model.register_forward_hook(count_forward)
+    for step in range(2 * window_size):
         state.momenta = torch.randn_like(state.momenta)
+        calls_before = n_forward_calls
         n_windows = hfacf_calc(state)
+        assert n_forward_calls == calls_before + 1
+        for calc, single_state in zip(single_calcs, state.split(), strict=True):
+            calc(single_state)
 
-    assert n_forward_calls == window_size
-    assert n_windows.tolist() == [1]
-    assert hfacf_calc.hfacf.shape == (window_size,)
+        if (step + 1) % window_size == 0:
+            expected = torch.stack([calc.hfacf for calc in single_calcs])
+            if n_systems == 1:
+                expected = expected.squeeze(0)
+            assert hfacf_calc.hfacf.shape == expected.shape
+            assert hfacf_calc.hfacf.dtype == heat_flux.dtype
+            torch.testing.assert_close(hfacf_calc.hfacf, expected)
+
+    hook.remove()
+    assert n_windows.tolist() == [2]
     assert torch.isfinite(hfacf_calc.hfacf).all()
-    assert hfacf_calc.hfacf[0] == pytest.approx(1.0)
+    if normalize:
+        torch.testing.assert_close(
+            hfacf_calc.hfacf[..., 0], torch.ones_like(hfacf_calc.hfacf[..., 0])
+        )

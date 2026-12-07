@@ -107,6 +107,7 @@ class MDState(SimState):
             momenta=self.momenta,
             system_idx=self.system_idx,
             dof_per_system=self.get_number_of_degrees_of_freedom(),
+            n_systems=self.n_systems,
         )
 
 
@@ -151,17 +152,20 @@ def initialize_momenta(
     # create 3 copies of system_idx
     system_idx_3 = system_idx.view(-1, 1).repeat(1, 3)
     bincount = torch.bincount(system_idx)
-    mean_momenta = torch.scatter_reduce(
+    system_masses = torch.zeros_like(bincount, dtype=masses.dtype).scatter_add_(
+        0, system_idx, masses
+    )
+    com_velocities = torch.scatter_reduce(
         systemwise_momenta,
         dim=0,
         index=system_idx_3,
         src=momenta,
         reduce="sum",
-    ) / bincount.view(-1, 1)
+    ) / system_masses.view(-1, 1)
 
     return torch.where(
         torch.repeat_interleave(bincount > 1, bincount).view(-1, 1),
-        momenta - mean_momenta[system_idx],
+        momenta - masses.view(-1, 1) * com_velocities[system_idx],
         momenta,
     )
 
@@ -182,6 +186,8 @@ def momentum_step[T: MDState](state: T, dt: TimeArg) -> T:
 
     """
     dt = torch.as_tensor(dt, device=state.device, dtype=state.dtype)
+    if dt.ndim > 0:
+        dt = dt[state.system_idx].unsqueeze(-1)
     new_momenta = state.momenta + state.forces * dt
     state.set_constrained_momenta(new_momenta)
     return state
@@ -203,6 +209,8 @@ def position_step[T: MDState](state: T, dt: TimeArg) -> T:
 
     """
     dt = torch.as_tensor(dt, device=state.device, dtype=state.dtype)
+    if dt.ndim > 0:
+        dt = dt[state.system_idx].unsqueeze(-1)
     new_positions = state.positions + state.velocities * dt
     state.set_constrained_positions(new_positions)
     return state
