@@ -131,7 +131,7 @@ def test_fit(
 
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
 def test_fit_constant_descriptor_is_not_amplified(dtype: torch.dtype) -> None:
-    """A descriptor fixed up to round-off (e.g. a rigid bond) stays near zero."""
+    """A descriptor fixed to round-off stays near zero; all fixed collapse the latent."""
     global_x, _ = _data()
     global_x = global_x.to(dtype)
     one_ulp = torch.nextafter(
@@ -145,3 +145,7 @@ def test_fit_constant_descriptor_is_not_amplified(dtype: torch.dtype) -> None:
     assert model.standardize(global_x)[:, 1].abs().max() < 1e-3
     assert all(torch.isfinite(param).all() for param in model.parameters())
     assert torch.isfinite(torch.tensor(report.loss))
+    # with every descriptor fixed the latent has no range to scale up
+    global_x[:] = global_x[0]
+    with pytest.raises(ValueError, match="maps all 64 global samples to the latent"):
+        model.fit(global_x, global_x[-20:])

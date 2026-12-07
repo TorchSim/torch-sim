@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 import numpy as np
 import pytest
 import torch
@@ -38,21 +40,31 @@ def _fd_forces(model: ModelInterface, state: ts.SimState, delta: float = 1e-5):
 
 
 @pytest.mark.parametrize(
-    "center",
-    [None, [0.2, 0.1, -0.3], [[0.2, 0.1, -0.3], [1.0, 0.0, 0.5]]],
+    ("center", "radius", "k_wall", "beta"),
+    [
+        (None, [1.2], [0.4], [5.0]),
+        ([0.2, 0.1, -0.3], [1.2], [0.4], [5.0]),
+        ([[0.2, 0.1, -0.3], [1.0, 0.0, 0.5]], [1.2, 0.9], [0.4, 0.2], [5.0, 3.0]),
+    ],
     ids=["origin", "shared", "per-system"],
 )
-def test_wall_energy_and_forces(center: list | None) -> None:
+def test_wall_energy_and_forces(
+    center: list | None, radius: list, k_wall: list, beta: list
+) -> None:
     """Wall energy follows the log-Fermi formula and forces are its gradient."""
     state = _states("CH3CH2OH", "H2O")
     state.positions = state.positions + torch.tensor([1.0, -0.5, 0.3], dtype=DTYPE)
-    wall = LogfermiWallModel(radius=1.2, k_wall=0.4, beta=5.0, center=center)
+    wall = LogfermiWallModel(radius=radius, k_wall=k_wall, beta=beta, center=center)
     out = wall(state)
 
     positions = state.positions.clone().requires_grad_()
     center_t = torch.tensor(center or [0.0, 0.0, 0.0], dtype=DTYPE).reshape(-1, 3)
     dist = (positions - center_t.expand(2, 3)[state.system_idx]).norm(dim=-1)
-    atom_energy = 0.4 * torch.log1p(torch.exp(5.0 * (dist - 1.2)))
+    radius_t, k_wall_t, beta_t = (
+        torch.tensor(param, dtype=DTYPE).expand(2)[state.system_idx]
+        for param in (radius, k_wall, beta)
+    )
+    atom_energy = k_wall_t * torch.log1p(torch.exp(beta_t * (dist - radius_t)))
     expected = torch.stack([atom_energy[state.system_idx == idx].sum() for idx in (0, 1)])
     (grad,) = torch.autograd.grad(expected.sum(), positions)
     # analytic and autograd paths share the formula, so only round-off separates them
@@ -119,9 +131,15 @@ def test_rmsd_energy_matches_independent_alignment() -> None:
     assert out["energy"][0] < k_push[0] * 0.9  # mirror image is not superimposable
 
 
-@pytest.mark.parametrize("names", [("CH3CH2OH", "H2O"), ("CO2",)])
+@pytest.mark.parametrize(
+    "names", [("CH3CH2OH", "H2O"), ("CO2",)], ids=["batch", "bent-CO2"]
+)
 def test_rmsd_forces_match_finite_differences(names: tuple[str, ...]) -> None:
-    """Forces are -dE/dx for every coordinate, incl. linear CO2 and masked atoms."""
+    """Forces are -dE/dx for every coordinate and zero on masked atoms.
+
+    The structures are perturbed, so CO2 is bent: an exactly linear CO2 has a
+    kink in its RMSD, where finite differences and forces disagree.
+    """
     base = _states(*names)
     mask = torch.ones(base.n_atoms, dtype=torch.bool)
     mask[0] = False
@@ -185,6 +203,10 @@ def test_rmsd_deposition_schedule(
         torch.testing.assert_close(restored(probe), bias(probe), rtol=0, atol=0)
     assert restored.n_calls == bias.n_calls
     assert torch.equal(restored.refs, bias.refs)
+    # a model keeping fewer references loads only the newest
+    newest = RMSDCVModel(0.1, 1.0, n_refs=1)
+    newest.load_state_dict(bias.state_dict())
+    assert torch.equal(newest.refs, bias.refs[-1:])
 
 
 def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
@@ -196,8 +218,10 @@ def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
 
     bias = RMSDCVModel(0.1, 1.0)
     bias(state)
-    with pytest.raises(ValueError, match="call reset"):
-        bias(_states("H2O"))
+    # fewer atoms, the same 12 atoms split 6 + 6, and the systems swapped
+    for names in (("H2O",), ("C2H4", "C2H4"), ("H2O", "CH3CH2OH")):
+        with pytest.raises(ValueError, match="call reset"):
+            bias(_states(*names))
     bias.reset()
     assert (bias.refs, bias.n_calls) == (None, 0)
     fresh, moved = RMSDCVModel(0.1, 1.0), _perturbed(_states("H2O"), 0)
@@ -208,6 +232,35 @@ def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
     for kwargs in ({"n_refs": 0}, {"update_interval": 0}):
         with pytest.raises(ValueError, match="must be >= 1"):
             RMSDCVModel(0.1, 1.0, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("make_model", "match"),
+    [
+        (lambda: RMSDCVModel(0.1, -1.0), "alpha must be positive"),
+        (lambda: LogfermiWallModel(1.0, k_wall=-0.3, beta=4.0), "k_wall must be"),
+        (lambda: LogfermiWallModel(1.0, k_wall=0.3, beta=[4.0, 0.0]), "beta must be"),
+        (lambda: LogfermiWallModel(0.0, k_wall=0.3, beta=4.0), "radius must be"),
+        *[
+            (
+                lambda center=center: LogfermiWallModel(
+                    1.0, k_wall=0.3, beta=4.0, center=center
+                ),
+                r"center must have shape \[3\] or \[n_systems, 3\]",
+            )
+            for center in ([0, 0, 0, 9, 9, 9], torch.zeros(1, 2, 3))
+        ],
+        (lambda: RMSDCVModel([0.1, 0.2], 1.0)(_states("H2O")), "k_push has 2 values"),
+        (
+            lambda: LogfermiWallModel([1.0, 2.0], k_wall=0.3, beta=4.0)(_states("H2O")),
+            "radius has 2 values for 1 systems",
+        ),
+    ],
+)
+def test_bias_parameters_are_validated(make_model: Callable, match: str) -> None:
+    """Non-positive widths and strengths and misshapen per-system values raise."""
+    with pytest.raises(ValueError, match=match):
+        make_model()
 
 
 @pytest.mark.parametrize(
@@ -231,7 +284,8 @@ def test_batched_matches_single_systems(make_model) -> None:
     for idx in range(3):
         model = make_model()
         if isinstance(model, RMSDCVModel):  # keep each system's own parameters
-            model.k_push, model.alpha = model.k_push[idx], model.alpha[idx]
+            model.k_push = model.k_push[idx : idx + 1]
+            model.alpha = model.alpha[idx : idx + 1]
         single = last_output(model, idx)
         atoms = moves[0].system_idx == idx
         torch.testing.assert_close(single["energy"], batched["energy"][idx : idx + 1])

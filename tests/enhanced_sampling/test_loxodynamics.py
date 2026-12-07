@@ -113,7 +113,7 @@ def test_wall_stays_bounded_as_sigma_vanishes(
     ("sample_stride", "capacity", "n_local", "n_global"),
     [(1, 1000, 50, [50, 100, 150]), (2, 60, 25, [25, 50, 60])],
 )
-def test_run_loxodynamics(
+def test_run_loxodynamics(  # noqa: PLR0915
     monkeypatch: pytest.MonkeyPatch,
     water_state: ts.SimState,
     tmp_path: Path,
@@ -136,33 +136,38 @@ def test_run_loxodynamics(
         return real_step(state, step_model, **kwargs)
 
     monkeypatch.setattr(loxodynamics, "nvt_langevin_step", checked_step)
+    kappa, offset = 0.1, 0.5
+    settings = {
+        "n_steps": 200,
+        "segment_steps": 50,
+        "timestep": 0.0005,
+        "temperature": 300.0,
+        "kappa": kappa,
+        "wall_offset": offset,
+        "sample_stride": sample_stride,
+        "global_buffer_capacity": capacity,
+        "min_local_samples": 3,
+        "seed": 0,
+        "skewencoder_config": _config(),
+        "checkpoint_dir": tmp_path,
+    }
+    descriptor = PairDistanceDescriptor(PAIRS)
     result = run_loxodynamics(
-        water_state,
-        model,
-        PairDistanceDescriptor(PAIRS),
-        n_steps=200,
-        segment_steps=50,
-        timestep=0.0005,
-        temperature=300.0,
-        sample_stride=sample_stride,
-        global_buffer_capacity=capacity,
-        min_local_samples=2,
-        kappa=0.1,
-        seed=0,
-        skewencoder_config=_config(),
-        trajectory_reporter=reporter,
-        checkpoint_dir=tmp_path,
+        water_state, model, descriptor, trajectory_reporter=reporter, **settings
     )
     # 4 segments of 50 steps; a wall is built after each segment but the last
     assert reporter.steps == list(range(201))
+    # the base model runs once at init and once per step (plus once per step in
+    # the checker): swapping walls re-evaluates only the walls
+    assert model.n_calls == 1 + 200 + 200
     assert len(stale) == 400
-    assert max(stale) == 0
+    assert max(stale) < 1e-12
     assert [it.n_local_samples for it in result.iterations] == [n_local] * 3
     assert [it.n_global_samples for it in result.iterations] == n_global
     n_samples = min(4 * n_local, capacity)
     assert result.global_descriptors.shape == (n_samples, 3)
     descriptors = torch.stack(
-        [PairDistanceDescriptor(PAIRS)(state.positions) for state in reporter.states[1:]]
+        [descriptor(state.positions) for state in reporter.states[1:]]
     )
     assert descriptors.max() < 2.5  # water is pushed but stays bound
     # samples are taken every sample_stride steps within each 50-step segment
@@ -179,11 +184,34 @@ def test_run_loxodynamics(
         )
     assert last.mu == pytest.approx(latent.mean().item(), rel=1e-12)
     assert last.sigma == pytest.approx(latent.std(unbiased=False).item(), rel=1e-12)
+    # every biased step feels the wall placed by its segment's statistics
+    wall_energies = []
+    for step, state in enumerate(reporter.states[51:], start=51):
+        it = result.iterations[(step - 1) // 50 - 1]
+        sign = 1.0 if it.skewness >= 0 else -1.0
+        depth = it.sigma + offset - sign * (state.loxo_cv.item() - it.mu)
+        wall_energies.append(state.PE_LoxodynamicsWall.item())
+        assert wall_energies[-1] == pytest.approx(
+            kappa * max(depth, 0) ** 2, rel=1e-12, abs=1e-15
+        )
+    assert max(wall_energies) > 1e-3
     # the last segment ran under the wall built from the final encoder
     final = result.final_state
     with torch.no_grad():
-        latent = result.skewencoder(PairDistanceDescriptor(PAIRS)(final.positions)[None])
+        latent = result.skewencoder(descriptor(final.positions)[None])
     torch.testing.assert_close(final.loxo_cv, latent.reshape(1))
+    wall = LoxodynamicsWallModel(
+        result.skewencoder,
+        descriptor,
+        mu=last.mu,
+        sigma=last.sigma,
+        skewness=last.skewness,
+        kappa=kappa,
+        offset=offset,
+    )
+    torch.testing.assert_close(
+        final.forces - model(final)["forces"], wall(final)["forces"]
+    )
 
     files = sorted(tmp_path.glob("skewencoder_iter*.pt"))
     assert [file.name for file in files] == [
@@ -195,6 +223,9 @@ def test_run_loxodynamics(
     restored.load_state_dict(ckpt["state_dict"])
     for key, value in result.skewencoder.state_dict().items():
         assert torch.equal(restored.state_dict()[key], value)
+    # a second run would mix its checkpoints with these
+    with pytest.raises(ValueError, match="already holds skewencoder checkpoints"):
+        run_loxodynamics(water_state, model, descriptor, **settings)
 
 
 @pytest.mark.parametrize(
@@ -205,12 +236,14 @@ def test_run_loxodynamics(
         ({"n_steps": 4}, "shorter than the unbiased segment"),
         ({"skewencoder_config": _config(input_dim=4)}, "input_dim"),
         ({"state": "two"}, "single system"),
+        ({"min_local_samples": 2}, "must be >= 3 to define a skewness"),
+        ({"kappa": 1e4}, "beyond the integrator's stability limit"),
     ],
 )
 def test_run_loxodynamics_rejects_bad_input(
     water_state: ts.SimState, kwargs: dict, match: str
 ) -> None:
-    """Invalid budgets, buffers, configs and batches fail before any MD step."""
+    """Invalid budgets, buffers, configs and batches fail; so does a too stiff wall."""
     state = water_state
     if kwargs.pop("state", None):
         state = ts.io.atoms_to_state([molecule("H2O")] * 2, DEVICE, DTYPE)
@@ -230,8 +263,10 @@ def test_run_loxodynamics_rejects_bad_input(
 
 def test_run_loxodynamics_float32_is_reproducible() -> None:
     """A float32 run is fixed by its seed alone, whatever the global RNG state."""
-    state = ts.io.atoms_to_state([molecule("H2O")], DEVICE, torch.float32)
-    model = HarmonicModel(state.positions.clone(), dtype=torch.float32)
+    # an indexed device, which SumModel tells apart from the unindexed one
+    device = torch.device("cpu:0")
+    state = ts.io.atoms_to_state([molecule("H2O")], device, torch.float32)
+    model = HarmonicModel(state.positions.clone(), device=device, dtype=torch.float32)
     results = []
     for global_seed in (1, 2):
         torch.manual_seed(global_seed)

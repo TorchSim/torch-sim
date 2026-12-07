@@ -38,12 +38,14 @@ def test_velocity_inversion_is_an_elastic_reflection() -> None:
         (("CH3CH2OH", "H2O"), {}, "single system"),
         (("CH3CH2OH",), {"n_steps": -1}, "n_steps"),
         (("CH3CH2OH",), {"i_samp": 0}, "i_samp"),
+        (("CH3CH2OH",), {"nan_model": True}, "step 1 gave the non-finite energy nan"),
     ],
 )
 def test_run_boxed_md_rejects_bad_input(names: tuple, kwargs: dict, match: str) -> None:
-    """Batches, a negative step budget and i_samp < 1 are rejected."""
+    """Batches, a negative step budget, i_samp < 1 and NaN energies are rejected."""
     state = ts.io.atoms_to_state([molecule(name) for name in names], DEVICE, DTYPE)
-    model = HarmonicModel(state.positions.clone())
+    nan = float("nan") if kwargs.pop("nan_model", False) else 0.0
+    model = HarmonicModel(state.positions.clone() + nan)
     settings = {"n_steps": 10, "i_samp": 2, "timestep": 0.001, "temperature": 300}
     with pytest.raises(ValueError, match=match):
         run_boxed_md(state, model, **settings | kwargs)
@@ -109,8 +111,9 @@ def test_run_boxed_md_places_floors_and_rolls_back(
     # with i_samp=2 a window must accept 2 steps, the step that placed the last
     # floor included, before a new maximum places a floor at the window maximum:
     # steps 3 and 5 place floors 2.0 and 3.5, step 6 (energy 1.0) crosses 3.5
-    # and is undone, and step 7 only opens the next window
-    energies = iter([1.0, 2.0, 3.0, 3.5, 4.0, 1.0, 4.5])
+    # and is undone, step 7 only opens the next window and step 8 lands exactly
+    # on the floor 3.5, which is allowed
+    energies = iter([1.0, 2.0, 3.0, 3.5, 4.0, 1.0, 4.5, 3.5])
     noise: list[float] = []
 
     def scripted_step(state: MDState, _model: object, **_kwargs: object) -> MDState:
@@ -127,14 +130,14 @@ def test_run_boxed_md_places_floors_and_rolls_back(
     final, floors = run_boxed_md(
         state,
         harmonic_model,
-        n_steps=7,
+        n_steps=8,
         i_samp=2,
         timestep=0.001,
         temperature=300,
         trajectory_reporter=reporter,
     )
     assert floors.tolist() == [2.0, 3.5]
-    assert final.energy.item() == 4.5
+    assert final.energy.item() == 3.5
     before, rolled = reporter.states[5], reporter.states[6]
     for attr in ("positions", "forces", "energy"):
         assert torch.equal(getattr(rolled, attr), getattr(before, attr))

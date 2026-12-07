@@ -171,6 +171,10 @@ class Skewencoder(nn.Module):
 
         Returns:
             Training summary.
+
+        Raises:
+            ValueError: If the trained encoder maps all global samples to one
+                latent value (to round-off), which leaves no range to scale.
         """
         cfg = self.config
         mean = global_x.mean(dim=0)
@@ -202,10 +206,17 @@ class Skewencoder(nn.Module):
                 n_stale += 1
         with torch.no_grad():
             latent = self.encoder(self.standardize(global_x))
-            self.latent_center.copy_((latent.max() + latent.min()) / 2)
-            self.latent_half_range.copy_(
-                ((latent.max() - latent.min()) / 2).clamp_min(noise_floor.min())
-            )
+            center = (latent.max() + latent.min()) / 2
+            half_range = (latent.max() - latent.min()) / 2
+            # the raw latent is O(1), so extremes that agree to within the
+            # round-off of an O(1) number carry no direction to scale up
+            if half_range <= torch.finfo(latent.dtype).eps ** 0.5 * (1 + center.abs()):
+                raise ValueError(
+                    f"the encoder maps all {len(global_x)} global samples to the "
+                    f"latent {center.item():.6g} (half range {half_range.item():.3g})"
+                )
+            self.latent_center.copy_(center)
+            self.latent_half_range.copy_(half_range)
             loss, reconstruction, skew_loss = self.loss(global_x, local_x)
             local_skewness = skewness(self(local_x))
         return SkewencoderTrainingReport(

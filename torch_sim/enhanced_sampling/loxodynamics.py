@@ -79,10 +79,10 @@ class LoxodynamicsWallModel(ModelInterface):
     sampled region and its force stays bounded as ``sigma`` shrinks.
 
     The outputs carry the wall energy also as ``PE_LoxodynamicsWall`` and the
-    raw latent as ``loxo_cv``, which SumModel passes through to the state.
+    latent as ``loxo_cv``, which SumModel passes through to the state.
 
     Args:
-        skewencoder: Trained Skewencoder; its parameters set device and dtype.
+        skewencoder: Trained Skewencoder.
         descriptor: Maps positions [n_atoms, 3] to descriptors [input_dim].
         mu: Mean of the local latent.
         sigma: Standard deviation of the local latent.
@@ -90,6 +90,10 @@ class LoxodynamicsWallModel(ModelInterface):
         kappa: Force constant in eV.
         offset: Distance of the wall beyond ``mu + sign * sigma``, in latent
             units.
+        device: Device reported to SumModel, which requires it to equal the
+            other models' (``cpu`` and ``cpu:0`` differ). Defaults to the
+            encoder's.
+        dtype: Dtype reported to SumModel. Defaults to the encoder's.
     """
 
     def __init__(
@@ -102,12 +106,14 @@ class LoxodynamicsWallModel(ModelInterface):
         skewness: float,
         kappa: float,
         offset: float,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
     ) -> None:
         """Build the wall from a trained encoder and latent statistics."""
         super().__init__()
         param = next(skewencoder.parameters())
-        self._device = param.device
-        self._dtype = param.dtype
+        self._device = param.device if device is None else device
+        self._dtype = param.dtype if dtype is None else dtype
         self._compute_forces = True
         self._compute_stress = False
         self._memory_scales_with = "n_atoms"
@@ -183,6 +189,68 @@ def _seeded_skewencoder(
     return skewencoder.to(device, dtype), shuffle_rng
 
 
+def _check_budget(**counts: int) -> None:
+    """Validate the step and sample counts of :func:`run_loxodynamics`."""
+    if bad := {key: val for key, val in counts.items() if val < 1}:
+        raise ValueError(f"must be >= 1: {bad}")
+    n_steps, n_initial = counts["n_steps"], counts["initial_unbiased_steps"]
+    min_local_samples = counts["min_local_samples"]
+    if min_local_samples < 3:
+        raise ValueError(f"{min_local_samples=} must be >= 3 to define a skewness")
+    if n_steps < n_initial:
+        raise ValueError(f"{n_steps=} is shorter than the unbiased segment ({n_initial})")
+    n_samples = min(n_initial, counts["segment_steps"]) // counts["sample_stride"]
+    if n_samples < min_local_samples:
+        raise ValueError(
+            f"a segment yields only {n_samples} samples (steps // sample_stride) "
+            f"but {min_local_samples=}"
+        )
+
+
+def _check_stiffness(
+    wall: LoxodynamicsWallModel, state: MDState, dt: torch.Tensor
+) -> None:
+    """Raise if the wall is too stiff for the timestep at the current state.
+
+    Near the current state the wall's Hessian is ``2 kappa g g^T`` plus a term
+    proportional to the wall depth, where ``g`` is the gradient of the latent
+    with respect to the positions. Its mass-weighted frequency is
+    ``omega = sqrt(2 kappa sum_i |g_i|^2 / m_i)``, and Verlet-type splittings
+    such as BAOAB are unstable for ``omega * dt >= 2``.
+    """
+    with torch.enable_grad():
+        positions = state.positions.detach().requires_grad_()
+        latent = wall.skewencoder(wall.descriptor(positions).unsqueeze(0)).sum()
+        (grad,) = torch.autograd.grad(latent, positions)
+    omega_sq = 2 * wall.kappa * (grad.pow(2).sum(dim=-1) / state.masses).sum()
+    omega_dt = (omega_sq.sqrt() * dt).item()
+    if not omega_dt < 2:
+        raise ValueError(
+            f"the new wall's frequency times the timestep is {omega_dt:.3g} >= 2, "
+            "beyond the integrator's stability limit: lower kappa (the frequency "
+            "grows like sqrt(kappa)), sample more steps per segment (the latent "
+            "spans [-1, 1] over the explored descriptors, so a small explored "
+            "range makes the wall steep) or shorten the timestep"
+        )
+
+
+def _swap_wall(
+    state: MDState,
+    old: dict[str, torch.Tensor] | None,
+    new: dict[str, torch.Tensor],
+) -> None:
+    """Replace the old wall's share of the state's energy and forces by the new's.
+
+    Only the walls are evaluated, so the base model, which may carry history
+    such as an RMSDCVModel, is called exactly once per MD step. The wall's
+    extras on the state are left for the next step to refresh.
+    """
+    energy, forces = state.energy + new["energy"], state.forces + new["forces"]
+    if old is not None:
+        energy, forces = energy - old["energy"], forces - old["forces"]
+    state.energy, state.forces = energy, forces
+
+
 def run_loxodynamics(  # noqa: C901
     state: SimState,
     model: ModelInterface,
@@ -231,14 +299,16 @@ def run_loxodynamics(  # noqa: C901
             sampled descriptors, the wall's stiffness in Cartesian space grows
             like ``kappa / range^2`` for a descriptor range ``range`` explored
             so far: short or sparsely sampled segments call for a smaller
-            ``kappa`` or ``timestep``.
+            ``kappa`` or ``timestep``. Each new wall is checked against the
+            integrator's stability limit at the state where it starts acting.
         wall_offset: Wall distance beyond one local standard deviation, in
             units of the latent scaled to [-1, 1]. The reference uses 1.
         initial_unbiased_steps: Steps of the first, unbiased segment. Defaults
             to ``segment_steps``.
         sample_stride: Record descriptors every this many steps.
         global_buffer_capacity: Newest descriptor samples kept for training.
-        min_local_samples: Fewest samples a segment must yield for training.
+        min_local_samples: Fewest samples a segment must yield for training,
+            at least 3 (the skewness of two samples is always zero).
         gamma: Langevin friction in 1/ps. Defaults to the integrator's
             ``1/(100 dt)``.
         seed: Seed for ``state.rng``, which drives the initial momenta, the
@@ -253,21 +323,25 @@ def run_loxodynamics(  # noqa: C901
             once the first wall is up.
         checkpoint_dir: If set, save the encoder's ``state_dict``, its config
             and the iteration record to ``skewencoder_iter<N>.pt`` after each
-            training.
+            training. Must not already hold such files, which a shorter run
+            would leave mixed with its own.
 
     Returns:
         The final state, per-wall records, retained descriptors and encoder.
 
     Raises:
-        ValueError: For a batch of several systems, non-positive counts,
-            ``n_steps`` shorter than the unbiased segment, segments too short to
-            yield ``min_local_samples`` samples, or a config whose ``input_dim``
-            differs from the descriptor size.
+        ValueError: Before any step, for a batch of several systems,
+            non-positive counts, ``min_local_samples < 3``, ``n_steps`` shorter
+            than the unbiased segment, segments too short to yield
+            ``min_local_samples`` samples, a config whose ``input_dim`` differs
+            from the descriptor size or a ``checkpoint_dir`` with checkpoints.
+            During the run, if the global samples' latent collapses to a point
+            or a new wall is too stiff for the timestep (see ``kappa``).
     """
     n_initial = (
         segment_steps if initial_unbiased_steps is None else initial_unbiased_steps
     )
-    counts = dict(
+    _check_budget(
         n_steps=n_steps,
         segment_steps=segment_steps,
         initial_unbiased_steps=n_initial,
@@ -275,15 +349,10 @@ def run_loxodynamics(  # noqa: C901
         global_buffer_capacity=global_buffer_capacity,
         min_local_samples=min_local_samples,
     )
-    if bad := {key: val for key, val in counts.items() if val < 1}:
-        raise ValueError(f"must be >= 1: {bad}")
-    if n_steps < n_initial:
-        raise ValueError(f"{n_steps=} is shorter than the unbiased segment ({n_initial})")
-    if min(n_initial, segment_steps) // sample_stride < min_local_samples:
-        raise ValueError(
-            f"a segment yields only {min(n_initial, segment_steps) // sample_stride} "
-            f"samples (steps // sample_stride) but {min_local_samples=}"
-        )
+    if checkpoint_dir is not None and any(
+        Path(checkpoint_dir).glob("skewencoder_iter*.pt")
+    ):
+        raise ValueError(f"{checkpoint_dir=} already holds skewencoder checkpoints")
 
     n_desc = descriptor(state.positions).numel()
     skewencoder_config = skewencoder_config or SkewencoderConfig(input_dim=n_desc)
@@ -299,6 +368,7 @@ def run_loxodynamics(  # noqa: C901
     iterations: list[LoxodynamicsIteration] = []
     biased_model, step = model, 0
     skewencoder: Skewencoder | None = None
+    wall: LoxodynamicsWallModel | None = None
     while True:
         local: list[torch.Tensor] = []
         n_segment = min(segment_steps if iterations else n_initial, n_steps - step)
@@ -320,6 +390,9 @@ def run_loxodynamics(  # noqa: C901
             break
 
         local_x, global_x = torch.stack(local), torch.stack(global_samples)
+        # the outgoing wall's share of the current energy and forces, taken
+        # before training changes the encoder it shares with the next wall
+        old_wall_output = None if wall is None else wall(state)
         training = skewencoder.fit(global_x, local_x, generator=shuffle_rng)
         with torch.no_grad():
             latent = skewencoder(local_x).flatten()
@@ -350,11 +423,13 @@ def run_loxodynamics(  # noqa: C901
             skewness=iteration.skewness,
             kappa=kappa,
             offset=wall_offset,
+            device=model.device,
+            dtype=model.dtype,
         )
-        biased_model = SumModel(model, wall)
+        _check_stiffness(wall, state, step_kwargs["dt"])
         # the next step starts from the current forces, which must include the wall
-        output = biased_model(state)
-        state.energy, state.forces = output["energy"], output["forces"]
+        _swap_wall(state, old_wall_output, wall(state))
+        biased_model = SumModel(model, wall)
 
     return LoxodynamicsResult(
         final_state=state,

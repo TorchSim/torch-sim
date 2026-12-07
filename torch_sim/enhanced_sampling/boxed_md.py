@@ -8,7 +8,13 @@ energy:
 2. Once ``i_samp`` steps of the window are accepted, the next step that beats
    that maximum places a new lower boundary at it and opens a new window.
 3. A step that would drop the energy below the active boundary is undone and
-   the velocity component along the energy gradient is reversed.
+   the velocity component along the energy gradient is reversed. An energy
+   equal to the boundary is allowed.
+
+As in the reference implementation (ChemDyME's BXD integrators), every
+undone step reverses that component, also when the previous reversal already
+pointed it uphill and the force or the noise carried the system across again;
+reflecting only incoming velocities did not lower the rejection rate in tests.
 
 The Langevin noise lets the trajectory diffuse along a boundary instead of
 sticking to it, since the physical force always points below it.
@@ -16,6 +22,7 @@ sticking to it, since the physical force always points below it.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -101,8 +108,8 @@ def run_boxed_md(
         placed boundaries in eV in placement order, which is non-decreasing.
 
     Raises:
-        ValueError: If ``state`` holds more than one system, ``n_steps < 0``
-            or ``i_samp < 1``.
+        ValueError: If ``state`` holds more than one system, ``n_steps < 0``,
+            ``i_samp < 1`` or a step yields a non-finite energy.
     """
     if n_steps < 0 or i_samp < 1:
         raise ValueError(f"need {n_steps=} >= 0 and {i_samp=} >= 1")
@@ -118,6 +125,8 @@ def run_boxed_md(
         prev = state.clone() if floors else None
         state = nvt_langevin_step(state, model, **step_kwargs)
         energy = state.energy.item()
+        if not math.isfinite(energy):
+            raise ValueError(f"step {step} gave the non-finite energy {energy}")
         if prev is not None and energy < floors[-1]:
             # undo the step but keep the advanced noise, so the retry differs
             prev.rng = state.rng

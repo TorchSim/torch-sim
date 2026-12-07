@@ -36,8 +36,10 @@ class HarmonicModel(ModelInterface):
         self._compute_stress = False
         self.k = float(k)
         self.register_buffer("centers", centers.to(device, dtype))
+        self.n_calls = 0
 
     def forward(self, state: ts.SimState, **_kwargs) -> dict[str, torch.Tensor]:
+        self.n_calls += 1
         disp = state.positions - self.centers
         e_atom = 0.5 * self.k * disp.pow(2).sum(dim=-1)
         energy = torch.zeros(

@@ -8,12 +8,12 @@ import torch
 
 import torch_sim as ts
 from torch_sim.integrators import INTEGRATOR_KWARG_UNITS, Integrator
-from torch_sim.integrators.md import MDState
 from torch_sim.integrators.nvt import nvt_langevin_init
 from torch_sim.units import UnitSystem
 
 
 if TYPE_CHECKING:
+    from torch_sim.integrators.md import MDState
     from torch_sim.models.interface import ModelInterface
     from torch_sim.state import SimState
 
@@ -38,8 +38,10 @@ def init_langevin(
         seed: Seed for the copy's generator, or None to keep its own.
 
     Returns:
-        The copy as an :class:`MDState` (Maxwell-Boltzmann momenta if it had
-        none) and the ``nvt_langevin_step`` keyword arguments in internal units.
+        The copy as an :class:`MDState` with fresh energy and forces from
+        ``model`` (an MDState input keeps its momenta, other states get
+        Maxwell-Boltzmann ones), and the ``nvt_langevin_step`` keyword arguments
+        in internal units.
     """
     if state.n_systems != 1:
         raise ValueError(f"needs a single system, got {state.n_systems}")
@@ -56,6 +58,4 @@ def init_langevin(
         for channel, factor in meta.factors:
             if channel == "step" and step_kwargs.get(key) is not None:
                 step_kwargs[key] = step_kwargs[key] * factor
-    if not isinstance(state, MDState):
-        state = nvt_langevin_init(state, model, kT=step_kwargs["kT"])
-    return state, step_kwargs
+    return nvt_langevin_init(state, model, kT=step_kwargs["kT"]), step_kwargs
