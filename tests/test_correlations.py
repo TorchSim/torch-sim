@@ -481,14 +481,8 @@ def test_velocity_autocorrelation(mock_state_factory: Callable) -> None:
 def test_velocity_autocorrelation_with_trajectory_reporter(
     mock_state_factory: Callable,
 ) -> None:
-    """Test VelocityAutoCorrelation integration with TrajectoryReporter.
-
-    This test verifies that:
-    1. ``VelocityAutoCorrelation`` as a property calculator
-    2. ``TrajectoryReporter`` calls correctly
-    """
-
-    window_size = 20
+    """Only scheduled reports advance the VACF window."""
+    window_size = 4
     vacf_calc = VelocityAutoCorrelation(
         window_size=window_size, device=DEVICE, use_running_average=True
     )
@@ -508,11 +502,13 @@ def test_velocity_autocorrelation_with_trajectory_reporter(
 
         props = reporter.report(state, step)
 
-        # Check if VACF was calculated
         if step % 5 == 0:
-            assert "vacf" in props[0]
             assert isinstance(props[0]["vacf"], torch.Tensor)
             assert props[0]["vacf"].shape == (1,)
+            n_samples = step // 5 + 1  # Includes step zero.
+            assert props[0]["vacf"].item() == n_samples // window_size
+        else:
+            assert props == [{}]
 
     reporter.close()
 
