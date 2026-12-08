@@ -478,8 +478,8 @@ class HeatFluxAutoCorrelation(_WindowedAutoCorrelation):
             normalize: Whether to divide each system's HFACF by its zero-lag value,
                 after averaging over components and windows
             model: Model returning per-atom ``"energies"`` and ``"stresses"``, e.g. a
-                pair potential built with ``per_atom_energies=True`` and
-                ``per_atom_stresses=True``
+                pair potential built with ``compute_stress=True``,
+                ``per_atom_energies=True`` and ``per_atom_stresses=True``
         """
         if not (
             getattr(model, "compute_stress", False)

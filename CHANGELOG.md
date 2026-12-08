@@ -5,7 +5,7 @@
 
 ### Breaking Changes
 * `CorrelationCalculator` no longer mean-centers each window, so properties must have zero mean, and divides lag k by its N - k overlapping samples (unbiased estimator). Correlations are computed when requested rather than on every `update`, and the `correlations` and `cross_correlations` attributes are gone: use `get_auto_correlations()` and `get_cross_correlations()`. Normalized cross-correlations divide by `sqrt(C_aa(0) * C_bb(0))`.
-* `HeatFluxAutoCorrelation` requires a model built with `per_atom_energies=True` and `per_atom_stresses=True` instead of switching them on in the user's model.
+* `HeatFluxAutoCorrelation` requires a model built with `compute_stress=True`, `per_atom_energies=True` and `per_atom_stresses=True` instead of switching them on in the user's model.
 * `fire_init` no longer takes `fire_flavor`, which it validated but never used: pass the flavor to `fire_step` (or as an `optimize` step kwarg).
 * Optimizer inits raise `TypeError` on keyword arguments they would ignore: extra kwargs without a `cell_filter`, and unknown cell filter options such as a misspelled `hydrostatic_strain`.
 * `integrate` converts the units of annotated kwargs for `(init, step)` tuples too, as it already did for `Integrator` members: callers who pre-converted `tau`, `gamma`, `external_pressure` etc. for the tuple form must pass them in user units. `INTEGRATOR_KWARG_UNITS` and `IntegratorKwargUnits` are removed.
