@@ -367,11 +367,7 @@ class TestCorrelationCalculator:
     @pytest.mark.parametrize("normalize", [False, True])
     @pytest.mark.parametrize("n_late", [0, 10])
     def test_cross_correlation(self, *, normalize: bool, n_late: int) -> None:
-        """Cross-correlation <a(t + k) b(t)> of component means matches np.correlate.
-
-        A property added after ``n_late`` steps correlates over the most recent
-        samples both buffers hold.
-        """
+        """<a(t + k) b(t)> matches np.correlate, also for a property added late."""
         window_size, lead = 40, 2
         gen = torch.Generator().manual_seed(0)
         signal = torch.randn(window_size + lead, 1, 3, dtype=torch.float64, generator=gen)
@@ -381,7 +377,9 @@ class TestCorrelationCalculator:
             device=torch.device("cpu"),
             normalize=normalize,
         )
-        for step in range(window_size):  # b(t) = a(t + lead), so C_ab peaks at k = lead
+        # b(t) = a(t + lead), so C_ab peaks at k = lead. A property added after n_late
+        # steps correlates over the most recent samples both buffers hold.
+        for step in range(window_size):
             if step == n_late:
                 corr_calc.add_property("b", itemgetter(1))
             corr_calc.update((signal[step], signal[step + lead]))

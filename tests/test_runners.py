@@ -1212,11 +1212,12 @@ def test_optimize_from_optimizer_state(
     ar_supercell_sim_state: SimState,
     lj_model: LennardJonesModel,
     monkeypatch: pytest.MonkeyPatch,
+    *,
     first_init_kwargs: dict | None,
     second_optimizer: ts.Optimizer,
     second_init_kwargs: dict | None,
     expected_type: type,
-    reinit: bool,  # noqa: FBT001
+    reinit: bool,
 ) -> None:
     """optimize continues an optimizer state unless the requested init differs."""
     expanded = ar_supercell_sim_state.clone()

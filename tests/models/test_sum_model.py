@@ -148,32 +148,20 @@ def test_sum_model_dtype_mismatch() -> None:
         SumModel(m1, m2)
 
 
-def test_sum_model_additivity(
-    lj_model_a: LennardJonesModel,
-    morse_model: MorseModel,
-    sum_model: SumModel,
-    si_sim_state: ts.SimState,
-) -> None:
-    lj_out = lj_model_a(si_sim_state)
-    morse_out = morse_model(si_sim_state)
-    sum_out = sum_model(si_sim_state)
-    torch.testing.assert_close(sum_out["energy"], lj_out["energy"] + morse_out["energy"])
-    torch.testing.assert_close(sum_out["forces"], lj_out["forces"] + morse_out["forces"])
-    torch.testing.assert_close(sum_out["stress"], lj_out["stress"] + morse_out["stress"])
-
-
 @pytest.mark.parametrize("sum_cls", [SumModel, SerialSumModel])
-def test_sum_model_sums_per_atom_outputs(
-    sum_cls: type[SumModel], si_sim_state: ts.SimState
+@pytest.mark.parametrize("per_atom", [False, True])
+def test_sum_model_additivity(
+    sum_cls: type[SumModel], si_sim_state: ts.SimState, *, per_atom: bool
 ) -> None:
-    """Per-atom energies and stresses are summed, not replaced by the last model."""
-    per_atom: dict[str, Any] = {"device": DEVICE, "dtype": DTYPE, "compute_stress": True}
-    per_atom |= {"per_atom_energies": True, "per_atom_stresses": True}
-    lj = LennardJonesModel(sigma=3.405, epsilon=0.0104, cutoff=8.5, **per_atom)
-    morse = MorseModel(sigma=2.55, epsilon=0.436, alpha=1.359, cutoff=6.0, **per_atom)
+    """Outputs, incl. per-atom energies and stresses, are summed over children."""
+    kwargs: dict[str, Any] = {"device": DEVICE, "dtype": DTYPE, "compute_stress": True}
+    kwargs |= {"per_atom_energies": per_atom, "per_atom_stresses": per_atom}
+    lj = LennardJonesModel(sigma=3.405, epsilon=0.0104, cutoff=2.5 * 3.405, **kwargs)
+    morse = MorseModel(sigma=2.55, epsilon=0.436, alpha=1.359, cutoff=6.0, **kwargs)
     lj_out, morse_out = lj(si_sim_state), morse(si_sim_state)
     sum_out = sum_cls(lj, morse)(si_sim_state)
-    for key in ("energies", "stresses"):
+    per_atom_keys = ["energies", "stresses"] if per_atom else []
+    for key in ["energy", "forces", "stress", *per_atom_keys]:
         torch.testing.assert_close(sum_out[key], lj_out[key] + morse_out[key])
 
 
@@ -182,13 +170,8 @@ def test_sum_model_partial_additive_outputs(
     sum_cls: type[SumModel], si_sim_state: ts.SimState
 ) -> None:
     """An additive output only some children produce is dropped if off, else raises."""
-    kwargs: dict[str, Any] = {
-        "sigma": 3.4,
-        "epsilon": 0.01,
-        "cutoff": 8.5,
-        "device": DEVICE,
-        "dtype": DTYPE,
-    }
+    kwargs: dict[str, Any] = {"sigma": 3.4, "epsilon": 0.01, "cutoff": 8.5}
+    kwargs |= {"device": DEVICE, "dtype": DTYPE}
     lj_no_stress = LennardJonesModel(**kwargs, compute_stress=False)
     lj_stresses = LennardJonesModel(**kwargs, compute_stress=True, per_atom_stresses=True)
     out = sum_cls(lj_no_stress, lj_stresses)(si_sim_state)

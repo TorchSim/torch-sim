@@ -117,13 +117,11 @@ def test_initial_temperature_matches_target(
     conserves_momentum: bool,
     from_langevin: bool,
 ) -> None:
-    """Sampled or continued momenta read the target temperature on average.
-
-    Momentum-conserving dynamics drop the COM motion and its 3 DOF, also when
-    continuing from Langevin, whose noise thermalizes it, so Langevin keeps it and
-    counts all 3N DOF. Getting either wrong is off by (N - 1) / N = 0.875 for 8
-    atoms, ~7 standard errors here.
-    """
+    """Sampled or continued momenta read the target temperature on average."""
+    # Momentum-conserving dynamics drop the COM motion and its 3 DOF, also when
+    # continuing from Langevin, whose noise thermalizes it, so Langevin keeps it and
+    # counts all 3N DOF. Getting either wrong is off by (N - 1) / N = 0.875 for 8
+    # atoms, ~7 standard errors here.
     n_sys, temperature = 256, 40.0
     atoms = bulk("Ar", "fcc", a=5.26, cubic=True).repeat((2, 1, 1))
     state = ts.io.atoms_to_state([atoms] * n_sys, device=DEVICE, dtype=DTYPE)

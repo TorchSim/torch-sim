@@ -1639,10 +1639,10 @@ def test_no_duplicate_final_frame(
     )
 
     prop_steps = sorted({*range(0, n_steps + 1, prop_freq), n_steps})
+    state_steps = sorted({*range(0, n_steps + 1, 5), n_steps})
     assert n_calls == len(prop_steps)
     for traj_file in traj_files:
         with TorchSimTrajectory(traj_file, mode="r") as traj:
-            state_steps = sorted({*range(0, n_steps + 1, 5), n_steps})
             np.testing.assert_array_equal(traj.get_steps("positions"), state_steps)
             np.testing.assert_array_equal(traj.get_steps("potential_energy"), prop_steps)
 

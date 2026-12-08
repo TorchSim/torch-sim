@@ -209,12 +209,9 @@ def test_build_triplets_exact_values() -> None:
     assert pairs == expected
     assert (result["center_atom"] == 3).all()
     # trip_out_agg enumerates the triplets sharing each trip_out edge as 0, 1, ...
-    agg_by_out: dict[int, list[int]] = {}
-    for out_edge, agg in zip(
-        result["trip_out"].tolist(), result["trip_out_agg"].tolist(), strict=True
-    ):
-        agg_by_out.setdefault(out_edge, []).append(agg)
-    assert all(sorted(aggs) == list(range(len(aggs))) for aggs in agg_by_out.values())
+    for out_edge in result["trip_out"].unique():
+        aggs = result["trip_out_agg"][result["trip_out"] == out_edge].tolist()
+        assert sorted(aggs) == list(range(len(aggs))), f"{out_edge=}"
     two_edges = build_triplets(torch.tensor([[0, 1], [2, 2]]), n_atoms=3)
     assert two_edges["trip_out_agg"].tolist() == [0, 0]
 

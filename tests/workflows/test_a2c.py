@@ -165,76 +165,34 @@ def test_random_packed_structure_auto_diameter() -> None:
 
 
 @pytest.mark.parametrize(
-    (
-        "positions",
-        "cell",
-        "initial_energy",
-        "final_energy",
-        "e_tol",
-        "e_form_lower_limit",
-        "fe_upper_limit",
-        "fusion_distance",
-        "expected",
-    ),
+    ("separation", "initial_energy", "final_energy", "expected"),
     [
-        (  # Valid - energy decreased
-            torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
-            *(0.0, -1.0, 0.001, -5.0, 0.0, 1.5, True),
-        ),
-        (  # Valid - already at a minimum, energy unchanged
-            torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
-            *(-1.0, -1.0, 0.001, -5.0, 0.0, 1.5, True),
-        ),
-        (  # Valid - energy went up by less than e_tol
-            torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
-            *(-1.0, -0.9995, 0.001, -5.0, 0.0, 1.5, True),
-        ),
-        (  # Invalid - energy went up beyond e_tol
-            torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
-            *(-1.0, -0.5, 0.001, -5.0, 0.0, 1.5, False),
-        ),
-        (  # Invalid - energy too low
-            torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
-            *(0.0, -10.0, 0.001, -5.0, 0.0, 1.5, False),
-        ),
-        (  # Invalid - atoms too close
-            torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
-            *(0.0, -1.0, 0.001, -5.0, 0.0, 1.5, False),
-        ),
+        (2.0, 0.0, -1.0, True),
+        (2.0, -1.0, -1.0, True),  # already at a minimum, energy unchanged
+        (2.0, -1.0, -0.9995, True),  # energy went up by less than e_tol
+        (2.0, -1.0, -0.5, False),  # energy went up beyond e_tol
+        (2.0, 0.0, -10.0, False),  # below e_form_lower_limit
+        (1.0, 0.0, -1.0, False),  # atoms closer than fusion_distance
     ],
+    ids=["decreased", "unchanged", "within-e-tol", "beyond-e-tol", "too-low", "fused"],
 )
 def test_valid_subcell(
-    *,
-    positions: torch.Tensor,
-    cell: torch.Tensor,
-    initial_energy: float,
-    final_energy: float,
-    e_tol: float,
-    e_form_lower_limit: float,
-    fe_upper_limit: float,
-    fusion_distance: float,
-    expected: bool,
+    *, separation: float, initial_energy: float, final_energy: float, expected: bool
 ) -> None:
-    """Test validation of subcell structures."""
-    # Run the validation function
+    """valid_subcell accepts relaxed subcells and rejects unphysical ones."""
+    positions = torch.tensor(
+        [[0.0, 0.0, 0.0], [separation, 0.0, 0.0]], device=DEVICE, dtype=DTYPE
+    )
     result = a2c.valid_subcell(
         positions=positions,
-        cell=cell,
+        cell=torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
         initial_energy=initial_energy,
         final_energy=final_energy,
-        e_tol=e_tol,
-        e_form_lower_limit=e_form_lower_limit,
-        fe_upper_limit=fe_upper_limit,
-        fusion_distance=fusion_distance,
+        e_tol=0.001,
+        e_form_lower_limit=-5.0,
+        fe_upper_limit=0.0,
+        fusion_distance=1.5,
     )
-
-    # Check if the result matches expectations
     assert result is expected
 
 

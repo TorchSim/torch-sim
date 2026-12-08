@@ -13,14 +13,15 @@ def _dummy_z(n: int) -> torch.Tensor:
 
 @pytest.mark.parametrize("sigma", [1.0, 5.26])
 def test_force_sign_and_sigma_scaling(sigma: float) -> None:
-    """Core repels, hump attracts, and the shape scales with sigma without jumps."""
-    x = torch.tensor([0.1, 0.2, 0.5, 0.65, 0.9, 0.999, 1.0], dtype=torch.float64)
+    """Core repels, hump attracts, no jump at sigma, zero beyond; scales with sigma."""
+    x = torch.tensor([0.1, 0.2, 0.5, 0.65, 0.9, 0.999, 1.0, 1.5], dtype=torch.float64)
     z = _dummy_z(len(x))
     force = particle_life_pair_force(x * sigma, z, z, A=1.0, beta=0.3, sigma=sigma)
     expected = torch.tensor(
-        [2 / 3, 1 / 3, -4 / 7, -1.0, -2 / 7, -0.002 / 0.7, 0.0], dtype=torch.float64
+        [2 / 3, 1 / 3, -4 / 7, -1.0, -2 / 7, -0.002 / 0.7, 0, 0], dtype=torch.float64
     )
     torch.testing.assert_close(force, expected, rtol=0, atol=1e-12)
+    assert (force[x >= 1] == 0).all()  # exactly zero at and beyond sigma
 
 
 def test_model_rejects_unknown_kwargs() -> None:
@@ -42,14 +43,6 @@ def test_model_core_pushes_particles_apart() -> None:
     forces = model(state)["forces"]
     expected = torch.tensor([[-2 / 3, 0, 0], [2 / 3, 0, 0]], dtype=torch.float64)
     torch.testing.assert_close(forces, expected, rtol=0, atol=1e-12)
-
-
-def test_zero_beyond_sigma() -> None:
-    """Force is zero at and beyond sigma."""
-    dr = torch.tensor([1.0, 1.5])
-    z = _dummy_z(2)
-    f = particle_life_pair_force(dr, z, z, A=1.0, beta=0.3, sigma=1.0)
-    assert (f == 0.0).all()
 
 
 def test_amplitude_scaling() -> None:

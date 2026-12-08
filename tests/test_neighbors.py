@@ -2,6 +2,7 @@ import math
 import re
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -529,17 +530,12 @@ def test_alchemiops_dense_systems_get_exact_neighbor_lists(
     """Systems denser than 0.2 atoms/A^3 don't overflow the default width."""
     from torch_sim.neighbors import alchemiops
 
-    widths: list[int | None] = []
-
-    def counting(inner: Callable[..., Any]) -> Callable[..., Any]:
-        def wrapped(*args: Any, **kwargs: Any) -> Any:
-            widths.append(kwargs["max_neighbors"])
-            return inner(*args, **kwargs)
-
-        return wrapped
-
-    for name in ("batch_naive_neighbor_list", "batch_cell_list"):
-        monkeypatch.setattr(alchemiops, name, counting(getattr(alchemiops, name)))
+    spies = {
+        name: Mock(wraps=getattr(alchemiops, name))
+        for name in ("batch_naive_neighbor_list", "batch_cell_list")
+    }
+    for name, spy in spies.items():
+        monkeypatch.setattr(alchemiops, name, spy)
 
     # fcc at reduced density 1 with a 2.5 sigma cutoff has 54 neighbors per atom.
     # Periodic: sized from the densest cell, also next to a dilute one. Cluster: rerun
@@ -554,7 +550,8 @@ def test_alchemiops_dense_systems_get_exact_neighbor_lists(
     )
     args = (pos, cell, pbc, 2.5, batch)
     mapping, _, shifts = nl_fn(*args)
-    assert len(widths) == (2 if systems == "cluster" else 1)  # periodic widths fit
+    n_calls = sum(spy.call_count for spy in spies.values())
+    assert n_calls == (2 if systems == "cluster" else 1)  # periodic widths fit
     ref_mapping, _, ref_shifts = neighbors.torch_nl_n2(*args)
 
     def pairs(mapping: torch.Tensor, shifts: torch.Tensor) -> list[tuple]:
