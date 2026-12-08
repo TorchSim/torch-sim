@@ -116,7 +116,7 @@ def test_metropolis_criterion(
     energy_old_tensor = torch.tensor(energy_old, device=DEVICE)
     energy_new_tensor = torch.tensor(energy_new, device=DEVICE)
 
-    if expected_rate in [0.0, 1.0]:
+    if expected_rate in {0.0, 1.0}:
         # Deterministic cases
         accepted = metropolis_criterion(energy_new_tensor, energy_old_tensor, kT)
         actual_rate = accepted.float().mean().item()
@@ -216,12 +216,12 @@ def test_swap_mc_state_attributes():
     from torch_sim.state import SimState
 
     assert issubclass(SwapMCState, SimState)
-    assert "last_permutation" in SwapMCState._atom_attributes  # noqa: SLF001
-    assert "energy" in SwapMCState._system_attributes  # noqa: SLF001
-    atom_attrs = SwapMCState._atom_attributes  # noqa: SLF001
-    system_attrs = SwapMCState._system_attributes  # noqa: SLF001
-    parent_atom_attrs = SimState._atom_attributes  # noqa: SLF001
-    parent_system_attrs = SimState._system_attributes  # noqa: SLF001
+    assert "last_permutation" in SwapMCState._atom_attributes
+    assert "energy" in SwapMCState._system_attributes
+    atom_attrs = SwapMCState._atom_attributes
+    system_attrs = SwapMCState._system_attributes
+    parent_atom_attrs = SimState._atom_attributes
+    parent_system_attrs = SimState._system_attributes
     assert atom_attrs >= parent_atom_attrs
     assert system_attrs >= parent_system_attrs
 

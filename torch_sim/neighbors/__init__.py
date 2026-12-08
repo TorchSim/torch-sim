@@ -112,7 +112,6 @@ def torchsim_nl(
 
 __all__ = [
     "ALCHEMIOPS_AVAILABLE",
-    "ALCHEMIOPS_TORCH_AVAILABLE",
     "VESIN_AVAILABLE",
     "VESIN_TORCHSCRIPT_AVAILABLE",
     "alchemiops_nl_cell_list",

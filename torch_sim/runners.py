@@ -7,6 +7,7 @@ converting between different atomistic representations and handling simulation s
 
 import copy
 import logging
+import operator
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -421,12 +422,14 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         tqdm_pbar = tqdm(total=initial_state.n_systems, **outer_pbar_kwargs)
 
     # Handle both BinningAutoBatcher and list of tuples
-    for state, system_indices in batch_iterator:
+    for batch_state, system_indices in batch_iterator:
         # Pass correct parameters based on integrator type
         batch_kT = (
             kTs[:, system_indices] if (system_indices and len(kTs.shape) == 2) else kTs
         )
-        state = init_func(state=state, model=model, kT=batch_kT[0], dt=dt, **init_kwargs)
+        state = init_func(
+            state=batch_state, model=model, kT=batch_kT[0], dt=dt, **init_kwargs
+        )
 
         # set up trajectory reporters
         if autobatcher and trajectory_reporter is not None and og_filenames is not None:
@@ -573,8 +576,7 @@ def _chunked_apply[T: SimState](
 def generate_force_convergence_fn[T: MDState | FireState](
     force_tol: float = 1e-1, *, include_cell_forces: bool = False
 ) -> Callable:
-    """Generate a force-based convergence function for the convergence_fn argument
-    of the optimize function.
+    """Generate a force-based convergence function for optimize's convergence_fn.
 
     Args:
         force_tol (float): Force tolerance for convergence
@@ -613,8 +615,7 @@ def generate_force_convergence_fn[T: MDState | FireState](
 def generate_energy_convergence_fn[T: MDState | OptimState](
     energy_tol: float = 1e-3,
 ) -> Callable[[T, torch.Tensor], torch.Tensor]:
-    """Generate an energy-based convergence function for the convergence_fn argument
-    of the optimize function.
+    """Generate an energy-based convergence function for optimize's convergence_fn.
 
     Args:
         energy_tol (float): Energy tolerance for convergence
@@ -930,7 +931,7 @@ def static(
         }
         trajectory_reporter = traj_dict
     trajectory_reporter = _configure_reporter(
-        trajectory_reporter or dict(filenames=None),
+        trajectory_reporter or {"filenames": None},
         properties=properties,
     )
     # If forces are also a property, write them only from the property calculator
@@ -1000,6 +1001,6 @@ def static(
     if isinstance(batch_iterator, BinningAutoBatcher):
         # reorder properties to match original order of states
         indexed_props = list(zip(original_indices, all_props, strict=True))
-        return [prop for _, prop in sorted(indexed_props, key=lambda x: x[0])]
+        return [prop for _, prop in sorted(indexed_props, key=operator.itemgetter(0))]
 
     return all_props

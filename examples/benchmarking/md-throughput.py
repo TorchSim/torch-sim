@@ -300,7 +300,7 @@ def _save_and_print(all_results: list[dict[str, Any]], model_name: str) -> None:
     results_df.to_csv(csv_path, index=False)
     print(f"\nResults saved to {csv_path}")
 
-    _summary_cols = [
+    candidate_cols = [
         "model",
         "dtype",
         "size",
@@ -310,7 +310,7 @@ def _save_and_print(all_results: list[dict[str, Any]], model_name: str) -> None:
         "fwd_median_s_per_system",
         "ts_speedup_vs_ase",
     ]
-    summary_cols = [c for c in _summary_cols if c in results_df.columns]
+    summary_cols = [c for c in candidate_cols if c in results_df.columns]
     print("\nSummary:")
     print(results_df[summary_cols].to_string(index=False))
     print(json.dumps(all_results, indent=2, default=str))

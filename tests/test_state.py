@@ -204,9 +204,9 @@ def test_all_attributes_must_be_specified_in_scopes() -> None:
             attribute_specified_in_scopes: bool
             attribute_not_specified_in_scopes: bool
 
-            _atom_attributes = (
-                SimState._atom_attributes | {"attribute_specified_in_scopes"}  # noqa: SLF001
-            )
+            _atom_attributes = SimState._atom_attributes | {
+                "attribute_specified_in_scopes"
+            }
 
     assert "attribute_not_specified_in_scopes" in str(exc_info.value)
     assert "attribute_specified_in_scopes" not in str(exc_info.value)
@@ -221,8 +221,8 @@ def test_no_duplicate_attributes_in_scopes() -> None:
         class ChildState(SimState):
             duplicated_attribute: bool
 
-            _system_attributes = SimState._system_attributes | {"duplicated_attribute"}  # noqa: SLF001
-            _global_attributes = SimState._global_attributes | {"duplicated_attribute"}  # noqa: SLF001
+            _system_attributes = SimState._system_attributes | {"duplicated_attribute"}
+            _global_attributes = SimState._global_attributes | {"duplicated_attribute"}
 
     assert "are declared multiple times" in str(exc_info.value)
     assert "duplicated_attribute" in str(exc_info.value)
@@ -315,7 +315,7 @@ def test_concatenate_two_si_states(
     assert concatenated.system_idx.shape == si_double_sim_state.system_idx.shape
 
     # Check system indices
-    tensor_args = dict(dtype=torch.int64, device=si_sim_state.device)
+    tensor_args = {"dtype": torch.int64, "device": si_sim_state.device}
     expected_system_indices = torch.cat(
         [
             torch.zeros(si_sim_state.n_atoms, **tensor_args),
@@ -795,10 +795,7 @@ def test_column_vector_cell(si_sim_state: SimState) -> None:
 class DeformState(SimState, DeformGradMixin):
     """Test class that combines SimState with DeformGradMixin."""
 
-    _system_attributes = (
-        SimState._system_attributes  # noqa: SLF001
-        | DeformGradMixin._system_attributes  # noqa: SLF001
-    )
+    _system_attributes = SimState._system_attributes | DeformGradMixin._system_attributes
 
     def __init__(
         self, *args, velocities: torch.Tensor, reference_cell: torch.Tensor, **kwargs
@@ -1045,7 +1042,7 @@ def test_rng_lazy_init(si_sim_state: SimState) -> None:
     """rng property creates a Generator on first access when _rng is None."""
     state = si_sim_state.clone()
     state.rng = None
-    assert state._rng is None  # noqa: SLF001
+    assert state._rng is None
     gen = state.rng
     assert isinstance(gen, torch.Generator)
     assert gen.device == state.device
@@ -1131,7 +1128,7 @@ def test_rng_clone_none_preserved(si_sim_state: SimState) -> None:
     state = si_sim_state.clone()
     state.rng = None
     clone = state.clone()
-    assert clone._rng is None  # noqa: SLF001
+    assert clone._rng is None
 
 
 def test_rng_from_state_mdstate(si_sim_state: SimState) -> None:
@@ -1163,7 +1160,7 @@ def test_rng_mdstate_inherits_lazy_init() -> None:
         energy=torch.zeros(1),
         forces=torch.zeros(2, 3),
     )
-    assert md._rng is None  # noqa: SLF001
+    assert md._rng is None
     gen = md.rng
     assert isinstance(gen, torch.Generator)
 
@@ -1242,12 +1239,12 @@ def test_rng_setter_int_advances_state(si_sim_state: SimState) -> None:
 
 # --- Subclass instantiation tests (verify pbc/system_idx coercion is inherited) ---
 
-BASE_KWARGS: dict = dict(
-    positions=torch.randn(4, 3),
-    masses=torch.ones(4),
-    cell=torch.eye(3),
-    atomic_numbers=torch.ones(4, dtype=torch.int),
-)
+BASE_KWARGS: dict = {
+    "positions": torch.randn(4, 3),
+    "masses": torch.ones(4),
+    "cell": torch.eye(3),
+    "atomic_numbers": torch.ones(4, dtype=torch.int),
+}
 
 
 def _check_coercion(state: SimState) -> None:

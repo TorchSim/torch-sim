@@ -21,6 +21,7 @@ Notes:
 """
 
 import logging
+import operator
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from itertools import accumulate, chain
@@ -869,7 +870,7 @@ class BinningAutoBatcher[T: SimState]:
 
         # sort states by original indices
         indexed_states = list(zip(original_indices, all_states, strict=True))
-        return [state for _, state in sorted(indexed_states, key=lambda x: x[0])]
+        return [state for _, state in sorted(indexed_states, key=operator.itemgetter(0))]
 
 
 class InFlightAutoBatcher[T: SimState]:
@@ -1388,4 +1389,4 @@ class InFlightAutoBatcher[T: SimState]:
         )
 
         # Sort by original index
-        return [state for _, state in sorted(indexed_states, key=lambda x: x[0])]
+        return [state for _, state in sorted(indexed_states, key=operator.itemgetter(0))]

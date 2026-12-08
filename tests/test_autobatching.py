@@ -1,3 +1,4 @@
+import operator
 from typing import Any
 
 import pytest
@@ -36,7 +37,7 @@ def test_weight_pos():
 
 def test_key_func():
     values = [{"x": "a", "y": 1}, {"x": "b", "y": 5}, {"x": "b", "y": 3}]
-    bins = to_constant_volume_bins(values, 2, key=lambda x: x["y"])
+    bins = to_constant_volume_bins(values, 2, key=operator.itemgetter("y"))
 
     for vol_bin in bins:
         for item in vol_bin:
@@ -63,7 +64,7 @@ def test_bounds_and_tuples():
     V_max = 11
 
     bins = to_constant_volume_bins(c, V_max, weight_pos=1, upper_bound=11)
-    bins = [sorted(_bin, key=lambda x: x[0]) for _bin in bins]
+    bins = [sorted(vol_bin, key=operator.itemgetter(0)) for vol_bin in bins]
     assert bins == [
         [("a", 10, "foo"), ("d", 1, "bar")],
         [("b", 10, "log")],
@@ -74,7 +75,7 @@ def test_bounds_and_tuples():
     ]
 
     bins = to_constant_volume_bins(c, V_max, weight_pos=1, lower_bound=1)
-    bins = [sorted(_bin, key=lambda x: x[0]) for _bin in bins]
+    bins = [sorted(vol_bin, key=operator.itemgetter(0)) for vol_bin in bins]
     assert bins == [
         [("c", 11)],
         [("a", 10, "foo")],
@@ -86,7 +87,7 @@ def test_bounds_and_tuples():
     ]
 
     bins = to_constant_volume_bins(c, V_max, weight_pos=1, lower_bound=1, upper_bound=11)
-    bins = [sorted(_bin, key=lambda x: x[0]) for _bin in bins]
+    bins = [sorted(vol_bin, key=operator.itemgetter(0)) for vol_bin in bins]
     assert bins == [
         [("a", 10, "foo")],
         [("b", 10, "log")],
@@ -873,12 +874,6 @@ def test_in_flight_auto_batcher_restore_order(
     assert torch.all(restored_states[0].atomic_numbers == states[0].atomic_numbers)
     assert torch.all(restored_states[1].atomic_numbers == states[1].atomic_numbers)
 
-    # # Test error when number of states doesn't match
-    # with pytest.raises(
-    #     ValueError, match="Number of completed states .* does not match"
-    # ):
-    #     batcher.restore_original_order([si_sim_state])
-
 
 @pytest.mark.parametrize(
     "num_steps_per_batch",
@@ -908,7 +903,6 @@ def test_in_flight_with_fire(
     batcher = InFlightAutoBatcher(
         model=lj_model,
         memory_scales_with="n_atoms",
-        # max_metric=400_000,
         max_memory_scaler=600,
     )
     batcher.load_states(fire_states)
@@ -965,8 +959,9 @@ def test_binning_auto_batcher_with_fire(
 
     finished_states = []
     n_systems = 0
-    for batch, _ in batcher:
+    for loaded_batch, _ in batcher:
         n_systems += 1
+        batch = loaded_batch
         for _ in range(5):
             batch = ts.fire_step(state=batch, model=lj_model)
 
@@ -1097,7 +1092,7 @@ def test_in_flight_restores_mixed_groups_with_random_convergence(
             atomic_numbers=torch.full((n_systems,), 18, device=DEVICE),
             system_idx=torch.arange(n_systems, device=DEVICE),
         )
-        if item_idx in (0, 3, 4):  # one group of all systems, else one per system
+        if item_idx in {0, 3, 4}:  # one group of all systems, else one per system
             item.group_idx = torch.zeros(n_systems, dtype=torch.long, device=DEVICE)
         items.append(item)
     loaded = ts.concatenate_states(items)
@@ -1207,8 +1202,9 @@ def test_binning_auto_batcher_with_bfgs(
 
     all_finished_states: list[ts.SimState] = []
     total_batches = 0
-    for batch, _ in batcher:
+    for loaded_batch, _ in batcher:
         total_batches += 1  # noqa: SIM113
+        batch = loaded_batch
         for _ in range(5):
             batch = ts.bfgs_step(state=batch, model=lj_model)
         all_finished_states.extend(batch.split())
@@ -1296,8 +1292,9 @@ def test_binning_auto_batcher_with_lbfgs(
 
     all_finished_states: list[ts.SimState] = []
     total_batches = 0
-    for batch, _ in batcher:
+    for loaded_batch, _ in batcher:
         total_batches += 1  # noqa: SIM113
+        batch = loaded_batch
         for _ in range(5):
             batch = ts.lbfgs_step(state=batch, model=lj_model)
         all_finished_states.extend(batch.split())

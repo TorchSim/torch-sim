@@ -1401,14 +1401,14 @@ def test_compare_single_vs_batched_integrators(
     }
 
     final_states = {}
-    for state_name, state in initial_states.items():
+    for state_name, init_state in initial_states.items():
         # Initialize integrator
         kT = torch.tensor(100.0) * MetalUnits.temperature
         dt = torch.tensor(0.001)  # Small timestep for stability
 
         # Initialize momenta (even if zero) and get forces
         state = ts.nve_init(
-            state=state, model=lj_model, kT=kT
+            state=init_state, model=lj_model, kT=kT
         )  # kT is ignored if momenta are set below
         # Ensure momenta start at zero AFTER init which might randomize them based on kT
         state.momenta = torch.zeros_like(state.momenta)  # Start from rest

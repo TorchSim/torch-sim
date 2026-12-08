@@ -40,7 +40,7 @@ pytestmark = pytest.mark.skipif(
 
 DTYPE = torch.float64
 MAX_RETRIES = 3
-RETRY_DELAY = 45 + random.randint(0, 15)
+RETRY_DELAY = 45 + random.randint(0, 15)  # noqa: S311
 
 
 def _download_with_retry(fn: Callable, **kwargs: Any) -> Any:

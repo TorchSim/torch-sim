@@ -6,6 +6,8 @@ This module provides neighbor lists via nvalchemiops
 nvalchemiops is available at: https://github.com/NVIDIA/nvalchemiops
 """
 
+from typing import Any
+
 import torch
 
 from torch_sim.neighbors.utils import normalize_inputs
@@ -183,8 +185,8 @@ if ALCHEMIOPS_AVAILABLE:
 else:
     # Provide stub functions that raise informative errors
     def alchemiops_nl_n2(
-        *args,  # noqa: ARG001
-        **kwargs,  # noqa: ARG001
+        *args: Any,  # noqa: ARG001
+        **kwargs: Any,  # noqa: ARG001
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when nvalchemiops is not available."""
         raise ImportError(
@@ -192,8 +194,8 @@ else:
         )
 
     def alchemiops_nl_cell_list(
-        *args,  # noqa: ARG001
-        **kwargs,  # noqa: ARG001
+        *args: Any,  # noqa: ARG001
+        **kwargs: Any,  # noqa: ARG001
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when nvalchemiops is not available."""
         raise ImportError(

@@ -318,10 +318,10 @@ class SoftSphereMultiModel(PairPotentialModel):
         n_species = len(unique_z)
         self.n_species = n_species
 
-        _device = device or torch.device("cpu")
-        default_sigma = DEFAULT_SIGMA.to(device=_device, dtype=dtype)
-        default_epsilon = DEFAULT_EPSILON.to(device=_device, dtype=dtype)
-        default_alpha = DEFAULT_ALPHA.to(device=_device, dtype=dtype)
+        model_device = device or torch.device("cpu")
+        default_sigma = DEFAULT_SIGMA.to(device=model_device, dtype=dtype)
+        default_epsilon = DEFAULT_EPSILON.to(device=model_device, dtype=dtype)
+        default_alpha = DEFAULT_ALPHA.to(device=model_device, dtype=dtype)
 
         if sigma_matrix is not None and sigma_matrix.shape != (n_species, n_species):
             raise ValueError(f"sigma_matrix must have shape ({n_species}, {n_species})")
@@ -337,19 +337,19 @@ class SoftSphereMultiModel(PairPotentialModel):
             sigma_matrix
             if sigma_matrix is not None
             else default_sigma
-            * torch.ones((n_species, n_species), dtype=dtype, device=_device)
+            * torch.ones((n_species, n_species), dtype=dtype, device=model_device)
         )
         self.epsilon_matrix = (
             epsilon_matrix
             if epsilon_matrix is not None
             else default_epsilon
-            * torch.ones((n_species, n_species), dtype=dtype, device=_device)
+            * torch.ones((n_species, n_species), dtype=dtype, device=model_device)
         )
         self.alpha_matrix = (
             alpha_matrix
             if alpha_matrix is not None
             else default_alpha
-            * torch.ones((n_species, n_species), dtype=dtype, device=_device)
+            * torch.ones((n_species, n_species), dtype=dtype, device=model_device)
         )
 
         for matrix_name in ("sigma_matrix", "epsilon_matrix", "alpha_matrix"):
@@ -357,10 +357,10 @@ class SoftSphereMultiModel(PairPotentialModel):
             if not torch.allclose(matrix, matrix.T):
                 raise ValueError(f"{matrix_name} is not symmetric")
 
-        _cutoff = cutoff or float(self.sigma_matrix.detach().max())
+        effective_cutoff = cutoff or float(self.sigma_matrix.detach().max())
 
         pair_fn = MultiSoftSpherePairFn(
-            atomic_numbers=unique_z.to(device=_device),
+            atomic_numbers=unique_z.to(device=model_device),
             sigma_matrix=self.sigma_matrix,
             epsilon_matrix=self.epsilon_matrix,
             alpha_matrix=self.alpha_matrix,
@@ -368,7 +368,7 @@ class SoftSphereMultiModel(PairPotentialModel):
 
         super().__init__(
             pair_fn=pair_fn,
-            cutoff=_cutoff,
+            cutoff=effective_cutoff,
             device=device,
             dtype=dtype,
             compute_forces=compute_forces,

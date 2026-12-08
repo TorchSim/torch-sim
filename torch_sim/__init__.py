@@ -4,7 +4,7 @@ import os
 from importlib.metadata import version
 from pathlib import Path
 
-import torch_sim._duecredit
+import torch_sim._duecredit  # noqa: F401  # registers citations on import
 from torch_sim import (
     autobatching,
     constraints,

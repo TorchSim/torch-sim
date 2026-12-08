@@ -151,7 +151,7 @@ class DSFCoulombModel(ModelInterface):
             raise ValueError("Partial charges are required for DSF Coulomb summation.")
 
         charges = state.partial_charges
-        edge_index, _mapping, unit_shifts = self.neighbor_list_fn(
+        edge_index, system_mapping, unit_shifts = self.neighbor_list_fn(
             state.positions,
             state.row_vector_cell,
             state.pbc,
@@ -160,25 +160,25 @@ class DSFCoulombModel(ModelInterface):
         )
         edge_index, neighbor_ptr, unit_shifts = transforms.build_csr_neighbor_list(
             edge_index,
-            _mapping,
+            system_mapping,
             unit_shifts,
             state.positions.shape[0],
         )
         cell = state.row_vector_cell.contiguous()
-        dsf_args: dict = dict(
-            positions=state.positions,
-            charges=charges,
-            cutoff=self.cutoff,
-            alpha=self.alpha,
-            neighbor_list=edge_index,
-            neighbor_ptr=neighbor_ptr,
-            unit_shifts=unit_shifts,
-            cell=cell,
-            batch_idx=state.system_idx.to(torch.int32),
-            compute_forces=self._compute_forces,
-            compute_virial=self._compute_stress,
-            num_systems=state.n_systems,
-        )
+        dsf_args: dict = {
+            "positions": state.positions,
+            "charges": charges,
+            "cutoff": self.cutoff,
+            "alpha": self.alpha,
+            "neighbor_list": edge_index,
+            "neighbor_ptr": neighbor_ptr,
+            "unit_shifts": unit_shifts,
+            "cell": cell,
+            "batch_idx": state.system_idx.to(torch.int32),
+            "compute_forces": self._compute_forces,
+            "compute_virial": self._compute_stress,
+            "num_systems": state.n_systems,
+        }
         out = dsf_coulomb(**dsf_args)
         if not isinstance(out, tuple):
             out = (out,)
@@ -270,7 +270,7 @@ class EwaldModel(ModelInterface):
         if not state.pbc.all():
             _check_nonperiodic_cell_vectors(state)
         charges = state.partial_charges
-        edge_index, _mapping, unit_shifts = self.neighbor_list_fn(
+        edge_index, system_mapping, unit_shifts = self.neighbor_list_fn(
             state.positions,
             state.row_vector_cell,
             state.pbc,
@@ -279,7 +279,7 @@ class EwaldModel(ModelInterface):
         )
         edge_index, neighbor_ptr, unit_shifts = transforms.build_csr_neighbor_list(
             edge_index,
-            _mapping,
+            system_mapping,
             unit_shifts,
             state.positions.shape[0],
         )
@@ -411,7 +411,7 @@ class PMEModel(ModelInterface):
         if not state.pbc.all():
             _check_nonperiodic_cell_vectors(state)
         charges = state.partial_charges
-        edge_index, _mapping, unit_shifts = self.neighbor_list_fn(
+        edge_index, system_mapping, unit_shifts = self.neighbor_list_fn(
             state.positions,
             state.row_vector_cell,
             state.pbc,
@@ -420,29 +420,29 @@ class PMEModel(ModelInterface):
         )
         edge_index, neighbor_ptr, unit_shifts = transforms.build_csr_neighbor_list(
             edge_index,
-            _mapping,
+            system_mapping,
             unit_shifts,
             state.positions.shape[0],
         )
         cell = state.row_vector_cell.contiguous()
         batch_idx = state.system_idx.to(torch.int32) if state.n_systems > 1 else None
-        pme_kwargs: dict = dict(
-            positions=state.positions,
-            charges=charges,
-            cell=cell,
+        pme_kwargs: dict = {
+            "positions": state.positions,
+            "charges": charges,
+            "cell": cell,
             # The real-space cutoff is fixed, so alpha follows from accuracy
-            alpha=math.sqrt(-math.log(self.accuracy)) / self.cutoff,
-            neighbor_list=edge_index,
-            neighbor_ptr=neighbor_ptr,
-            neighbor_shifts=unit_shifts,
-            batch_idx=batch_idx,
-            compute_forces=self._compute_forces,
-            compute_virial=self._compute_stress,
-            accuracy=self.accuracy,
-            spline_order=self.spline_order,
-            pbc=state.pbc.expand(state.n_systems, 3),
-            slab_correction=not state.pbc.all(),
-        )
+            "alpha": math.sqrt(-math.log(self.accuracy)) / self.cutoff,
+            "neighbor_list": edge_index,
+            "neighbor_ptr": neighbor_ptr,
+            "neighbor_shifts": unit_shifts,
+            "batch_idx": batch_idx,
+            "compute_forces": self._compute_forces,
+            "compute_virial": self._compute_stress,
+            "accuracy": self.accuracy,
+            "spline_order": self.spline_order,
+            "pbc": state.pbc.expand(state.n_systems, 3),
+            "slab_correction": not state.pbc.all(),
+        }
         if self.mesh_spacing is not None:
             pme_kwargs["mesh_spacing"] = self.mesh_spacing
         if self.mesh_dimensions is not None:

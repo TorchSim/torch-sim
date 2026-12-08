@@ -313,10 +313,10 @@ def _run_npt(  # noqa: C901
             t_tau=10 * dt,
             b_tau=100 * dt,
         )
-    elif integrator_name in (
+    elif integrator_name in {
         "npt_crescale_isotropic",
         "npt_crescale_triclinic",
-    ):
+    }:
         state = ts.npt_crescale_init(
             sim_state,
             model,
