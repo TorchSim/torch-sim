@@ -20,8 +20,9 @@ from torch_sim.integrators.md import (
     PressureArg,
     TimeArg,
     construct_nose_hoover_chain,
-    initialize_momenta,
+    momentum_conserving_dof,
     momentum_step,
+    sample_momenta,
 )
 from torch_sim.integrators.nvt import _vrescale_update
 from torch_sim.models.interface import ModelInterface
@@ -455,15 +456,7 @@ def npt_langevin_anisotropic_init(
 
     model_output = model(state)
 
-    momenta = getattr(state, "momenta", None)
-    if momenta is None:
-        momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT,
-            state.rng,
-        )
+    momenta = sample_momenta(state, kT, NPTLangevinAnisotropicState)
 
     reference_cell = state.cell.clone()
     dim = state.positions.shape[1]
@@ -939,15 +932,7 @@ def npt_langevin_isotropic_init(
 
     model_output = model(state)
 
-    momenta = getattr(state, "momenta", None)
-    if momenta is None:
-        momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT,
-            state.rng,
-        )
+    momenta = sample_momenta(state, kT, NPTLangevinIsotropicState)
 
     reference_cell = state.cell.clone()
 
@@ -1184,15 +1169,7 @@ class NPTNoseHooverIsotropicState(NPTState):
         "thermostat_fns",
         "barostat_fns",
     }
-
-    @property
-    def velocities(self) -> torch.Tensor:
-        """Calculate particle velocities from momenta and masses.
-
-        Returns:
-            torch.Tensor: Particle velocities with shape [n_particles, n_dimensions]
-        """
-        return self.momenta / self.masses.unsqueeze(-1)
+    momentum_conserving: ClassVar[bool] = True
 
     @property
     def current_cell(self) -> torch.Tensor:
@@ -1213,11 +1190,6 @@ class NPTNoseHooverIsotropicState(NPTState):
         # Expand scale to [n_systems, 1, 1] for broadcasting
         scale = scale.unsqueeze(-1).unsqueeze(-1)
         return scale * self.reference_cell
-
-    def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
-        """Calculate degrees of freedom per system."""
-        dof = super().get_number_of_degrees_of_freedom()
-        return dof - 3  # Subtract 3 degrees of freedom for center of mass motion
 
 
 def _npt_nose_hoover_isotropic_cell_info(
@@ -1729,20 +1701,12 @@ def npt_nose_hoover_isotropic_init(
     KE_cell = (cell_momentum.squeeze(-1) ** 2) / (2 * cell_mass)
 
     # Initialize momenta
-    momenta = kwargs.get("momenta")
-    if momenta is None:
-        momenta = getattr(state, "momenta", None)
-    if momenta is None:
-        momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT_tensor,
-            state.rng,
-        )
+    momenta = sample_momenta(
+        state, kT_tensor, NPTNoseHooverIsotropicState, kwargs.get("momenta")
+    )
 
     # Compute total DOF for thermostat initialization and a zero KE placeholder
-    dof_per_system = state.get_number_of_degrees_of_freedom() - 3
+    dof_per_system = momentum_conserving_dof(state)
 
     KE_thermostat = ts.calc_kinetic_energy(
         masses=state.masses,
@@ -2083,14 +2047,7 @@ class NPTCRescaleState(NPTState):
         "initial_volume",
     }
 
-    def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
-        """Calculate degrees of freedom for each system in the batch.
-
-        Returns:
-            torch.Tensor: Degrees of freedom for each system, shape [n_systems]
-        """
-        # Subtract 3 for center of mass motion
-        return super().get_number_of_degrees_of_freedom() - 3
+    momentum_conserving: ClassVar[bool] = True
 
 
 def rotate_gram_schmidt(box: torch.Tensor) -> torch.Tensor:
@@ -2963,15 +2920,7 @@ def npt_crescale_init(
     model_output = model(state)
 
     # Initialize momenta if not provided
-    momenta = getattr(state, "momenta", None)
-    if momenta is None:
-        momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT,
-            state.rng,
-        )
+    momenta = sample_momenta(state, kT, NPTCRescaleState)
 
     # Store initial cell for deviatoric correction
     initial_cell = state.cell.clone()

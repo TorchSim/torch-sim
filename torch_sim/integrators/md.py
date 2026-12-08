@@ -65,11 +65,22 @@ class MDState(SimState):
 
     _atom_attributes: ClassVar[set[str]] = {"momenta", "forces"}
     _system_attributes: ClassVar[set[str]] = {"energy"}
+    # Whether the dynamics conserve each system's total momentum, so its momenta
+    # start without center-of-mass motion and temperatures skip those 3 DOF (see
+    # ``sample_momenta`` and ``momentum_conserving_dof``). False for Langevin, whose
+    # noise thermalizes the center-of-mass motion.
+    momentum_conserving: ClassVar[bool] = False
 
     @property
     def velocities(self) -> torch.Tensor:
         """Velocities from momenta and masses with shape [n_particles, n_dimensions]."""
         return self.momenta / self.masses.unsqueeze(-1)
+
+    def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
+        """Degrees of freedom per system, minus the COM DOF if momentum is conserved."""
+        if self.momentum_conserving:
+            return momentum_conserving_dof(self)
+        return super().get_number_of_degrees_of_freedom()
 
     def set_constrained_momenta(self, new_momenta: torch.Tensor) -> None:
         """Set new momenta, applying any constraints as needed."""
@@ -111,12 +122,14 @@ def initialize_momenta(
     system_idx: torch.Tensor,
     kT: torch.Tensor,
     generator: torch.Generator | None = None,
+    remove_com: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Initialize particle momenta based on temperature.
 
     Generates random momenta for particles following the Maxwell-Boltzmann
     distribution at the specified temperature. The center of mass motion
-    is removed to prevent system drift.
+    is removed to prevent system drift, by default in every system with more
+    than one atom.
 
     Args:
         positions (torch.Tensor): Particle positions [n_particles, n_dim]
@@ -124,6 +137,8 @@ def initialize_momenta(
         system_idx (torch.Tensor): System indices [n_particles]
         kT (torch.Tensor): Temperature in energy units [n_systems]
         generator: Optional ``torch.Generator`` for reproducibility.
+        remove_com (torch.Tensor | None): Per-system bool mask of systems whose
+            center-of-mass momentum is removed [n_systems]
 
     Returns:
         torch.Tensor: Initialized momenta [n_particles, n_dim]
@@ -139,29 +154,74 @@ def initialize_momenta(
         positions.shape, device=device, dtype=dtype, generator=generator
     ) * torch.sqrt(masses * kT).unsqueeze(-1)
 
-    systemwise_momenta = torch.zeros(
-        size=(int(system_idx[-1]) + 1, momenta.shape[1]), device=device, dtype=dtype
-    )
+    if remove_com is None:
+        remove_com = torch.bincount(system_idx) > 1
+    return remove_com_momentum(momenta, masses, system_idx, remove_com)
 
-    # create 3 copies of system_idx
-    system_idx_3 = system_idx.view(-1, 1).repeat(1, 3)
-    bincount = torch.bincount(system_idx)
-    system_masses = torch.zeros_like(bincount, dtype=masses.dtype).scatter_add_(
-        0, system_idx, masses
-    )
-    com_velocities = torch.scatter_reduce(
-        systemwise_momenta,
-        dim=0,
-        index=system_idx_3,
-        src=momenta,
-        reduce="sum",
-    ) / system_masses.view(-1, 1)
 
-    return torch.where(
-        torch.repeat_interleave(bincount > 1, bincount).view(-1, 1),
-        momenta - masses.view(-1, 1) * com_velocities[system_idx],
-        momenta,
-    )
+def remove_com_momentum(
+    momenta: torch.Tensor,
+    masses: torch.Tensor,
+    system_idx: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    """Return momenta without the center-of-mass motion of the systems in ``mask``."""
+    n_systems = mask.shape[0]
+    total = momenta.new_zeros(n_systems, momenta.shape[1])
+    total = total.index_add(0, system_idx, momenta)
+    system_mass = masses.new_zeros(n_systems).index_add(0, system_idx, masses)
+    com_velocity = torch.where(mask[:, None], total / system_mass[:, None], 0)
+    return momenta - masses[:, None] * com_velocity[system_idx]
+
+
+def sample_momenta(
+    state: SimState,
+    kT: torch.Tensor,
+    state_cls: type[MDState],
+    momenta: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Initial momenta of a ``state_cls`` state built from ``state``.
+
+    Takes ``momenta``, else ``state.momenta`` (e.g. from a previous run), else samples
+    them at ``kT`` from ``state.rng``. If ``state_cls`` conserves momentum, the
+    center-of-mass momentum is removed in systems that conserve it (see
+    ``conserves_momentum``), so their temperature's 3N - 3 DOF carry all the kinetic
+    energy, also when continuing from Langevin, which thermalizes it. The momenta
+    then go through the state's constraints like any momentum update, so e.g. atoms
+    fixed by ``FixAtoms`` start at rest while the mobile atoms keep their full
+    Maxwell-Boltzmann sample.
+    """
+    remove_com = conserves_momentum(state) & state_cls.momentum_conserving
+    if momenta is None:
+        momenta = getattr(state, "momenta", None)
+    if momenta is None:
+        momenta = initialize_momenta(
+            state.positions, state.masses, state.system_idx, kT, state.rng, remove_com
+        )
+    else:
+        momenta = remove_com_momentum(momenta, state.masses, state.system_idx, remove_com)
+    for constraint in state.constraints:
+        constraint.adjust_momenta(state, momenta)
+    return momenta
+
+
+def conserves_momentum(state: SimState) -> torch.Tensor:
+    """Per-system mask of systems whose dynamics conserve total momentum.
+
+    False where constraints already remove DOF: ``FixCom`` removes the center-of-mass
+    DOF itself, and fixed atoms pin the frame. Also False for single atoms, whose
+    momentum is their center-of-mass motion. Uses the base ``SimState`` count so
+    states that override it don't subtract twice.
+    """
+    dof = SimState.get_number_of_degrees_of_freedom(state)
+    n_atoms = state.n_atoms_per_system
+    return (dof == 3 * n_atoms) & (n_atoms > 1)
+
+
+def momentum_conserving_dof(state: SimState) -> torch.Tensor:
+    """Degrees of freedom per system, minus 3 center-of-mass DOF where conserved."""
+    dof = SimState.get_number_of_degrees_of_freedom(state)
+    return torch.where(conserves_momentum(state), dof - 3, dof)
 
 
 def momentum_step[T: MDState](state: T, dt: TimeArg) -> T:

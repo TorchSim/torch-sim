@@ -2,6 +2,7 @@ import math
 import re
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -101,10 +102,8 @@ def _make_triclinic_atoms() -> Atoms:
 
 
 def _make_very_skewed_atoms() -> Atoms:
-    """Bi rhombohedral α=10° — extremely skewed, triggers nvalchemiops overflow."""
-    atoms = bulk("Bi", "rhombohedral", a=6, alpha=10)
-    atoms.info["very_skewed"] = True
-    return atoms
+    """Bi rhombohedral α=10° — extremely skewed, overflows nvalchemiops' default width."""
+    return bulk("Bi", "rhombohedral", a=6, alpha=10)
 
 
 @pytest.fixture
@@ -325,12 +324,6 @@ def test_neighbor_list_implementations(
     reference values.
     """
     atoms_list = molecule_atoms_set + periodic_atoms_set + partial_pbc_atoms_set
-    is_alchemiops = nl_implementation in {
-        neighbors.alchemiops_nl_n2,
-        neighbors.alchemiops_nl_cell_list,
-    }
-    if is_alchemiops and cutoff >= 3:
-        atoms_list = [a for a in atoms_list if not a.info.get("very_skewed")]
 
     pos, row_vector_cell, pbc, batch, _ = ase_to_torch_batch(
         atoms_list, device=DEVICE, dtype=DTYPE
@@ -520,6 +513,58 @@ def test_neighbor_list_stub_import_errors_match_documentation(
     for fn_name in fn_names:
         with pytest.raises(ImportError, match=re.escape(message)):
             getattr(neighbors, fn_name)(*args)
+
+
+@pytest.mark.skipif(
+    not neighbors.ALCHEMIOPS_AVAILABLE, reason="nvalchemiops is not installed"
+)
+@pytest.mark.parametrize(
+    "nl_fn", [neighbors.alchemiops_nl_n2, neighbors.alchemiops_nl_cell_list]
+)
+@pytest.mark.parametrize("systems", ["periodic", "cluster", "mixed"])
+def test_alchemiops_dense_systems_get_exact_neighbor_lists(
+    nl_fn: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    monkeypatch: pytest.MonkeyPatch,
+    systems: str,
+) -> None:
+    """Systems denser than 0.2 atoms/A^3 don't overflow the default width."""
+    from torch_sim.neighbors import alchemiops
+
+    spies = {
+        name: Mock(wraps=getattr(alchemiops, name))
+        for name in ("batch_naive_neighbor_list", "batch_cell_list")
+    }
+    for name, spy in spies.items():
+        monkeypatch.setattr(alchemiops, name, spy)
+
+    # fcc at reduced density 1 with a 2.5 sigma cutoff has 54 neighbors per atom.
+    # Periodic: sized from the densest cell, also next to a dilute one. Cluster: rerun
+    # with the exact count.
+    dense = bulk("Ar", "fcc", a=2 ** (2 / 3), cubic=True).repeat(3)
+    dilute = bulk("Ar", "fcc", a=1.5 * 2 ** (2 / 3), cubic=True).repeat(3)
+    cluster = dense.copy()
+    cluster.pbc = False
+    batch_atoms = {"periodic": [dense], "cluster": [cluster], "mixed": [dilute, dense]}
+    pos, cell, pbc, batch, _ = ase_to_torch_batch(
+        batch_atoms[systems], device=DEVICE, dtype=DTYPE
+    )
+    args = (pos, cell, pbc, 2.5, batch)
+    mapping, _, shifts = nl_fn(*args)
+    n_calls = sum(spy.call_count for spy in spies.values())
+    assert n_calls == (2 if systems == "cluster" else 1)  # periodic widths fit
+    ref_mapping, _, ref_shifts = neighbors.torch_nl_n2(*args)
+
+    def pairs(mapping: torch.Tensor, shifts: torch.Tensor) -> list[tuple]:
+        shift_rows = map(tuple, shifts.round().long().tolist())
+        return sorted(zip(*mapping.tolist(), shift_rows, strict=True))
+
+    assert pairs(mapping, shifts) == pairs(ref_mapping, ref_shifts)
+    max_per_atom = torch.bincount(ref_mapping[0]).max().item()
+    assert max_per_atom > 16 if systems == "cluster" else max_per_atom == 54
+    from nvalchemiops.neighbors import NeighborOverflowError
+
+    with pytest.raises(NeighborOverflowError, match="> 16"):
+        nl_fn(*args, max_neighbors=16)  # an explicit width is a hard bound
 
 
 def test_fallback_when_alchemiops_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:

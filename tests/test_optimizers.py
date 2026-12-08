@@ -1,16 +1,18 @@
 import copy
 import warnings
 from collections.abc import Callable
-from functools import partial
 from typing import Any, get_args
 
 import pytest
 import torch
 from ase.build import bulk
+from ase.cluster import Icosahedron
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE, make_left_handed
+from torch_sim.constraints import FixSymmetry
 from torch_sim.models.interface import ModelInterface
+from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.optimizers import BFGSState, FireFlavor, FireState, LBFGSState, OptimState
 from torch_sim.optimizers.cell_filters import CellLBFGSState, CellOptimState, deform_grad
 from torch_sim.state import SimState
@@ -30,9 +32,7 @@ def test_gradient_descent_optimization(
     initial_state = ar_supercell_sim_state
 
     # Initialize Gradient Descent optimizer
-    state = ts.gradient_descent_init(
-        state=ar_supercell_sim_state, model=lj_model, lr=0.01
-    )
+    state = ts.gradient_descent_init(state=ar_supercell_sim_state, model=lj_model)
 
     # Run optimization for a few steps
     energies = [1000, state.energy.item()]
@@ -126,9 +126,7 @@ def test_fire_optimization(
     initial_state_positions = current_sim_state.positions.clone()
 
     # Initialize FIRE optimizer
-    state = ts.fire_init(
-        current_sim_state, lj_model, fire_flavor=fire_flavor, dt_start=0.1
-    )
+    state = ts.fire_init(current_sim_state, lj_model, dt_start=0.1)
 
     if fire_flavor == "vv_fire":
         # A step past n_min mixes velocities with the current alpha, then decays it
@@ -226,7 +224,7 @@ def test_fire_steps_each_group_as_one_system(
         )
 
     def relax(state: SimState) -> torch.Tensor:
-        state = ts.fire_init(state, model, fire_flavor=fire_flavor)
+        state = ts.fire_init(state, model)
         for _ in range(20):
             state = ts.fire_step(state, model, fire_flavor=fire_flavor)
         return state.positions
@@ -275,7 +273,6 @@ def test_fire_group_of_copies_relaxes_like_one_copy(
             init_state,
             lj_model,
             dt_start=dt_start,
-            fire_flavor=fire_flavor,
             cell_filter=cell_filter,
         )
         for _ in range(10):
@@ -429,6 +426,95 @@ def test_lbfgs_optimization(
     assert not torch.allclose(state.positions, initial_state_positions), (
         "L-BFGS positions should have changed after optimization."
     )
+
+
+def test_lbfgs_skips_negative_curvature_pairs(lj_model: ModelInterface) -> None:
+    """L-BFGS relaxes an expanded Ar13 cluster through negative curvature like FIRE."""
+    cluster = Icosahedron("Ar", 2, latticeconstant=1.15 * 5.26)
+    cluster.center(vacuum=15.0)
+    cluster.pbc = True
+    cluster.rattle(0.05, seed=0)
+    initial = ts.io.atoms_to_state(cluster, DEVICE, DTYPE)
+    fmax = ts.generate_force_convergence_fn(force_tol=1e-3)
+    energies = {
+        optimizer: ts.optimize(
+            initial, lj_model, optimizer=optimizer, convergence_fn=fmax, max_steps=1000
+        ).energy.item()
+        for optimizer in (ts.Optimizer.lbfgs, ts.Optimizer.fire)
+    }
+    # the icosahedral minimum is at -0.461 eV, the bug ended at -0.010 eV
+    assert energies[ts.Optimizer.lbfgs] < -0.46
+    assert energies[ts.Optimizer.lbfgs] == pytest.approx(
+        energies[ts.Optimizer.fire], abs=1e-4
+    )
+
+
+@pytest.mark.parametrize(
+    ("init_fn", "step_fn"),
+    [
+        (ts.fire_init, ts.fire_step),
+        (ts.bfgs_init, ts.bfgs_step),
+        (ts.lbfgs_init, ts.lbfgs_step),
+        (ts.gradient_descent_init, ts.gradient_descent_step),
+    ],
+)
+@pytest.mark.parametrize("filter_kwarg", ["hydrostatic_strain", "constant_volume"])
+def test_cell_filter_constraints_keep_model_dtype(
+    init_fn: Callable, step_fn: Callable, filter_kwarg: str
+) -> None:
+    """Constrained cell filters run a float32 model under a float64 torch default."""
+    model = LennardJonesModel(
+        sigma=3.405,
+        epsilon=0.0104,
+        device=DEVICE,
+        dtype=torch.float32,
+        compute_stress=True,
+    )
+    state = ts.io.atoms_to_state(
+        bulk("Ar", "fcc", a=5.4, cubic=True), DEVICE, torch.float32
+    )
+    default_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)  # as mace_mp(default_dtype="float64") does
+    try:
+        opt_state = init_fn(
+            state, model, cell_filter=ts.CellFilter.unit, **{filter_kwarg: True}
+        )
+        opt_state = step_fn(state=opt_state, model=model)
+    finally:
+        torch.set_default_dtype(default_dtype)
+    assert opt_state.cell.dtype == opt_state.cell_forces.dtype == torch.float32
+
+
+@pytest.mark.parametrize(
+    ("init_fn", "kwargs", "match"),
+    [
+        # the FIRE flavor is a fire_step argument, fire_init used to drop it
+        (ts.fire_init, {"fire_flavor": "vv_fire"}, "need a cell_filter"),
+        # max_step is an lbfgs_step argument, lbfgs_init used to drop it
+        (ts.lbfgs_init, {"max_step": 0.002}, "need a cell_filter"),
+        (ts.gradient_descent_init, {"pos_lr": 0.1}, "need a cell_filter"),
+        (
+            ts.fire_init,
+            {"cell_filter": ts.CellFilter.unit, "hydrostatic": True},
+            "unexpected keyword argument 'hydrostatic'",
+        ),
+        (
+            ts.bfgs_init,
+            {"cell_filter": ts.CellFilter.frechet, "fire_flavor": "vv_fire"},
+            "unexpected keyword argument 'fire_flavor'",
+        ),
+    ],
+)
+def test_optimizer_init_rejects_unused_kwargs(
+    ar_supercell_sim_state: SimState,
+    lj_model: ModelInterface,
+    init_fn: Callable,
+    kwargs: dict[str, Any],
+    match: str,
+) -> None:
+    """Optimizer inits raise on keyword arguments they would otherwise ignore."""
+    with pytest.raises(TypeError, match=match):
+        init_fn(ar_supercell_sim_state, lj_model, **kwargs)
 
 
 @pytest.mark.parametrize("cell_filter", [ts.CellFilter.unit, ts.CellFilter.frechet])
@@ -788,20 +874,16 @@ def test_simple_optimizer_init_with_dict(
     assert opt_state.forces is not None
 
 
-@pytest.mark.parametrize(
-    "optim_func",
-    [ts.fire_init, partial(ts.fire_init, cell_filter=ts.CellFilter.unit)],
-)
+@pytest.mark.parametrize("cell_filter", [None, ts.CellFilter.unit])
 def test_optimizer_invalid_fire_flavor(
-    optim_func: Callable[..., Any],
+    cell_filter: ts.CellFilter | None,
     lj_model: ModelInterface,
     ar_supercell_sim_state: SimState,
 ) -> None:
-    """Test optimizer with an invalid fire_flavor raises ValueError."""
+    """fire_step with an invalid fire_flavor raises ValueError."""
+    state = ts.fire_init(ar_supercell_sim_state, lj_model, cell_filter=cell_filter)
     with pytest.raises(ValueError, match="Unknown fire_flavor"):
-        optim_func(
-            model=lj_model, state=ar_supercell_sim_state, fire_flavor="invalid_flavor"
-        )
+        ts.fire_step(state, lj_model, fire_flavor="invalid_flavor")  # ty: ignore[invalid-argument-type]
 
 
 def test_fire_ase_negative_power_branch(
@@ -815,7 +897,6 @@ def test_fire_ase_negative_power_branch(
     state = ts.fire_init(
         state=ar_supercell_sim_state,
         model=lj_model,
-        fire_flavor="ase_fire",
         alpha_start=alpha_start,
         dt_start=dt_start_val,
     )
@@ -882,7 +963,6 @@ def test_fire_vv_negative_power_branch(
     state = ts.fire_init(
         state=ar_supercell_sim_state,
         model=lj_model,
-        fire_flavor="vv_fire",
         alpha_start=alpha_start,
         dt_start=dt_start_val,
     )
@@ -897,6 +977,7 @@ def test_fire_vv_negative_power_branch(
         f_dec=f_dec,
         dt_max=dt_max_val,
         n_min=0,  # Allow dt to change immediately
+        fire_flavor="vv_fire",
     )
 
     # Check if the P<0 branch was likely hit (params changed accordingly for batch 0)
@@ -944,7 +1025,7 @@ def test_fire_nan_velocities_dont_affect_other_systems(
         [ar_supercell_sim_state, copy.deepcopy(ar_supercell_sim_state)]
     )
 
-    init_kwargs: dict[str, Any] = {"fire_flavor": fire_flavor}
+    init_kwargs: dict[str, Any] = {}
     if cell_filter is not None:
         multi.cell = multi.cell * 0.85
         multi.positions = multi.positions * 0.85
@@ -1006,9 +1087,7 @@ def test_vv_fire_nan_cell_velocities_with_finite_atomic_velocities(
     """Cell NaNs reset that system's cell velocity independently of atomic NaNs."""
     ar_double_sim_state.cell *= 0.85
     ar_double_sim_state.positions *= 0.85
-    state = ts.fire_init(
-        ar_double_sim_state, lj_model, fire_flavor="vv_fire", cell_filter=cell_filter
-    )
+    state = ts.fire_init(ar_double_sim_state, lj_model, cell_filter=cell_filter)
     state.velocities.fill_(0.01)
     state.cell_velocities.fill_(0.02)
 
@@ -1065,7 +1144,6 @@ def test_unit_cell_fire_optimization(
         state=current_sim_state,
         model=lj_model,
         dt_start=0.1,
-        fire_flavor=fire_flavor,
         cell_filter=ts.CellFilter.unit,
     )
 
@@ -1230,7 +1308,6 @@ def test_unit_cell_fire_ase_non_positive_volume_warning(
     state = ts.fire_init(
         state=perturbed_state,
         model=lj_model,
-        fire_flavor="ase_fire",
         dt_start=1.0,
         alpha_start=0.99,  # Aggressive alpha
         cell_filter=ts.CellFilter.unit,
@@ -1285,7 +1362,6 @@ def test_frechet_cell_fire_optimization(
         state=current_sim_state,
         model=lj_model,
         dt_start=0.1,
-        fire_flavor=fire_flavor,
         cell_filter=ts.CellFilter.frechet,
     )
 
@@ -1769,10 +1845,6 @@ def test_optimizer_preserves_charge_spin(
 
 def test_lbfgs_prev_cell_positions_stored_before_step(lj_model: ModelInterface) -> None:
     """prev_cell_positions captures start-of-step, prev_positions use adjusted frame."""
-    from ase.build import bulk
-
-    from torch_sim.constraints import FixSymmetry
-
     atoms = bulk("Ti", "hcp", a=2.95, c=4.68).repeat([2, 2, 2])
     state = ts.io.atoms_to_state(atoms, lj_model.device, lj_model.dtype)
     constraint = FixSymmetry.from_state(state, symprec=0.01)

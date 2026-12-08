@@ -15,9 +15,10 @@ from torch_sim.integrators.md import (
     NoseHooverChainFns,
     TimeArg,
     construct_nose_hoover_chain,
-    initialize_momenta,
+    momentum_conserving_dof,
     momentum_step,
     position_step,
+    sample_momenta,
     velocity_verlet_step,
 )
 from torch_sim.models.interface import ModelInterface
@@ -122,15 +123,7 @@ def nvt_langevin_init(
 
     kT_tensor = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
 
-    momenta = getattr(state, "momenta", None)
-    if momenta is None:
-        momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT_tensor,
-            state.rng,
-        )
+    momenta = sample_momenta(state, kT_tensor, MDState)
     md_state = MDState.from_state(
         state,
         momenta=momenta,
@@ -276,15 +269,7 @@ class NVTNoseHooverState(MDState):
     _system_attributes: ClassVar[set[str]] = {"chain"}
     _global_attributes: ClassVar[set[str]] = {"_chain_fns"}
 
-    @property
-    def velocities(self) -> torch.Tensor:
-        """Velocities from momenta and masses with shape [n_particles, n_dimensions]."""
-        return self.momenta / self.masses.unsqueeze(-1)
-
-    def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
-        """Calculate degrees of freedom per system."""
-        dof = super().get_number_of_degrees_of_freedom()
-        return dof - 3  # Subtract 3 degrees of freedom for center of mass motion
+    momentum_conserving: ClassVar[bool] = True
 
 
 def nvt_nose_hoover_init(
@@ -343,13 +328,7 @@ def nvt_nose_hoover_init(
     atomic_numbers = kwargs.get("atomic_numbers", state.atomic_numbers)
 
     model_output = model(state)
-    momenta = kwargs.get("momenta")
-    if momenta is None:
-        momenta = getattr(state, "momenta", None)
-    if momenta is None:
-        momenta = initialize_momenta(
-            state.positions, state.masses, state.system_idx, kT_tensor, state.rng
-        )
+    momenta = sample_momenta(state, kT_tensor, NVTNoseHooverState, kwargs.get("momenta"))
 
     # Calculate initial kinetic energy per system
     KE = ts.calc_kinetic_energy(
@@ -359,9 +338,8 @@ def nvt_nose_hoover_init(
         n_systems=state.n_systems,
     )
 
-    # Calculate degrees of freedom per system (subtract 3 for COM motion,
-    # matching LAMMPS compute_temp which uses dof = 3N - 3)
-    dof_per_system = state.get_number_of_degrees_of_freedom() - 3
+    # 3N - 3 without constraints, matching LAMMPS compute_temp
+    dof_per_system = momentum_conserving_dof(state)
 
     # Initialize state
     nh_state = NVTNoseHooverState.from_state(
@@ -591,10 +569,7 @@ class NVTVRescaleState(MDState):
         - Time-reversible when integrated with appropriate algorithms
     """
 
-    def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
-        """Calculate the degrees of freedom per system."""
-        # Subtract 3 for center of mass motion
-        return super().get_number_of_degrees_of_freedom() - 3
+    momentum_conserving: ClassVar[bool] = True
 
 
 def _vrescale_update[T: MDState](
@@ -697,15 +672,7 @@ def nvt_vrescale_init(
 
     kT_tensor = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
 
-    momenta = getattr(state, "momenta", None)
-    if momenta is None:
-        momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT_tensor,
-            state.rng,
-        )
+    momenta = sample_momenta(state, kT_tensor, NVTVRescaleState)
 
     vr_state = NVTVRescaleState.from_state(
         state,

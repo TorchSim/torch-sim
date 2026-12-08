@@ -11,31 +11,19 @@ from torch_sim.neighbors.nbody import (
 )
 
 
-def test_inner_idx() -> None:
-    """Test _inner_idx local enumeration within sorted segments."""
-    # Test case from docstring: [0,0,0,1,1,2,2,2,2] -> [0,1,2,0,1,0,1,2,3]
-    sorted_idx = torch.tensor([0, 0, 0, 1, 1, 2, 2, 2, 2])
-    result = _inner_idx(sorted_idx, dim_size=3)
-    expected = torch.tensor([0, 1, 2, 0, 1, 0, 1, 2, 3])
-    torch.testing.assert_close(result, expected)
-
-    # Test single segment
-    sorted_idx = torch.tensor([0, 0, 0])
-    result = _inner_idx(sorted_idx, dim_size=1)
-    expected = torch.tensor([0, 1, 2])
-    torch.testing.assert_close(result, expected)
-
-    # Test empty
-    sorted_idx = torch.tensor([], dtype=torch.long)
-    result = _inner_idx(sorted_idx, dim_size=0)
-    expected = torch.tensor([], dtype=torch.long)
-    torch.testing.assert_close(result, expected)
-
-    # Test with gaps
-    sorted_idx = torch.tensor([0, 0, 2, 2, 2])
-    result = _inner_idx(sorted_idx, dim_size=3)
-    expected = torch.tensor([0, 1, 0, 1, 2])
-    torch.testing.assert_close(result, expected)
+@pytest.mark.parametrize(
+    ("idx", "dim_size", "expected"),
+    [
+        ([0, 0, 0, 1, 1, 2, 2, 2, 2], 3, [0, 1, 2, 0, 1, 0, 1, 2, 3]),
+        ([0, 0, 0], 1, [0, 1, 2]),
+        ([], 0, []),
+        ([0, 0, 2, 2, 2], 3, [0, 1, 0, 1, 2]),  # gaps
+    ],
+)
+def test_inner_idx(idx: list[int], dim_size: int, expected: list[int]) -> None:
+    """_inner_idx enumerates entries within sorted contiguous segments."""
+    result = _inner_idx(torch.tensor(idx, dtype=torch.long), dim_size=dim_size)
+    torch.testing.assert_close(result, torch.tensor(expected, dtype=torch.long))
 
 
 def test_build_triplets_simple() -> None:
@@ -220,6 +208,12 @@ def test_build_triplets_exact_values() -> None:
     expected = {(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)}
     assert pairs == expected
     assert (result["center_atom"] == 3).all()
+    # trip_out_agg enumerates the triplets sharing each trip_out edge as 0, 1, ...
+    for out_edge in result["trip_out"].unique():
+        aggs = result["trip_out_agg"][result["trip_out"] == out_edge].tolist()
+        assert sorted(aggs) == list(range(len(aggs))), f"{out_edge=}"
+    two_edges = build_triplets(torch.tensor([[0, 1], [2, 2]]), n_atoms=3)
+    assert two_edges["trip_out_agg"].tolist() == [0, 0]
 
 
 def test_build_triplets_two_centers() -> None:

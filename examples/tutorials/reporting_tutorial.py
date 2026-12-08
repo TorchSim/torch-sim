@@ -206,8 +206,12 @@ from torch_sim.models.interface import ModelInterface
 
 # Define some property calculators
 def calculate_com(state: ts.SimState) -> torch.Tensor:
-    """Calculate center of mass - only needs state"""
-    return torch.mean(state.positions * state.masses.unsqueeze(1), dim=0)
+    """Calculate each system's center of mass - only needs state"""
+    weighted = torch.zeros(state.n_systems, 3, dtype=state.dtype, device=state.device)
+    weighted.index_add_(0, state.system_idx, state.positions * state.masses[:, None])
+    total_mass = torch.zeros(state.n_systems, dtype=state.dtype, device=state.device)
+    total_mass.index_add_(0, state.system_idx, state.masses)
+    return weighted / total_mass[:, None]  # one row per system
 
 
 def calculate_energy(state: ts.SimState, model: ModelInterface) -> torch.Tensor:

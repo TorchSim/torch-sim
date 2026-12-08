@@ -1,7 +1,9 @@
+from collections.abc import Callable
 from typing import Any, get_args
 
 import pytest
 import torch
+from ase.build import bulk
 
 import torch_sim as ts
 from tests.conftest import DTYPE
@@ -14,11 +16,16 @@ from torch_sim.constraints import (
     merge_constraints,
     validate_constraints,
 )
+from torch_sim.integrators.md import initialize_momenta
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.optimizers import FireFlavor
 from torch_sim.transforms import get_centers_of_mass
 from torch_sim.units import MetalUnits
+
+
+KT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
+DT = torch.tensor(0.001, dtype=DTYPE)
 
 
 def _run_quasi_newton(
@@ -271,9 +278,7 @@ def test_fix_com_gradient_descent_optimization(
     )
 
     # Initialize Gradient Descent optimizer
-    state = ts.gradient_descent_init(
-        state=ar_supercell_sim_state, model=lj_model, lr=0.01
-    )
+    state = ts.gradient_descent_init(state=ar_supercell_sim_state, model=lj_model)
 
     # Run optimization for a few steps
     energies = [1000, state.energy.item()]
@@ -308,9 +313,7 @@ def test_fix_atoms_gradient_descent_optimization(
     initial_position = initial_state.positions[0].clone()
 
     # Initialize Gradient Descent optimizer
-    state = ts.gradient_descent_init(
-        state=ar_supercell_sim_state, model=lj_model, lr=0.01
-    )
+    state = ts.gradient_descent_init(state=ar_supercell_sim_state, model=lj_model)
 
     # Run optimization for a few steps
     energies = [1000, state.energy.item()]
@@ -351,9 +354,7 @@ def test_test_atoms_fire_optimization(
     current_sim_state.constraints = [FixAtoms(atom_idx=indices)]
 
     # Initialize FIRE optimizer
-    state = ts.fire_init(
-        current_sim_state, lj_model, fire_flavor=fire_flavor, dt_start=0.1
-    )
+    state = ts.fire_init(current_sim_state, lj_model, dt_start=0.1)
     initial_position = state.positions[indices].clone()
 
     # Run optimization for a few steps
@@ -361,7 +362,9 @@ def test_test_atoms_fire_optimization(
     max_steps = 1000  # Add max step to prevent infinite loop
     steps_taken = 0
     while abs(energies[-2] - energies[-1]) > 1e-6 and steps_taken < max_steps:
-        state = ts.fire_step(state=state, model=lj_model, dt_max=0.3)
+        state = ts.fire_step(
+            state=state, model=lj_model, dt_max=0.3, fire_flavor=fire_flavor
+        )
         energies.append(state.energy.item())
         steps_taken += 1
 
@@ -396,9 +399,7 @@ def test_fix_com_fire_optimization(
     current_sim_state.constraints = [FixCom([0])]
 
     # Initialize FIRE optimizer
-    state = ts.fire_init(
-        current_sim_state, lj_model, fire_flavor=fire_flavor, dt_start=0.1
-    )
+    state = ts.fire_init(current_sim_state, lj_model, dt_start=0.1)
     initial_com = get_centers_of_mass(
         positions=state.positions,
         masses=state.masses,
@@ -411,7 +412,9 @@ def test_fix_com_fire_optimization(
     max_steps = 1000  # Add max step to prevent infinite loop
     steps_taken = 0
     while abs(energies[-2] - energies[-1]) > 1e-6 and steps_taken < max_steps:
-        state = ts.fire_step(state=state, model=lj_model, dt_max=0.3)
+        state = ts.fire_step(
+            state=state, model=lj_model, dt_max=0.3, fire_flavor=fire_flavor
+        )
         energies.append(state.energy.item())
         steps_taken += 1
 
@@ -704,6 +707,99 @@ def test_multiple_constraints_and_dof(
     assert torch.allclose(final_com, initial_com, atol=1e-5)
 
 
+@pytest.mark.filterwarnings("ignore:Constraints are present in the system")
+@pytest.mark.parametrize(
+    ("make_constraints", "removed_dof"),
+    [
+        (lambda _n_atoms: [], 3),
+        (lambda _n_atoms: [FixCom([1])], 3),
+        (lambda n_atoms: [FixAtoms(atom_idx=[n_atoms, n_atoms + 1])], 6),
+    ],
+    ids=["none", "fix_com", "fix_atoms"],
+)
+def test_momentum_conserving_thermostats_remove_com_dof_once(
+    cu_sim_state: ts.SimState,
+    lj_model: LennardJonesModel,
+    make_constraints: Callable[[int], list[Constraint]],
+    removed_dof: int,
+) -> None:
+    """NVE and thermostats remove the COM DOF once per system, also on re-init."""
+    n_atoms = cu_sim_state.n_atoms
+    state = ts.concatenate_states([cu_sim_state, cu_sim_state.clone()])
+    state.constraints = make_constraints(n_atoms)  # system 0 stays unconstrained
+    nvt_nh = ts.nvt_nose_hoover_init(state, lj_model, kT=KT, dt=DT)
+    nvt_nh_again = ts.nvt_nose_hoover_init(nvt_nh, lj_model, kT=KT, dt=DT)
+    npt_nh = ts.npt_nose_hoover_isotropic_init(nvt_nh, lj_model, kT=KT, dt=DT)
+    vrescale = ts.nvt_vrescale_init(state, lj_model, kT=KT)
+    crescale = ts.npt_crescale_init(state, lj_model, kT=KT, dt=DT)
+    nve = ts.nve_init(state, lj_model, kT=KT)
+    dofs = {
+        "nvt_nh_chain": nvt_nh.chain.degrees_of_freedom,
+        "nvt_nh_reinit_chain": nvt_nh_again.chain.degrees_of_freedom,
+        "npt_nh_reinit_chain": npt_nh.thermostat.degrees_of_freedom,
+        "nvt_nh": nvt_nh.get_number_of_degrees_of_freedom(),
+        "npt_nh": npt_nh.get_number_of_degrees_of_freedom(),
+        "vrescale": vrescale.get_number_of_degrees_of_freedom(),
+        "crescale": crescale.get_number_of_degrees_of_freedom(),
+        "nve": nve.get_number_of_degrees_of_freedom(),
+    }
+    expected = (3 * n_atoms - 3, 3 * n_atoms - removed_dof)
+    assert {name: tuple(dof.tolist()) for name, dof in dofs.items()} == dict.fromkeys(
+        dofs, expected
+    )
+
+
+def test_single_atom_system_keeps_com_dof(lj_model: LennardJonesModel) -> None:
+    """A single-atom system keeps its 3 DOF, so its temperature stays finite."""
+    state = ts.io.atoms_to_state(
+        [bulk("Ar", "fcc", a=5.26), bulk("Ar", "fcc", a=5.26, cubic=True)],
+        lj_model.device,
+        lj_model.dtype,
+    )
+    vrescale = ts.nvt_vrescale_init(state, lj_model, kT=KT)
+    nose_hoover = ts.nvt_nose_hoover_init(state, lj_model, kT=KT, dt=DT)
+    for md_state in (
+        ts.nvt_vrescale_step(lj_model, vrescale, dt=DT, kT=KT),
+        ts.nvt_nose_hoover_step(nose_hoover, lj_model, dt=DT, kT=KT),
+    ):
+        assert md_state.get_number_of_degrees_of_freedom().tolist() == [3, 9]
+        assert torch.isfinite(md_state.calc_temperature()).all()
+        assert torch.isfinite(md_state.momenta).all()
+
+
+@pytest.mark.filterwarnings("ignore:Constraints are present in the system")
+@pytest.mark.parametrize(
+    "init_fn",
+    [
+        ts.nve_init,
+        ts.nvt_langevin_init,
+        ts.nvt_nose_hoover_init,
+        ts.nvt_vrescale_init,
+        ts.npt_langevin_isotropic_init,
+        ts.npt_langevin_anisotropic_init,
+        ts.npt_nose_hoover_isotropic_init,
+        ts.npt_crescale_init,
+    ],
+)
+def test_md_init_samples_momenta_through_constraints(
+    cu_sim_state: ts.SimState, lj_model: LennardJonesModel, init_fn: Callable
+) -> None:
+    """Fixed atoms start at rest, mobile ones keep their sample without COM removal."""
+    cu_sim_state.constraints = [FixAtoms(atom_idx=[0, 1])]
+    cu_sim_state.rng = 7
+    momenta = init_fn(cu_sim_state, lj_model, kT=KT, dt=DT).momenta
+    assert torch.all(momenta[:2] == 0)
+    raw = initialize_momenta(
+        cu_sim_state.positions,
+        cu_sim_state.masses,
+        cu_sim_state.system_idx,
+        KT,
+        torch.Generator().manual_seed(7),
+        remove_com=torch.tensor([False]),
+    )
+    torch.testing.assert_close(momenta[2:], raw[2:], rtol=0, atol=0)
+
+
 def _assert_dof_per_system(
     state: ts.SimState, constraint_list: list[Constraint], expected_dof: list[int]
 ) -> None:
@@ -840,10 +936,9 @@ def test_cell_optimization_with_constraints(
         ar_supercell_sim_state,
         lj_model,
         cell_filter=cell_filter,
-        fire_flavor=fire_flavor,
     )
     for _ in range(50):
-        state = ts.fire_step(state, lj_model, dt_max=0.1)
+        state = ts.fire_step(state, lj_model, dt_max=0.1, fire_flavor=fire_flavor)
         if state.forces.abs().max() < 0.05:
             break
     assert len(state.constraints) > 0

@@ -915,7 +915,8 @@ def get_elastic_coeffs(
         deformed_states: List of deformed SimStates with calculated stresses
         stresses: Tensor of shape (n_states, 6) containing stress components for each
                  state
-        base_pressure: Reference pressure of the base state
+        base_pressure: Reference pressure of the base state, -tr(sigma) / 3, positive
+            under compression
         bravais_type (BravaisType): Crystal system. Defaults to Triclinic (lowest
             symmetry).
 
@@ -958,11 +959,10 @@ def get_elastic_coeffs(
         strain = get_strain(deformed, reference_state=state)
         strains.append(strain)
 
-    # Remove ambient pressure from stresses
-    p_correction = torch.tensor(
-        [base_pressure] * 3 + [0] * 3, device=stresses.device, dtype=stresses.dtype
-    )
-    corrected_stresses = stresses - p_correction
+    # Remove the ambient stress, -P on the diagonal, so that stresses are relative to
+    # the reference state
+    corrected_stresses = stresses.clone()
+    corrected_stresses[:, :3] += base_pressure
 
     # Build equation matrix using symmetry
     eq_matrices = [symmetry_handler(strain) for strain in strains]

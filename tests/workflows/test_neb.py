@@ -534,11 +534,7 @@ def test_run_neb_freezes_converged_bands() -> None:
     "optimizer_kwargs",
     [
         {"optimizer": ts.Optimizer.fire, "fire_flavor": "ase_fire"},
-        {
-            "optimizer": ts.Optimizer.fire,
-            "init_kwargs": {"fire_flavor": "vv_fire"},
-            "fire_flavor": "vv_fire",
-        },
+        {"optimizer": ts.Optimizer.fire, "fire_flavor": "vv_fire"},
         {"optimizer": ts.Optimizer.gradient_descent, "pos_lr": 0.05},
     ],
 )

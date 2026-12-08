@@ -53,19 +53,9 @@ _MEMORY_SCALING_PRIORITY: dict[MemoryScaling, int] = {
 }
 
 
-def _accumulate_model_output(
-    combined: dict[str, torch.Tensor], output: dict[str, torch.Tensor]
-) -> None:
-    """Accumulate one model output into a combined output dict.
-
-    Canonical mechanical outputs are additive. Other outputs are treated as
-    full updated values, so later models replace earlier ones.
-    """
-    for key, tensor in output.items():
-        if key in combined and key in _CANONICAL_MODEL_KEYS:
-            combined[key] = combined[key] + tensor
-        else:
-            combined[key] = tensor
+# Outputs summed across SumModel children: the canonical keys plus the per-atom
+# energies and stresses that decompose them
+_ADDITIVE_KEYS = (*sorted(_CANONICAL_MODEL_KEYS), "energies", "stresses")
 
 
 class ModelInterface(torch.nn.Module, ABC):
@@ -204,12 +194,13 @@ class ModelInterface(torch.nn.Module, ABC):
 class SumModel(ModelInterface):
     """Additive composition of multiple :class:`ModelInterface` models.
 
-    Calls each child model's :meth:`forward`. Canonical mechanical outputs
-    (energy, forces, stress) are combined additively, while non-canonical
-    outputs are treated as full updated values and later models replace
-    earlier ones. This is the standard way to layer a dispersion correction
-    (e.g. DFT-D3), an Ewald electrostatic term, or a local pair potential on
-    top of a primary machine-learning potential.
+    Calls each child model's :meth:`forward`. Energy, forces and stress, and the
+    per-atom ``energies`` and ``stresses``, are combined additively, while other
+    outputs are treated as full updated values and later models replace earlier
+    ones. An additive output only some children produce raises, unless the
+    ``compute_stress``/``compute_forces`` flag turns it off. This is the standard
+    way to layer a dispersion correction (e.g. DFT-D3), an Ewald electrostatic
+    term, or a local pair potential on top of a primary machine-learning potential.
 
     Args:
         models: Two or more :class:`ModelInterface` instances that share the
@@ -217,7 +208,8 @@ class SumModel(ModelInterface):
 
     Raises:
         ValueError: If fewer than two models are given or if ``device``/``dtype``
-            do not match across all models.
+            do not match across all models. :meth:`forward` raises if only some
+            children produce an additive output that is not turned off.
 
     Examples:
         ```py
@@ -304,9 +296,8 @@ class SumModel(ModelInterface):
         """Sum the outputs of all child models.
 
         Each child model is called with the same ``state`` and ``**kwargs``.
-        Canonical mechanical outputs that appear in multiple children are
-        summed element-wise. Non-canonical outputs are replaced by later
-        models so they behave like full state updates rather than deltas.
+        Additive outputs are summed element-wise. Other outputs are replaced by
+        later models so they behave like full state updates rather than deltas.
 
         Args:
             state: Simulation state (see :class:`ModelInterface`).
@@ -315,10 +306,34 @@ class SumModel(ModelInterface):
         Returns:
             Combined output dictionary with summed tensors.
         """
+        return self._combine([model(state, **kwargs) for model in self._children()])
+
+    def _combine(self, outputs: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+        """Sum additive outputs over children; later children replace other outputs.
+
+        Additive outputs that ``compute_forces``/``compute_stress`` turn off are
+        dropped. Any other additive output that only some children produce raises,
+        since the sum would silently miss the other children's contributions.
+        """
+        off = set() if self.compute_forces else {"forces"}
+        off |= set() if self.compute_stress else {"stress", "stresses"}
         combined: dict[str, torch.Tensor] = {}
-        for model in self._children():
-            output = model(state, **kwargs)
-            _accumulate_model_output(combined, output)
+        for output in outputs:
+            combined |= {k: v for k, v in output.items() if k not in _ADDITIVE_KEYS}
+        for key in (key for key in _ADDITIVE_KEYS if key not in off):
+            values = [output[key] for output in outputs if key in output]
+            if 0 < len(values) < len(outputs):
+                missing = [
+                    type(model).__name__
+                    for model, output in zip(self._children(), outputs, strict=True)
+                    if key not in output
+                ]
+                raise ValueError(
+                    f"Only some child models output {key!r}, so their sum would be "
+                    f"partial. Missing from: {missing}"
+                )
+            if values:
+                combined[key] = sum(values[1:], start=values[0])
         return combined
 
 
@@ -330,7 +345,7 @@ class SerialSumModel(SumModel):
     been stored into a cloned :class:`~torch_sim.state.SimState` via
     :meth:`torch_sim.state.SimState.store_model_extras`. This lets earlier models
     expose per-atom or per-system features that later models can consume.
-    Energies, forces, and stresses remain additive, while repeated auxiliary
+    Additive outputs are summed as in :class:`SumModel`, while repeated auxiliary
     outputs are treated as full updated values from the latest stage.
 
     Examples:
@@ -342,13 +357,12 @@ class SerialSumModel(SumModel):
 
     def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
         """Run child models serially, exposing extras from earlier models."""
-        combined: dict[str, torch.Tensor] = {}
+        outputs: list[dict[str, torch.Tensor]] = []
         serial_state = state.clone()
         for model in self._children():
-            output = model(serial_state, **kwargs)
-            _accumulate_model_output(combined, output)
-            serial_state.store_model_extras(output)
-        return combined
+            outputs.append(model(serial_state, **kwargs))
+            serial_state.store_model_extras(outputs[-1])
+        return self._combine(outputs)
 
 
 def _check_output_detached(

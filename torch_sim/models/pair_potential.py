@@ -312,7 +312,7 @@ class PairPotentialModel(ModelInterface):
                 All tensors are 1-D with length n_pairs.
             cutoff: Interaction cutoff distance in the same units as positions.
             device: Device for computations. Defaults to CPU.
-            dtype: Floating-point dtype. Defaults to torch.float32.
+            dtype: Floating-point dtype. Defaults to torch.float64.
             compute_forces: Whether to compute atomic forces. Defaults to True.
             compute_stress: Whether to compute the stress tensor. Defaults to False.
             per_atom_energies: Whether to return per-atom energies. Defaults to False.
@@ -424,16 +424,12 @@ class PairPotentialModel(ModelInterface):
             force_vectors = (-dv_dr / safe_dist)[:, None] * dr_vec
 
             if self._compute_forces:
+                # -dE/dr of each entry acts on both endpoints with the energy weight.
+                # A full list holds (i,j) and (j,i), which differ for an asymmetric
+                # pair_fn, so source-only accumulation would not give -grad(E).
                 forces = torch.zeros_like(positions)
-                if half:
-                    # Half list: each pair once → apply Newton's third law explicitly.
-                    forces = forces.index_add(0, mapping[0], -force_vectors)
-                    forces = forces.index_add(0, mapping[1], force_vectors)
-                else:
-                    # Full list: atom i appears as mapping[0] for every i→j pair,
-                    # covering all its neighbors.  mapping[1] accumulation would
-                    # double-count, so we only accumulate on the source atom.
-                    forces = forces.index_add(0, mapping[0], -force_vectors)
+                forces = forces.index_add(0, mapping[0], -ew * force_vectors)
+                forces = forces.index_add(0, mapping[1], ew * force_vectors)
                 results["forces"] = forces
 
         if self._compute_stress:
@@ -509,7 +505,7 @@ class PairForcesModel(ModelInterface):
                 All tensors are 1-D with length n_pairs.
             cutoff: Interaction cutoff distance.
             device: Device for computations. Defaults to CPU.
-            dtype: Floating-point dtype. Defaults to torch.float32.
+            dtype: Floating-point dtype. Defaults to torch.float64.
             compute_stress: Whether to compute the virial stress tensor.
             per_atom_stresses: Whether to return per-atom stresses.
             neighbor_list_fn: Neighbor-list constructor. Defaults to torchsim_nl.

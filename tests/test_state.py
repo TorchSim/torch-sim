@@ -442,6 +442,16 @@ def test_concatenate_two_si_states(
             si_double_sim_state.positions[mask_double],
         )
 
+    # subclasses may count DOF differently, so they don't merge into the base class
+    zeros = torch.zeros_like(si_sim_state.positions)
+    md_state = ts.integrators.MDState.from_state(
+        si_sim_state, momenta=zeros, forces=zeros, energy=zeros[:1, 0]
+    )
+    nve_state = ts.NVEState.from_state(md_state)
+    for states in ([md_state, nve_state], [nve_state, md_state]):
+        with pytest.raises(TypeError, match="All states must be of the same type"):
+            ts.concatenate_states(states)
+
 
 def test_concatenate_si_and_fe_states(
     si_sim_state: SimState, fe_supercell_sim_state: SimState
@@ -687,6 +697,12 @@ def test_initialize_state_from_list_of_states_with_multiple_systems(
     assert torch.allclose(concatenated[1].positions, si_double_sim_state[1].positions)
     assert torch.allclose(concatenated[2].positions, fe_supercell_sim_state.positions)
 
+    # device and dtype apply to lists of states too, not just single states
+    as_float32 = ts.initialize_state(
+        [si_double_sim_state, fe_supercell_sim_state], dtype=torch.float32
+    )
+    assert as_float32.dtype == torch.float32
+
 
 def test_initialize_state_from_atoms(si_atoms: "Atoms") -> None:
     """Test conversion from ASE Atoms to SimState."""
@@ -860,6 +876,15 @@ def test_normalize_system_indices(si_double_sim_state: SimState) -> None:
     indices = _normalize_system_indices(tensor_indices, n_systems, device)
     assert isinstance(indices, torch.Tensor)
     assert torch.all(indices == torch.tensor([0, 1], device=state.device))
+
+    # Boolean masks select systems, they aren't read as the indices 0 and 1
+    mask = torch.tensor([False, True], device=state.device)
+    assert _normalize_system_indices(mask, n_systems, device).tolist() == [1]
+    assert state[mask].n_systems == 1
+    assert state[mask.tolist()].n_systems == 1  # a list of bools is a mask too
+    assert len(state.clone().pop(mask)) == 1
+    with pytest.raises(IndexError, match=r"Boolean mask must have shape \(2,\)"):
+        _normalize_system_indices(torch.tensor([True]), n_systems, device)
 
     # Test error for unsupported type
     try:
@@ -1558,3 +1583,35 @@ def test_volume_is_positive_for_left_handed_cell(si_sim_state: SimState) -> None
     assert torch.det(left.cell).item() < 0
     assert (left.volume > 0).all()
     torch.testing.assert_close(left.volume, si_sim_state.volume)
+
+
+@pytest.mark.parametrize(
+    "via", ["init", "init-unbatched-cell", "store_model_extras", "from_state"]
+)
+def test_single_atom_system_extras_stay_per_system(via: str) -> None:
+    """Charge and spin of single-atom systems are system extras, unlike unknown keys."""
+    extras = {
+        "charge": torch.tensor([0.0], dtype=torch.float64),
+        "spin": torch.tensor([3.0], dtype=torch.float64),
+        "custom": torch.tensor([1.0], dtype=torch.float64),
+    }
+    kwargs: dict[str, typing.Any] = {
+        "positions": torch.zeros(1, 3, dtype=torch.float64),
+        "masses": torch.ones(1, dtype=torch.float64),
+        "cell": 10 * torch.eye(3, dtype=torch.float64)[None],
+        "pbc": False,
+        "atomic_numbers": torch.tensor([8]),
+    }
+    if via.startswith("init"):
+        if via == "init-unbatched-cell":  # a (3, 3) cell is one system
+            kwargs["cell"] = kwargs["cell"][0]
+        o_atom = SimState(**kwargs, **extras)
+    elif via == "from_state":
+        o_atom = SimState.from_state(SimState(**kwargs), **extras)
+    else:
+        o_atom = SimState(**kwargs)
+        o_atom.store_model_extras(extras)
+    assert set(o_atom.system_extras) == {"charge", "spin"}
+    assert set(o_atom.atom_extras) == {"custom"}
+    info = o_atom.to_atoms(system_extras_map={"charge": "charge", "spin": "spin"})[0].info
+    assert info == {"charge": 0.0, "spin": 3.0}

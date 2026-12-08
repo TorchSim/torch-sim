@@ -97,19 +97,70 @@ class CircularBuffer:
         return self.count == self.size
 
 
+# FFT buffers take ~9x their input, so larger inputs are transformed in column chunks
+_FFT_CHUNK_SIZE = 2**24
+
+
+def _correlate(data1: torch.Tensor, data2: torch.Tensor | None = None) -> torch.Tensor:
+    """Unbiased time correlation ``C(k) = sum_t x1(t + k) x2(t) / (N - k)``, k >= 0.
+
+    Correlates along the leading time axis of two equally shaped tensors (``data1``
+    with itself if ``data2`` is None), separately for every trailing component, via
+    zero-padded FFTs. The data is not centered: the estimator assumes zero-mean
+    signals, like velocities or heat currents in equilibrium, and dividing lag ``k``
+    by its ``N - k`` overlapping samples keeps it unbiased. Large lags average fewer
+    samples and are noisier.
+    """
+    n_steps = data1.shape[0]
+    n_fft = 2 * n_steps
+    flat1 = data1.reshape(n_steps, -1)
+    flat2 = None if data2 is None else data2.reshape(n_steps, -1)
+
+    def correlate_cols(start: int, stop: int) -> torch.Tensor:
+        fft1 = torch.fft.rfft(flat1[:, start:stop], n=n_fft, dim=0)
+        fft2 = (
+            fft1
+            if flat2 is None
+            else torch.fft.rfft(flat2[:, start:stop], n=n_fft, dim=0)
+        )
+        lagged = torch.fft.irfft(fft1 * fft2.conj(), n=n_fft, dim=0)[:n_steps]
+        n_overlap = torch.arange(n_steps, 0, -1, device=lagged.device, dtype=lagged.dtype)
+        return lagged / n_overlap[:, None]
+
+    n_cols = flat1.shape[1]
+    chunk = max(1, _FFT_CHUNK_SIZE // n_steps)
+    first = correlate_cols(0, chunk)  # FFTs promote integer data to floats
+    if n_cols <= chunk:
+        return first.reshape(data1.shape)
+    corr = first.new_empty(n_steps, n_cols)
+    corr[:, :chunk] = first
+    for start in range(chunk, n_cols, chunk):
+        corr[:, start : start + chunk] = correlate_cols(start, start + chunk)
+    return corr.reshape(data1.shape)
+
+
+def _normalize(acf: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """Divide correlation functions along ``dim`` by their zero-lag value."""
+    zero_lag = acf.narrow(dim, 0, 1)
+    return torch.where(zero_lag.abs() > 1e-10, acf / zero_lag, acf)
+
+
 class CorrelationCalculator[S]:
     """Efficient on-the-fly correlation function calculator.
 
     Manage the calculation of time correlation functions during
     simulation, with support for both autocorrelation and cross-correlation
-    of arbitrary properties. It maintains a sliding window of historical data
-    and performs efficient updates.
+    of arbitrary properties. It keeps a sliding window of historical data and
+    computes correlations from it when they are requested. Correlations use the
+    unbiased estimator without centering the data, so properties should have zero
+    mean, as velocities and heat currents do in equilibrium; subtract a known mean in
+    the property function otherwise. Lags near the window length average few samples
+    and are noisy, so truncate Green-Kubo integrals well before the window length.
 
     Attributes:
         window_size: Number of steps to keep in memory
         properties: Map of property names to their calculators
         buffers: Circular buffers for storing historical data
-        correlations: Current correlation results
         device: Device where calculations are performed
 
     Example:
@@ -147,7 +198,8 @@ class CorrelationCalculator[S]:
             properties: Dictionary mapping names to functions that calculate
                        properties from a SimState
             device: Device for tensor storage and computation
-            normalize: Whether to normalize correlation functions to [0,1]
+            normalize: Whether to divide autocorrelations by their zero-lag value and
+                cross-correlations by ``sqrt(C_aa(0) * C_bb(0))``
         """
         self.window_size = window_size
         self.properties = dict(properties)
@@ -157,9 +209,6 @@ class CorrelationCalculator[S]:
         self.buffers = {
             name: CircularBuffer(window_size, device=device) for name in self.properties
         }
-
-        self.correlations: dict[str, torch.Tensor] = {}
-        self.cross_correlations: dict[tuple[str, str], torch.Tensor] = {}
 
     def add_property(self, name: str, calculator: Callable[[S], torch.Tensor]) -> None:
         """Track a new simulation property.
@@ -175,168 +224,61 @@ class CorrelationCalculator[S]:
         self.buffers[name] = CircularBuffer(self.window_size, device=self.device)
 
     def update(self, state: S) -> None:
-        """Update correlation calculations with new state data.
+        """Append each property of a new state to its buffer.
 
         Args:
             state: Current simulation state
         """
-        # Single pass update
-        buffer_count = 0
-        buffer_total = len(self.buffers)
-
         for name, calc in self.properties.items():
-            value = calc(state)
-            self.buffers[name].append(value)
-            if self.buffers[name].count > 1:
-                buffer_count += 1
-
-        # Correlations if we have enough data
-        if buffer_count == buffer_total and buffer_total > 0:
-            self._compute_correlations()
-
-    def _compute_correlations(self) -> None:  # noqa: C901, PLR0915
-        """Compute correlation functions using FFT for efficiency."""
-        # Autocorrelations
-        for name, buf in self.buffers.items():
-            data = buf.get_array()
-            if len(data) == 0:
-                continue
-
-            original_shape = data.shape
-
-            # Reshape to [time_steps, flattened_dim]
-            if len(original_shape) > 1:
-                data = data.reshape(original_shape[0], -1)
-
-            n_dims = data.shape[1] if len(data.shape) > 1 else 1
-
-            if n_dims > 1:
-                # Pre-allocate/Precompute
-                acf = torch.zeros(
-                    (original_shape[0], n_dims), device=self.device, dtype=data.dtype
-                )
-
-                data_centered = data - data.mean(dim=0, keepdim=True)
-
-                if data_centered.shape[1] <= 128:  # Batch Threshold
-                    # Transpose for batch FFT (dimensions become batch)
-                    data_batch = data_centered.T  # Shape: [n_dims, time_steps]
-
-                    # Batch FFT processing
-                    n_fft = 2 * data_batch.shape[1]
-                    fft_batch = torch.fft.rfft(data_batch, n=n_fft)
-                    power_batch = torch.square(torch.abs(fft_batch))
-                    corr_batch = torch.fft.irfft(power_batch)[:, : data_batch.shape[1]]
-
-                    corr_batch = corr_batch.T  # Shape: [time_steps, n_dims]
-
-                    if self.normalize:
-                        norms = corr_batch[0].clone()
-                        mask = norms > 1e-10
-                        if mask.any():
-                            corr_batch[:, mask] = corr_batch[:, mask] / norms[
-                                mask
-                            ].unsqueeze(0)
-
-                    acf = corr_batch.reshape(original_shape)
-                else:
-                    # Fallback for very high-dimensional data
-                    for i in range(n_dims):
-                        dim_data = data_centered[:, i]
-
-                        # FFT: n=2*len for zero-padding
-                        n_fft = 2 * len(dim_data)
-                        fft = torch.fft.rfft(dim_data, n=n_fft)
-                        power = torch.square(torch.abs(fft))
-                        corr = torch.fft.irfft(power)[: len(dim_data)]
-
-                        if self.normalize and corr[0] > 1e-10:
-                            corr = corr / corr[0]
-
-                        acf[:, i] = corr
-
-                    # Reshape back to match input dimensions
-                    acf = acf.reshape(original_shape)
-            else:
-                # Single dimension case
-                dim_data = data.reshape(-1) - data.mean()
-
-                n_fft = 2 * len(dim_data)
-                fft = torch.fft.rfft(dim_data, n=n_fft)
-                power = torch.square(torch.abs(fft))
-                corr = torch.fft.irfft(power)[: len(dim_data)]
-
-                if self.normalize and corr[0] > 1e-10:
-                    corr = corr / corr[0]
-
-                acf = corr.reshape(original_shape)
-
-            self.correlations[name] = acf
-
-        # Cross-correlations
-        names = list(self.buffers)
-        for i, name1 in enumerate(names):
-            for name2 in names[i + 1 :]:
-                data1 = self.buffers[name1].get_array()
-                data2 = self.buffers[name2].get_array()
-
-                if len(data1) == 0 or len(data2) == 0:
-                    continue
-
-                min_len = min(len(data1), len(data2))
-                data1 = data1[:min_len]
-                data2 = data2[:min_len]
-
-                # Multidimensional data
-                if len(data1.shape) > 1 or len(data2.shape) > 1:
-                    # For now, simplify by taking mean across dimensions
-                    if len(data1.shape) > 1:
-                        # More efficient with tuple unpacking
-                        non_time_dims = tuple(range(1, len(data1.shape)))
-                        data1 = torch.mean(data1, dim=non_time_dims)
-                    if len(data2.shape) > 1:
-                        non_time_dims = tuple(range(1, len(data2.shape)))
-                        data2 = torch.mean(data2, dim=non_time_dims)
-
-                # Center data
-                data1 = data1 - data1.mean()
-                data2 = data2 - data2.mean()
-
-                n_fft = 2 * min_len
-                fft1 = torch.fft.rfft(data1, n=n_fft)
-                fft2 = torch.fft.rfft(data2, n=n_fft)
-                ccf = torch.fft.irfft(fft1 * fft2.conj())[:min_len]
-
-                if self.normalize and torch.abs(ccf[0]) > 1e-10:
-                    ccf = ccf / ccf[0]
-
-                self.cross_correlations[name1, name2] = ccf
+            self.buffers[name].append(calc(state))
 
     def get_auto_correlations(self) -> dict[str, torch.Tensor]:
-        """Get autocorrelation results.
+        """Compute the autocorrelation of every buffered property.
 
         Returns:
-            Dictionary mapping property names to their correlation tensors
+            Dictionary mapping property names to correlation tensors with the
+            buffered shape ``(n_samples, *property_shape)``
         """
-        return self.correlations
+        acfs = {
+            name: _correlate(buf.get_array())
+            for name, buf in self.buffers.items()
+            if buf.count
+        }
+        if self.normalize:
+            acfs = {name: _normalize(acf, dim=0) for name, acf in acfs.items()}
+        return acfs
 
     def get_cross_correlations(self) -> dict[tuple[str, str], torch.Tensor]:
-        """Get cross-correlation results.
+        """Compute cross-correlations of the component means of each property pair.
+
+        For the pair ``(a, b)`` returns ``C_ab(k) = <a(t + k) b(t)>`` at non-negative
+        lags only, over the most recent samples both buffers hold.
 
         Returns:
-            Dictionary mapping pairs of property names to their
-            cross-correlation tensors
+            Dictionary mapping pairs of property names to cross-correlation tensors
         """
-        return self.cross_correlations
+        names = [name for name, buf in self.buffers.items() if buf.count]
+        ccfs: dict[tuple[str, str], torch.Tensor] = {}
+        for idx, name1 in enumerate(names):
+            for name2 in names[idx + 1 :]:
+                data1 = self.buffers[name1].get_array()
+                data2 = self.buffers[name2].get_array()
+                n_steps = min(len(data1), len(data2))
+                data1 = data1[-n_steps:].reshape(n_steps, -1).mean(dim=1)
+                data2 = data2[-n_steps:].reshape(n_steps, -1).mean(dim=1)
+                ccf = _correlate(data1, data2)
+                if self.normalize:
+                    scale = (data1.square().mean() * data2.square().mean()).sqrt()
+                    ccf = ccf / scale if scale > 1e-10 else ccf
+                ccfs[name1, name2] = ccf
+        return ccfs
 
     def reset(self) -> None:
-        """Reset all buffers and correlations."""
+        """Empty all buffers."""
         self.buffers = {
             name: CircularBuffer(self.window_size, device=self.device)
             for name in self.properties
         }
-        self.correlations = {}
-        self.cross_correlations = {}
 
     def to(self, device: torch.device) -> "CorrelationCalculator[S]":
         """Move calculator to specified device.
@@ -347,47 +289,98 @@ class CorrelationCalculator[S]:
         Returns:
             Self, for method chaining
         """
-        # Skip if already on target device
-        if self.device == device:
-            return self
-
         self.device = device
-
-        new_buffers = {}
-        for name, buf in self.buffers.items():
-            new_buf = CircularBuffer(self.window_size, device=device)
+        for buf in self.buffers.values():
+            buf.device = device
             if buf.buffer is not None:
-                data = buf.get_array().to(device)
-                # Larger buffers use a batch
-                if len(data) > 100:
-                    # Balances memory transfer
-                    batch_size = 20
-                    for i in range(0, len(data), batch_size):
-                        batch = data[i : min(i + batch_size, len(data))]
-                        for j in range(len(batch)):
-                            new_buf.append(batch[j])
-                else:
-                    for i in range(len(data)):
-                        new_buf.append(data[i])
-            new_buffers[name] = new_buf
-
-        self.buffers = new_buffers
-
-        # Move correlations
-        if self.correlations:
-            self.correlations = {
-                name: corr.to(device) for name, corr in self.correlations.items()
-            }
-
-        if self.cross_correlations:
-            self.cross_correlations = {
-                names: corr.to(device) for names, corr in self.cross_correlations.items()
-            }
-
+                buf.buffer = buf.buffer.to(device)
         return self
 
 
-class VelocityAutoCorrelation:
+class _WindowedAutoCorrelation:
+    """Per-system autocorrelation of one property over complete windows.
+
+    Subclasses reduce a window's raw autocorrelation to ``(n_systems, window_size)``.
+    Windows are averaged (optionally as a running average) before normalizing, so
+    short noisy windows don't bias the result.
+    """
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        prop_calculator: Callable[[MDState], torch.Tensor],
+        window_size: int,
+        device: torch.device,
+        use_running_average: bool,
+        normalize: bool,
+    ) -> None:
+        self._name = name
+        self.corr_calc = CorrelationCalculator[MDState](
+            window_size=window_size,
+            properties={name: prop_calculator},
+            device=device,
+            normalize=False,
+        )
+        self.use_running_average = use_running_average
+        self.normalize = normalize
+        self.window_count = 0  # completed correlation windows
+        self._avg = torch.zeros(window_size, device=device)
+        # atoms per system and atomic numbers of the sampled systems
+        self._systems: tuple[torch.Tensor, ...] | None = None
+
+    def _per_system(self, acf: torch.Tensor, state: MDState) -> torch.Tensor:
+        """Reduce a raw window autocorrelation to shape (n_systems, window_size)."""
+        raise NotImplementedError
+
+    def __call__(self, state: MDState, _: Any = None) -> torch.Tensor:
+        """Sample a state and fold every complete window into the average.
+
+        Args:
+            state: Current simulation state, possibly with several systems
+            _: Unused model argument (required property calculator interface)
+
+        Returns:
+            Number of completed correlation windows, repeated for each system
+
+        Raises:
+            ValueError: If the atoms per system or atomic numbers differ from the
+                first sample, e.g. when an autobatched run swaps systems in and out
+        """
+        systems = (state.n_atoms_per_system, state.atomic_numbers)
+        if self._systems is None:
+            self._systems = tuple(tensor.clone() for tensor in systems)
+        elif not all(map(torch.equal, self._systems, systems)):
+            raise ValueError(
+                f"{type(self).__name__} must see the same systems at every step, got "
+                f"atoms per system {systems[0].tolist()} after "
+                f"{self._systems[0].tolist()} (or other atomic numbers). Use one "
+                "calculator per batch rather than sharing it across autobatched runs."
+            )
+        self.corr_calc.update(state)
+
+        if self.corr_calc.buffers[self._name].is_full:
+            acf = self.corr_calc.get_auto_correlations()[self._name]
+            acf = self._per_system(acf, state)
+            if state.n_systems == 1:  # keep the single-system shape (window_size,)
+                acf = acf.squeeze(0)
+
+            self.window_count += 1
+            if self.use_running_average and self.window_count > 1:
+                self._avg = self._avg + (acf - self._avg) / self.window_count
+            else:
+                self._avg = acf
+            self.corr_calc.reset()
+
+        return torch.full((state.n_systems,), self.window_count, device=state.device)
+
+    def _result(self) -> torch.Tensor:
+        if self.normalize and self.window_count:
+            return _normalize(self._avg)
+        return self._avg
+
+
+class VelocityAutoCorrelation(_WindowedAutoCorrelation):
     """Calculator for velocity autocorrelation function (VACF).
 
     Computes the VACF of each system by averaging over its atoms and dimensions,
@@ -431,86 +424,59 @@ class VelocityAutoCorrelation:
             window_size: Number of steps in correlation window
             device: Computation device
             use_running_average: Whether to compute running average across windows
-            normalize: Whether to normalize correlations at zero lag
+            normalize: Whether to divide each system's VACF by its zero-lag value,
+                after averaging over atoms, components and windows
             mass_weighted: Whether to weight each atom's VACF by its mass
         """
-        self.corr_calc = CorrelationCalculator[MDState](
+        super().__init__(
+            name="velocity",
+            prop_calculator=lambda s: s.velocities,
             window_size=window_size,
-            properties={"velocity": lambda s: s.velocities},
             device=device,
+            use_running_average=use_running_average,
             normalize=normalize,
         )
-        self.use_running_average = use_running_average
-        self.normalize = normalize
         self.mass_weighted = mass_weighted
-        self._window_count = 0
-        self._avg = torch.zeros(window_size, device=device)
 
-    def __call__(self, state: MDState, _: Any = None) -> torch.Tensor:
-        """Update VACF with new state.
-
-        Args:
-            state: Current simulation state, possibly with several systems
-            _: Unused model argument (required property calculator interface)
-
-        Returns:
-            Number of completed correlation windows, shape (1,)
-        """
-        self.corr_calc.update(state)
-
-        if self.corr_calc.buffers["velocity"].count == self.corr_calc.window_size:
-            correlations = self.corr_calc.get_auto_correlations()
-            # dims: (window_size, n_atoms, 3) -> per-atom ACF (n_atoms, window_size)
-            acf = correlations["velocity"].mean(dim=2).T
-            system_idx = state.system_idx.to(acf.device)
-            denominator = torch.bincount(system_idx, minlength=state.n_systems).to(
-                acf.dtype
-            )
-            if self.mass_weighted:
-                masses = state.masses.to(device=acf.device, dtype=acf.dtype)
-                acf = acf * masses.unsqueeze(1)
-                denominator = torch.bincount(
-                    system_idx,
-                    weights=masses,
-                    minlength=state.n_systems,
-                )
-
-            vacf = acf.new_zeros(state.n_systems, acf.shape[1]).index_add(
-                0, system_idx, acf
-            ) / denominator.unsqueeze(1)
-            if state.n_systems == 1:  # keep the single-system shape (window_size,)
-                vacf = vacf.squeeze(0)
-
-            self._window_count += 1
-
-            if self.use_running_average and self._window_count > 1:
-                factor = 1.0 / self._window_count
-                self._avg += (vacf - self._avg) * factor
-            else:
-                self._avg = vacf
-
-            self.corr_calc.reset()
-
-        return torch.tensor([self._window_count], device=state.device)
+    def _per_system(self, acf: torch.Tensor, state: MDState) -> torch.Tensor:
+        # (window_size, n_atoms, 3) -> per-atom ACF (n_atoms, window_size)
+        acf = acf.mean(dim=2).T
+        system_idx = state.system_idx.to(acf.device)
+        weights = (
+            state.masses.to(device=acf.device, dtype=acf.dtype)
+            if self.mass_weighted
+            else torch.ones_like(system_idx, dtype=acf.dtype)
+        )
+        weighted_sum = acf.new_zeros(state.n_systems, acf.shape[1]).index_add(
+            0, system_idx, acf * weights.unsqueeze(1)
+        )
+        total_weight = torch.bincount(
+            system_idx, weights=weights, minlength=state.n_systems
+        )
+        return weighted_sum / total_weight.unsqueeze(1).to(acf.dtype)
 
     @property
-    def vacf(self) -> torch.Tensor | None:
+    def vacf(self) -> torch.Tensor:
         """Current VACF result.
 
         Shape ``(n_systems, window_size)`` for a batched state and ``(window_size,)``
         for a single system. Zeros of shape ``(window_size,)`` until the first
         window is complete.
         """
-        return self._avg
+        return self._result()
 
 
-class HeatFluxAutoCorrelation:
+class HeatFluxAutoCorrelation(_WindowedAutoCorrelation):
     """Calculator for heat flux autocorrelation function (HFACF).
 
     Computes HFACF by averaging the Cartesian components of each system's
     heat-flux correlation, with optional running average across windows.
     Batched systems are kept separate: ``hfacf`` has shape
     ``(n_systems, window_size)``, or ``(window_size,)`` for a single system.
+
+    The heat current is ``J = d/dt sum_i r_i e_i``, with ``e_i`` the per-atom
+    potential plus kinetic energy, in eV Å per internal time unit and not divided by
+    the volume, so the unnormalized HFACF is in (eV Å / time)^2.
 
 
     Using ``HeatFluxAutoCorrelation`` with
@@ -548,67 +514,50 @@ class HeatFluxAutoCorrelation:
             window_size: Number of steps in correlation window
             device: Computation device
             use_running_average: Whether to compute running average across windows
-            normalize: Whether to normalize correlation functions to [0,1]
-            model: Model to use for calculating heat flux
+            normalize: Whether to divide each system's HFACF by its zero-lag value,
+                after averaging over components and windows
+            model: Model returning per-atom ``"energies"`` and ``"stresses"``, e.g. a
+                pair potential built with ``compute_stress=True``,
+                ``per_atom_energies=True`` and ``per_atom_stresses=True``
         """
-        # TODO (AG): Figure out how to do it in a more efficient way
         self.model = model
-        self.model.per_atom_stresses = True  # ty: ignore[invalid-assignment]
-        self.model.per_atom_energies = True  # ty: ignore[invalid-assignment]
 
         def heat_flux(state: MDState) -> torch.Tensor:
             output = self.model(state)  # single forward pass for energies and stresses
+            if missing := {"energies", "stresses"} - output.keys():
+                raise ValueError(
+                    f"HeatFluxAutoCorrelation needs per-atom energies and stresses, "
+                    f"but the model output lacks {sorted(missing)}: build it with "
+                    "compute_stress=True, per_atom_energies=True and "
+                    "per_atom_stresses=True"
+                )
+            kinetic = 0.5 * (state.momenta**2).sum(dim=1) / state.masses
+            # model stresses are per unit volume and in [xx, yy, zz, yz, xz, xy] order,
+            # calc_heat_flux reads energy units in [xx, yy, zz, xy, xz, yz] order
+            voigt = full_3x3_to_voigt_6_stress(output["stresses"])[:, [0, 1, 2, 5, 4, 3]]
             return calc_heat_flux(
                 momenta=state.momenta,
                 masses=state.masses,
                 velocities=None,
-                energies=output["energies"],
-                stresses=full_3x3_to_voigt_6_stress(output["stresses"]),
+                energies=output["energies"] + kinetic,
+                stresses=voigt * state.volume[state.system_idx, None],
                 batch=state.system_idx,
                 is_centroid_stress=False,
                 is_virial_only=False,
             )
 
-        self.corr_calc = CorrelationCalculator[MDState](
+        super().__init__(
+            name="heat_flux",
+            prop_calculator=heat_flux,
             window_size=window_size,
-            properties={"heat_flux": heat_flux},
             device=device,
+            use_running_average=use_running_average,
             normalize=normalize,
         )
-        self.use_running_average = use_running_average
-        self._window_count = 0
-        self._avg = torch.zeros(window_size, device=device)
 
-    def __call__(self, state: MDState, _: Any = None) -> torch.Tensor:
-        """Update HFACF with new state.
-
-        Args:
-            state: Current simulation state
-            _: Unused model argument (required property calculator interface)
-
-        Returns:
-            Number of completed correlation windows, shape (1,)
-        """
-        self.corr_calc.update(state)
-
-        if self.corr_calc.buffers["heat_flux"].count == self.corr_calc.window_size:
-            correlations = self.corr_calc.get_auto_correlations()
-            # (window_size, n_systems, 3) -> (n_systems, window_size)
-            hfacf = correlations["heat_flux"].mean(dim=2).T
-            if state.n_systems == 1:
-                hfacf = hfacf.squeeze(0)
-
-            self._window_count += 1
-
-            if self.use_running_average and self._window_count > 1:
-                factor = 1.0 / self._window_count
-                self._avg += (hfacf - self._avg) * factor
-            else:
-                self._avg = hfacf
-
-            self.corr_calc.reset()
-
-        return torch.tensor([self._window_count], device=state.device)
+    def _per_system(self, acf: torch.Tensor, state: MDState) -> torch.Tensor:  # noqa: ARG002
+        # (window_size, n_systems, 3) -> (n_systems, window_size)
+        return acf.mean(dim=2).T
 
     @property
     def hfacf(self) -> torch.Tensor:
@@ -619,4 +568,4 @@ class HeatFluxAutoCorrelation:
         until the first window is complete. Completed windows retain the
         heat-flux dtype, including when using the running average.
         """
-        return self._avg
+        return self._result()

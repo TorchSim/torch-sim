@@ -37,6 +37,7 @@ def gradient_descent_init(
         Use cell_filter=None for position-only optimization.
         Use cell_filter=UNIT_CELL_FILTER or FRECHET_CELL_FILTER for cell optimization.
     """
+    cell_filters.check_filter_kwargs(cell_filter, filter_kwargs)
     # Import here to avoid circular imports
     from torch_sim.optimizers import CellOptimState, OptimState
 

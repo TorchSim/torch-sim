@@ -18,7 +18,7 @@ import torch
 from torch._prims_common import DeviceLikeType
 
 import torch_sim as ts
-from torch_sim.typing import Coerced, PRNGLike, StateLike
+from torch_sim.typing import Coerced, PRNGLike, StateLike, SystemExtras
 
 
 if TYPE_CHECKING:
@@ -120,13 +120,24 @@ def _validate_group_idx(value: torch.Tensor, n_systems: int) -> int:
     return last + 1
 
 
+def _is_atom_extra(key: str, leading: int, n_atoms: int, n_systems: int | None) -> bool:
+    """Whether an extra with leading dimension ``leading`` is per-atom.
+
+    Ambiguous keys (``n_atoms == n_systems``) default to per-atom, except known
+    :class:`SystemExtras` names, e.g. the charge and spin of an isolated atom.
+    """
+    if leading == n_systems and key in SystemExtras:
+        return False
+    return leading == n_atoms
+
+
 def _wrap_init_for_extras(cls: "type[SimState]") -> None:
     """Wrap a dataclass __init__ to route unknown kwargs into extras dicts.
 
     Unknown tensor kwargs are classified by leading dimension into
     ``_atom_extras`` (leading dim == n_atoms) or ``_system_extras``
     (leading dim == n_systems). When ambiguous (n_atoms == n_systems),
-    per-atom is preferred, matching ``store_model_extras`` convention.
+    :func:`_is_atom_extra` decides, matching ``store_model_extras``.
     """
     original_init = cls.__init__
     all_fields = {f.name for f in fields(cls)}
@@ -144,21 +155,21 @@ def _wrap_init_for_extras(cls: "type[SimState]") -> None:
         positions = kwargs.get("positions")
         cell = kwargs.get("cell")
         n_atoms = positions.shape[0] if positions is not None else None
-        n_systems = cell.shape[0] if cell is not None else None
+        # an unbatched (3, 3) cell is a single system
+        n_systems = (cell.shape[0] if cell.ndim == 3 else 1) if cell is not None else None
         unknown = [k for k in kwargs if k not in all_fields]
         for key in unknown:
             val = kwargs.pop(key)
             if val is None:
                 continue
-            if isinstance(val, torch.Tensor) and val.ndim > 0 and n_atoms is not None:
-                leading = val.shape[0]
-                if leading == n_atoms:
-                    atom_extras[key] = val
-                elif n_systems is not None and leading == n_systems:
-                    sys_extras[key] = val
-                else:
-                    sys_extras[key] = val
-            elif val is not None:
+            if (
+                isinstance(val, torch.Tensor)
+                and val.ndim > 0
+                and n_atoms is not None
+                and _is_atom_extra(key, val.shape[0], n_atoms, n_systems)
+            ):
+                atom_extras[key] = val
+            else:
                 sys_extras[key] = val
         original_init(self, *args, **kwargs)
 
@@ -501,8 +512,8 @@ class SimState:
         * ``n_systems`` → stored in ``_system_extras``
         * otherwise     → skipped (ambiguity or scalar)
 
-        When ``n_atoms == n_systems`` (single-atom system), the tensor is stored as
-        per-atom by convention.
+        When ``n_atoms == n_systems`` (single-atom systems), the tensor is stored as
+        per-atom unless its name is a :class:`SystemExtras` member.
 
         Args:
             model_output: Full dict returned by ``model.forward()``.
@@ -516,7 +527,7 @@ class SimState:
             if not isinstance(val, torch.Tensor) or val.ndim == 0:
                 continue
             leading = val.shape[0]
-            if leading == n_atoms:
+            if _is_atom_extra(key, leading, n_atoms, n_systems):
                 self._atom_extras[key] = val
             elif leading == n_systems:
                 self._system_extras[key] = val
@@ -776,7 +787,7 @@ class SimState:
                 attrs[key] = val
             elif isinstance(val, torch.Tensor) and val.ndim > 0:
                 leading = val.shape[0]
-                if leading == n_atoms:
+                if _is_atom_extra(key, leading, n_atoms, n_systems):
                     attrs.setdefault("_atom_extras", {})[key] = val
                 elif leading == n_systems:
                     attrs.setdefault("_system_extras", {})[key] = val
@@ -864,7 +875,7 @@ class SimState:
 
         Args:
             system_indices (int | list[int] | slice | torch.Tensor): The system indices
-                to pop
+                to pop, or a boolean mask of shape (n_systems,)
 
         Returns:
             list[SimState]: Popped SimState objects, one per system index
@@ -906,7 +917,7 @@ class SimState:
 
         Args:
             system_indices (int | list[int] | slice | torch.Tensor): The system indices
-                to include
+                to include, or a boolean mask of shape (n_systems,)
 
         Returns:
             SimState: A new SimState containing only the specified systems
@@ -1108,14 +1119,19 @@ def _normalize_system_indices(
         if system_indices < 0:
             system_indices = n_systems + system_indices
         return torch.tensor([system_indices], device=device)
-    if isinstance(system_indices, list):
-        # Handle negative indices in lists
-        normalized = [idx if idx >= 0 else n_systems + idx for idx in system_indices]
-        return torch.tensor(normalized, device=device)
+    if isinstance(system_indices, list):  # handled like a tensor of indices or a mask
+        system_indices = torch.tensor(system_indices, device=device)
     if isinstance(system_indices, slice):
         # Let PyTorch handle the slice conversion with negative indices
         return torch.arange(n_systems, device=device)[system_indices]
     if isinstance(system_indices, torch.Tensor):
+        if system_indices.dtype == torch.bool:  # a mask, e.g. from a convergence check
+            if system_indices.shape != (n_systems,):
+                raise IndexError(
+                    f"Boolean mask must have shape ({n_systems},), "
+                    f"got {tuple(system_indices.shape)}"
+                )
+            return system_indices.to(device=device).nonzero().flatten()
         # Handle negative indices in tensors
         return torch.where(system_indices < 0, n_systems + system_indices, system_indices)
     raise TypeError(f"Unsupported index type: {type(system_indices)}")
@@ -1684,7 +1700,7 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
 
     # Ensure all states are of the same class
     state_class = type(first_state)
-    if not all(isinstance(state, state_class) for state in states):
+    if not all(type(state) is state_class for state in states):
         raise TypeError("All states must be of the same type")
 
     # Use the target device or default to the first state's device
@@ -1887,7 +1903,7 @@ def initialize_state(
 
     if isinstance(system, list | tuple) and all(isinstance(s, SimState) for s in system):
         system: list[SimState] = typing.cast("list[SimState]", system)
-        return ts.concatenate_states(system)
+        return ts.concatenate_states([state.to(device, dtype) for state in system])
 
     # (module, class, converter): matched against system at runtime via isinstance
     converters: list[tuple[str, str, Callable[..., SimState]]] = [

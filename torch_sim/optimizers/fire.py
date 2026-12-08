@@ -32,7 +32,6 @@ def fire_init(
     *,
     dt_start: float | torch.Tensor = 0.1,
     alpha_start: float | torch.Tensor = 0.1,
-    fire_flavor: "FireFlavor" = "ase_fire",
     cell_filter: "CellFilter | CellFilterFuncs | None" = None,
     **filter_kwargs: Any,
 ) -> "FireState | CellFireState":
@@ -47,7 +46,6 @@ def fire_init(
         dt_start: Initial timestep per optimizer group (scalar or shape ``(n_groups,)``)
         alpha_start: Initial mixing parameter per optimizer group
             (scalar or shape ``(n_groups,)``)
-        fire_flavor: Optimization flavor ("vv_fire" or "ase_fire")
         cell_filter: Filter for cell optimization (None for position-only optimization)
         **filter_kwargs: Additional arguments passed to cell filter initialization
 
@@ -55,16 +53,13 @@ def fire_init(
         FireState with initialized optimization tensors
 
     Notes:
-        - fire_flavor="vv_fire" follows the original paper closely
-        - fire_flavor="ase_fire" mimics the ASE implementation
+        - The FIRE flavor is a ``fire_step`` argument
         - Use cell_filter=UNIT_CELL_FILTER or FRECHET_CELL_FILTER for cell optimization
     """
     # Import here to avoid circular imports
-    from torch_sim.optimizers import CellFireState, FireFlavor, FireState
+    from torch_sim.optimizers import CellFireState, FireState
 
-    if fire_flavor not in get_args(FireFlavor):
-        raise ValueError(f"Unknown {fire_flavor=}, must be one of {get_args(FireFlavor)}")
-
+    cell_filters.check_filter_kwargs(cell_filter, filter_kwargs)
     device: torch.device = model.device
     dtype: torch.dtype = model.dtype
 

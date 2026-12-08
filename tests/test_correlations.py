@@ -8,13 +8,18 @@ with known correlation properties.
 
 import math
 from collections.abc import Callable
+from operator import itemgetter
 
+import numpy as np
 import pytest
 import torch
+from ase.cluster import Icosahedron
 
 import torch_sim as ts
-from tests.conftest import DEVICE
+from tests.conftest import DEVICE, DTYPE
+from torch_sim.models.interface import SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.properties import correlations
 from torch_sim.properties.correlations import (
     CircularBuffer,
     CorrelationCalculator,
@@ -46,9 +51,12 @@ class MockState:
         self.device = device
         # Required for TrajectoryReporter
         self.n_systems = 1
+        self.n_atoms = velocities.shape[0]
+        self.n_atoms_per_system = torch.tensor([self.n_atoms], device=device)
         self.system_idx = torch.zeros(
             velocities.shape[0], device=device, dtype=torch.int64
         )
+        self.atomic_numbers = torch.ones_like(self.system_idx)
 
     def split(self) -> list["MockState"]:
         """Split state into multiple systems."""
@@ -168,9 +176,9 @@ class TestCorrelationCalculator:
         for value in values:
             calc.update(value.reshape(shape))
 
-        centered = values[-4:] - values[-4:].mean()
+        window = values[-4:]
         expected = torch.stack(
-            [(centered[lag:] * centered[: len(centered) - lag]).sum() for lag in range(4)]
+            [(window[lag:] * window[: len(window) - lag]).mean() for lag in range(4)]
         )
         if normalize:
             expected = expected / expected[0]
@@ -209,10 +217,7 @@ class TestCorrelationCalculator:
         assert corr_calc.buffers["velocity"].count == 2
 
     def test_constant_signal(self, mock_state_factory: Callable) -> None:
-        """Test correlation of constant signals.
-
-        Mean-centered constant signals should have zero autocorrelation.
-        """
+        """A constant signal has a flat, unbiased ACF equal to its square."""
         win_size = 4
         corr_calc = CorrelationCalculator(
             window_size=win_size,
@@ -221,17 +226,16 @@ class TestCorrelationCalculator:
             normalize=False,
         )
 
-        # Constant signal
-        const_vel = torch.ones((2, 3), device=DEVICE)
+        const_vel = torch.full((2, 3), 2.0, device=DEVICE)
 
         # Identical states
         for _ in range(win_size):
             state = mock_state_factory(const_vel)
             corr_calc.update(state)
 
-        # ACF should be zeros here
+        # a biased estimator would decay linearly with lag instead
         acf = corr_calc.get_auto_correlations()["velocity"]
-        assert torch.allclose(acf, torch.zeros_like(acf), atol=1e-5)
+        torch.testing.assert_close(acf, torch.full_like(acf, 4.0))
 
     def test_white_noise(self, mock_state_factory: Callable) -> None:
         """Test autocorrelation of white noise.
@@ -312,9 +316,8 @@ class TestCorrelationCalculator:
 
         corr_calc.reset()
 
-        # Buffer empty?
         assert corr_calc.buffers["velocity"].count == 0
-        assert corr_calc.correlations == {}
+        assert corr_calc.get_auto_correlations() == {}
 
     def test_normalization(self, mock_state_factory: Callable) -> None:
         """Test normalization of correlation functions.
@@ -361,43 +364,37 @@ class TestCorrelationCalculator:
                     expected = corr_no_norm[:, a, d] / scale_factor
                     assert torch.allclose(corr_norm[:, a, d], expected, atol=1e-5)
 
-    def test_cross_correlation_basics(self, mock_state_factory: Callable) -> None:
-        """Test basic cross-correlation."""
-        window_size = 10
+    @pytest.mark.parametrize("normalize", [False, True])
+    @pytest.mark.parametrize("n_late", [0, 10])
+    def test_cross_correlation(self, *, normalize: bool, n_late: int) -> None:
+        """<a(t + k) b(t)> matches np.correlate, also for a property added late."""
+        window_size, lead = 40, 2
+        gen = torch.Generator().manual_seed(0)
+        signal = torch.randn(window_size + lead, 1, 3, dtype=torch.float64, generator=gen)
         corr_calc = CorrelationCalculator(
             window_size=window_size,
-            properties={
-                "signal_a": lambda s: s.velocities[:1],
-                "signal_b": lambda s: s.velocities[1:],
-            },
-            device=DEVICE,
-            normalize=True,
+            properties={"a": itemgetter(0)},
+            device=torch.device("cpu"),
+            normalize=normalize,
         )
+        # b(t) = a(t + lead), so C_ab peaks at k = lead. A property added after n_late
+        # steps correlates over the most recent samples both buffers hold.
+        for step in range(window_size):
+            if step == n_late:
+                corr_calc.add_property("b", itemgetter(1))
+            corr_calc.update((signal[step], signal[step + lead]))
 
-        # Generate data where signal_a and signal_b are different but related
-        torch.manual_seed(42)
+        n_steps = window_size - n_late
+        a = signal[n_late:window_size].mean(dim=(1, 2)).numpy()
+        b = signal[n_late + lead :].mean(dim=(1, 2)).numpy()
+        expected = np.correlate(a, b, mode="full")[n_steps - 1 :]
+        expected /= n_steps - np.arange(n_steps)
+        if normalize:
+            expected /= np.sqrt(np.mean(a**2) * np.mean(b**2))
 
-        # Initialize prev_signal_a
-        prev_signal_a = torch.randn(1, 3, device=DEVICE)
-
-        for idx in range(window_size):
-            signal_a = torch.randn(1, 3, device=DEVICE)
-            if idx > 0:
-                signal_b = prev_signal_a * 0.7 + torch.randn(1, 3, device=DEVICE) * 0.3
-            else:
-                signal_b = torch.randn(1, 3, device=DEVICE)
-
-            prev_signal_a = signal_a.clone()
-
-            velocities = torch.cat([signal_a, signal_b], dim=0)
-            state = mock_state_factory(velocities)
-            corr_calc.update(state)
-
-        cross_corrs = corr_calc.get_cross_correlations()
-        assert ("signal_a", "signal_b") in cross_corrs
-
-        cross_corr = cross_corrs["signal_a", "signal_b"]
-        assert len(cross_corr) == window_size
+        ccf = corr_calc.get_cross_correlations()["a", "b"]
+        np.testing.assert_allclose(ccf.numpy(), expected, rtol=1e-12, atol=1e-15)
+        assert ccf[: n_steps // 2].abs().argmax() == lead  # large lags are noisy
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_device_migration(self, mock_state_factory: Callable) -> None:
@@ -428,13 +425,7 @@ class TestCorrelationCalculator:
 
 
 def test_velocity_autocorrelation(mock_state_factory: Callable) -> None:
-    """Test VACF calculation with cosine pattern velocities.
-
-    Test checks:
-    1. Normalized VACF(0) = 1.0
-    2. Expected periodicity
-    3. Exhibits sign changes at specific locations
-    """
+    """VACF of cosine velocities follows the cosine."""
     window_size, period = 32, 8
 
     vacf_calc = VelocityAutoCorrelation(
@@ -462,31 +453,22 @@ def test_velocity_autocorrelation(mock_state_factory: Callable) -> None:
     vacf = vacf_calc.vacf
     assert vacf is not None
 
-    # 1. First lag is 1.0
-    assert torch.isclose(vacf[0], torch.tensor(1.0))
-
-    # 2. Check periodicity expect
-    # positive peaks at t=0, t=8, t=16, ...
-    assert vacf[period] >= 0.5
-    assert vacf[2 * period] >= 0.5
-
-    # 3. Check negative regions
-    assert vacf[period // 2] <= -0.5
-    assert vacf[3 * period // 2] <= -0.5
-
-    # 4. Check zero-crossings expect
-    # around t=period/4, t=3*period/4, ...
-    assert abs(vacf[period // 4]) < 0.2
-    assert abs(vacf[3 * period // 4]) < 0.2
-
-    # 5. Verify the general shape
-    # min/max at [-1.0, 1.0]
-    assert torch.max(vacf) <= 1.0 + 1e-2
-    assert torch.min(vacf) >= -1.0 - 1e-2
+    # The unbiased estimator is exactly 1 at multiples of the period and tracks
+    # cos(wt) elsewhere, up to edge terms that grow at large lags with few samples
+    torch.testing.assert_close(vacf[::period], torch.ones(window_size // period))
+    torch.testing.assert_close(
+        vacf[: window_size // 2],
+        torch.cos(freq * t[: window_size // 2]),
+        atol=0.06,
+        rtol=0,
+    )
 
 
+@pytest.mark.parametrize("use_running_average", [False, True])
 @pytest.mark.parametrize("normalize", [False, True])
-def test_mass_weighted_velocity_autocorrelation(*, normalize: bool) -> None:
+def test_mass_weighted_velocity_autocorrelation(
+    *, normalize: bool, use_running_average: bool
+) -> None:
     """Test that atomic masses weight each atom's ACF."""
     window_size = 8
     masses = torch.tensor([1.0, 4.0], device=DEVICE)
@@ -499,35 +481,90 @@ def test_mass_weighted_velocity_autocorrelation(*, normalize: bool) -> None:
     vacf_calc = VelocityAutoCorrelation(
         window_size=window_size,
         device=DEVICE,
-        use_running_average=False,
+        use_running_average=use_running_average,
         normalize=normalize,
         mass_weighted=True,
     )
-
-    for velocities in velocity_history:
+    # three windows with different ACFs: the running average is their plain mean
+    windows = [velocity_history, velocity_history**3, 2 * velocity_history]
+    for velocities in torch.cat(windows):
         # MockState duck-types the MDState that __call__ is annotated with
         vacf_calc(MockState(velocities, DEVICE, masses))  # ty: ignore[invalid-argument-type]
 
-    centered = velocity_history - velocity_history.mean(dim=0, keepdim=True)
-    expected_acf = torch.stack(
-        [
-            torch.sum(centered[: window_size - lag] * centered[lag:], dim=0)
-            for lag in range(window_size)
-        ]
-    )
-    if normalize:
-        zero_lag = expected_acf[0:1]
-        expected_acf = torch.where(
-            zero_lag.abs() > 1e-10,
-            expected_acf / zero_lag,
-            expected_acf,
+    window_acfs = [
+        torch.stack(
+            [
+                torch.mean(window[: window_size - lag] * window[lag:], dim=0)
+                for lag in range(window_size)
+            ]
         )
+        for window in windows
+    ]
+    expected_acf = (
+        torch.stack(window_acfs).mean(dim=0) if use_running_average else window_acfs[-1]
+    )
     expected = (
         torch.sum(expected_acf.mean(dim=2) * masses.unsqueeze(0), dim=1) / masses.sum()
     )
+    if normalize:  # normalize the mass-weighted average, not each atom's ACF
+        expected = expected / expected[0]
 
     assert vacf_calc.vacf is not None
     assert torch.allclose(vacf_calc.vacf, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("cols_per_chunk", [None, 7])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.int64])
+@pytest.mark.parametrize("cross", [False, True])
+def test_correlate_matches_direct_sum(
+    monkeypatch: pytest.MonkeyPatch,
+    cols_per_chunk: int | None,
+    dtype: torch.dtype,
+    *,
+    cross: bool,
+) -> None:
+    """_correlate equals the direct unbiased sum, in column chunks or not."""
+    n_steps = 12
+    if cols_per_chunk:  # 5 * 3 = 15 columns in chunks of 7, 7 and 1
+        monkeypatch.setattr(correlations, "_FFT_CHUNK_SIZE", cols_per_chunk * n_steps)
+    gen = torch.Generator().manual_seed(0)
+    data1, data2 = (10 * torch.randn(2, n_steps, 5, 3, generator=gen)).to(dtype)
+    result = correlations._correlate(data1, data2 if cross else None)
+
+    x1, x2 = data1.double(), (data2 if cross else data1).double()
+    expected = torch.stack(
+        [
+            (x1[lag:] * x2[: n_steps - lag]).sum(0) / (n_steps - lag)
+            for lag in range(n_steps)
+        ]
+    )
+    assert result.is_floating_point()  # integer data isn't truncated
+    tol = 1e-12 if dtype == torch.float64 else 1e-5  # ints give default-dtype floats
+    torch.testing.assert_close(result.double(), expected, rtol=tol, atol=tol * 100)
+
+
+def test_velocity_autocorrelation_is_unbiased() -> None:
+    """VACF of an AR(1) process matches its exact exp(-t/tau) and Green-Kubo integral."""
+    window_size, tau, n_atoms = 100, 10.0, 500
+    gen = torch.Generator().manual_seed(0)
+    phi = torch.exp(torch.tensor(-1 / tau, dtype=torch.float64))
+    vacf_calc = VelocityAutoCorrelation(
+        window_size=window_size, device=torch.device("cpu")
+    )
+    velocities = torch.randn(n_atoms, 3, dtype=torch.float64, generator=gen)
+    for _ in range(4 * window_size):
+        noise = torch.randn(n_atoms, 3, dtype=torch.float64, generator=gen)
+        velocities = phi * velocities + (1 - phi**2).sqrt() * noise
+        vacf_calc(MockState(velocities, torch.device("cpu")))  # ty: ignore[invalid-argument-type]
+
+    exact = phi ** torch.arange(window_size, dtype=torch.float64)
+    # sampling noise is ~0.01 here; per-window centering and the missing 1 / (N - k)
+    # made lag 10 come out at 0.14 instead of 0.37 and the integral 4x too small
+    lags = slice(0, 5 * int(tau))
+    torch.testing.assert_close(vacf_calc.vacf[lags], exact[lags], atol=0.03, rtol=0)
+    torch.testing.assert_close(
+        vacf_calc.vacf[lags].sum(), exact[lags].sum(), rtol=0.05, atol=0
+    )
 
 
 def test_velocity_autocorrelation_with_trajectory_reporter(
@@ -595,12 +632,108 @@ def test_velocity_autocorrelation_batched(
     assert batched_vacf.shape == (state.n_systems, window_size)
     torch.testing.assert_close(batched_vacf, expected)
 
+    # autobatched runs swap systems in and out, which would mix their samples
+    with pytest.raises(ValueError, match=r"atoms per system \[8\] after \[8, 32\]"):
+        batched_calc(state.split()[0])
+    swapped = state.clone()  # equally sized systems, other elements
+    swapped.atomic_numbers = swapped.atomic_numbers.flip(0)
+    with pytest.raises(ValueError, match="or other atomic numbers"):
+        batched_calc(swapped)
+
+
+@pytest.fixture
+def per_atom_lj_model() -> LennardJonesModel:
+    """Lennard-Jones model returning per-atom energies and stresses."""
+    return LennardJonesModel(
+        sigma=3.405,
+        epsilon=0.0104,
+        cutoff=2.5 * 3.405,
+        device=DEVICE,
+        dtype=DTYPE,
+        compute_stress=True,
+        per_atom_energies=True,
+        per_atom_stresses=True,
+    )
+
+
+@pytest.mark.parametrize("per_atom", [False, True])
+@pytest.mark.parametrize("compute_stress", [False, True])
+def test_heat_flux_autocorrelation_requires_per_atom_outputs(
+    ar_supercell_sim_state: ts.SimState, *, per_atom: bool, compute_stress: bool
+) -> None:
+    """HFACF reads per-atom energies and stresses from any model, incl. SumModel."""
+
+    def make_lj() -> LennardJonesModel:
+        return LennardJonesModel(
+            sigma=3.405, epsilon=0.0104, cutoff=8.5, dtype=DTYPE,
+            compute_stress=compute_stress, per_atom_energies=per_atom,
+            per_atom_stresses=per_atom,
+        )  # fmt: skip
+
+    child = make_lj()
+    model = SumModel(child, make_lj())
+    hfacf = HeatFluxAutoCorrelation(model=model, window_size=4, device=DEVICE)
+    state = ts.nve_init(ar_supercell_sim_state, child, kT=0.01)
+    if per_atom and compute_stress:
+        assert hfacf(state).tolist() == [0]
+    else:  # the model's flags are left alone
+        with pytest.raises(ValueError, match="compute_stress=True, per_atom_energies"):
+            hfacf(state)
+        assert child.per_atom_energies is per_atom
+
+
+def test_heat_flux_is_energy_moment_derivative() -> None:
+    """Heat current of an isolated cluster equals d/dt sum_i r_i e_i."""
+    atoms = Icosahedron("Ar", noshells=2)  # 13 atoms
+    atoms.rattle(0.1, seed=1)
+    atoms.set_cell([60, 60, 60])
+    atoms.center()
+    atoms.pbc = True
+    model = LennardJonesModel(
+        sigma=3.405,
+        epsilon=0.0104,
+        cutoff=20.0,  # every pair in the cluster, no periodic images in the 60 A box
+        dtype=torch.float64,
+        compute_stress=True,
+        per_atom_energies=True,
+        per_atom_stresses=True,
+    )
+    sim_state = ts.io.atoms_to_state(atoms, torch.device("cpu"), torch.float64)
+    sim_state.rng = 0
+    state = ts.nve_init(sim_state, model, kT=0.02)
+    hfacf_calc = HeatFluxAutoCorrelation(
+        model=model, window_size=4, device=torch.device("cpu")
+    )
+    heat_flux = hfacf_calc.corr_calc.properties["heat_flux"](state)[0]
+
+    def energy_moment(positions: torch.Tensor, velocities: torch.Tensor) -> torch.Tensor:
+        moved = state.clone()
+        moved.positions = positions
+        kinetic = 0.5 * state.masses * (velocities**2).sum(dim=1)
+        return (positions * (model(moved)["energies"] + kinetic)[:, None]).sum(dim=0)
+
+    # central difference along the exact trajectory to second order in the step
+    velocities = state.velocities
+    accelerations = model(state)["forces"] / state.masses[:, None]
+    step = 0.01
+    forward, backward = (
+        energy_moment(
+            state.positions + sign * velocities * step + 0.5 * accelerations * step**2,
+            velocities + sign * accelerations * step,
+        )
+        for sign in (1, -1)
+    )
+    # finite-difference error is ~5e-8 here; |J| ~ 3e-3
+    torch.testing.assert_close(
+        heat_flux, (forward - backward) / (2 * step), atol=1e-6, rtol=0
+    )
+
 
 @pytest.mark.parametrize("n_systems", [1, 2])
 @pytest.mark.parametrize("normalize", [False, True])
 @pytest.mark.parametrize("use_running_average", [False, True])
 def test_heat_flux_autocorrelation(
-    lj_model: LennardJonesModel,
+    per_atom_lj_model: LennardJonesModel,
     ar_double_sim_state: ts.SimState,
     n_systems: int,
     *,
@@ -610,17 +743,17 @@ def test_heat_flux_autocorrelation(
     """HFACF preserves independent systems and runs one forward per update."""
     window_size = 4
     hfacf_calc = HeatFluxAutoCorrelation(
-        model=lj_model,
+        model=per_atom_lj_model,
         window_size=window_size,
         device=DEVICE,
         normalize=normalize,
         use_running_average=use_running_average,
     )
     sim_state = ar_double_sim_state if n_systems == 2 else ar_double_sim_state.split()[0]
-    state = ts.nve_init(sim_state, lj_model, kT=0.01)
+    state = ts.nve_init(sim_state, per_atom_lj_model, kT=0.01)
     single_calcs = [
         HeatFluxAutoCorrelation(
-            model=lj_model,
+            model=per_atom_lj_model,
             window_size=window_size,
             device=DEVICE,
             normalize=normalize,
@@ -638,7 +771,7 @@ def test_heat_flux_autocorrelation(
         nonlocal n_forward_calls
         n_forward_calls += 1
 
-    hook = lj_model.register_forward_hook(count_forward)
+    hook = per_atom_lj_model.register_forward_hook(count_forward)
     for step in range(2 * window_size):
         state.momenta = torch.randn_like(state.momenta)
         calls_before = n_forward_calls
@@ -656,7 +789,7 @@ def test_heat_flux_autocorrelation(
             torch.testing.assert_close(hfacf_calc.hfacf, expected)
 
     hook.remove()
-    assert n_windows.tolist() == [2]
+    assert n_windows.tolist() == [2] * n_systems  # one row per system
     assert torch.isfinite(hfacf_calc.hfacf).all()
     if normalize:
         torch.testing.assert_close(

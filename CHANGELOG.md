@@ -3,6 +3,42 @@
 
 ## Unreleased
 
+### Breaking Changes
+* `CorrelationCalculator` no longer mean-centers each window, so properties must have zero mean, and divides lag k by its N - k overlapping samples (unbiased estimator). Correlations are computed when requested rather than on every `update`, and the `correlations` and `cross_correlations` attributes are gone: use `get_auto_correlations()` and `get_cross_correlations()`. Normalized cross-correlations divide by `sqrt(C_aa(0) * C_bb(0))`.
+* `HeatFluxAutoCorrelation` raises unless its model outputs per-atom `energies` and `stresses` (e.g. built with `compute_stress=True`, `per_atom_energies=True` and `per_atom_stresses=True`, or a `SumModel` of such models) instead of switching them on in the user's model.
+* `fire_init` no longer takes `fire_flavor`, which it validated but never used: pass the flavor to `fire_step` (or as an `optimize` step kwarg).
+* Optimizer inits raise `TypeError` on keyword arguments they would ignore: extra kwargs without a `cell_filter`, and unknown cell filter options such as a misspelled `hydrostatic_strain`.
+* `integrate` converts the units of annotated kwargs for `(init, step)` tuples too, as it already did for `Integrator` members: callers who pre-converted `tau`, `gamma`, `external_pressure` etc. for the tuple form must pass them in user units. `INTEGRATOR_KWARG_UNITS` and `IntegratorKwargUnits` are removed.
+* `optimize` re-initializes an optimizer state unless it is the state this optimizer's init would build from `init_kwargs` (state type, cell filter and its stored settings: `scalar_pressure`, `hydrostatic_strain`, `constant_volume`, `cell_factor`, `frechet_method`), so switching optimizers or adding or changing a cell filter or pressure between calls now takes effect. Other init kwargs (e.g. FIRE's `dt_start`, BFGS's `max_step`, L-BFGS's `step_size`) keep the state's values when continuing: pass `SimState.from_state(state)` to re-initialize with new ones.
+* `SimState` indexing and `pop` treat boolean lists and tensors as system masks: `state[[True, False]]` now selects system 0 instead of systems 1 and 0.
+* `nve_init` returns an `NVEState`, whose temperature counts 3N - 3 degrees of freedom like the Nosé-Hoover, V-rescale and C-rescale states, since NVE keeps the total momentum at zero. These momentum-conserving inits also remove the center-of-mass momentum from momenta they continue from, e.g. after Langevin, which thermalizes it. Freshly sampled NVE temperatures of N-atom systems read N / (N - 1) higher than before.
+* `concatenate_states` requires states of exactly the same type, so e.g. an `NVEState` and an `MDState`, which count degrees of freedom differently, no longer merge into one of them.
+* `VelocityAutoCorrelation` and `HeatFluxAutoCorrelation` raise `ValueError` when the atoms per system or atomic numbers change between samples, e.g. when one calculator is shared across autobatched runs, instead of mixing them. Swaps between systems of equal size and composition go undetected.
+* Trajectory property calculators run once per report on the whole batch and must return one row per system or per atom (any shape for a single system); other shapes raise `ValueError`. `report_final_frame` requires a single-system state.
+* `SumModel` and `SerialSumModel` sum per-atom `energies` and `stresses`, and raise when only some children produce an additive output instead of returning a partial sum.
+* `particle_life_pair_force` repels at short range and scales the hump by `sigma`; `ParticleLifeModel` defaults `cutoff` to `sigma` and rejects unknown kwargs.
+
+### Bug Fixes
+* Fix the heat current in `HeatFluxAutoCorrelation`: include kinetic energy, use the Voigt order `calc_heat_flux` expects, and convert per-atom stresses to energy units.
+* `VelocityAutoCorrelation` and `HeatFluxAutoCorrelation` average over atoms, components and windows before normalizing, removing a downward bias from per-component normalization.
+* Fix the ambient-pressure sign in `get_elastic_coeffs`, which gave wrong elastic constants for one-sided strains of pre-stressed crystals.
+* Fix the inverted energy check in `a2c.valid_subcell`.
+* Nosé-Hoover, V-rescale and C-rescale count the center-of-mass degrees of freedom once: no longer twice when re-initialized from a thermostat state, and not on top of `FixCom` or `FixAtoms`. Single-atom systems keep all 3.
+* Momenta sampled by MD inits go through the state's constraints, so atoms fixed by `FixAtoms` start at rest.
+* NVT and NPT Langevin inits keep the sampled center-of-mass momentum, which Langevin noise thermalizes, instead of starting (N - 1) / N too cold.
+* L-BFGS skips history pairs without positive curvature, which could make it step uphill.
+* Cell filters with `hydrostatic_strain` or `constant_volume` work when torch's default dtype differs from the model's.
+* `initialize_state` honors `device` and `dtype` for a list of states.
+* `state_to_phonopy` keeps per-atom masses.
+* `charge` and `spin` stay system extras for single-atom systems.
+* `optimize` reopens the right trajectory files when resuming with a partial in-flight batch.
+* `integrate`, `optimize` and `static` accept a `TrajectoryReporter` without files.
+* Stateful property calculators such as `VelocityAutoCorrelation` no longer mix systems when each system has its own trajectory file, nor sample the last step twice when the final frame is forced, and the default `kinetic_energy` property is per system.
+* `matrix_log_33` treats nearly equal eigenvalues as repeated, fixing errors up to 1e-4 that stalled cell relaxations with `FixSymmetry`.
+* The default alchemiops neighbor list sizes its buffer from the system density, with headroom for liquids, and retries with the reported count instead of overflowing at high density.
+* `build_triplets` returns correct `trip_out_agg` indices.
+* Pair potentials with an asymmetric `pair_fn` and a full neighbor list give conservative forces.
+
 ## v0.6.2
 
 This patch release adds a C-rescale barostat, improves trajectory reporting and Pymatgen IO support, and fixes optimizer, autobatching, and ASE FIRE deformation behavior.

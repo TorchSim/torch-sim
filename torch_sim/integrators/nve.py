@@ -1,6 +1,6 @@
 """Implementations of NVE integrators."""
 
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -8,12 +8,23 @@ from torch_sim.integrators.md import (
     EnergyArg,
     MDState,
     TimeArg,
-    initialize_momenta,
     momentum_step,
     position_step,
+    sample_momenta,
 )
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState
+
+
+class NVEState(MDState):
+    """State for NVE dynamics, which conserve each system's total momentum.
+
+    Momenta are sampled without center-of-mass motion and velocity Verlet keeps it
+    at zero, so temperatures count 3N - 3 degrees of freedom like the deterministic
+    thermostats rather than 3N.
+    """
+
+    momentum_conserving: ClassVar[bool] = True
 
 
 def nve_init(
@@ -22,7 +33,7 @@ def nve_init(
     *,
     kT: EnergyArg,
     **_kwargs: Any,
-) -> MDState:
+) -> NVEState:
     """Initialize an NVE state from input data.
 
     Creates an initial state for NVE molecular dynamics by computing initial
@@ -40,7 +51,7 @@ def nve_init(
             scalar or with shape [n_systems]
 
     Returns:
-        MDState: Initialized state for NVE integration containing positions,
+        NVEState: Initialized state for NVE integration containing positions,
             momenta, forces, energy, and other required attributes
 
     Notes:
@@ -51,17 +62,9 @@ def nve_init(
 
     kT_tensor = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
 
-    momenta = getattr(state, "momenta", None)
-    if momenta is None:
-        momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT_tensor,
-            state.rng,
-        )
+    momenta = sample_momenta(state, kT_tensor, NVEState)
 
-    md_state = MDState.from_state(
+    md_state = NVEState.from_state(
         state,
         momenta=momenta,
         energy=model_output["energy"],
@@ -71,9 +74,9 @@ def nve_init(
     return md_state
 
 
-def nve_step(
-    state: MDState, model: ModelInterface, *, dt: TimeArg, **_kwargs: Any
-) -> MDState:
+def nve_step[T: MDState](
+    state: T, model: ModelInterface, *, dt: TimeArg, **_kwargs: Any
+) -> T:
     r"""Perform one complete NVE (microcanonical) integration step.
 
     Implements the velocity Verlet algorithm for NVE dynamics, which provides
