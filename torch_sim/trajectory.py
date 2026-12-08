@@ -65,6 +65,11 @@ _DATA_TYPE_MAP = {
 # ruff: noqa: SLF001
 
 
+def _holds_step(trajectory: "TorchSimTrajectory", name: str, step: int) -> bool:
+    """Whether a trajectory already holds array ``name`` at or beyond ``step``."""
+    return (last := trajectory.last_step_of(name)) is not None and last >= step
+
+
 class TrajectoryReporter:
     """Trajectory reporter for saving simulation data at specified intervals.
 
@@ -124,9 +129,11 @@ class TrajectoryReporter:
                 Calculators receive the whole batched state once per report and must
                 return one row per system (leading dim ``n_systems``) or per atom
                 (leading dim ``n_atoms``), which are split across the systems. Any
-                shape is accepted for a single system. Per-system and per-atom results
-                can't be told apart when ``n_atoms == n_systems`` (only single-atom
-                systems); they are then split per atom, which gives the same rows.
+                shape is accepted for a single system. Results are split by their
+                leading dim alone, so a whole-batch vector whose length happens to equal
+                ``n_systems`` (e.g. a batch-COM of shape ``(3,)`` for 3 systems) is
+                split per system. If ``n_atoms == n_systems`` (only single-atom
+                systems), per-atom and per-system rows coincide.
                 Defaults to None.
             state_kwargs (dict, optional): Additional arguments for state writing.
                 Passed to the `TorchSimTrajectory.write_state` method. These can be
@@ -319,7 +326,13 @@ class TrajectoryReporter:
                 f"Number of systems ({state.n_systems}) doesn't match "
                 f"number of trajectory files ({len(self.trajectories)})"
             )
-        all_props = self._extract_props_batched(state, step, model, bypass_cadence=force)
+        all_props = self._extract_props_batched(
+            state,
+            step,
+            model,
+            bypass_cadence=force,
+            trajectories=self.trajectories if force and self.filenames else None,
+        )
         # Fast path: no files to write, avoid N SimState constructions from split()
         if self.filenames is None:
             return all_props
@@ -349,26 +362,18 @@ class TrajectoryReporter:
             sys_step (int): Step to label the written frames with
             props (dict[str, torch.Tensor]): The system's properties due at
                 ``sys_step``, as returned by :meth:`_extract_props_batched`
-            force (bool): Bypass the frequency gates, writing any array whose last
-                recorded step is below ``sys_step``.
+            force (bool): Bypass the state frequency gate, writing the state unless
+                the file already holds a frame at or beyond ``sys_step``.
         """
         trajectory = self.trajectories[idx]
 
         # Write state to trajectory if it's time
-        if self.state_frequency and (force or sys_step % self.state_frequency == 0):
-            last_state_step = trajectory.last_step
-            already_written = (
-                force and last_state_step is not None and last_state_step >= sys_step
-            )
-            if not already_written:
-                trajectory.write_state(substate, sys_step, **self.state_kwargs)
-
-        if force:
-            props = {
-                name: value
-                for name, value in props.items()
-                if (last := trajectory.last_step_of(name)) is None or last < sys_step
-            }
+        if (
+            self.state_frequency
+            and (force or sys_step % self.state_frequency == 0)
+            and not (force and _holds_step(trajectory, "positions", sys_step))
+        ):
+            trajectory.write_state(substate, sys_step, **self.state_kwargs)
         if props:
             trajectory.write_arrays(props, sys_step)
 
@@ -397,7 +402,13 @@ class TrajectoryReporter:
             raise ValueError(
                 f"report_final_frame takes a single system, got {state.n_systems}"
             )
-        props = self._extract_props_batched(state, step, model, bypass_cadence=True)
+        props = self._extract_props_batched(
+            state,
+            step,
+            model,
+            bypass_cadence=True,
+            trajectories=[self.trajectories[index]],
+        )
         self._write_system(index, state, step, props[0], force=True)
 
     def _extract_props_batched(
@@ -407,6 +418,7 @@ class TrajectoryReporter:
         model: ModelInterface | None = None,
         *,
         bypass_cadence: bool = False,
+        trajectories: "list[TorchSimTrajectory] | None" = None,
     ) -> list[dict[str, torch.Tensor]]:
         """Extract properties from a batched state without splitting into SimStates.
 
@@ -415,6 +427,10 @@ class TrajectoryReporter:
             step (int | list[int]): Current simulation step per system.
             model (ModelInterface, optional): Model used for simulation.
             bypass_cadence (bool): Bypass cadence for enabled property calculators.
+            trajectories (list[TorchSimTrajectory], optional): The systems' files. A
+                property already recorded at or beyond a system's step is not
+                recomputed for it, so forced reports don't sample stateful
+                calculators twice at the same step.
 
         Returns:
             list[dict[str, torch.Tensor]]: Property dictionaries, one per system.
@@ -429,9 +445,17 @@ class TrajectoryReporter:
                 frequency != 0 and (bypass_cadence or value % frequency == 0)
                 for value in steps
             ]
-            if not any(due):
-                continue
             for prop_name, prop_fn in calculators.items():
+                prop_due = [
+                    is_due
+                    and not (
+                        trajectories
+                        and _holds_step(trajectories[idx], prop_name, steps[idx])
+                    )
+                    for idx, is_due in enumerate(due)
+                ]
+                if not any(prop_due):
+                    continue
                 result = prop_fn(state, model)
                 if result.dim() == 0:
                     result = result.unsqueeze(0)
@@ -451,7 +475,7 @@ class TrajectoryReporter:
                     )
 
                 for idx in range(n_sys):
-                    if due[idx]:
+                    if prop_due[idx]:
                         all_props[idx][prop_name] = splits[idx]
 
         return all_props

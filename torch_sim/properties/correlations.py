@@ -109,11 +109,19 @@ def _correlate(data1: torch.Tensor, data2: torch.Tensor | None = None) -> torch.
     """
     n_steps = data1.shape[0]
     n_fft = 2 * n_steps
-    fft1 = torch.fft.rfft(data1, n=n_fft, dim=0)
-    fft2 = fft1 if data2 is None else torch.fft.rfft(data2, n=n_fft, dim=0)
-    corr = torch.fft.irfft(fft1 * fft2.conj(), n=n_fft, dim=0)[:n_steps]
+    flat1 = data1.reshape(n_steps, -1)
+    flat2 = flat1 if data2 is None else data2.reshape(n_steps, -1)
+    corr = torch.empty_like(flat1)
     n_overlap = torch.arange(n_steps, 0, -1, device=corr.device, dtype=corr.dtype)
-    return corr / n_overlap.reshape(-1, *[1] * (corr.ndim - 1))
+    # FFT buffers take ~9x their input: transform ~2**24 values at a time
+    chunk = max(1, 2**24 // n_steps)
+    for start in range(0, flat1.shape[1], chunk):
+        cols = slice(start, start + chunk)
+        fft1 = torch.fft.rfft(flat1[:, cols], n=n_fft, dim=0)
+        fft2 = fft1 if data2 is None else torch.fft.rfft(flat2[:, cols], n=n_fft, dim=0)
+        lagged = torch.fft.irfft(fft1 * fft2.conj(), n=n_fft, dim=0)[:n_steps]
+        corr[:, cols] = lagged / n_overlap[:, None]
+    return corr.reshape(data1.shape)
 
 
 def _normalize(acf: torch.Tensor, dim: int = -1) -> torch.Tensor:
@@ -303,6 +311,7 @@ class _WindowedAutoCorrelation:
         self.normalize = normalize
         self._window_count = 0
         self._avg = torch.zeros(window_size, device=device)
+        self._atoms_per_system: torch.Tensor | None = None
 
     def _per_system(self, acf: torch.Tensor, state: MDState) -> torch.Tensor:
         """Reduce a raw window autocorrelation to shape (n_systems, window_size)."""
@@ -317,7 +326,20 @@ class _WindowedAutoCorrelation:
 
         Returns:
             Number of completed correlation windows, repeated for each system
+
+        Raises:
+            ValueError: If the state holds different systems than the first sample,
+                e.g. when an autobatched run swaps systems in and out
         """
+        if self._atoms_per_system is None:
+            self._atoms_per_system = state.n_atoms_per_system.clone()
+        elif not torch.equal(self._atoms_per_system, state.n_atoms_per_system):
+            raise ValueError(
+                f"{type(self).__name__} must see the same systems at every step, got "
+                f"atoms per system {state.n_atoms_per_system.tolist()} after "
+                f"{self._atoms_per_system.tolist()}. Use one calculator per batch "
+                "rather than sharing it across autobatched runs."
+            )
         self.corr_calc.update(state)
 
         if self.corr_calc.buffers[self._name].is_full:

@@ -1575,7 +1575,9 @@ def test_volume_is_positive_for_left_handed_cell(si_sim_state: SimState) -> None
     torch.testing.assert_close(left.volume, si_sim_state.volume)
 
 
-@pytest.mark.parametrize("via", ["init", "store_model_extras", "from_state"])
+@pytest.mark.parametrize(
+    "via", ["init", "init-unbatched-cell", "store_model_extras", "from_state"]
+)
 def test_single_atom_system_extras_stay_per_system(via: str) -> None:
     """Charge and spin of single-atom systems are system extras, unlike unknown keys."""
     extras = {
@@ -1590,7 +1592,9 @@ def test_single_atom_system_extras_stay_per_system(via: str) -> None:
         "pbc": False,
         "atomic_numbers": torch.tensor([8]),
     }
-    if via == "init":
+    if via.startswith("init"):
+        if via == "init-unbatched-cell":  # a (3, 3) cell is one system
+            kwargs["cell"] = kwargs["cell"][0]
         o_atom = SimState(**kwargs, **extras)
     elif via == "from_state":
         o_atom = SimState.from_state(SimState(**kwargs), **extras)

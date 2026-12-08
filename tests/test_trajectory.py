@@ -803,7 +803,20 @@ def test_property_model_consistency(
     )
     with pytest.raises(ValueError, match=r"Property 'total_mass' has shape \(1,\)"):
         batch_reporter.report(double_state, 0)
+    with pytest.raises(ValueError, match="takes a single system, got 2"):
+        batch_reporter.report_final_frame(0, double_state, 0)
     batch_reporter.close()
+
+    # any shape is kept whole for a single system, even if it matches neither count
+    assert si_sim_state.n_atoms != 3
+    with TrajectoryReporter(
+        tmp_path / "single_vector.hdf5",
+        prop_calculators={1: {"pos_sum": lambda state: state.positions.sum(dim=0)}},
+    ) as vector_reporter:
+        vector_reporter.report(si_sim_state, 0)
+        stored = vector_reporter.trajectories[0].get_array("pos_sum")
+    expected = si_sim_state.positions.sum(dim=0).cpu().numpy()
+    np.testing.assert_allclose(stored, expected[None], rtol=1e-6, atol=0)
 
 
 def test_reporter_mixed_pbc_batch(
@@ -1266,12 +1279,14 @@ def _run_integrate(
     state_freq: int,
     prop_freq: int,
     mode: str = "w",
+    energy_fn: Callable[[SimState], torch.Tensor] | None = None,
 ) -> SimState:
     """Run ts.integrate with independent state and property cadences."""
+    energy_fn = energy_fn or (lambda state: state.energy)
     reporter = ts.TrajectoryReporter(
         traj_files,
         state_frequency=state_freq,
-        prop_calculators={prop_freq: {"potential_energy": lambda state: state.energy}},
+        prop_calculators={prop_freq: {"potential_energy": energy_fn}},
         trajectory_kwargs={"mode": mode},
     )
     return ts.integrate(
@@ -1594,24 +1609,42 @@ def test_final_frame_is_recorded(
         )
 
 
+@pytest.mark.parametrize(
+    ("prop_freq", "n_steps"), [(5, 10), (1, 12), (5, 12)], ids=["on", "dense", "off"]
+)
 def test_no_duplicate_final_frame(
-    si_double_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
+    prop_freq: int,
+    n_steps: int,
+    si_double_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
 ) -> None:
-    """A run ending exactly on-grid does not double-write its last frame."""
+    """The final frame is written, and calculators sampled, once per step."""
     traj_files = [str(tmp_path / f"no_dupe_{idx}.h5") for idx in range(2)]
+    n_calls = 0
+
+    def energy(state: SimState) -> torch.Tensor:
+        nonlocal n_calls  # stateful calculators must not see the last step twice
+        n_calls += 1
+        return state.energy
+
     _run_integrate(
         si_double_sim_state,
         lj_model,
         traj_files,
-        n_steps=10,
+        n_steps=n_steps,
         state_freq=5,
-        prop_freq=5,
+        prop_freq=prop_freq,
+        energy_fn=energy,
     )
 
+    prop_steps = sorted({*range(0, n_steps + 1, prop_freq), n_steps})
+    assert n_calls == len(prop_steps)
     for traj_file in traj_files:
         with TorchSimTrajectory(traj_file, mode="r") as traj:
-            np.testing.assert_array_equal(traj.get_steps("positions"), [0, 5, 10])
-            np.testing.assert_array_equal(traj.get_steps("potential_energy"), [0, 5, 10])
+            state_steps = sorted({*range(0, n_steps + 1, 5), n_steps})
+            np.testing.assert_array_equal(traj.get_steps("positions"), state_steps)
+            np.testing.assert_array_equal(traj.get_steps("potential_energy"), prop_steps)
 
 
 def test_optimize_records_converged_state(

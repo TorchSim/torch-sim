@@ -1,4 +1,5 @@
 import functools
+import sys
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
@@ -20,7 +21,8 @@ from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
 
 
 if TYPE_CHECKING:
-    from torch_sim.models.interface import ModelInterface
+    # TYPE_CHECKING-only on purpose: _unit_kwargs must skip unresolvable annotations
+    from torch_sim.models.interface import ModelInterface  # noqa: TC004
 
 
 def test_integrate_nve(
@@ -175,6 +177,14 @@ def test_unit_kwargs_read_from_annotations() -> None:
         return state
 
     assert _unit_kwargs(user_step) == {"dt": time, "tau": time}
+
+    if sys.version_info >= (3, 14):  # unquoted, lazily evaluated annotations
+
+        def lazy_step(state: SimState, model: ModelInterface, *, dt: TimeArg) -> SimState:
+            del model, dt
+            return state
+
+        assert _unit_kwargs(lazy_step) == {"dt": time}
 
 
 def test_integrate_converts_step_kwarg(
@@ -1154,23 +1164,60 @@ def test_optimize_resumes_with_partial_batch(
 
 
 FRECHET = {"cell_filter": ts.CellFilter.frechet}
+FIRE, CELL_FIRE = ts.optimizers.FireState, ts.optimizers.CellFireState
 
 
 @pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")
 @pytest.mark.parametrize(
-    ("first_init_kwargs", "second_optimizer", "second_init_kwargs", "expected_type"),
+    (
+        "first_init_kwargs",
+        "second_optimizer",
+        "second_init_kwargs",
+        "expected_type",
+        "reinit",
+    ),
     [
-        (None, ts.Optimizer.fire, None, ts.optimizers.FireState),
-        (FRECHET, ts.Optimizer.fire, FRECHET, ts.optimizers.CellFireState),
-        (FRECHET, ts.Optimizer.fire, None, ts.optimizers.CellFireState),
-        (None, ts.Optimizer.fire, FRECHET, ts.optimizers.CellFireState),
-        (None, ts.Optimizer.bfgs, None, ts.optimizers.BFGSState),
+        (None, ts.Optimizer.fire, None, FIRE, False),
+        (FRECHET, ts.Optimizer.fire, FRECHET, CELL_FIRE, False),
+        (FRECHET, ts.Optimizer.fire, None, CELL_FIRE, False),
+        (None, ts.Optimizer.fire, {"dt_start": 0.05}, FIRE, False),
+        (None, ts.Optimizer.fire, FRECHET, CELL_FIRE, True),
+        (
+            {"cell_filter": ts.CellFilter.unit},
+            ts.Optimizer.fire,
+            FRECHET,
+            CELL_FIRE,
+            True,
+        ),
+        (FRECHET, ts.Optimizer.fire, FRECHET | {"scalar_pressure": 0.1}, CELL_FIRE, True),
+        (
+            FRECHET,
+            ts.Optimizer.fire,
+            FRECHET | {"hydrostatic_strain": True},
+            CELL_FIRE,
+            True,
+        ),
+        (
+            FRECHET,
+            ts.Optimizer.fire,
+            FRECHET | {"constant_volume": True},
+            CELL_FIRE,
+            True,
+        ),
+        (FRECHET, ts.Optimizer.fire, {"cell_filter": None}, FIRE, True),
+        (None, ts.Optimizer.bfgs, None, ts.optimizers.BFGSState, True),
     ],
     ids=[
         "resume-fire",
         "resume-same-cell-filter",
         "resume-cell-filter-no-kwargs",
+        "resume-ignores-initial-values",
         "add-cell-filter",
+        "switch-cell-filter",
+        "change-pressure",
+        "change-hydrostatic-strain",
+        "change-constant-volume",
+        "drop-cell-filter",
         "switch-to-bfgs",
     ],
 )
@@ -1182,6 +1229,7 @@ def test_optimize_from_optimizer_state(
     second_optimizer: ts.Optimizer,
     second_init_kwargs: dict | None,
     expected_type: type,
+    reinit: bool,  # noqa: FBT001
 ) -> None:
     """optimize continues an optimizer state unless the requested init differs."""
     expanded = ar_supercell_sim_state.clone()
@@ -1212,8 +1260,16 @@ def test_optimize_from_optimizer_state(
         init_kwargs=second_init_kwargs,
     )
     assert type(second) is expected_type
-    reinitialized = type(first) is not expected_type
-    assert (n_init_calls > 0) == reinitialized
+    assert (n_init_calls > 0) == reinit
+    if isinstance(second, ts.optimizers.CellFireState):  # requested settings hold
+        kwargs = second_init_kwargs or first_init_kwargs or {}
+        filter_funcs = ts.optimizers.cell_filters.get_cell_filter(kwargs["cell_filter"])
+        assert second.cell_filter == filter_funcs
+        assert second.hydrostatic_strain == kwargs.get("hydrostatic_strain", False)
+        assert second.constant_volume == kwargs.get("constant_volume", False)
+        pressure = kwargs.get("scalar_pressure", 0.0)
+        eye = torch.eye(3, device=DEVICE, dtype=DTYPE)
+        assert (second.pressure == pressure * eye).all()
 
 
 def test_static_after_optimize(lj_model: LennardJonesModel) -> None:

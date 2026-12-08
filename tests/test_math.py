@@ -418,7 +418,7 @@ class TestLogM33:
 
     @pytest.mark.filterwarnings("ignore:logm result may be inaccurate")  # scipy ref
     @pytest.mark.parametrize("scale", [1e-3, 1.0, 1e3])
-    @pytest.mark.parametrize("rel_gap", [0.0, 1e-12, 1e-8, 1e-5])
+    @pytest.mark.parametrize("rel_gap", [0.0, 1e-12, 1e-8, 1e-6, 1e-5])
     def test_repeated_eigenvalues_symmetric(self, rel_gap: float, scale: float) -> None:
         """Symmetric matrices with a (near-)repeated eigenvalue match scipy logm."""
         gen = torch.Generator().manual_seed(0)

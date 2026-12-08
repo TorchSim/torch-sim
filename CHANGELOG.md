@@ -9,7 +9,9 @@
 * `fire_init` no longer takes `fire_flavor`, which it validated but never used: pass the flavor to `fire_step` (or as an `optimize` step kwarg).
 * Optimizer inits raise `TypeError` on keyword arguments they would ignore: extra kwargs without a `cell_filter`, and unknown cell filter options such as a misspelled `hydrostatic_strain`.
 * `integrate` converts the units of annotated kwargs for `(init, step)` tuples too, as it already did for `Integrator` members: callers who pre-converted `tau`, `gamma`, `external_pressure` etc. for the tuple form must pass them in user units. `INTEGRATOR_KWARG_UNITS` and `IntegratorKwargUnits` are removed.
-* `optimize` re-initializes an optimizer state unless it is the state this optimizer's init would build, so switching optimizers or adding a `cell_filter` between calls now takes effect.
+* `optimize` re-initializes an optimizer state unless it is the state this optimizer's init would build from `init_kwargs` (state type, cell filter, `scalar_pressure`, `hydrostatic_strain`, `constant_volume`), so switching optimizers or adding or changing a cell filter or pressure between calls now takes effect. Other init kwargs such as FIRE's `dt_start` only set initial values and are ignored when continuing.
+* `SimState` indexing and `pop` treat boolean lists and tensors as system masks: `state[[True, False]]` now selects system 0 instead of systems 1 and 0.
+* `VelocityAutoCorrelation` and `HeatFluxAutoCorrelation` raise `ValueError` when the systems change between samples, e.g. when one calculator is shared across autobatched runs, instead of mixing them.
 * Trajectory property calculators run once per report on the whole batch and must return one row per system or per atom (any shape for a single system); other shapes raise `ValueError`. `report_final_frame` requires a single-system state.
 * `SumModel` and `SerialSumModel` sum per-atom `energies` and `stresses`, and raise when only some children produce an additive output instead of returning a partial sum.
 * `particle_life_pair_force` repels at short range and scales the hump by `sigma`; `ParticleLifeModel` defaults `cutoff` to `sigma` and rejects unknown kwargs.
@@ -23,15 +25,14 @@
 * Momenta sampled by MD inits go through the state's constraints, so atoms fixed by `FixAtoms` start at rest.
 * L-BFGS skips history pairs without positive curvature, which could make it step uphill.
 * Cell filters with `hydrostatic_strain` or `constant_volume` work when torch's default dtype differs from the model's.
-* `SimState` indexing and `pop` treat boolean tensors and lists as system masks rather than integer indices.
 * `initialize_state` honors `device` and `dtype` for a list of states.
 * `state_to_phonopy` keeps per-atom masses.
 * `charge` and `spin` stay system extras for single-atom systems.
 * `optimize` reopens the right trajectory files when resuming with a partial in-flight batch.
 * `integrate`, `optimize` and `static` accept a `TrajectoryReporter` without files.
-* Stateful property calculators such as `VelocityAutoCorrelation` no longer mix systems when each system has its own trajectory file, and the default `kinetic_energy` property is per system.
+* Stateful property calculators such as `VelocityAutoCorrelation` no longer mix systems when each system has its own trajectory file, nor sample the last step twice when the final frame is forced, and the default `kinetic_energy` property is per system.
 * `matrix_log_33` treats nearly equal eigenvalues as repeated, fixing errors up to 1e-4 that stalled cell relaxations with `FixSymmetry`.
-* The default alchemiops neighbor list sizes its buffer from the system density and retries with the reported count instead of overflowing at high density.
+* The default alchemiops neighbor list sizes its buffer from the system density, with headroom for liquids, and retries with the reported count instead of overflowing at high density.
 * `build_triplets` returns correct `trip_out_agg` indices.
 * Pair potentials with an asymmetric `pair_fn` and a full neighbor list give conservative forces.
 

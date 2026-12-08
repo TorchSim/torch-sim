@@ -53,15 +53,18 @@ if ALCHEMIOPS_AVAILABLE:
         if max_neighbors is not None:
             res = run(max_neighbors)
         else:
-            # Size the neighbor matrix for the densest fully periodic system, at
-            # least nvalchemiops' default of 0.2 atoms/A^3. Locally denser systems
-            # (clusters, slabs, skewed cells) overflow it, and the error reports
-            # the exact per-atom maximum to retry with.
+            # Size the neighbor matrix for the densest fully periodic system with
+            # 1.5x headroom for density fluctuations in liquids and amorphous
+            # solids, at least nvalchemiops' default of 0.2 atoms/A^3. Locally
+            # denser systems (clusters, slabs, skewed cells) overflow it, and the
+            # error reports the exact per-atom maximum to retry with.
             periodic = pbc.all(dim=1)
             n_per_system = torch.bincount(system_idx, minlength=n_systems)
             density = n_per_system / torch.linalg.det(cell).abs()
-            max_density = density[periodic].max().item() if periodic.any() else 0.0
-            width = estimate_max_neighbors(cutoff, atomic_density=max(max_density, 0.2))
+            max_density = torch.where(periodic, density, 0).max().item()
+            width = estimate_max_neighbors(
+                cutoff, atomic_density=max(1.5 * max_density, 0.2)
+            )
             try:
                 res = run(width)
             except NeighborOverflowError as err:

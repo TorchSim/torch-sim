@@ -9,6 +9,7 @@ import copy
 import inspect
 import logging
 import operator
+import sys
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -34,6 +35,7 @@ from torch_sim.optimizers import (
     Optimizer,
     OptimState,
 )
+from torch_sim.optimizers.cell_filters import get_cell_filter
 from torch_sim.state import _CANONICAL_MODEL_KEYS, SimState, detach_state_graph
 from torch_sim.trajectory import TrajectoryReporter
 from torch_sim.typing import StateLike
@@ -129,6 +131,36 @@ _OPTIM_STATE_TYPES: dict[Optimizer, tuple[type[OptimState], type[CellOptimState]
 }
 
 
+def _resumes_optimizer_state(
+    state: SimState, optimizer: Optimizer, init_kwargs: dict[str, Any] | None
+) -> bool:
+    """Whether ``optimize`` continues from ``state`` instead of re-initializing.
+
+    It continues only if ``state`` is what this optimizer's init would build with
+    ``init_kwargs`` (state type, cell filter and its pressure/strain settings), so
+    chunked runs keep their velocities/Hessians, while e.g. adding a cell filter in a
+    second relaxation stage, changing the pressure or switching optimizers
+    re-initializes. Without ``init_kwargs`` any state of this optimizer continues.
+    Other init kwargs only set initial values (e.g. FIRE's ``dt_start``) and are
+    ignored when continuing.
+    """
+    plain_type, cell_type = _OPTIM_STATE_TYPES[optimizer]
+    if not init_kwargs:
+        return type(state) in {plain_type, cell_type}
+    if (cell_filter := init_kwargs.get("cell_filter")) is None:
+        return type(state) is plain_type
+    if type(state) is not cell_type or state.cell_filter != get_cell_filter(cell_filter):
+        return False
+    # defaults of the cell filter inits
+    eye = torch.eye(3, device=state.device, dtype=state.dtype)
+    pressure = init_kwargs.get("scalar_pressure", 0.0) * eye
+    return (
+        bool((state.pressure == pressure).all())
+        and state.hydrostatic_strain == init_kwargs.get("hydrostatic_strain", False)
+        and state.constant_volume == init_kwargs.get("constant_volume", False)
+    )
+
+
 def _unit_kwargs(func: Callable[..., Any]) -> dict[str, float]:
     """Map the unit-annotated kwargs of an integrator function to their unit factors.
 
@@ -136,16 +168,22 @@ def _unit_kwargs(func: Callable[..., Any]) -> dict[str, float]:
     annotations, including through ``functools.partial`` and decorators. String
     annotations (``from __future__ import annotations``) are evaluated in the
     function's globals; names imported only under ``TYPE_CHECKING`` can't carry a
-    unit and are skipped.
+    unit and are skipped, quoted or not (lazy annotations on Python 3.14+).
     """
     func_globals = getattr(inspect.unwrap(getattr(func, "func", func)), "__globals__", {})
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        sig = inspect.signature(func, annotation_format=annotationlib.Format.FORWARDREF)
+    else:
+        sig = inspect.signature(func)
     factors: dict[str, float] = {}
-    for name, param in inspect.signature(func).parameters.items():
+    for name, param in sig.parameters.items():
         hint = param.annotation
         if isinstance(hint, str):
             try:
                 hint = eval(hint, func_globals)  # noqa: S307
-            except NameError:
+            except (NameError, AttributeError):
                 continue
         if (factor := unit_factor_from_annotation(hint)) is not None:
             factors[name] = factor
@@ -784,17 +822,8 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         initial_state, model, autobatcher=autobatcher, max_iterations=max_iterations
     )
 
-    # Continue from an optimizer state only if it's what this optimizer's init would
-    # build, so chunked runs keep their velocities/Hessians, while e.g. adding a cell
-    # filter in a second relaxation stage or switching optimizers re-initializes
     if isinstance(optimizer, Optimizer):
-        plain_type, cell_type = _OPTIM_STATE_TYPES[optimizer]
-        has_cell_filter = (init_kwargs or {}).get("cell_filter") is not None
-        resume = type(initial_state) in (
-            (cell_type if has_cell_filter else plain_type,)
-            if init_kwargs
-            else (plain_type, cell_type)
-        )
+        resume = _resumes_optimizer_state(initial_state, optimizer, init_kwargs)
     else:
         resume = isinstance(initial_state, OptimState) and not init_kwargs
     if resume:

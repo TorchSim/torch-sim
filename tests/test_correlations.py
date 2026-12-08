@@ -362,30 +362,38 @@ class TestCorrelationCalculator:
                     assert torch.allclose(corr_norm[:, a, d], expected, atol=1e-5)
 
     @pytest.mark.parametrize("normalize", [False, True])
-    def test_cross_correlation(self, *, normalize: bool) -> None:
-        """Cross-correlation <a(t + k) b(t)> of component means matches np.correlate."""
+    @pytest.mark.parametrize("n_late", [0, 10])
+    def test_cross_correlation(self, *, normalize: bool, n_late: int) -> None:
+        """Cross-correlation <a(t + k) b(t)> of component means matches np.correlate.
+
+        A property added after ``n_late`` steps correlates over the most recent
+        samples both buffers hold.
+        """
         window_size, lead = 40, 2
         gen = torch.Generator().manual_seed(0)
         signal = torch.randn(window_size + lead, 1, 3, dtype=torch.float64, generator=gen)
         corr_calc = CorrelationCalculator(
             window_size=window_size,
-            properties={"a": itemgetter(0), "b": itemgetter(1)},
+            properties={"a": itemgetter(0)},
             device=torch.device("cpu"),
             normalize=normalize,
         )
         for step in range(window_size):  # b(t) = a(t + lead), so C_ab peaks at k = lead
+            if step == n_late:
+                corr_calc.add_property("b", itemgetter(1))
             corr_calc.update((signal[step], signal[step + lead]))
 
-        a = signal[:window_size].mean(dim=(1, 2)).numpy()
-        b = signal[lead:].mean(dim=(1, 2)).numpy()
-        expected = np.correlate(a, b, mode="full")[window_size - 1 :]
-        expected /= window_size - np.arange(window_size)
+        n_steps = window_size - n_late
+        a = signal[n_late:window_size].mean(dim=(1, 2)).numpy()
+        b = signal[n_late + lead :].mean(dim=(1, 2)).numpy()
+        expected = np.correlate(a, b, mode="full")[n_steps - 1 :]
+        expected /= n_steps - np.arange(n_steps)
         if normalize:
             expected /= np.sqrt(np.mean(a**2) * np.mean(b**2))
 
         ccf = corr_calc.get_cross_correlations()["a", "b"]
         np.testing.assert_allclose(ccf.numpy(), expected, rtol=1e-12, atol=1e-15)
-        assert ccf[: window_size // 2].abs().argmax() == lead  # large lags are noisy
+        assert ccf[: n_steps // 2].abs().argmax() == lead  # large lags are noisy
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_device_migration(self, mock_state_factory: Callable) -> None:
@@ -455,8 +463,11 @@ def test_velocity_autocorrelation(mock_state_factory: Callable) -> None:
     )
 
 
+@pytest.mark.parametrize("use_running_average", [False, True])
 @pytest.mark.parametrize("normalize", [False, True])
-def test_mass_weighted_velocity_autocorrelation(*, normalize: bool) -> None:
+def test_mass_weighted_velocity_autocorrelation(
+    *, normalize: bool, use_running_average: bool
+) -> None:
     """Test that atomic masses weight each atom's ACF."""
     window_size = 8
     masses = torch.tensor([1.0, 4.0], device=DEVICE)
@@ -469,22 +480,27 @@ def test_mass_weighted_velocity_autocorrelation(*, normalize: bool) -> None:
     vacf_calc = VelocityAutoCorrelation(
         window_size=window_size,
         device=DEVICE,
-        use_running_average=False,
+        use_running_average=use_running_average,
         normalize=normalize,
         mass_weighted=True,
     )
-
-    for velocities in velocity_history:
+    # three windows with different ACFs: the running average is their plain mean
+    windows = [velocity_history, velocity_history**3, 2 * velocity_history]
+    for velocities in torch.cat(windows):
         # MockState duck-types the MDState that __call__ is annotated with
         vacf_calc(MockState(velocities, DEVICE, masses))  # ty: ignore[invalid-argument-type]
 
-    expected_acf = torch.stack(
-        [
-            torch.mean(
-                velocity_history[: window_size - lag] * velocity_history[lag:], dim=0
-            )
-            for lag in range(window_size)
-        ]
+    window_acfs = [
+        torch.stack(
+            [
+                torch.mean(window[: window_size - lag] * window[lag:], dim=0)
+                for lag in range(window_size)
+            ]
+        )
+        for window in windows
+    ]
+    expected_acf = (
+        torch.stack(window_acfs).mean(dim=0) if use_running_average else window_acfs[-1]
     )
     expected = (
         torch.sum(expected_acf.mean(dim=2) * masses.unsqueeze(0), dim=1) / masses.sum()
@@ -584,6 +600,10 @@ def test_velocity_autocorrelation_batched(
     assert batched_vacf is not None
     assert batched_vacf.shape == (state.n_systems, window_size)
     torch.testing.assert_close(batched_vacf, expected)
+
+    # autobatched runs swap systems in and out, which would mix their samples
+    with pytest.raises(ValueError, match=r"atoms per system \[8\] after \[8, 32\]"):
+        batched_calc(state.split()[0])
 
 
 @pytest.fixture

@@ -251,43 +251,13 @@ ell_table_61: Final = (
 )
 
 
-def _identity_for_t(
-    T: torch.Tensor, dtype: torch.dtype, device: torch.device
-) -> torch.Tensor:
-    """Return identity (3, 3) or (n, 3, 3) matching T's batch shape."""
-    if T.dim() == 3:
-        n = T.shape[0]
-        return torch.eye(3, dtype=dtype, device=device).unsqueeze(0).expand(n, -1, -1)
-    return torch.eye(3, dtype=dtype, device=device)
-
-
-def _ensure_batched(
-    T: torch.Tensor, *eigenvalues: torch.Tensor
-) -> tuple[bool, torch.Tensor, tuple[torch.Tensor, ...]]:
-    """Ensure T and eigenvalues are in batched form for matrix log computation.
-
-    Args:
-        T: Matrix of shape (3, 3) or (n, 3, 3)
-        *eigenvalues: Scalar or (n, 1, 1) shaped eigenvalue tensors
-
-    Returns:
-        Tuple of (unbatched, T, eigenvalues) where unbatched is True if input was
-        unbatched, T has shape (n, 3, 3), and eigenvalues have shape (n, 1, 1)
-    """
-    unbatched = T.dim() == 2
-    if unbatched:
-        T = T.unsqueeze(0)
-        eigenvalues = tuple(ev.view(1, 1, 1) for ev in eigenvalues)
-    return unbatched, T, eigenvalues
-
-
 def _matrix_log_case1c(
     T: torch.Tensor, lambda_val: torch.Tensor, num_tol: float = 1e-16
 ) -> torch.Tensor:
     """Compute log(T) when q(T) = (T - λI)³.
 
-    This is the case where T has a Jordan block of size 3.
-    T may be (3, 3) or (n, 3, 3); lambda_val scalar or (n, 1, 1).
+    This holds whenever all three eigenvalues coincide, whether T is a Jordan block
+    of size 3 or diagonalizable. T has shape (n, 3, 3), lambda_val (n, 1, 1).
 
     Args:
         T: The matrix whose logarithm is to be computed
@@ -297,17 +267,14 @@ def _matrix_log_case1c(
     Returns:
         The logarithm of T
     """
-    unbatched, T, (lambda_val,) = _ensure_batched(T, lambda_val)
-    dtype, device = lambda_val.dtype, lambda_val.device
-    identity = _identity_for_t(T, dtype, device)
+    identity = torch.eye(3, dtype=T.dtype, device=T.device)
     T_minus_lambdaI = T - lambda_val * identity
     T_minus_lambdaI_squared = torch.bmm(T_minus_lambdaI, T_minus_lambdaI)
     lambda_squared = lambda_val * lambda_val
     term1 = torch.log(lambda_val) * identity
     term2 = T_minus_lambdaI / torch.clamp(lambda_val.abs(), min=num_tol)
     term3 = T_minus_lambdaI_squared / torch.clamp(2 * lambda_squared, min=num_tol)
-    result = term1 + term2 - term3
-    return result.squeeze(0) if unbatched else result
+    return term1 + term2 - term3
 
 
 def _matrix_log_case2b(
@@ -316,7 +283,7 @@ def _matrix_log_case2b(
     """Compute log(T) when q(T) = (T - μI)(T - λI)² with λ≠μ.
 
     This is the case with one eigenvalue of multiplicity 2 and one distinct.
-    T may be (3, 3) or (n, 3, 3); lambda_val, mu scalar or (n, 1, 1).
+    T has shape (n, 3, 3), lambda_val and mu (n, 1, 1).
 
     Formula: log T = log μ((T - λI)²/(λ - μ)²) -
              log λ((T - μI)(T - (2λ - μ)I)/(λ - μ)²) +
@@ -334,9 +301,7 @@ def _matrix_log_case2b(
     Raises:
         ValueError: If λ and μ are too close or λ≈0
     """
-    unbatched, T, (lambda_val, mu) = _ensure_batched(T, lambda_val, mu)
-    dtype, device = lambda_val.dtype, lambda_val.device
-    identity = _identity_for_t(T, dtype, device)
+    identity = torch.eye(3, dtype=T.dtype, device=T.device)
     lambda_minus_mu = lambda_val - mu
     if (torch.abs(lambda_minus_mu) < num_tol).any():
         raise ValueError("λ and μ are too close, computation may be unstable")
@@ -352,8 +317,7 @@ def _matrix_log_case2b(
     term2 = -torch.log(lambda_val) * (term2_mat / lambda_minus_mu_squared)
     term3_mat = torch.bmm(T_minus_lambdaI, T_minus_muI)
     term3 = term3_mat / (lambda_val * lambda_minus_mu)
-    result = term1 + term2 + term3
-    return result.squeeze(0) if unbatched else result
+    return term1 + term2 + term3
 
 
 def _matrix_log_case3(
@@ -366,7 +330,7 @@ def _matrix_log_case3(
     """Compute log(T) when q(T) = (T - λI)(T - μI)(T - νI) with λ≠μ≠ν≠λ.
 
     This is the case with three distinct eigenvalues.
-    T may be (3, 3) or (n, 3, 3); lambda_val, mu, nu scalar or (n, 1, 1).
+    T has shape (n, 3, 3), lambda_val, mu and nu (n, 1, 1).
 
     Formula: log T = log λ((T - μI)(T - νI)/((λ - μ)(λ - ν)))
                     + log μ((T - λI)(T - νI)/((μ - λ)(μ - ν)))
@@ -385,9 +349,7 @@ def _matrix_log_case3(
     Raises:
         ValueError: If eigenvalues are too close
     """
-    unbatched, T, (lambda_val, mu, nu) = _ensure_batched(T, lambda_val, mu, nu)
-    dtype, device = lambda_val.dtype, lambda_val.device
-    identity = _identity_for_t(T, dtype, device)
+    identity = torch.eye(3, dtype=T.dtype, device=T.device)
     min_diff = torch.minimum(
         torch.minimum(
             torch.abs(lambda_val - mu),
@@ -408,8 +370,7 @@ def _matrix_log_case3(
     mu_term = torch.log(mu) * (mu_term_num / ((mu - lambda_val) * (mu - nu)))
     nu_term_num = torch.bmm(T_minus_lambdaI, T_minus_muI)
     nu_term = torch.log(nu) * (nu_term_num / ((nu - lambda_val) * (nu - mu)))
-    result = lambda_term + mu_term + nu_term
-    return result.squeeze(0) if unbatched else result
+    return lambda_term + mu_term + nu_term
 
 
 def _process_matrix_log_case(

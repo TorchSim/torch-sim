@@ -118,8 +118,10 @@ def check_filter_kwargs(cell_filter: object, filter_kwargs: dict[str, object]) -
     """Raise if an optimizer init got extra kwargs but no cell filter to pass them to."""
     if filter_kwargs and cell_filter is None:
         raise TypeError(
-            f"Unexpected keyword arguments {sorted(filter_kwargs)}: extra init kwargs "
-            "are cell filter options and need a cell_filter"
+            f"Unexpected init keyword arguments {sorted(filter_kwargs)}: extra init "
+            "kwargs are cell filter options (e.g. scalar_pressure) and need a "
+            "cell_filter. Step options (e.g. fire_flavor) go to the step function, "
+            "i.e. optimize(..., fire_flavor=...) rather than init_kwargs."
         )
 
 
