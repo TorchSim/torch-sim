@@ -1,4 +1,6 @@
-from collections.abc import Callable
+import contextlib
+import warnings
+from collections.abc import Callable, Generator
 from typing import Any
 
 import pytest
@@ -33,6 +35,22 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 DEVICE = torch.device("cpu")
 DTYPE = torch.float64
+
+# mace sets TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD on import, so torch.load warns about it
+MACE_WARNINGS = ("Environment variable TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD",)
+
+
+@contextlib.contextmanager
+def ignore_import_warnings(*messages: str) -> Generator[list[pytest.MarkDecorator]]:
+    """Ignore a model package's warnings while importing it and in the module's tests.
+
+    Imports run during collection, where pytestmark doesn't apply, so the filters are
+    set here for the import and yielded as marks to add to the module's pytestmark.
+    """
+    with warnings.catch_warnings():
+        for message in messages:
+            warnings.filterwarnings("ignore", message=message)
+        yield [pytest.mark.filterwarnings(f"ignore:{message}") for message in messages]
 
 
 def _make_simstate_fixture(name: str) -> Callable[[], ts.SimState]:

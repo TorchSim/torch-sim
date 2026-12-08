@@ -187,20 +187,8 @@ filterwarnings = [
     "ignore:Due to '_pack_':DeprecationWarning",  # warp ctypes structs on Python 3.14
     "ignore:warp.config.quiet is deprecated:DeprecationWarning",  # set by nvalchemiops
     "ignore:`torch.jit.",  # torch.jit on Python 3.14, a FutureWarning in newer torch
-    "ignore:Environment variable TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD:UserWarning",  # set by mace on import
     "ignore:Skipping device Apple Paravirtual device:UserWarning",  # torch on macOS CI VMs
     "ignore:record_context_cpp is not support:UserWarning",  # torch.compile on macOS arm64
-    "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning",  # fairchem
-    "ignore:The 'safety_factor' argument to estimate_max_neighbors:DeprecationWarning",  # orb
-    "ignore:No PBC detected, using a large supercell:UserWarning",  # mattersim on molecules
-    "ignore:pkg_resources is deprecated as an API",  # torchtnt, imported by fairchem
-    "ignore:Using extra keyword arguments on `Field` is deprecated",  # old ray via fairchem
-    "ignore:Setting global torch default dtype:UserWarning",  # orb pretrained loaders
-    "ignore:GraphConverter is deprecated:DeprecationWarning",  # mattersim internals
-    "ignore:datetime.datetime.utcfromtimestamp:DeprecationWarning",  # old mattersim
-    "ignore:No tensor product accelerator is enabled:UserWarning",  # SevenNetCalculator
-    "ignore:jax.interpreters.batching.NotMapped is deprecated:DeprecationWarning",  # nequix
-    "ignore:__array__ implementation doesn't accept a copy keyword:DeprecationWarning",  # nequix
 ]
 testpaths = ["tests", "torch_sim"]
 markers = [

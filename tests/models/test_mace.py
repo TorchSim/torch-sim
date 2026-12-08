@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ase.atoms import Atoms
-from tests.conftest import DEVICE
+from tests.conftest import DEVICE, MACE_WARNINGS, ignore_import_warnings
 from tests.models.conftest import (
     make_model_calculator_consistency_test,
     make_validate_model_outputs_test,
@@ -24,19 +24,23 @@ from tests.models.conftest import (
 from torch_sim.testing import SIMSTATE_BULK_GENERATORS, SIMSTATE_MOLECULE_GENERATORS
 
 
-try:
-    from mace.calculators import MACECalculator
-    from mace.calculators.foundations_models import mace_mp, mace_off, mace_omol
+with ignore_import_warnings(*MACE_WARNINGS) as warning_marks:
+    try:
+        from mace.calculators import MACECalculator
+        from mace.calculators.foundations_models import mace_mp, mace_off, mace_omol
 
-    from torch_sim.models.mace import MaceModel
+        from torch_sim.models.mace import MaceModel
 
-    _IMPORT_ERROR: str | None = None
-except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
-    _IMPORT_ERROR = traceback.format_exc()
+        _IMPORT_ERROR: str | None = None
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
+        _IMPORT_ERROR = traceback.format_exc()
 
-pytestmark = pytest.mark.skipif(
-    _IMPORT_ERROR is not None, reason=f"MACE not installed: {_IMPORT_ERROR}"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        _IMPORT_ERROR is not None, reason=f"MACE not installed: {_IMPORT_ERROR}"
+    ),
+    *warning_marks,
+]
 
 DTYPE = torch.float64
 MAX_RETRIES = 3

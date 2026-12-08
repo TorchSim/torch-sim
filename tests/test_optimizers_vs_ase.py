@@ -10,22 +10,28 @@ from ase.optimize import LBFGS as ASE_LBFGS
 from pymatgen.core.structure_matcher import StructureMatcher
 
 import torch_sim as ts
-from tests.conftest import DTYPE
+from tests.conftest import DTYPE, MACE_WARNINGS, ignore_import_warnings
 
 
-try:
-    from mace.calculators.foundations_models import mace_mp
+with ignore_import_warnings(*MACE_WARNINGS) as warning_marks:
+    try:
+        from mace.calculators.foundations_models import mace_mp
 
-    from torch_sim.models.mace import MaceModel
-except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
-    pytest.skip(f"MACE not installed: {traceback.format_exc()}", allow_module_level=True)
+        from torch_sim.models.mace import MaceModel
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
+        pytest.skip(
+            f"MACE not installed: {traceback.format_exc()}", allow_module_level=True
+        )
 
 
 if TYPE_CHECKING:
     from mace.calculators import MACECalculator
 
 # runs step to fixed checkpoints to compare trajectories, not to convergence
-pytestmark = pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")
+pytestmark = [
+    pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps"),
+    *warning_marks,
+]
 
 
 @pytest.fixture
