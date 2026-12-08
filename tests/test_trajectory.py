@@ -1083,9 +1083,8 @@ def test_truncate_trajectory_reporter(
             trajectory_reporter=trajectory_reporter,
         )
 
-        trajectory_reporter.truncate_to_step(
-            step=min(trajectory_reporter.last_written_steps)
-        )
+        assert trajectory_reporter.last_written_steps == [5, 5]
+        trajectory_reporter.truncate_to_step(step=5)
         assert trajectory_reporter.last_written_steps == [5, 5]
         with pytest.raises(
             ValueError,
@@ -1457,6 +1456,7 @@ def test_autobatcher_swap_does_not_warn(
     tmp_path: Path,
     recwarn: pytest.WarningsRecorder,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The InFlightAutoBatcher reopen path stays quiet under mismatched cadences."""
     torch.manual_seed(0)
@@ -1495,7 +1495,7 @@ def test_autobatcher_swap_does_not_warn(
             opened.add(name)
         original_reopen(filenames)
 
-    reporter.reopen_trajectories = spy
+    monkeypatch.setattr(reporter, "reopen_trajectories", spy)
 
     recwarn.clear()
     with caplog.at_level("WARNING", logger="torch_sim.trajectory"):

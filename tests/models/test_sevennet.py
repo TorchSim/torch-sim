@@ -38,7 +38,7 @@ DTYPE = torch.float32
 
 
 @pytest.fixture
-def pretrained_sevenn_model():
+def pretrained_sevenn_model() -> AtomGraphSequential:
     """Load a pretrained SevenNet model for testing."""
     cp = sevenn.util.load_checkpoint(model_name)
 

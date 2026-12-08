@@ -225,6 +225,8 @@ def test_slice_system_range_matches_indexing(
             assert torch.equal(getattr(sliced, key)[extra], val), extra
     assert len(sliced.constraints) == len(expected.constraints)
     for got, want in zip(sliced.constraints, expected.constraints, strict=True):
+        assert isinstance(got, FixAtoms)
+        assert isinstance(want, FixAtoms)
         assert torch.equal(got.atom_idx, want.atom_idx)
 
 
@@ -294,7 +296,7 @@ def test_all_attributes_must_be_specified_in_scopes() -> None:
             attribute_specified_in_scopes: bool
             attribute_not_specified_in_scopes: bool
 
-            _atom_attributes = SimState._atom_attributes | {
+            _atom_attributes: typing.ClassVar[set[str]] = {
                 "attribute_specified_in_scopes"
             }
 
@@ -311,11 +313,28 @@ def test_no_duplicate_attributes_in_scopes() -> None:
         class ChildState(SimState):
             duplicated_attribute: bool
 
-            _system_attributes = SimState._system_attributes | {"duplicated_attribute"}
-            _global_attributes = SimState._global_attributes | {"duplicated_attribute"}
+            _system_attributes: typing.ClassVar[set[str]] = {"duplicated_attribute"}
+            _global_attributes: typing.ClassVar[set[str]] = {"duplicated_attribute"}
 
     assert "are declared multiple times" in str(exc_info.value)
     assert "duplicated_attribute" in str(exc_info.value)
+
+
+def test_scope_sets_merge_along_mro() -> None:
+    """Subclasses declare only added attributes; parents' scope sets are inherited."""
+    sim_state_atom_attrs = set(SimState._atom_attributes)
+    # multiple inheritance: CellFireState gets FireState's group attributes
+    assert {"dt", "alpha", "n_pos"} <= ts.optimizers.CellFireState._group_attributes
+    # mixin: DeformGradMixin's reference_cell reaches CellOptimState
+    assert "reference_cell" in ts.optimizers.CellOptimState._system_attributes
+
+    class ChildState(SimState):
+        extra: torch.Tensor
+
+        _atom_attributes: typing.ClassVar[set[str]] = {"extra"}
+
+    assert ChildState._atom_attributes == sim_state_atom_attrs | {"extra"}
+    assert SimState._atom_attributes == sim_state_atom_attrs  # parent not mutated
 
 
 def test_slice_substate(si_double_sim_state: SimState, si_sim_state: SimState) -> None:
@@ -405,11 +424,11 @@ def test_concatenate_two_si_states(
     assert concatenated.system_idx.shape == si_double_sim_state.system_idx.shape
 
     # Check system indices
-    tensor_args = {"dtype": torch.int64, "device": si_sim_state.device}
+    n_atoms, device = si_sim_state.n_atoms, si_sim_state.device
     expected_system_indices = torch.cat(
         [
-            torch.zeros(si_sim_state.n_atoms, **tensor_args),
-            torch.ones(si_sim_state.n_atoms, **tensor_args),
+            torch.zeros(n_atoms, dtype=torch.int64, device=device),
+            torch.ones(n_atoms, dtype=torch.int64, device=device),
         ]
     )
     assert torch.all(concatenated.system_idx == expected_system_indices)
@@ -885,10 +904,12 @@ def test_column_vector_cell(si_sim_state: SimState) -> None:
 class DeformState(SimState, DeformGradMixin):
     """Test class that combines SimState with DeformGradMixin."""
 
-    _system_attributes = SimState._system_attributes | DeformGradMixin._system_attributes
-
     def __init__(
-        self, *args, velocities: torch.Tensor, reference_cell: torch.Tensor, **kwargs
+        self,
+        *args: typing.Any,
+        velocities: torch.Tensor,
+        reference_cell: torch.Tensor,
+        **kwargs: typing.Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self.velocities = velocities

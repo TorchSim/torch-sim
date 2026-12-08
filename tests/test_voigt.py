@@ -6,7 +6,7 @@ from ase.stress import voigt_6_to_full_3x3_stress as ase_voigt_6_to_full_3x3_str
 from torch_sim.elastic import full_3x3_to_voigt_6_stress, voigt_6_to_full_3x3_stress
 
 
-def test_voigt_to_full_basic():
+def test_voigt_to_full_basic() -> None:
     # Test with simple input
     voigt = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
     result = voigt_6_to_full_3x3_stress(voigt)
@@ -16,7 +16,7 @@ def test_voigt_to_full_basic():
     assert torch.allclose(result, expected)
 
 
-def test_full_to_voigt_basic():
+def test_full_to_voigt_basic() -> None:
     # Test with simple input
     stress = torch.tensor([[1.0, 6.0, 5.0], [6.0, 2.0, 4.0], [5.0, 4.0, 3.0]])
 
@@ -26,7 +26,7 @@ def test_full_to_voigt_basic():
     assert torch.allclose(result, expected)
 
 
-def test_roundtrip_conversion():
+def test_roundtrip_conversion() -> None:
     test_cases = [
         [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],  # simple case
         [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],  # zeros
@@ -44,7 +44,7 @@ def test_roundtrip_conversion():
         assert torch.allclose(voigt_original, voigt_result)
 
 
-def test_batch_conversion():
+def test_batch_conversion() -> None:
     # Test with batched input
     batch_voigt = torch.rand(2, 6)  # 2 batch size
     result = voigt_6_to_full_3x3_stress(batch_voigt)
@@ -57,7 +57,7 @@ def test_batch_conversion():
         assert torch.allclose(result[batch_idx], single_result)
 
 
-def test_symmetry():
+def test_symmetry() -> None:
     # Test that the resulting stress tensor is symmetric
     voigt = torch.rand(6)
     full = voigt_6_to_full_3x3_stress(voigt)
@@ -65,7 +65,7 @@ def test_symmetry():
     assert torch.allclose(full, full.mT)
 
 
-def test_device_dtype_preservation():
+def test_device_dtype_preservation() -> None:
     if torch.cuda.is_available():
         # Test device preservation
         voigt_cuda = torch.rand(6, device="cuda")
@@ -78,7 +78,7 @@ def test_device_dtype_preservation():
     assert result_double.dtype == torch.float64
 
 
-def test_nonsymmetric_input():
+def test_nonsymmetric_input() -> None:
     # Test that full_3x3_to_voigt_6_stress properly symmetrizes non-symmetric input
     nonsym_stress = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]])
 
@@ -99,7 +99,7 @@ def test_nonsymmetric_input():
     assert torch.allclose(result, expected)
 
 
-def test_against_ase_implementation():
+def test_against_ase_implementation() -> None:
     # Test various inputs against ASE implementation
     test_cases = [
         [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],  # simple case
@@ -127,7 +127,7 @@ def test_against_ase_implementation():
         )
 
 
-def test_against_ase_implementation_3x3_to_voigt():
+def test_against_ase_implementation_3x3_to_voigt() -> None:
     # Test various inputs against ASE implementation
     test_cases = [
         [[1.0, 6.0, 5.0], [6.0, 2.0, 4.0], [5.0, 4.0, 3.0]],  # simple case
@@ -155,7 +155,7 @@ def test_against_ase_implementation_3x3_to_voigt():
         )
 
 
-def test_arbitrary_batch_dimensions():
+def test_arbitrary_batch_dimensions() -> None:
     # Test both conversion functions with arbitrary batch dimensions
 
     # Test with multiple batch dimensions (2, 3, 6) -> (2, 3, 3, 3)

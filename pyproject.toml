@@ -133,10 +133,6 @@ pep8-naming.ignore-names = ["get_kT", "kT"]
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/*" = [
-    "ANN001",
-    "ANN002",
-    "ANN003",
-    "ANN201",
     "D",
     "DOC",
     "INP001",
@@ -174,7 +170,15 @@ iz = "iz"
 tio = "tio"  # TiO2 fixtures
 
 [tool.pytest.ini_options]
-addopts = ["-m not physical_validation", "--strict-markers", "--strict-config"]
+addopts = [
+    "-m not physical_validation",
+    "--strict-markers",
+    "--strict-config",
+    "--doctest-modules",
+    # model wrappers warn on import without their extras; the analysis script runs on import
+    "--ignore=torch_sim/models",
+    "--ignore=tests/physical_validation_analysis.py",
+]
 xfail_strict = true
 filterwarnings = [
     "error",
@@ -184,10 +188,16 @@ filterwarnings = [
     "ignore:warp.config.quiet is deprecated:DeprecationWarning",  # set by nvalchemiops
     "ignore:`torch.jit.",  # torch.jit on Python 3.14, a FutureWarning in newer torch
     "ignore:Environment variable TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD:UserWarning",  # set by mace on import
-    # nvalchemiops deprecated the flags models/electrostatics.py passes; drop once it uses autograd
-    "ignore:The direct-output flags:DeprecationWarning",
+    "ignore:Skipping device Apple Paravirtual device:UserWarning",  # torch on macOS CI VMs
+    "ignore:pkg_resources is deprecated as an API",  # torchtnt, imported by fairchem
+    "ignore:Setting global torch default dtype:UserWarning",  # orb pretrained loaders
+    "ignore:GraphConverter is deprecated:DeprecationWarning",  # mattersim internals
+    "ignore:datetime.datetime.utcfromtimestamp:DeprecationWarning",  # old mattersim
+    "ignore:No tensor product accelerator is enabled:UserWarning",  # SevenNetCalculator
+    "ignore:jax.interpreters.batching.NotMapped is deprecated:DeprecationWarning",  # nequix
+    "ignore:__array__ implementation doesn't accept a copy keyword:DeprecationWarning",  # nequix
 ]
-testpaths = ["tests"]
+testpaths = ["tests", "torch_sim"]
 markers = [
     "physical_validation: long-running physical validation tests (run with: uv run pytest -m physical_validation)",
 ]
@@ -231,34 +241,27 @@ branch = true
 allowed-unresolved-imports = [
     "fairchem.**",
     "mace.**",
+    "huggingface_hub.**",
     "mattersim.**",
+    "metatomic.**",
+    "metatomic_ase",
     "metatomic_torchsim",
     "nequip.**",
     "nequix.**",
     "orb_models.**",
     "sevenn.**",
+    "upet",
+    # dependencies of example scripts, declared in their PEP 723 headers
+    "matbench_discovery.**",
+    "mp_api.**",
+    "pymatviz",
+    "seekpath",
 ]
 
 [tool.ty.rules]
 unused-ignore-comment = "error"
 
-[[tool.ty.overrides]]
-include = ["tests/**/*.py"]
 
-[tool.ty.overrides.rules]
-import-not-found = "ignore"
-invalid-argument-type = "ignore"
-invalid-assignment = "ignore"
-missing-attribute = "ignore"
-missing-union-attribute = "ignore"
-no-matching-overload = "ignore"
-
-[[tool.ty.overrides]]
-include = ["examples/**/*.py"]
-[tool.ty.overrides.rules]
-import-not-found = "ignore"
-invalid-argument-type = "ignore"
-invalid-assignment = "ignore"
 
 [tool.prek]
 default_stages = ["pre-commit"]

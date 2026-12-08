@@ -43,7 +43,7 @@ jobs:
 
       - name: Run core tests
         run: |
-          pytest --cov=torch_sim --cov-report=xml --cov-fail-under=83
+          pytest --cov=torch_sim --cov-branch --cov-report=xml --cov-fail-under=83
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
@@ -109,7 +109,7 @@ jobs:
           if [[ "${{ matrix.model.name }}" == *"fairchem"* ]]; then
             uv pip install huggingface_hub --system
           fi
-          pytest -vv -ra -rs --cov=torch_sim --cov-report=xml ${{ matrix.model.test_path }}
+          pytest -vv -ra -rs --cov=torch_sim --cov-branch --cov-report=xml ${{ matrix.model.test_path }}
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7

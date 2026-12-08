@@ -119,7 +119,7 @@ def periodic_atoms_unwrap_subset() -> list[Atoms]:
 
 
 @pytest.fixture
-def periodic_atoms_set():
+def periodic_atoms_set() -> list[Atoms]:
     return [
         bulk("Si", "diamond", a=6, cubic=True),
         bulk("Si", "diamond", a=6),
@@ -325,7 +325,10 @@ def test_neighbor_list_implementations(
     reference values.
     """
     atoms_list = molecule_atoms_set + periodic_atoms_set + partial_pbc_atoms_set
-    is_alchemiops = "alchemiops" in nl_implementation.__name__
+    is_alchemiops = nl_implementation in {
+        neighbors.alchemiops_nl_n2,
+        neighbors.alchemiops_nl_cell_list,
+    }
     if is_alchemiops and cutoff >= 3:
         atoms_list = [a for a in atoms_list if not a.info.get("very_skewed")]
 

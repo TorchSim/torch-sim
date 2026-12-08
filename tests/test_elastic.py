@@ -35,7 +35,8 @@ def test_calculate_elastic_tensor_requires_full_pbc(
 ) -> None:
     """Elastic tensor calculation rejects systems that are not fully periodic."""
     with pytest.raises(ValueError, match="fully periodic"):
-        calculate_elastic_tensor(benzene_sim_state, lj_model)
+        # plain SimState on purpose: the PBC check runs before stress is needed
+        calculate_elastic_tensor(benzene_sim_state, lj_model)  # ty: ignore[invalid-argument-type]
 
 
 def test_get_strain_zero_deformation(cu_sim_state: ts.SimState) -> None:

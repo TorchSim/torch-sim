@@ -15,7 +15,7 @@ from torch_sim.testing import SIMSTATE_BULK_GENERATORS, ModelTolerance
 
 
 try:
-    from nequip.ase import NequIPCalculator
+    from nequip.integrations.ase import NequIPCalculator
     from nequip.scripts.compile import main
 
     from torch_sim.models.nequip_framework import NequIPFrameworkModel

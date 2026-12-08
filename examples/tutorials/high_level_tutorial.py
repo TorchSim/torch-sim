@@ -314,7 +314,8 @@ Ignore the following cell, it just exists so that the example runs on CPU.
 
 
 # %%
-ts.autobatching.determine_max_batch_size = lambda *args, **kwargs: 10
+# skip the GPU memory probe so the tutorial runs on CPU
+ts.autobatching.determine_max_batch_size = lambda *args, **kwargs: 10  # ty: ignore[invalid-assignment]
 
 
 # %% [markdown]

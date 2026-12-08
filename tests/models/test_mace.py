@@ -64,17 +64,17 @@ def _download_with_retry(fn: Callable, **kwargs: Any) -> Any:
 
 
 @pytest.fixture(scope="session")
-def raw_mace_mp():
+def raw_mace_mp() -> torch.nn.Module:
     return _download_with_retry(mace_mp, model="small", return_raw_model=True)
 
 
 @pytest.fixture(scope="session")
-def raw_mace_off():
+def raw_mace_off() -> torch.nn.Module:
     return _download_with_retry(mace_off, model="small", return_raw_model=True)
 
 
 @pytest.fixture(scope="session")
-def raw_mace_omol():
+def raw_mace_omol() -> torch.nn.Module:
     return _download_with_retry(mace_omol, model="extra_large", return_raw_model=True)
 
 

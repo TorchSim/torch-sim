@@ -245,7 +245,9 @@ def test_integrate_double_nvt_multiple_temperatures(
     step_kTs: list[torch.Tensor] = []
 
     def spy_step(**kwargs: object) -> MDState:
-        step_kTs.append(kwargs["kT"])
+        kT = kwargs["kT"]
+        assert isinstance(kT, torch.Tensor)
+        step_kTs.append(kT)
         return real_step(**kwargs)
 
     temps = torch.tensor([100.0, 200.0], dtype=DTYPE, device=DEVICE)
@@ -516,7 +518,7 @@ def test_optimize_fire(
     assert not torch.allclose(original_state.positions, final_state.positions)
 
 
-def test_force_convergence_fn_w_cell_filter(lj_model: LennardJonesModel):
+def test_force_convergence_fn_w_cell_filter(lj_model: LennardJonesModel) -> None:
     """Tests that we can calculate static properties after an optimize run."""
     atoms = bulk("Si", "diamond", a=5.43, cubic=True)
     initial_state = ts.io.atoms_to_state(
@@ -711,7 +713,7 @@ def test_integrate_with_default_autobatcher(
 ) -> None:
     """Test integration with autobatcher."""
 
-    def mock_estimate(*args, **kwargs) -> float:  # noqa: ARG001
+    def mock_estimate(*_args: object, **_kwargs: object) -> float:
         return 10_000.0
 
     monkeypatch.setattr(
@@ -745,7 +747,7 @@ def test_optimize_with_default_autobatcher(
 ) -> None:
     """Test optimize with autobatcher."""
 
-    def mock_estimate(*args, **kwargs) -> float:  # noqa: ARG001
+    def mock_estimate(*_args: object, **_kwargs: object) -> float:
         return 200
 
     monkeypatch.setattr("torch_sim.autobatching.determine_max_batch_size", mock_estimate)
@@ -1052,7 +1054,7 @@ def test_static_no_filenames(
     assert isinstance(props[0]["potential_energy"], torch.Tensor)
 
 
-def test_static_after_optimize(lj_model: LennardJonesModel):
+def test_static_after_optimize(lj_model: LennardJonesModel) -> None:
     """Tests that we can calculate static properties after an optimize run."""
     atoms = bulk("Si", "diamond", a=5.43, cubic=True)
     initial_state = ts.io.atoms_to_state(

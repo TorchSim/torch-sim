@@ -11,7 +11,7 @@ import operator
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 from tqdm import tqdm
@@ -945,8 +945,8 @@ def static(
         forces: torch.Tensor
         stress: torch.Tensor
 
-        _atom_attributes = SimState._atom_attributes | {"forces"}  # noqa: SLF001
-        _system_attributes = SimState._system_attributes | {  # noqa: SLF001
+        _atom_attributes: ClassVar[set[str]] = {"forces"}
+        _system_attributes: ClassVar[set[str]] = {
             "energy",
             "stress",
         }

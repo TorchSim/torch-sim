@@ -35,8 +35,9 @@ if TYPE_CHECKING:
 def _direct_coulomb_result(
     state: SimState,
     dtype: torch.dtype,
-    compute_forces: bool,  # noqa: FBT001
-    compute_stress: bool,  # noqa: FBT001
+    *,
+    compute_forces: bool,
+    compute_stress: bool,
 ) -> dict[str, torch.Tensor]:
     """Return the bare Coulomb sum and zero stress for non-periodic states."""
     charges = state.partial_charges
@@ -89,8 +90,8 @@ def _masked_forward(
     isolated = _direct_coulomb_result(
         state[torch.where(~has_pbc)[0]],
         model.dtype,
-        model.compute_forces,
-        model.compute_stress,
+        compute_forces=model.compute_forces,
+        compute_stress=model.compute_stress,
     )
     atom_has_pbc = has_pbc[state.system_idx]
     results = {}
@@ -291,7 +292,10 @@ class EwaldModel(ModelInterface):
 
         if not state.pbc.any():
             return _direct_coulomb_result(
-                state, self._dtype, self._compute_forces, self._compute_stress
+                state,
+                self._dtype,
+                compute_forces=self._compute_forces,
+                compute_stress=self._compute_stress,
             )
         if not (has_pbc := state.pbc.any(dim=1)).all():
             return _masked_forward(self, state, has_pbc)
@@ -434,7 +438,10 @@ class PMEModel(ModelInterface):
 
         if not state.pbc.any():
             return _direct_coulomb_result(
-                state, self._dtype, self._compute_forces, self._compute_stress
+                state,
+                self._dtype,
+                compute_forces=self._compute_forces,
+                compute_stress=self._compute_stress,
             )
         if not (has_pbc := state.pbc.any(dim=1)).all():
             return _masked_forward(self, state, has_pbc)

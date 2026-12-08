@@ -548,7 +548,9 @@ class TestFixSymmetryMergeSelectReindex:
         )
 
 
-def test_build_symmetry_map_chunked_matches_vectorized() -> None:
+def test_build_symmetry_map_chunked_matches_vectorized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Per-op loop gives same result as vectorized path."""
     import torch_sim.symmetrize as sym_mod
     from torch_sim.symmetrize import (
@@ -563,14 +565,10 @@ def test_build_symmetry_map_chunked_matches_vectorized() -> None:
     dataset = _moyo_dataset(cell, frac, state.atomic_numbers)
     rotations, translations = _extract_symmetry_ops(dataset, DTYPE, DEVICE)
 
-    old_threshold = sym_mod._SYMM_MAP_CHUNK_THRESHOLD
-    try:
-        sym_mod._SYMM_MAP_CHUNK_THRESHOLD = len(state.positions) + 1
-        vectorized = build_symmetry_map(rotations, translations, frac)
-        sym_mod._SYMM_MAP_CHUNK_THRESHOLD = 0
-        chunked = build_symmetry_map(rotations, translations, frac)
-    finally:
-        sym_mod._SYMM_MAP_CHUNK_THRESHOLD = old_threshold
+    monkeypatch.setattr(sym_mod, "_SYMM_MAP_CHUNK_THRESHOLD", len(state.positions) + 1)
+    vectorized = build_symmetry_map(rotations, translations, frac)
+    monkeypatch.setattr(sym_mod, "_SYMM_MAP_CHUNK_THRESHOLD", 0)
+    chunked = build_symmetry_map(rotations, translations, frac)
     assert torch.equal(vectorized, chunked)
 
 

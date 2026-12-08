@@ -36,7 +36,9 @@ def batched_diverse_state() -> ts.SimState:
 
 
 @pytest.mark.parametrize("use_generator", [True, False])
-def test_generate_swaps(batched_diverse_state: ts.SimState, *, use_generator: bool):
+def test_generate_swaps(
+    batched_diverse_state: ts.SimState, *, use_generator: bool
+) -> None:
     """Test swap generation with and without generator."""
     rng = torch.Generator(device=DEVICE) if use_generator else None
     if rng:
@@ -68,7 +70,9 @@ def test_generate_swaps(batched_diverse_state: ts.SimState, *, use_generator: bo
 
 
 @pytest.mark.parametrize("n_swaps", [0, 1, 3])
-def test_swaps_to_permutation(batched_diverse_state: ts.SimState, *, n_swaps: int):
+def test_swaps_to_permutation(
+    batched_diverse_state: ts.SimState, *, n_swaps: int
+) -> None:
     """Test permutation generation with different numbers of swaps."""
     n_atoms = batched_diverse_state.n_atoms
     rng = torch.Generator(device=DEVICE)
@@ -112,7 +116,7 @@ def test_metropolis_criterion(
     energy_new: list[float],
     kT: float,
     expected_rate: float,
-):
+) -> None:
     """Test metropolis criterion with different energy scenarios."""
     energy_old_tensor = torch.tensor(energy_old, device=DEVICE)
     energy_new_tensor = torch.tensor(energy_new, device=DEVICE)
@@ -136,7 +140,7 @@ def test_metropolis_criterion(
         assert abs(actual_rate - expected_rate) < 0.15
 
 
-def test_metropolis_criterion_randomness():
+def test_metropolis_criterion_randomness() -> None:
     """Test that different generators produce different results."""
     energy_old = torch.tensor([10.0, 20.0], device=DEVICE)
     energy_new = torch.tensor([11.0, 21.0], device=DEVICE)  # ~37% acceptance
@@ -163,7 +167,7 @@ def test_monte_carlo_integration(
     *,
     kT: float,
     n_steps: int,
-):
+) -> None:
     """Test the complete Monte Carlo workflow."""
     # Initialize
     rng = torch.Generator(device=DEVICE)
@@ -212,7 +216,7 @@ def test_swap_mc_state_default_last_permutation(
     assert torch.equal(state.last_permutation, expected_identity)
 
 
-def test_swap_mc_state_attributes():
+def test_swap_mc_state_attributes() -> None:
     """Test SwapMCState class structure and inheritance."""
     from torch_sim.state import SimState
 
@@ -227,7 +231,7 @@ def test_swap_mc_state_attributes():
     assert system_attrs >= parent_system_attrs
 
 
-def test_generate_swaps_ragged_systems():
+def test_generate_swaps_ragged_systems() -> None:
     """
     Test that generate_swaps works with multiple systems with different atom counts.
 

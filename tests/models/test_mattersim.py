@@ -30,7 +30,7 @@ model_name = "mattersim-v1.0.0-1m.pth"
 
 
 @pytest.fixture
-def pretrained_mattersim_model():
+def pretrained_mattersim_model() -> Potential:
     """Load a pretrained MatterSim model for testing."""
     return Potential.from_checkpoint(
         load_path=model_name,

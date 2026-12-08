@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import traceback
+from typing import TYPE_CHECKING
 
 import pytest
 import torch
@@ -15,6 +17,12 @@ from tests.models.conftest import make_validate_model_outputs_test
 from torch_sim.units import UnitConversion
 
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from torch_sim.models.interface import ModelInterface
+
+
 try:
     from torch_sim.models.electrostatics import DSFCoulombModel, EwaldModel, PMEModel
 
@@ -22,9 +30,14 @@ try:
 except (ImportError, OSError, RuntimeError):
     _IMPORT_ERROR = traceback.format_exc()
 
-pytestmark = pytest.mark.skipif(
-    _IMPORT_ERROR is not None, reason=f"nvalchemiops not installed: {_IMPORT_ERROR}"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        _IMPORT_ERROR is not None, reason=f"nvalchemiops not installed: {_IMPORT_ERROR}"
+    ),
+    # TODO: nvalchemiops deprecated the direct-output flags EwaldModel and PMEModel
+    # pass; switch them to autograd forces and stress, then drop this filter
+    pytest.mark.filterwarnings("ignore:The direct-output flags:DeprecationWarning"),
+]
 
 
 def _make_charged_state(
@@ -99,31 +112,33 @@ def test_dsf_nonzero_energy() -> None:
     water = molecule("H2O")
     water.set_initial_charges([-0.8, 0.4, 0.4])
     water_state = ts.io.atoms_to_state(
-        water, DEVICE, DTYPE, atom_extras_map={"partial_charges": "initial_charges"}
+        water,
+        DEVICE,
+        DTYPE,
+        atom_extras_map={"partial_charges": "initial_charges"},
     )
     stress = model(water_state)["stress"]
     torch.testing.assert_close(stress, torch.zeros_like(stress))
 
 
 @pytest.mark.parametrize(
-    ("model_cls", "kwargs"),
+    "make_model",
     [
-        pytest.param(EwaldModel, {"cutoff": 8.0, "accuracy": 1e-6}, id="ewald"),
         pytest.param(
-            PMEModel,
-            {"cutoff": 8.0, "accuracy": 1e-6, "mesh_spacing": 1.0},
+            functools.partial(EwaldModel, cutoff=8.0, accuracy=1e-6), id="ewald"
+        ),
+        pytest.param(
+            functools.partial(PMEModel, cutoff=8.0, accuracy=1e-6, mesh_spacing=1.0),
             id="pme",
         ),
     ],
 )
 def test_mixed_pbc_batch_matches_systems_alone(
-    model_cls: type[EwaldModel | PMEModel],
-    kwargs: dict[str, float],
+    make_model: Callable[..., ModelInterface],
     benzene_sim_state: ts.SimState,
 ) -> None:
     """A batch mixing bulk, slab and molecule matches each system evaluated alone."""
-    model = model_cls(
-        **kwargs,
+    model = make_model(
         device=DEVICE,
         dtype=DTYPE,
         compute_forces=True,
@@ -131,7 +146,7 @@ def test_mixed_pbc_batch_matches_systems_alone(
     )
     bulk = _make_charged_state()
     slab = bulk.clone()
-    slab.pbc = [True, True, False]
+    slab.pbc = torch.tensor([True, True, False], device=DEVICE)
     molecule = _add_partial_charges(benzene_sim_state)
     systems = [bulk, slab, molecule]
 
@@ -149,20 +164,20 @@ def test_mixed_pbc_batch_matches_systems_alone(
 
 
 @pytest.mark.parametrize(
-    ("model_cls", "kwargs"),
+    "make_model",
     [
-        pytest.param(DSFCoulombModel, {"cutoff": 8.0, "alpha": 0.2}, id="dsf"),
-        pytest.param(EwaldModel, {"cutoff": 8.0, "accuracy": 1e-6}, id="ewald"),
+        pytest.param(functools.partial(DSFCoulombModel, cutoff=8.0, alpha=0.2), id="dsf"),
         pytest.param(
-            PMEModel,
-            {"cutoff": 8.0, "accuracy": 1e-6, "mesh_spacing": 1.0},
+            functools.partial(EwaldModel, cutoff=8.0, accuracy=1e-6), id="ewald"
+        ),
+        pytest.param(
+            functools.partial(PMEModel, cutoff=8.0, accuracy=1e-6, mesh_spacing=1.0),
             id="pme",
         ),
     ],
 )
 def test_electrostatics_stress_matches_finite_strain_sign(
-    model_cls: type[DSFCoulombModel | EwaldModel | PMEModel],
-    kwargs: dict[str, float],
+    make_model: Callable[..., ModelInterface],
 ) -> None:
     """Electrostatic stress should match dE/dstrain/V, not the virial sign."""
     row_cell = torch.tensor(
@@ -185,8 +200,7 @@ def test_electrostatics_stress_matches_finite_strain_sign(
     )
     state._atom_extras["partial_charges"] = charges
 
-    model = model_cls(
-        **kwargs,
+    model = make_model(
         device=DEVICE,
         dtype=DTYPE,
         compute_forces=True,
@@ -385,7 +399,10 @@ def test_zero_nonperiodic_cell_vector_raises(
     atoms = graphene()
     atoms.set_initial_charges([0.5, -0.5])
     state = ts.io.atoms_to_state(
-        atoms, DEVICE, DTYPE, atom_extras_map={"partial_charges": "initial_charges"}
+        atoms,
+        DEVICE,
+        DTYPE,
+        atom_extras_map={"partial_charges": "initial_charges"},
     )
     with pytest.raises(ValueError, match="zero cell vector"):
         model_cls(device=DEVICE, dtype=DTYPE)(state)

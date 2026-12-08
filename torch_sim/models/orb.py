@@ -108,9 +108,9 @@ except ImportError as exc:
         # fallback always re-raises the real import failure, even when callers
         # pass positional/keyword args (e.g. ``OrbModel(orb_ff, adapter, ...)``)
         # that would otherwise shadow an ``err`` parameter.
-        def __init__(self, *_args: Any, _err: ImportError = exc, **_kwargs: Any) -> None:
+        def __init__(self, *_args: Any, err: ImportError = exc, **_kwargs: Any) -> None:
             """Dummy init that re-raises the original import failure."""
-            raise _err
+            raise err
 
         def forward(self, *_args: Any, **_kwargs: Any) -> Any:
             """Unreachable — __init__ always raises."""

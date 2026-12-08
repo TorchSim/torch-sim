@@ -31,7 +31,7 @@ def make_model_calculator_consistency_test(
     force_atol: float = 1e-5,
     stress_rtol: float = 1e-5,
     stress_atol: float = 1e-5,
-):
+) -> Callable[..., None]:
     """Factory function to create model-calculator consistency tests.
 
     Args:
@@ -87,7 +87,7 @@ def make_validate_model_outputs_test(
     *,
     check_detached: bool = True,
     state_modifiers: Sequence[Callable[[SimState], SimState]] = (),
-):
+) -> Callable[..., None]:
     """Factory function to create model output validation tests.
 
     Runs ``validate_model_outputs`` once with no modifier (baseline), then

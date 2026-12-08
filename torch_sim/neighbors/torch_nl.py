@@ -97,7 +97,8 @@ def torch_nl_n2(
     pbc: torch.Tensor,
     cutoff: float,
     system_idx: torch.Tensor,
-    self_interaction: bool = False,  # noqa: FBT001, FBT002
+    *,
+    self_interaction: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute neighbor lists via a naive neighbor search, then apply a strict `cutoff`.
 
@@ -143,7 +144,7 @@ def torch_nl_n2(
 
     n_atoms = torch.bincount(system_idx)
     mapping, system_mapping, shifts_idx = transforms.build_naive_neighborhood(
-        wrapped, cell, pbc, cutoff, n_atoms, self_interaction
+        wrapped, cell, pbc, cutoff, n_atoms, self_interaction=self_interaction
     )
     mapping, mapping_system, shifts_idx = strict_nl(
         cutoff, wrapped, cell, mapping, system_mapping, shifts_idx
@@ -158,7 +159,8 @@ def torch_nl_linked_cell(
     pbc: torch.Tensor,
     cutoff: float,
     system_idx: torch.Tensor,
-    self_interaction: bool = False,  # noqa: FBT001, FBT002
+    *,
+    self_interaction: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute neighbor lists via the linked cell algorithm, then apply a strict `cutoff`.
 
@@ -204,7 +206,7 @@ def torch_nl_linked_cell(
 
     n_atoms = torch.bincount(system_idx)
     mapping, system_mapping, shifts_idx = transforms.build_linked_cell_neighborhood(
-        wrapped, cell, pbc, cutoff, n_atoms, self_interaction
+        wrapped, cell, pbc, cutoff, n_atoms, self_interaction=self_interaction
     )
     mapping, mapping_system, shifts_idx = strict_nl(
         cutoff, wrapped, cell, mapping, system_mapping, shifts_idx

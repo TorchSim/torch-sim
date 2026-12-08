@@ -59,7 +59,7 @@ def vacancy_hop(lattice_constant: float) -> tuple[ts.SimState, ts.SimState]:
     raw_distances = np.linalg.norm(crystal.positions - crystal.positions[0], axis=1)
     neighbors = np.flatnonzero(np.isclose(distances, distances[1:].min()))
     hopper = neighbors[np.argmax(raw_distances[neighbors])]
-    farthest = np.argmax(distances)
+    farthest = int(np.argmax(distances))
 
     final = crystal.copy()
     final.positions[hopper] = crystal.positions[0]

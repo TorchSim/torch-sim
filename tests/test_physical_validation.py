@@ -46,7 +46,15 @@ from ase.build import bulk
 from numpy.typing import NDArray
 
 import torch_sim as ts
-from torch_sim.integrators.npt import npt_crescale_triclinic_average_step
+from torch_sim.integrators.md import MDState
+from torch_sim.integrators.npt import (
+    NPTCRescaleState,
+    NPTLangevinAnisotropicState,
+    NPTLangevinIsotropicState,
+    NPTNoseHooverIsotropicState,
+    npt_crescale_triclinic_average_step,
+)
+from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.units import MetalUnits
 
@@ -126,7 +134,8 @@ def _save_run_data(data: RunData, label: str) -> Path:
     """Save run data to a .npz file and return the path."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     path = DATA_DIR / f"{label}.npz"
-    np.savez(path, **data)
+    # ty matches **data against savez(allow_pickle=), which no RunData key is named
+    np.savez(path, **data)  # ty: ignore[invalid-argument-type]
     return path
 
 
@@ -221,9 +230,12 @@ def _run_nvt(
 
     def _step(s: ts.SimState) -> ts.SimState:
         if integrator_name == "nvt_langevin":
+            assert isinstance(s, MDState)
             return ts.nvt_langevin_step(s, model, dt=dt, kT=kT, gamma=1 / (50 * dt))
         if integrator_name == "nvt_nose_hoover":
+            assert isinstance(s, NVTNoseHooverState)
             return ts.nvt_nose_hoover_step(s, model, dt=dt, kT=kT)
+        assert isinstance(s, NVTVRescaleState)
         return ts.nvt_vrescale_step(model, s, dt=dt, kT=kT, tau=10 * dt)
 
     # Equilibration
@@ -331,6 +343,7 @@ def _run_npt(  # noqa: C901
 
     def _step(s: ts.SimState) -> ts.SimState:
         if integrator_name == "npt_langevin_anisotropic":
+            assert isinstance(s, NPTLangevinAnisotropicState)
             return ts.npt_langevin_anisotropic_step(
                 s,
                 model,
@@ -339,6 +352,7 @@ def _run_npt(  # noqa: C901
                 external_pressure=ext_p,
             )
         if integrator_name == "npt_langevin_isotropic":
+            assert isinstance(s, NPTLangevinIsotropicState)
             return ts.npt_langevin_isotropic_step(
                 s,
                 model,
@@ -347,6 +361,7 @@ def _run_npt(  # noqa: C901
                 external_pressure=ext_p,
             )
         if integrator_name == "npt_nose_hoover_isotropic":
+            assert isinstance(s, NPTNoseHooverIsotropicState)
             return ts.npt_nose_hoover_isotropic_step(
                 s,
                 model,
@@ -354,6 +369,7 @@ def _run_npt(  # noqa: C901
                 kT=kT,
                 external_pressure=ext_p,
             )
+        assert isinstance(s, NPTCRescaleState)
         if integrator_name == "npt_crescale_triclinic":
             return npt_crescale_triclinic_average_step(
                 s,
@@ -587,7 +603,9 @@ def test_npt_ke_distribution(
     _save_run_data(run_data, f"{integrator_name}_T{temperature:.1f}K_ke")
 
     # Use NVT builder with mean volume for KE distribution check
-    run_data_nvt = {**run_data, "volume": float(np.mean(run_data["volumes"]))}
+    volumes = run_data["volumes"]
+    assert isinstance(volumes, np.ndarray)
+    run_data_nvt = {**run_data, "volume": float(np.mean(volumes))}
     data = _build_nvt_simulation_data(run_data_nvt, temperature)
     plot_path = _get_plot_path(request, f"{integrator_name}_npt_ke")
 

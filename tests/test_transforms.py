@@ -92,7 +92,7 @@ def test_wrap_positions_matches_ase(
     np.testing.assert_allclose(torch_result.numpy(), ase_result, rtol=1e-6, atol=1e-6)
 
 
-def test_wrap_positions_basic():
+def test_wrap_positions_basic() -> None:
     pos = torch.tensor([[-0.1, 1.01, -0.5]], dtype=torch.float64)
     cell = torch.tensor(
         [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 4.0]], dtype=torch.float64
@@ -104,7 +104,7 @@ def test_wrap_positions_basic():
     torch.testing.assert_close(wrapped, expected, rtol=1e-6, atol=1e-6)
 
 
-def test_translate_pretty():
+def test_translate_pretty() -> None:
     coords = torch.tensor([[0.1, 1.2, -0.3], [0.7, 0.8, 0.9]])
     pbc = [True, True, True]
 
@@ -1198,6 +1198,10 @@ def test_linked_cell_basic() -> None:
 
     assert found, "Expected atoms 0 and 1 to be neighbors"
 
+    # linked_cell must stay TorchScript-compatible
+    scripted_atom, _ = torch.jit.script(tst.linked_cell)(pos, cell, cutoff, num_repeats)
+    assert torch.equal(scripted_atom, neigh_atom)
+
 
 @pytest.mark.parametrize(
     "pbc_val",
@@ -1426,7 +1430,7 @@ def test_build_linked_cell_neighborhood_basic() -> None:
 )
 def test_unwrap_positions(
     sim_state_name: str, request: pytest.FixtureRequest, lj_model: LennardJonesModel
-):
+) -> None:
     sim_state = request.getfixturevalue(sim_state_name)
     n_steps = 50
     dt = torch.tensor(0.001, dtype=DTYPE) * MetalUnits.time

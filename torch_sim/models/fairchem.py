@@ -27,7 +27,7 @@ except ImportError as exc:
         It raises an ImportError if accessed.
         """
 
-        def __init__(self, err: ImportError = exc, *_args: Any, **_kwargs: Any) -> None:
+        def __init__(self, *_args: Any, err: ImportError = exc, **_kwargs: Any) -> None:
             """Dummy init for type checking."""
             raise err
 

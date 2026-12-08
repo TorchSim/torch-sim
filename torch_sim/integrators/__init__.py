@@ -58,13 +58,16 @@ References:
         ensemble." Journal of Physics A: Mathematical and General 39.19 (2006): 5629-5651.
 
 
-Examples:
-    >>> import torch_sim as ts
-    >>> state = ts.nvt_langevin_init(initial_state, model, kT=300.0 * units.temperature)
-    >>> for _ in range(1000):
-    ...     state = ts.nvt_langevin_step(
-    ...         state, model, dt=1e-3 * units.time, kT=300.0 * units.temperature
-    ...     )
+Example::
+
+    import torch_sim as ts
+    from torch_sim.units import MetalUnits as units
+
+    state = ts.nvt_langevin_init(initial_state, model, kT=300.0 * units.temperature)
+    for _ in range(1000):
+        state = ts.nvt_langevin_step(
+            state, model, dt=1e-3 * units.time, kT=300.0 * units.temperature
+        )
 
 Notes:
     All integrators support batched operations for efficient parallel simulation
@@ -148,7 +151,7 @@ class Integrator(StrEnum):
     Example:
         >>> integrator = Integrator.nvt_langevin
         >>> print(integrator.value)
-        'nvt_langevin'
+        nvt_langevin
 
     """
 

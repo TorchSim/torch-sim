@@ -38,7 +38,7 @@ except ImportError as exc:
         """
 
         def __init__(
-            self, err: ImportError = _nequip_import_error, *_args: Any, **_kwargs: Any
+            self, *_args: Any, err: ImportError = _nequip_import_error, **_kwargs: Any
         ) -> None:
             """Dummy init for type checking."""
             raise err

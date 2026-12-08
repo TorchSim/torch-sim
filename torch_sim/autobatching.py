@@ -464,7 +464,7 @@ def _systems_of_groups(group_ids: Sequence[int], offsets: Sequence[int]) -> list
 def estimate_max_memory_scaler(
     states: SimState | Sequence[SimState],
     model: ModelInterface,
-    metric_values: list[float] | torch.Tensor,
+    metric_values: Sequence[float] | torch.Tensor,
     **kwargs: Any,
 ) -> float:
     """Estimate maximum memory scaling metric that fits in GPU memory.

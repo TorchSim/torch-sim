@@ -84,7 +84,6 @@ class ParticleLifeModel(PairForcesModel):
         per_atom_stresses: bool = False,
         neighbor_list_fn: Callable = torchsim_nl,
         cutoff: float | None = None,
-        **kwargs: object,  # noqa: ARG002
     ) -> None:
         """Initialize the particle life model.
 
@@ -94,15 +93,10 @@ class ParticleLifeModel(PairForcesModel):
             beta: Inner radius of the interaction. Defaults to 0.3.
             device: Device for computations. Defaults to CPU.
             dtype: Floating-point dtype. Defaults to torch.float32.
-            compute_forces: Accepted for backward compatibility (always True).
             compute_stress: Whether to compute stress tensor. Defaults to False.
-            per_atom_energies: Accepted for backward compatibility (ignored — this
-                is a force-only model, energy is always zero).
             per_atom_stresses: Whether to return per-atom stresses. Defaults to False.
-            use_neighbor_list: Accepted for backward compatibility (ignored).
             neighbor_list_fn: Neighbor-list constructor. Defaults to torchsim_nl.
             cutoff: Interaction cutoff. Defaults to 2.5 * sigma.
-            **kwargs: Additional keyword arguments.
         """
         self.sigma_param = sigma
         self.epsilon = epsilon
