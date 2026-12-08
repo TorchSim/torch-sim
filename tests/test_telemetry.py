@@ -15,14 +15,14 @@ def reset_logging(tmp_path: Path):
     root = logging.getLogger()
     original_handlers = root.handlers[:]
     original_level = root.level
-    original_configured = telemetry._configured  # noqa: SLF001
+    original_configured = telemetry._configured
 
     yield tmp_path
 
     root.handlers.clear()
     root.handlers.extend(original_handlers)
     root.setLevel(original_level)
-    telemetry._configured = original_configured  # noqa: SLF001
+    telemetry._configured = original_configured
 
 
 def test_configure_logging_adds_two_handlers(tmp_path: Path):
@@ -119,7 +119,7 @@ def test_get_logger_auto_configures(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(telemetry, "_DEFAULT_LOG_FILE", tmp_path / "auto.log")
 
     logger = telemetry.get_logger("auto")
-    assert telemetry._configured  # noqa: SLF001
+    assert telemetry._configured
     assert isinstance(logger, logging.Logger)
 
 

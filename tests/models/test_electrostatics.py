@@ -39,7 +39,7 @@ def _make_charged_state(
     charges = torch.empty(n, dtype=dtype, device=device)
     charges[::2] = 1.0
     charges[1::2] = -1.0
-    state._atom_extras["partial_charges"] = charges  # noqa: SLF001
+    state._atom_extras["partial_charges"] = charges
     return state
 
 
@@ -64,7 +64,7 @@ def _add_partial_charges(state: ts.SimState) -> ts.SimState:
     charges = torch.zeros(n, dtype=state.positions.dtype, device=state.device)
     charges[::2] = 0.5
     charges[1::2] = -0.5
-    state._atom_extras["partial_charges"] = charges  # noqa: SLF001
+    state._atom_extras["partial_charges"] = charges
     return state
 
 
@@ -140,7 +140,7 @@ def test_electrostatics_stress_matches_finite_strain_sign(
         pbc=True,
         atomic_numbers=torch.tensor([11, 17, 11, 17], dtype=torch.int64, device=DEVICE),
     )
-    state._atom_extras["partial_charges"] = charges  # noqa: SLF001
+    state._atom_extras["partial_charges"] = charges
 
     model = model_cls(
         **kwargs,
@@ -165,7 +165,7 @@ def test_electrostatics_stress_matches_finite_strain_sign(
             atomic_numbers=state.atomic_numbers,
             system_idx=state.system_idx,
         )
-        strained_state._atom_extras["partial_charges"] = charges  # noqa: SLF001
+        strained_state._atom_extras["partial_charges"] = charges
         return model(strained_state)["energy"][0]
 
     step = 1e-3
@@ -276,7 +276,7 @@ def test_slab_matches_2d_lattice_sum(model_cls: type[EwaldModel | PMEModel]) -> 
         pbc=[True, True, False],
         atomic_numbers=torch.tensor([11, 17, 11, 17], dtype=torch.int64, device=DEVICE),
     )
-    state._atom_extras["partial_charges"] = charges  # noqa: SLF001
+    state._atom_extras["partial_charges"] = charges
 
     model = model_cls(device=DEVICE, dtype=DTYPE)
     out = model(state)

@@ -96,30 +96,33 @@ output-format = "concise"
 
 [tool.ruff.lint]
 select = ["ALL"]
+preview = true
 ignore = [
-    "ANN002",  # Checks that *args arguments have type annotations.
-    "ANN003",  # Checks that **kwargs arguments have type annotations.
     "ANN401",  # Allow use of type Any for function argument {name}
-    "C408",    # Unnecessary {obj_type} call (rewrite as a literal)
     "COM812",  # missing-trailing-comma
     "CPY001",  # Missing copyright notice at top of file (license lives in LICENSE)
-    "D205",    # 1 blank line required between summary line and description
+    "DOC201",  # docstring-missing-returns (preview)
+    "DOC501",  # docstring-missing-exception (preview)
+    "DOC502",  # docstring-extraneous-exception (preview), docs may list errors raised by callees
     "EM101",   # Exception must not use a string literal, assign to variable first
     "EM102",   # Exception must not use an f-string literal, assign to variable first
-    "ERA001",  # Found commented-out code
-    "FIX002",  # Line contains TODO, consider resolving the issue
+    "FIX002",  # Line contains TODO (TODOs are allowed)
     "G004",    # Logging statement uses f-string -> TODO refactor for performance
     "N803",    # Variable name should be lowercase
     "N806",    # Uppercase letters in variable names
     "PLC0415", # import should be at the top-level of a file
     "PLR0912", # too many branches
     "PLR0913", # too many function arguments
+    "PLR0914", # too many locals (preview)
     "PLR0917", # too many positional arguments (same reason as PLR0913)
     "PLR2004", # Magic value used in comparison, consider replacing {value} with a constant variable
-    "PLW2901", # Outer for loop variable overwritten by inner assignment target
-    "PTH",     # flake8-use-pathlib
+    "PLR6104", # non-augmented-assignment (preview), conflicts with in-place tensor semantics
+    "PLR6301", # no-self-use (preview)
+    "PTH",     # flake8-use-pathlib, os.path is preferred
     "RUF002",  # Greek letters are discouraged
-    "S311",    # Standard pseudo-random generators are not suitable for cryptographic purposes
+    "RUF067",  # non-empty-init-module (preview), __init__ files re-export the API
+    "RUF105",  # noqa-comments: prefer `ruff: ignore` (preview)
+    "RUF201",  # rule-codes-in-selectors (preview)
     "TD",      # flake8-todos
     "TRY003",  # Avoid specifying long messages outside the exception class
 ]
@@ -129,8 +132,22 @@ isort.lines-after-imports = 2
 pep8-naming.ignore-names = ["get_kT", "kT"]
 
 [tool.ruff.lint.per-file-ignores]
-"**/tests/*" = ["ANN001", "ANN201", "D", "INP001", "S101", "T201"]
-"examples/**/*" = ["ANN001", "ANN201", "B018", "T201"]
+"**/tests/*" = [
+    "ANN001",
+    "ANN002",
+    "ANN003",
+    "ANN201",
+    "D",
+    "DOC",
+    "INP001",
+    "PLC2701",  # tests exercise private helpers
+    "RUF069",  # exact float comparisons of representable values
+    "S101",
+    "SLF001",  # tests exercise private attributes
+    "T201",
+    "pytest-fixture-autouse",  # preview rule without a code, selectable only by name
+]
+"examples/**/*" = ["PLW0717", "T201"]
 "examples/tutorials/**/*" = ["ALL"]
 
 [tool.ruff.format]

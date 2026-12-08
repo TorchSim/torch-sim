@@ -175,16 +175,16 @@ def fire_step(
         for p in (dt_max, alpha_start, f_inc, f_dec, f_alpha, n_min, max_step)
     )
 
-    step_func_kwargs = dict(
-        model=model,
-        dt_max=dt_max,
-        n_min=n_min,
-        f_inc=f_inc,
-        f_dec=f_dec,
-        alpha_start=alpha_start,
-        f_alpha=f_alpha,
-        eps=eps,
-    )
+    step_func_kwargs = {
+        "model": model,
+        "dt_max": dt_max,
+        "n_min": n_min,
+        "f_inc": f_inc,
+        "f_dec": f_dec,
+        "alpha_start": alpha_start,
+        "f_alpha": f_alpha,
+        "eps": eps,
+    }
     if fire_flavor == ase_fire_key:
         step_func_kwargs["max_step"] = max_step
 

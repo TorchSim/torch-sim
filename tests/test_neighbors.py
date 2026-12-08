@@ -191,30 +191,30 @@ def _integer_lattice_shift_positions(
 
 def _all_nl_backends() -> list[Any]:
     """All NL backends as pytest.params with skipif marks for optional deps."""
-    _skip_vesin = pytest.mark.skipif(
+    skip_vesin = pytest.mark.skipif(
         not neighbors.VESIN_AVAILABLE, reason="Vesin is not installed"
     )
-    _skip_vesin_ts = pytest.mark.skipif(
+    skip_vesin_ts = pytest.mark.skipif(
         not neighbors.VESIN_TORCHSCRIPT_AVAILABLE, reason="Vesin is not installed"
     )
 
-    _skip_alchemiops = pytest.mark.skipif(
+    skip_alchemiops = pytest.mark.skipif(
         not neighbors.ALCHEMIOPS_AVAILABLE, reason="nvalchemiops is not installed"
     )
     return [
         pytest.param(neighbors.torch_nl_n2, id="torch_nl_n2"),
         pytest.param(neighbors.torch_nl_linked_cell, id="torch_nl_linked_cell"),
-        pytest.param(neighbors.vesin_nl, id="vesin_nl", marks=_skip_vesin),
-        pytest.param(neighbors.vesin_nl_ts, id="vesin_nl_ts", marks=_skip_vesin_ts),
+        pytest.param(neighbors.vesin_nl, id="vesin_nl", marks=skip_vesin),
+        pytest.param(neighbors.vesin_nl_ts, id="vesin_nl_ts", marks=skip_vesin_ts),
         pytest.param(
             neighbors.alchemiops_nl_n2,
             id="alchemiops_nl_n2",
-            marks=_skip_alchemiops,
+            marks=skip_alchemiops,
         ),
         pytest.param(
             neighbors.alchemiops_nl_cell_list,
             id="alchemiops_nl_cell_list",
-            marks=_skip_alchemiops,
+            marks=skip_alchemiops,
         ),
     ]
 

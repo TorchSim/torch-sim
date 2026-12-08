@@ -302,7 +302,7 @@ def run_neb(
             with one ``group_idx`` per band. Their ``energy`` is the true energy,
             while ``forces`` holds the NEB forces, which are zero on the endpoints.
     """
-    if optimizer not in (Optimizer.fire, Optimizer.gradient_descent):
+    if optimizer not in {Optimizer.fire, Optimizer.gradient_descent}:
         raise ValueError(f"NEB supports FIRE and gradient descent, got {optimizer!r}.")
     if "cell_filter" in (optimize_kwargs.get("init_kwargs") or {}):
         raise ValueError("NEB keeps the cell fixed, so cell filters are not supported.")

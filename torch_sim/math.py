@@ -80,7 +80,7 @@ def expm_frechet(  # noqa: C901
     if method is None:
         method = "SPS"
 
-    if method in ["BE", "blockEnlarge"]:  # "blockEnlarge" is deprecated
+    if method in {"BE", "blockEnlarge"}:  # "blockEnlarge" is deprecated
         if A.dim() != 3 or A.shape[1] != A.shape[2]:
             raise ValueError("expected A to be (B, N, N)")
         return expm_frechet_block_enlarge(A, E)

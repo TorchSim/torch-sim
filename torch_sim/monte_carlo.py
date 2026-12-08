@@ -269,12 +269,12 @@ def swap_mc_step(
         within the same system.
     """
     # Prefer explicit generator if provided; otherwise build one from seed
-    _rng = rng
-    if _rng is None and seed is not None:
-        _rng = torch.Generator(device=model.device)
-        _rng.manual_seed(seed)
+    step_rng = rng
+    if step_rng is None and seed is not None:
+        step_rng = torch.Generator(device=model.device)
+        step_rng.manual_seed(seed)
 
-    swaps = generate_swaps(state, rng=_rng)
+    swaps = generate_swaps(state, rng=step_rng)
 
     permutation = swaps_to_permutation(swaps, state.n_atoms)
 
@@ -287,7 +287,7 @@ def swap_mc_step(
     model_output = model(state)
     energies_new = model_output["energy"]
 
-    accepted = metropolis_criterion(energies_new, energies_old, kT, rng=_rng)
+    accepted = metropolis_criterion(energies_new, energies_old, kT, rng=step_rng)
     rejected_swaps = swaps[~accepted]
     reverse_rejected_swaps = swaps_to_permutation(rejected_swaps, state.n_atoms)
     state.positions = state.positions[reverse_rejected_swaps]

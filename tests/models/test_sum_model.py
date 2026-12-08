@@ -134,7 +134,7 @@ def test_sum_model_requires_two_models(lj_model_a: LennardJonesModel) -> None:
 def test_sum_model_device_mismatch() -> None:
     m1 = LennardJonesModel(sigma=1.0, epsilon=1.0, cutoff=2.5, device=torch.device("cpu"))
     m2 = LennardJonesModel(sigma=1.0, epsilon=1.0, cutoff=2.5, device=torch.device("cpu"))
-    object.__setattr__(m2, "_device", torch.device("meta"))
+    m2._device = torch.device("meta")
     with pytest.raises(ValueError, match="Device mismatch"):
         SumModel(m1, m2)
 

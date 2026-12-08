@@ -311,7 +311,7 @@ class CorrelationCalculator[S: SimState]:
                 if self.normalize and torch.abs(ccf[0]) > 1e-10:
                     ccf = ccf / ccf[0]
 
-                self.cross_correlations[(name1, name2)] = ccf
+                self.cross_correlations[name1, name2] = ccf
 
     def get_auto_correlations(self) -> dict[str, torch.Tensor]:
         """Get autocorrelation results.

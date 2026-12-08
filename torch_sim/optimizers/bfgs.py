@@ -292,7 +292,7 @@ def bfgs_step(  # noqa: C901, PLR0915
         cell_pos_old = state.prev_cell_positions.reshape(state.n_systems, 9)  # [S, 9]
         cell_forces_old = state.prev_cell_forces.reshape(state.n_systems, 9)  # [S, 9]
 
-        # Concatenate: extended = [positions, cell_positions]
+        # Concatenate positions and cell_positions into extended coordinates
         # [S, D] + [S, 9] -> [S, D_ext]
         pos_new = torch.cat([pos_new, cell_pos_new], dim=1)  # [S, D_ext]
         forces_new = torch.cat([forces_new, cell_forces_new], dim=1)  # [S, D_ext]
@@ -463,7 +463,7 @@ def bfgs_step(  # noqa: C901, PLR0915
         is_frechet = init_fn is frechet_cell_filter_init
 
         if is_frechet:
-            # Frechet: deform_grad = exp(cell_positions / cell_factor)
+            # For Frechet, deform_grad is exp(cell_positions / cell_factor)
             cell_factor_reshaped = state.cell_factor.view(state.n_systems, 1, 1)
             deform_grad_log_new = cell_positions_new / cell_factor_reshaped  # [S, 3, 3]
             deform_grad_log_new, cell_positions_new = _clamp_deform_grad_log(
@@ -472,7 +472,7 @@ def bfgs_step(  # noqa: C901, PLR0915
             state.cell_positions = cell_positions_new  # [S, 3, 3]
             deform_grad_new = torch.matrix_exp(deform_grad_log_new)  # [S, 3, 3]
         else:
-            # UnitCell: deform_grad = cell_positions / cell_factor
+            # For UnitCell, deform_grad is cell_positions / cell_factor
             cell_factor_expanded = state.cell_factor.expand(state.n_systems, 3, 1)
             deform_grad_new = cell_positions_new / cell_factor_expanded  # [S, 3, 3]
 

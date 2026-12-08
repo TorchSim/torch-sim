@@ -399,7 +399,7 @@ class TestCorrelationCalculator:
         cross_corrs = corr_calc.get_cross_correlations()
         assert ("signal_a", "signal_b") in cross_corrs
 
-        cross_corr = cross_corrs[("signal_a", "signal_b")]
+        cross_corr = cross_corrs["signal_a", "signal_b"]
         assert len(cross_corr) == window_size
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

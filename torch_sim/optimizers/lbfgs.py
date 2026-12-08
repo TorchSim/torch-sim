@@ -410,7 +410,6 @@ def lbfgs_step(  # noqa: PLR0915, C901
         beta = rho * yz  # [S]
 
         alpha_i = alphas[cur_history_len - 1 - i]  # [S]
-        # z <- z + s_i * (alpha - beta)
         coeff = (alpha_i - beta).view(-1, 1, 1)  # [S, 1, 1]
         z = z + s_i * coeff  # [S, M_ext, 3]
 
@@ -462,7 +461,7 @@ def lbfgs_step(  # noqa: PLR0915, C901
         is_frechet = init_fn is frechet_cell_filter_init
 
         if is_frechet:
-            # Frechet: deform_grad = exp(cell_positions / cell_factor)
+            # For Frechet, deform_grad is exp(cell_positions / cell_factor)
             cell_factor_reshaped = state.cell_factor.view(n_systems, 1, 1)
             deform_grad_log_new = cell_positions_new / cell_factor_reshaped  # [S, 3, 3]
             deform_grad_log_new, cell_positions_new = _clamp_deform_grad_log(
@@ -470,7 +469,7 @@ def lbfgs_step(  # noqa: PLR0915, C901
             )
             deform_grad_new = torch.matrix_exp(deform_grad_log_new)  # [S, 3, 3]
         else:
-            # UnitCell: deform_grad = cell_positions / cell_factor
+            # For UnitCell, deform_grad is cell_positions / cell_factor
             cell_factor_expanded = state.cell_factor.expand(n_systems, 3, 1)
             deform_grad_new = cell_positions_new / cell_factor_expanded  # [S, 3, 3]
 

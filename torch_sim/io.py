@@ -352,23 +352,23 @@ def atoms_to_state(
     if not all(np.all(np.equal(at.pbc, atoms_list[0].pbc)) for at in atoms_list[1:]):
         raise ValueError("All systems must have the same periodic boundary conditions")
 
-    _system_extras: dict[str, torch.Tensor] = {}
+    system_extras: dict[str, torch.Tensor] = {}
     if system_extras_map:
         for ts_key, ase_key in system_extras_map.items():
             vals = [at.info.get(ase_key) for at in atoms_list]
             non_none = [v for v in vals if v is not None]
             if len(non_none) == len(vals):
-                _system_extras[ts_key] = torch.tensor(
+                system_extras[ts_key] = torch.tensor(
                     np.array(non_none), dtype=dtype, device=device
                 )
 
-    _atom_extras: dict[str, torch.Tensor] = {}
+    atom_extras: dict[str, torch.Tensor] = {}
     if atom_extras_map:
         for ts_key, ase_key in atom_extras_map.items():
             arrays = [at.arrays.get(ase_key) for at in atoms_list]
             non_none = [a for a in arrays if a is not None]
             if len(non_none) == len(arrays):
-                _atom_extras[ts_key] = torch.tensor(
+                atom_extras[ts_key] = torch.tensor(
                     np.concatenate(non_none), dtype=dtype, device=device
                 )
 
@@ -379,8 +379,8 @@ def atoms_to_state(
         pbc=atoms_list[0].pbc,
         atomic_numbers=atomic_numbers,
         system_idx=system_idx,
-        _system_extras=_system_extras,
-        _atom_extras=_atom_extras,
+        _system_extras=system_extras,
+        _atom_extras=atom_extras,
     )
 
 
@@ -470,23 +470,23 @@ def structures_to_state(  # noqa: C901
         list(pbc_struct) if isinstance(pbc_struct, (list, tuple)) else pbc_struct
     )
 
-    _system_extras: dict[str, torch.Tensor] = {}
+    system_extras: dict[str, torch.Tensor] = {}
     if system_extras_map:
         for ts_key, pmg_key in system_extras_map.items():
             vals = [at.properties.get(pmg_key) for at in struct_list]
             non_none = [v for v in vals if v is not None]
             if len(non_none) == len(vals):
-                _system_extras[ts_key] = torch.tensor(
+                system_extras[ts_key] = torch.tensor(
                     np.array(non_none), dtype=dtype, device=device
                 )
 
-    _atom_extras: dict[str, torch.Tensor] = {}
+    atom_extras: dict[str, torch.Tensor] = {}
     if atom_extras_map:
         for ts_key, pmg_key in atom_extras_map.items():
             arrays = [at.site_properties.get(pmg_key) for at in struct_list]
             non_none = [a for a in arrays if a is not None]
             if len(non_none) == len(arrays):
-                _atom_extras[ts_key] = torch.tensor(
+                atom_extras[ts_key] = torch.tensor(
                     np.concatenate(non_none), dtype=dtype, device=device
                 )
 
@@ -497,8 +497,8 @@ def structures_to_state(  # noqa: C901
         pbc=pbc_state,
         atomic_numbers=atomic_numbers,
         system_idx=system_idx,
-        _system_extras=_system_extras,
-        _atom_extras=_atom_extras,
+        _system_extras=system_extras,
+        _atom_extras=atom_extras,
     )
 
 

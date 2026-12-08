@@ -56,11 +56,11 @@ try:
                     continue
                 if prop == "stress" and no_direct_stress_head:
                     continue
-                _prop = "energy" if prop == "free_energy" else prop
+                out_key = "energy" if prop == "free_energy" else prop
 
                 # Do not squeeze the output tensors in the case of single atom cells
                 # TODO: remove after https://github.com/orbital-materials/orb-models/pull/158
-                results[prop] = torch.atleast_1d(out[_prop])
+                results[prop] = torch.atleast_1d(out[out_key])
 
             # Rename certain keys for the conservative model
             if self.conservative:

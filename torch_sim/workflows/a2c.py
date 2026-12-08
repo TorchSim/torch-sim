@@ -324,8 +324,7 @@ def random_packed_structure_multi(
     device: torch.device | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> FireState:
-    """Generates a random packed atomic structure with multiple species
-    and minimizes overlaps.
+    """Generates a random packed multi-species atomic structure and minimizes overlaps.
 
     This function creates a random atomic structure with multiple atomic species within a
     given cell and optionally minimizes atomic overlaps using a species-specific
