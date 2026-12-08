@@ -163,7 +163,7 @@ def test_bxd_keeps_moving_at_a_floor() -> None:
 @pytest.mark.parametrize(
     "constraint", [FixCom([0]), FixAtoms(atom_idx=[0, 4])], ids=["fix-com", "fix-atoms"]
 )
-def test_bxd_places_floors_and_rolls_back(
+def test_bxd_places_floors_and_rolls_back(  # noqa: PLR0915
     monkeypatch: pytest.MonkeyPatch,
     harmonic_model: ModelInterface,
     ethanol_state: ts.SimState,
@@ -193,6 +193,9 @@ def test_bxd_places_floors_and_rolls_back(
         state.energy = state.positions.new_tensor([next(energies)])
         state.system_extras["tag"] = state.system_extras["tag"] + 1
         state.atom_extras["flag"] = state.atom_extras["flag"] + 1
+        if len(noise) == 6:  # keys first written by the undone step
+            state.system_extras["late"] = state.energy.clone()
+            state.atom_extras["late_atom"] = state.positions[:, 0].clone()
         return state
 
     thermostatted: list[tuple[torch.Tensor, list[float]]] = []
@@ -220,6 +223,8 @@ def test_bxd_places_floors_and_rolls_back(
         assert torch.equal(getattr(rolled, attr), getattr(before, attr))
     assert torch.equal(rolled.system_extras["tag"], before.system_extras["tag"])
     assert torch.equal(rolled.atom_extras["flag"], before.atom_extras["flag"])
+    assert "late" not in rolled.system_extras
+    assert "late_atom" not in rolled.atom_extras
     # the thermostat acts once, on the restored momenta, which the reflection
     # then flips within the constraints: F.v changes sign, the kinetic energy is
     # kept and the constrained momenta stay constrained

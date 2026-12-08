@@ -35,7 +35,8 @@ class SkewencoderConfig:
         learning_rate: Adam learning rate.
         batch_size: Minibatch size of the reconstruction term; each training
             step pairs it with a random minibatch of up to this many local
-            samples for the skewness term.
+            samples for the skewness term. At least 3, since the skewness of
+            one or two samples is zero and gives the skewness loss no gradient.
         max_epochs: Maximum epochs per :meth:`Skewencoder.fit` call.
         patience: Epochs without a loss decrease of more than ``min_delta``
             before training stops.
@@ -57,9 +58,11 @@ class SkewencoderConfig:
         """Validate the activation name and the counts."""
         if self.activation not in nn.modules.activation.__all__:
             raise ValueError(f"{self.activation=} is not a torch.nn activation")
-        for name in ("input_dim", "batch_size", "max_epochs", "patience"):
+        for name in ("input_dim", "max_epochs", "patience"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name}={getattr(self, name)} must be >= 1")
+        if self.batch_size < 3:
+            raise ValueError(f"{self.batch_size=} must be >= 3")
 
 
 def _mlp(dims: list[int], activation: str) -> nn.Sequential:
@@ -181,7 +184,8 @@ class Skewencoder(nn.Module):
             Training summary.
 
         Raises:
-            ValueError: If the trained encoder maps all global samples to one
+            ValueError: If there are fewer than 3 local samples, or if the
+                trained encoder maps all global samples to one
                 latent value (to round-off), which leaves no range to scale.
         """
         cfg = self.config
@@ -195,6 +199,8 @@ class Skewencoder(nn.Module):
             self.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay
         )
         n_global, n_local = len(global_x), len(local_x)
+        if n_local < 3:
+            raise ValueError(f"{n_local=} must be >= 3 for a nonzero skewness")
         device = global_x.device
         best_loss, n_stale, n_epochs = math.inf, 0, 0
         while n_epochs < cfg.max_epochs and n_stale < cfg.patience:

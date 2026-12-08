@@ -36,10 +36,16 @@ def test_skewness_matches_scipy(values: list[float]) -> None:
 
 
 def test_config_and_activation_validation() -> None:
-    """Counts below one and unknown activations are rejected."""
-    for name in ("input_dim", "batch_size", "max_epochs", "patience"):
+    """Counts below one, batches too small for a skewness and unknown activations
+    are rejected."""
+    for name in ("input_dim", "max_epochs", "patience"):
         with pytest.raises(ValueError, match=f"{name}=0 must be >= 1"):
             SkewencoderConfig(**{"input_dim": 4, name: 0})
+    with pytest.raises(ValueError, match=r"batch_size=2 must be >= 3"):
+        SkewencoderConfig(input_dim=4, batch_size=2)
+    global_x, local_x = _data()
+    with pytest.raises(ValueError, match=r"n_local=2 must be >= 3"):
+        _encoder().fit(global_x, local_x[:2])
     for activation in ("ShiftedSoftplus", "Linear"):
         with pytest.raises(ValueError, match=r"not a torch\.nn activation"):
             SkewencoderConfig(input_dim=4, activation=activation)

@@ -244,10 +244,16 @@ def bxd_langevin_step(
         state.positions = _restore(atom_reject, prev_positions, state.positions)
         state.forces = _restore(atom_reject, prev_forces, state.forces)
         state.energy = _restore(reject, prev_energy, state.energy)
-        for key, old in prev_extras[0].items():
-            state.system_extras[key] = _restore(reject, old, state.system_extras[key])
-        for key, old in prev_extras[1].items():
-            state.atom_extras[key] = _restore(atom_reject, old, state.atom_extras[key])
+        for extras, prev, mask in (
+            (state.system_extras, prev_extras[0], reject),
+            (state.atom_extras, prev_extras[1], atom_reject),
+        ):
+            # a key new in this step has no value to restore for the undone
+            # systems, so it is dropped until the next model call writes it again
+            for key in extras.keys() - prev.keys():
+                del extras[key]
+            for key, old in prev.items():
+                extras[key] = _restore(mask, old, extras[key])
         accepted_momenta = state.momenta
         state.momenta = _restore(atom_reject, prev_momenta, state.momenta)
         # keep the thermostat on the restored momenta (noise is drawn for every
