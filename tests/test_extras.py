@@ -123,7 +123,7 @@ class TestExtras:
         state = si_double_sim_state.clone()
         state.store_model_extras(
             {
-                "scalar": torch.tensor(3.14),
+                "scalar": torch.tensor(2.5),
                 "string": "not a tensor",
             }
         )
@@ -183,7 +183,7 @@ class TestExtrasStateOps:
             _atom_extras={"int_tags": torch.tensor([1, 2], dtype=torch.int)},
         )
         converted = state.to(dtype=torch.float64)
-        assert converted._atom_extras["int_tags"].dtype == torch.int  # noqa: SLF001
+        assert converted._atom_extras["int_tags"].dtype == torch.int
 
 
 class TestExtrasSetattr:
@@ -254,7 +254,7 @@ class TestExtrasFromState:
     def test_system_tensor_routes_to_system_extras(self, si_sim_state: ts.SimState):
         dipole = torch.randn(si_sim_state.n_systems, 3)
         new_state = ts.SimState.from_state(si_sim_state, dipole=dipole)
-        assert "dipole" in new_state._system_extras  # noqa: SLF001
+        assert "dipole" in new_state._system_extras
         assert torch.equal(new_state.dipole, dipole)
 
     def test_invalid_leading_dim_raises(self, si_sim_state: ts.SimState):
@@ -335,13 +335,13 @@ class TestExtrasProperties:
         state = _make_state_with_extras()
         assert isinstance(state.system_extras, dict)
         assert "charge" in state.system_extras
-        assert state.system_extras is state._system_extras  # noqa: SLF001
+        assert state.system_extras is state._system_extras
 
     def test_atom_extras_property(self):
         state = _make_state_with_extras()
         assert isinstance(state.atom_extras, dict)
         assert "tags" in state.atom_extras
-        assert state.atom_extras is state._atom_extras  # noqa: SLF001
+        assert state.atom_extras is state._atom_extras
 
     def test_has_extras_positive(self):
         state = _make_state_with_extras()

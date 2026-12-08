@@ -27,8 +27,8 @@ from torch_sim.models.mace import MaceModel
 from torch_sim.telemetry import configure_logging, get_logger
 
 
-configure_logging(log_file="8_bechmarking.log")
-log = get_logger(name="8_bechmarking")
+configure_logging(log_file="8_benchmarking.log")
+log = get_logger(name="8_benchmarking")
 
 SMOKE_TEST = os.getenv("CI") is not None
 

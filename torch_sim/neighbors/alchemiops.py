@@ -6,6 +6,8 @@ This module provides neighbor lists via nvalchemiops
 nvalchemiops is available at: https://github.com/NVIDIA/nvalchemiops
 """
 
+from typing import Any
+
 import torch
 
 from torch_sim.neighbors.utils import normalize_inputs
@@ -46,8 +48,8 @@ if ALCHEMIOPS_AVAILABLE:
 
         Args:
             positions: Atomic positions tensor [n_atoms, 3]
-            cell: Unit cell vectors [n_systems, 3, 3] or [3, 3]
-            pbc: Boolean tensor [n_systems, 3] or [3]
+            cell: Row-vector cells [n_systems, 3, 3]
+            pbc: Boolean tensor [n_systems, 3]
             cutoff: Maximum distance
             system_idx: Tensor [n_atoms] indicating system assignment
             self_interaction: If True, include self-pairs
@@ -64,7 +66,7 @@ if ALCHEMIOPS_AVAILABLE:
         if _batch_naive_neighbor_list is None:
             raise RuntimeError("nvalchemiops neighbor list is unavailable")
 
-        res = _batch_naive_neighbor_list(
+        res = _batch_naive_neighbor_list(  # ty: ignore[not-callable]
             positions=positions,
             cutoff=cutoff,
             batch_idx=system_idx.to(torch.int32),
@@ -121,8 +123,8 @@ if ALCHEMIOPS_AVAILABLE:
 
         Args:
             positions: Atomic positions tensor [n_atoms, 3]
-            cell: Unit cell vectors [n_systems, 3, 3] or [3, 3]
-            pbc: Boolean tensor [n_systems, 3] or [3]
+            cell: Row-vector cells [n_systems, 3, 3]
+            pbc: Boolean tensor [n_systems, 3]
             cutoff: Maximum distance
             system_idx: Tensor [n_atoms] indicating system assignment
             self_interaction: If True, include self-pairs
@@ -136,7 +138,7 @@ if ALCHEMIOPS_AVAILABLE:
         # Call alchemiops cell list
         if _batch_cell_list is None:
             raise RuntimeError("nvalchemiops cell list is unavailable")
-        res = _batch_cell_list(
+        res = _batch_cell_list(  # ty: ignore[not-callable]
             positions=positions,
             cutoff=cutoff,
             batch_idx=system_idx.to(torch.int32),
@@ -183,19 +185,19 @@ if ALCHEMIOPS_AVAILABLE:
 else:
     # Provide stub functions that raise informative errors
     def alchemiops_nl_n2(
-        *args,  # noqa: ARG001
-        **kwargs,  # noqa: ARG001
+        *args: Any,  # noqa: ARG001
+        **kwargs: Any,  # noqa: ARG001
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when nvalchemiops is not available."""
         raise ImportError(
-            "nvalchemiops is not installed. Install it with: pip install nvalchemiops"
+            "nvalchemiops is not installed. Install it with: uv pip install nvalchemiops"
         )
 
     def alchemiops_nl_cell_list(
-        *args,  # noqa: ARG001
-        **kwargs,  # noqa: ARG001
+        *args: Any,  # noqa: ARG001
+        **kwargs: Any,  # noqa: ARG001
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when nvalchemiops is not available."""
         raise ImportError(
-            "nvalchemiops is not installed. Install it with: pip install nvalchemiops"
+            "nvalchemiops is not installed. Install it with: uv pip install nvalchemiops"
         )

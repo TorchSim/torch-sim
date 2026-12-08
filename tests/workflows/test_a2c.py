@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 import pytest
 import torch
 from pymatgen.core import Composition
@@ -356,55 +358,31 @@ def create_test_state(positions: torch.Tensor, cell: torch.Tensor) -> ts.SimStat
 
 
 @pytest.mark.parametrize("max_iter", [1, 2, 3])
-def test_get_unit_cell_relaxed_structure(max_iter: int) -> None:
-    """Test unit cell relaxation with FIRE algorithm."""
-    # Create a simple test system
+@pytest.mark.parametrize(
+    "relax_fn",
+    [
+        a2c.get_relaxed_structure,
+        a2c.get_unit_cell_relaxed_structure,
+        a2c.get_frechet_cell_relaxed_structure,
+    ],
+)
+def test_relaxed_structure(relax_fn: Callable, max_iter: int) -> None:
+    """Relax a batch of two systems for a few FIRE steps and check the outputs."""
     positions = torch.tensor(
         [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 1.5, 0.0]], device=DEVICE, dtype=DTYPE
     )
     cell = torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0
-
-    # Create model and state
     model = create_test_model(device=DEVICE)
-    state = create_test_state(positions, cell)
+    state = ts.concatenate_states([create_test_state(positions, cell)] * 2)
 
-    # Run relaxation with minimal steps
-    relaxed_state, logger, final_energy, final_pressure = (
-        a2c.get_unit_cell_relaxed_structure(state=state, model=model, max_iter=max_iter)
+    relaxed_state, logger, final_energy, final_pressure = relax_fn(
+        state=state, model=model, max_iter=max_iter
     )
 
-    # Basic checks
     assert isinstance(relaxed_state, ts.FireState)
-    assert logger["energy"].shape[0] == max_iter
-    assert isinstance(final_energy[0], float)
-    assert isinstance(final_pressure[0], float)
-
-
-@pytest.mark.parametrize("max_iter", [1, 2, 3])
-def test_get_frechet_cell_relaxed_structure(max_iter: int) -> None:
-    """Test unit cell relaxation with FIRE algorithm."""
-    # Create a simple test system
-    positions = torch.tensor(
-        [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 1.5, 0.0]], device=DEVICE, dtype=DTYPE
-    )
-    cell = torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0
-
-    # Create model and state
-    model = create_test_model(device=DEVICE)
-    state = create_test_state(positions, cell)
-
-    # Run relaxation with minimal steps
-    relaxed_state, logger, final_energy, final_pressure = (
-        a2c.get_frechet_cell_relaxed_structure(
-            state=state, model=model, max_iter=max_iter
-        )
-    )
-
-    # Basic checks
-    assert isinstance(relaxed_state, ts.FireState)
-    assert logger["energy"].shape[0] == max_iter
-    assert isinstance(final_energy[0], float)
-    assert isinstance(final_pressure[0], float)
+    assert logger["energy"].shape == (max_iter, 2)
+    assert len(final_energy) == len(final_pressure) == 2
+    assert all(isinstance(val, float) for val in [*final_energy, *final_pressure])
 
 
 @pytest.mark.parametrize(

@@ -275,7 +275,6 @@ class SoftSphereMultiModel(PairPotentialModel):
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
         *,
-        pbc: torch.Tensor | bool = True,
         compute_forces: bool = True,
         compute_stress: bool = False,
         per_atom_energies: bool = False,
@@ -299,8 +298,6 @@ class SoftSphereMultiModel(PairPotentialModel):
                 Shape [n_species, n_species]. Defaults to 2.0 for all pairs.
             device: Device for computations. Defaults to CPU.
             dtype: Floating-point dtype. Defaults to torch.float64.
-            pbc: Periodic boundary conditions (kept for backward compat). Defaults
-                to True.
             compute_forces: Whether to compute atomic forces. Defaults to True.
             compute_stress: Whether to compute the stress tensor. Defaults to False.
             per_atom_energies: Whether to return per-atom energies. Defaults to False.
@@ -311,17 +308,16 @@ class SoftSphereMultiModel(PairPotentialModel):
             cutoff: Interaction cutoff. Defaults to max of sigma_matrix.
             retain_graph: Keep computation graph for differentiable simulation.
         """
-        self.pbc = torch.tensor([pbc] * 3) if isinstance(pbc, bool) else pbc
         self.use_neighbor_list = use_neighbor_list
 
         unique_z = torch.unique(atomic_numbers).sort().values.long()
         n_species = len(unique_z)
         self.n_species = n_species
 
-        _device = device or torch.device("cpu")
-        default_sigma = DEFAULT_SIGMA.to(device=_device, dtype=dtype)
-        default_epsilon = DEFAULT_EPSILON.to(device=_device, dtype=dtype)
-        default_alpha = DEFAULT_ALPHA.to(device=_device, dtype=dtype)
+        model_device = device or torch.device("cpu")
+        default_sigma = DEFAULT_SIGMA.to(device=model_device, dtype=dtype)
+        default_epsilon = DEFAULT_EPSILON.to(device=model_device, dtype=dtype)
+        default_alpha = DEFAULT_ALPHA.to(device=model_device, dtype=dtype)
 
         if sigma_matrix is not None and sigma_matrix.shape != (n_species, n_species):
             raise ValueError(f"sigma_matrix must have shape ({n_species}, {n_species})")
@@ -337,19 +333,19 @@ class SoftSphereMultiModel(PairPotentialModel):
             sigma_matrix
             if sigma_matrix is not None
             else default_sigma
-            * torch.ones((n_species, n_species), dtype=dtype, device=_device)
+            * torch.ones((n_species, n_species), dtype=dtype, device=model_device)
         )
         self.epsilon_matrix = (
             epsilon_matrix
             if epsilon_matrix is not None
             else default_epsilon
-            * torch.ones((n_species, n_species), dtype=dtype, device=_device)
+            * torch.ones((n_species, n_species), dtype=dtype, device=model_device)
         )
         self.alpha_matrix = (
             alpha_matrix
             if alpha_matrix is not None
             else default_alpha
-            * torch.ones((n_species, n_species), dtype=dtype, device=_device)
+            * torch.ones((n_species, n_species), dtype=dtype, device=model_device)
         )
 
         for matrix_name in ("sigma_matrix", "epsilon_matrix", "alpha_matrix"):
@@ -357,10 +353,10 @@ class SoftSphereMultiModel(PairPotentialModel):
             if not torch.allclose(matrix, matrix.T):
                 raise ValueError(f"{matrix_name} is not symmetric")
 
-        _cutoff = cutoff or float(self.sigma_matrix.detach().max())
+        effective_cutoff = cutoff or float(self.sigma_matrix.detach().max())
 
         pair_fn = MultiSoftSpherePairFn(
-            atomic_numbers=unique_z.to(device=_device),
+            atomic_numbers=unique_z.to(device=model_device),
             sigma_matrix=self.sigma_matrix,
             epsilon_matrix=self.epsilon_matrix,
             alpha_matrix=self.alpha_matrix,
@@ -368,7 +364,7 @@ class SoftSphereMultiModel(PairPotentialModel):
 
         super().__init__(
             pair_fn=pair_fn,
-            cutoff=_cutoff,
+            cutoff=effective_cutoff,
             device=device,
             dtype=dtype,
             compute_forces=compute_forces,

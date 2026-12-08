@@ -59,7 +59,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model-path",
         default=None,
-        help="Path to model checkpoint. Uses MACE-MP-0 small if omitted.",
+        help="Path to model checkpoint. Downloads MACE-MP-0b small if omitted.",
     )
     parser.add_argument(
         "--optimizer",
@@ -235,9 +235,9 @@ def load_model(
             mace_mp,
         )
 
-        from torch_sim.models.mace import MaceModel, MaceUrls
+        from torch_sim.models.mace import MaceModel
 
-        path = model_path or MaceUrls.mace_mp_small
+        path = model_path or "small-0b"  # MACE-MP-0b small
         local_path = download_mace_mp_checkpoint(path)
         model = MaceModel(model=local_path, device=device, dtype=dtype, enable_cueq=False)
         calculator = mace_mp(

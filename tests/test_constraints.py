@@ -62,7 +62,6 @@ def test_fix_atoms(ar_supercell_sim_state: ts.SimState, lj_model: LennardJonesMo
     indices_to_fix = torch.tensor([0, 5, 10], dtype=torch.long)
     ar_supercell_sim_state.constraints = [FixAtoms(atom_idx=indices_to_fix)]
     initial_positions = ar_supercell_sim_state.positions.clone()
-    # displacement = torch.randn_like(ar_supercell_sim_state.positions) * 0.5
     displacement = 0.5
     ar_supercell_sim_state.set_constrained_positions(initial_positions + displacement)
     assert torch.allclose(
@@ -554,14 +553,14 @@ def test_system_constraint_validation_with_unbatched_cell(
     ar_supercell_sim_state: ts.SimState,
 ) -> None:
     """System constraints are validated correctly for an unbatched cell."""
-    kwargs = dict(
-        positions=ar_supercell_sim_state.positions.clone(),
-        masses=ar_supercell_sim_state.masses,
-        cell=ar_supercell_sim_state.cell[0],  # (3, 3) cell without the batch dim
-        pbc=ar_supercell_sim_state.pbc,
-        atomic_numbers=ar_supercell_sim_state.atomic_numbers,
-        system_idx=ar_supercell_sim_state.system_idx,
-    )
+    kwargs = {
+        "positions": ar_supercell_sim_state.positions.clone(),
+        "masses": ar_supercell_sim_state.masses,
+        "cell": ar_supercell_sim_state.cell[0],  # (3, 3) cell without the batch dim
+        "pbc": ar_supercell_sim_state.pbc,
+        "atomic_numbers": ar_supercell_sim_state.atomic_numbers,
+        "system_idx": ar_supercell_sim_state.system_idx,
+    }
     # FixCom on system 0 is valid since the state has one system.
     state = ts.SimState(**kwargs, _constraints=[FixCom([0])])
     assert state.n_systems == 1
@@ -1002,9 +1001,8 @@ def test_atom_indexed_constraint_update_and_select() -> None:
     system_mask = torch.ones(2, dtype=torch.bool)
     updated_constraint = constraint.select_constraint(atom_mask, system_mask)
 
-    # Atom indices should be renumbered:
-    # Original: [0, 1, 5, 8]
-    # After dropping atom 4: [0, 1, 4, 7] (indices shift down by 1 after index 4)
+    # Atom indices should be renumbered: original indices 0, 1, 5, 8 become
+    # 0, 1, 4, 7 after dropping atom 4 (indices above 4 shift down by 1)
     assert torch.all(updated_constraint.atom_idx == torch.tensor([0, 1, 4, 7]))
 
     # Test select_sub_constraint

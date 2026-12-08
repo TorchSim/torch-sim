@@ -4,7 +4,7 @@ import os
 from importlib.metadata import version
 from pathlib import Path
 
-import torch_sim._duecredit
+import torch_sim._duecredit  # noqa: F401  # registers citations on import
 from torch_sim import (
     autobatching,
     constraints,
@@ -99,6 +99,7 @@ from torch_sim.state import (
     concatenate_states,
     detach_state_graph,
     initialize_state,
+    require_full_pbc,
 )
 from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
 
@@ -186,6 +187,7 @@ __all__ = [
     "optimize",
     "optimizers",
     "quantities",
+    "require_full_pbc",
     "runners",
     "state",
     "static",

@@ -122,19 +122,31 @@ def nequip_calculator(compiled_ase_nequip_model_path: Path) -> NequIPCalculator:
     )
 
 
-# NOTE: skip molecule sim states as stress in NequIP gave inf.
-test_nequip_consistency = make_model_calculator_consistency_test(
-    test_name="nequip",
-    model_fixture_name="nequip_model",
-    calculator_fixture_name="nequip_calculator",
-    sim_state_names=tuple(SIMSTATE_BULK_GENERATORS.keys()),
-    energy_atol=ModelTolerance.LOOSE,
-    dtype=DTYPE,
-    device=DEVICE,
+# Remove once nequip ships per-system pbc and the extra requires that release
+_needs_upstream_pbc = pytest.mark.xfail(
+    raises=RuntimeError,
+    strict=True,
+    reason="nequip reads state.pbc as one (3,) row, fixed in https://github.com/mir-group/nequip/pull/624",
 )
 
-test_nequip_model_outputs = make_validate_model_outputs_test(
-    model_fixture_name="nequip_model",
-    dtype=DTYPE,
-    device=DEVICE,
+
+# NOTE: skip molecule sim states as stress in NequIP gave inf.
+test_nequip_consistency = _needs_upstream_pbc(
+    make_model_calculator_consistency_test(
+        test_name="nequip",
+        model_fixture_name="nequip_model",
+        calculator_fixture_name="nequip_calculator",
+        sim_state_names=tuple(SIMSTATE_BULK_GENERATORS.keys()),
+        energy_atol=ModelTolerance.LOOSE,
+        dtype=DTYPE,
+        device=DEVICE,
+    )
+)
+
+test_nequip_model_outputs = _needs_upstream_pbc(
+    make_validate_model_outputs_test(
+        model_fixture_name="nequip_model",
+        dtype=DTYPE,
+        device=DEVICE,
+    )
 )

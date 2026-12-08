@@ -1,8 +1,5 @@
 """Tests for the math module. Adapted from https://github.com/abhijeetgangan/torch_matfunc"""
 
-
-# ruff: noqa: SLF001
-
 import numpy as np
 import pytest
 import scipy
@@ -241,7 +238,6 @@ class TestLogM33:
         atol = 1e-8
 
         # Case 1b: All eigenvalues equal with q(T) = (T - λI)²
-        # Example: T = [[e, 1, 0], [0, e, 0], [0, 0, e]]
         e_val = torch.exp(torch.tensor(1.0))  # e = exp(1)
         T_1b = torch.tensor(
             [[e_val, 1.0, 0.0], [0.0, e_val, 0.0], [0.0, 0.0, e_val]],
@@ -273,7 +269,6 @@ class TestLogM33:
         )
 
         # Case 1c: All eigenvalues equal with q(T) = (T - λI)³
-        # Example: T = [[e, 1, 1], [0, e, 1], [0, 0, e]]
         T_1c = torch.tensor(
             [[e_val, 1.0, 1.0], [0.0, e_val, 1.0], [0.0, 0.0, e_val]],
             dtype=DTYPE,

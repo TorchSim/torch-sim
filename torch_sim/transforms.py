@@ -7,6 +7,7 @@ general PBC wrapping.
 
 from collections.abc import Callable
 from functools import wraps
+from typing import Any
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
@@ -111,11 +112,64 @@ def inverse_box(box: torch.Tensor) -> torch.Tensor:
     raise ValueError(f"Box must be either: a scalar, a vector, or a matrix. Found {box}.")
 
 
+def check_pbc_shape(pbc: torch.Tensor, n_systems: int) -> None:
+    """Raise unless pbc holds one (3,) row per system."""
+    if pbc.shape != (n_systems, 3):
+        raise ValueError(
+            f"pbc must have shape ({n_systems}, 3), one row per system, "
+            f"got {tuple(pbc.shape)}"
+        )
+
+
+def complete_cell(cell: torch.Tensor, pbc: torch.Tensor) -> torch.Tensor:
+    """Fill zero-length lattice vectors on non-periodic axes, like ASE's complete_cell.
+
+    Slabs, wires and molecules built by ASE (e.g. ``graphene()``, ``nanotube()``,
+    ``molecule()``) leave the vectors of their non-periodic axes at zero. These are
+    replaced by unit vectors orthogonal to the others, keeping the cell right-handed.
+    Image shifts along non-periodic axes are always zero, so the filled vectors never
+    enter interatomic displacements.
+
+    Args:
+        cell: Row-vector cells [n_systems, 3, 3]
+        pbc: Periodic boundary conditions [n_systems, 3]
+
+    Returns:
+        Cells [n_systems, 3, 3] with every non-periodic zero vector filled in.
+    """
+    missing = (cell == 0).all(dim=-1) & ~pbc.to(torch.bool)
+    if not missing.any():
+        return cell
+    n_missing = missing.sum(dim=-1)[:, None, None]
+    eye = torch.eye(3, dtype=cell.dtype, device=cell.device)
+
+    # One missing vector: the unit normal of the other two
+    normal = torch.linalg.cross(cell.roll(-1, dims=1), cell.roll(-2, dims=1), dim=-1)
+    normal = normal / torch.linalg.vector_norm(normal, dim=-1, keepdim=True).clamp_min(
+        1e-30
+    )
+
+    # Two missing vectors: an orthonormal pair (u, v x u) orthogonal to the present v
+    present = (cell * (~missing).unsqueeze(-1)).sum(dim=1)
+    v = present / torch.linalg.vector_norm(present, dim=-1, keepdim=True).clamp_min(1e-30)
+    helper = torch.where((v[:, 0].abs() > 0.9).unsqueeze(-1), eye[1], eye[0])
+    u = helper - (helper * v).sum(dim=-1, keepdim=True) * v
+    u = u / torch.linalg.vector_norm(u, dim=-1, keepdim=True).clamp_min(1e-30)
+    w = torch.linalg.cross(v, u, dim=-1)
+    present_idx = (~missing).to(torch.int64).argmax(dim=-1, keepdim=True)
+    offset = (torch.arange(3, device=cell.device) - present_idx) % 3
+    pair = torch.where((offset == 1).unsqueeze(-1), u.unsqueeze(1), w.unsqueeze(1))
+
+    filled = torch.where(n_missing == 1, normal, pair)
+    filled = torch.where(n_missing == 3, eye.expand_as(cell), filled)
+    return torch.where(missing.unsqueeze(-1), filled, cell)
+
+
 def pbc_wrap_batched(
     positions: torch.Tensor,
     cell: torch.Tensor,
     system_idx: torch.Tensor,
-    pbc: torch.Tensor | bool = True,  # noqa: FBT001, FBT002
+    pbc: torch.Tensor,
 ) -> torch.Tensor:
     """Apply periodic boundary conditions to batched systems.
 
@@ -130,15 +184,12 @@ def pbc_wrap_batched(
             lattice vectors as column vectors.
         system_idx (torch.Tensor): Tensor of shape (n_atoms,) containing system
             indices for each atom.
-        pbc (torch.Tensor | bool): Tensor of shape (3,) containing boolean values
-            indicating whether periodic boundary conditions are applied in each dimension.
-            Can also be a bool. Defaults to True.
+        pbc (torch.Tensor): Boolean tensor of shape (n_systems, 3) indicating
+            which axes of each system are periodic.
 
     Returns:
         torch.Tensor: Wrapped positions in real space with same shape as input positions.
     """
-    if isinstance(pbc, bool):
-        pbc = torch.tensor([pbc, pbc, pbc], dtype=torch.bool, device=positions.device)
     if not torch.is_floating_point(positions) or not torch.is_floating_point(cell):
         raise TypeError("Positions and lattice vectors must be floating point tensors.")
     if positions.shape[-1] != cell.shape[-1]:
@@ -150,9 +201,9 @@ def pbc_wrap_batched(
             f"Number of unique systems ({n_systems}) doesn't "
             f"match number of cells ({cell.shape[0]})"
         )
-    pbc_batched = pbc.unsqueeze(0).expand(n_systems, -1)
+    check_pbc_shape(pbc, n_systems)
     wrapped, _ = pbc_wrap_batched_and_get_lattice_shifts(
-        positions, cell.mT, system_idx, pbc_batched
+        positions, cell.mT, system_idx, pbc
     )
     return wrapped
 
@@ -176,7 +227,7 @@ def pbc_wrap_batched_and_get_lattice_shifts(
     code uses these to correct ``shifts_idx`` so they remain valid for the original
     (unwrapped) input positions.
     """
-    cell_T = cell.transpose(1, 2)
+    cell_T = complete_cell(cell, pbc).transpose(1, 2)
     dets = torch.linalg.det(cell_T)
     invertible = torch.isfinite(dets) & (dets.abs() > 1e-12)
     active = pbc.any(dim=1) & invertible
@@ -450,8 +501,7 @@ def strides_of(v: torch.Tensor) -> torch.Tensor:
 def get_number_of_cell_repeats(
     cutoff: float, cell: torch.Tensor, pbc: torch.Tensor
 ) -> torch.Tensor:
-    """Determine the number of cell repeats required for a given
-        cutoff distance.
+    """Determine the number of cell repeats required for a given cutoff distance.
 
     This function calculates how many times the unit cell needs to
     be repeated in each dimension to ensure that all interactions
@@ -517,8 +567,7 @@ def compute_distances_with_cell_shifts(
     mapping: torch.Tensor,
     cell_shifts: torch.Tensor,
 ) -> torch.Tensor:
-    """Compute distances between pairs of positions, optionally
-        including cell shifts.
+    """Compute distances between pairs of positions, optionally including cell shifts.
 
     This function calculates the Euclidean distances between pairs
     of positions specified by the mapping tensor. If cell shifts are
@@ -862,8 +911,7 @@ def linked_cell(  # noqa: PLR0915
     num_repeats: torch.Tensor,
     self_interaction: bool = False,  # noqa: FBT001, FBT002
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Determine the atomic neighborhood of the atoms of a given structure
-    for a particular cutoff using the linked cell algorithm.
+    """Determine atomic neighborhoods within a cutoff using the linked cell algorithm.
 
     This function identifies neighboring atoms within a specified cutoff
     distance by utilizing the linked cell method. It accounts for
@@ -1029,8 +1077,7 @@ def build_linked_cell_neighborhood_serial(
     n_atoms: torch.Tensor,
     self_interaction: bool = False,  # noqa: FBT001, FBT002
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build the neighbor list of a given set of atomic structures using
-    the linked cell algorithm.
+    """Build the neighbor list of atomic structures using the linked cell algorithm.
 
     This function constructs a neighbor list for multiple atomic structures
     by applying the linked cell method. It handles periodic boundary conditions
@@ -1471,7 +1518,7 @@ def multiplicative_isotropic_cutoff(
         return torch.where(dr < r_onset, torch.ones_like(dr), intermediate)
 
     @wraps(fn)
-    def cutoff_fn(dr: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    def cutoff_fn(dr: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
         """Apply the switching function to the original function."""
         return smooth_fn(dr) * fn(dr, *args, **kwargs)
 

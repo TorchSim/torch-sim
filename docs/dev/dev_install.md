@@ -1,13 +1,11 @@
 # Developer Installation
 
-You can install TorchSim with `pip` or from source.
+You can install TorchSim from PyPI or from source, using [uv](https://docs.astral.sh/uv).
 
-## Install using pip
-
-You can install the basic functionality of TorchSim using pip:
+## Install from PyPI
 
 ```bash
-pip install torch-sim-atomistic
+uv pip install torch-sim-atomistic
 ```
 
 ## Install from source
@@ -17,66 +15,47 @@ To install TorchSim from source, clone the repository from [github](https://gith
 ```bash
 git clone https://github.com/torchsim/torch-sim
 cd torch-sim
-pip install . -e
+uv sync
 ```
+
+`uv sync` installs TorchSim in editable mode with the developer dependency groups,
+which include the test and docs requirements.
 
 ### Installing prek
 
-If you're planning on contributing to the torch-sim source, you should also install
-the developer requirements with:
+If you're planning on contributing to the torch-sim source, also install the git hooks:
 
 ```bash
-pip install -e .
-prek install
-prek run --all-files
+uv run prek install
+uv run prek run --all-files
 ```
 
-The `prek` command will ensure that changes to the source code match the
-TorchSim style guidelines by running the `ruff` code linters and the `ty` type checker automatically with each commit. If you observe differences between running this locally
-and in CI then the most likely cause is that you have a `uv.lock` file causing differences
-for some dependencies that are unpinned.
-To resolve this, you can run:
-
-```bash
-uv sync -U
-```
-
-to ensure that all dependencies are latest for the unpinned dependencies which is the
-behavior that we see in CI.
+The hooks (configured under `[tool.prek]` in `pyproject.toml`) check that changes match
+the TorchSim style guidelines by running the `ruff` linter and formatter and the `ty`
+type checker with each commit. If they report differences from CI, a stale local
+`uv.lock` is the most likely cause: `uv sync -U` upgrades the unpinned dependencies to
+their latest versions, as CI uses.
 
 ## Running unit tests
 
-Unit tests can be run from the source folder using `pytest`. First, the requirements
-to run tests must be installed:
+Unit tests can be run from the source folder using `pytest`:
 
 ```bash
-pip install .[test]
-```
-
-And the tests run using:
-
-```bash
-pytest
+uv run pytest
 ```
 
 ## Building the documentation
 
-The TorchSim documentation can be built using the sphinx package. First, install the requirements:
+The TorchSim documentation is built with sphinx to the `docs_build` directory:
 
 ```bash
-pip install .[docs]
-```
-
-Next, the docs can be built to the `docs_build` directory:
-
-```bash
-sphinx-build docs docs_build
+uv run sphinx-build docs docs_build
 ```
 
 And launched with:
 
 ```bash
-python -m http.server -d docs_build
+uv run python -m http.server -d docs_build
 ```
 
 To locally generate the tutorials, they must be copied to the docs folder,
@@ -85,9 +64,9 @@ trajectory files must be cleaned up.
 
 ```bash
 cp -r examples/tutorials docs/ && \
-jupytext --set-formats "py:percent,ipynb" docs/tutorials/*.py && \
-jupytext --set-kernel python3 docs/tutorials/*.py && \
-jupytext --to notebook --execute docs/tutorials/*.py && \
+uv run jupytext --set-formats "py:percent,ipynb" docs/tutorials/*.py && \
+uv run jupytext --set-kernel python3 docs/tutorials/*.py && \
+uv run jupytext --to notebook --execute docs/tutorials/*.py && \
 rm docs/tutorials/*.py && \
 rm docs/tutorials/*.h5* && \
 rm docs/tutorials/*.traj*

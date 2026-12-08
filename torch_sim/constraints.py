@@ -858,7 +858,7 @@ class FixSymmetry(SystemConstraint):
             import moyopy  # noqa: F401
         except ImportError:
             raise ImportError(
-                "moyopy required for FixSymmetry: pip install moyopy"
+                "moyopy required for FixSymmetry: uv pip install moyopy"
             ) from None
 
         from torch_sim.symmetrize import prep_symmetry, refine_and_prep_symmetry

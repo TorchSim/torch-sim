@@ -140,16 +140,16 @@ def test_half_list_matches_full(si_double_sim_state: ts.SimState, key: str) -> N
     epsilon = 0.0104
     cutoff = 2.5 * sigma
     fn = functools.partial(lennard_jones_pair, sigma=sigma, epsilon=epsilon)
-    needs_forces = key in ("forces", "stress", "stresses")
-    needs_stress = key in ("stress", "stresses")
-    common = dict(
-        pair_fn=fn,
-        cutoff=cutoff,
-        dtype=si_double_sim_state.dtype,
-        compute_forces=needs_forces,
-        compute_stress=needs_stress,
-        per_atom_stresses=(key == "stresses"),
-    )
+    needs_forces = key in {"forces", "stress", "stresses"}
+    needs_stress = key in {"stress", "stresses"}
+    common = {
+        "pair_fn": fn,
+        "cutoff": cutoff,
+        "dtype": si_double_sim_state.dtype,
+        "compute_forces": needs_forces,
+        "compute_stress": needs_stress,
+        "per_atom_stresses": (key == "stresses"),
+    }
     model_full = PairPotentialModel(**common)
     model_half = PairPotentialModel(**common, reduce_to_half_list=True)
     out_full = model_full(si_double_sim_state)
@@ -232,14 +232,14 @@ def test_forces_model_half_list_matches_full(
     """PairForcesModel: reduce_to_half_list gives the same result as full list."""
     sim_state = request.getfixturevalue(sim_state_name)
     fn = functools.partial(particle_life_pair_force, A=1.0, beta=0.3, sigma=5.26)
-    needs_stress = key in ("stress", "stresses")
-    common = dict(
-        force_fn=fn,
-        cutoff=5.26,
-        dtype=DTYPE,
-        compute_stress=needs_stress,
-        per_atom_stresses=(key == "stresses"),
-    )
+    needs_stress = key in {"stress", "stresses"}
+    common = {
+        "force_fn": fn,
+        "cutoff": 5.26,
+        "dtype": DTYPE,
+        "compute_stress": needs_stress,
+        "per_atom_stresses": (key == "stresses"),
+    }
     model_full = PairForcesModel(**common)
     model_half = PairForcesModel(**common, reduce_to_half_list=True)
     out_full = model_full(sim_state)

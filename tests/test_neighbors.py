@@ -1,3 +1,4 @@
+import math
 import re
 from collections.abc import Callable
 from typing import Any
@@ -30,8 +31,8 @@ def ase_to_torch_batch(
         tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             A tuple containing:
             - pos: Tensor of atomic positions.
-            - cell: Tensor of unit cell vectors.
-            - pbc: Tensor indicating periodic boundary conditions.
+            - cell: Row-vector cells, shape (n_systems, 3, 3).
+            - pbc: Periodic boundary conditions, shape (n_systems, 3).
             - system_idx: Tensor indicating the system index for each atom.
             - n_atoms: Tensor containing the number of atoms in each structure.
     """
@@ -40,8 +41,8 @@ def ase_to_torch_batch(
     # NOTE we leave the cell in the row vector convention rather than converting
     # to the column vector convention because we want to test the row vector
     # convention in the neighbor list functions.
-    cell = torch.cat([torch.from_numpy(atoms.get_cell().array) for atoms in atoms_list])
-    pbc = torch.cat([torch.from_numpy(atoms.get_pbc()) for atoms in atoms_list])
+    cell = torch.stack([torch.from_numpy(atoms.get_cell().array) for atoms in atoms_list])
+    pbc = torch.stack([torch.from_numpy(atoms.get_pbc()) for atoms in atoms_list])
 
     stride = torch.cat((torch.tensor([0]), n_atoms.cumsum(0)))
     system_idx = torch.zeros(pos.shape[0], dtype=torch.long)
@@ -191,30 +192,30 @@ def _integer_lattice_shift_positions(
 
 def _all_nl_backends() -> list[Any]:
     """All NL backends as pytest.params with skipif marks for optional deps."""
-    _skip_vesin = pytest.mark.skipif(
+    skip_vesin = pytest.mark.skipif(
         not neighbors.VESIN_AVAILABLE, reason="Vesin is not installed"
     )
-    _skip_vesin_ts = pytest.mark.skipif(
+    skip_vesin_ts = pytest.mark.skipif(
         not neighbors.VESIN_TORCHSCRIPT_AVAILABLE, reason="Vesin is not installed"
     )
 
-    _skip_alchemiops = pytest.mark.skipif(
+    skip_alchemiops = pytest.mark.skipif(
         not neighbors.ALCHEMIOPS_AVAILABLE, reason="nvalchemiops is not installed"
     )
     return [
         pytest.param(neighbors.torch_nl_n2, id="torch_nl_n2"),
         pytest.param(neighbors.torch_nl_linked_cell, id="torch_nl_linked_cell"),
-        pytest.param(neighbors.vesin_nl, id="vesin_nl", marks=_skip_vesin),
-        pytest.param(neighbors.vesin_nl_ts, id="vesin_nl_ts", marks=_skip_vesin_ts),
+        pytest.param(neighbors.vesin_nl, id="vesin_nl", marks=skip_vesin),
+        pytest.param(neighbors.vesin_nl_ts, id="vesin_nl_ts", marks=skip_vesin_ts),
         pytest.param(
             neighbors.alchemiops_nl_n2,
             id="alchemiops_nl_n2",
-            marks=_skip_alchemiops,
+            marks=skip_alchemiops,
         ),
         pytest.param(
             neighbors.alchemiops_nl_cell_list,
             id="alchemiops_nl_cell_list",
-            marks=_skip_alchemiops,
+            marks=skip_alchemiops,
         ),
     ]
 
@@ -252,12 +253,10 @@ def test_neighbor_list_invariant_under_lattice_image_shifts(
     deps missing). See TorchSim/torch-sim#423, #437.
     """
     atoms_list = periodic_atoms_unwrap_subset
-    pos_wrapped, cell_flat, pbc_flat, batch, _ = ase_to_torch_batch(
+    pos_wrapped, cell_b, pbc_b, batch, _ = ase_to_torch_batch(
         atoms_list, device=DEVICE, dtype=DTYPE
     )
     n_sys = len(atoms_list)
-    cell_b = cell_flat.view(n_sys, 3, 3)
-    pbc_b = pbc_flat.view(n_sys, 3)
     pbc_on_atom = pbc_b[batch]
     if shift_mode == "uniform":
         triplets = torch.tensor(
@@ -330,8 +329,6 @@ def test_neighbor_list_implementations(
     if is_alchemiops and cutoff >= 3:
         atoms_list = [a for a in atoms_list if not a.info.get("very_skewed")]
 
-    # NOTE we can't use atoms_to_state here because we want to test mixed
-    # periodic and non-periodic systems
     pos, row_vector_cell, pbc, batch, _ = ase_to_torch_batch(
         atoms_list, device=DEVICE, dtype=DTYPE
     )
@@ -401,9 +398,9 @@ def test_nl_pbc_edge_cases(
     systems with and without self-interaction.
     """
     pos = torch.tensor([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]], device=DEVICE, dtype=DTYPE)
-    cell = torch.eye(3, device=DEVICE, dtype=DTYPE) * 2.0
+    cell = torch.eye(3, device=DEVICE, dtype=DTYPE).unsqueeze(0) * 2.0
     cutoff = 1.5
-    pbc = torch.tensor([pbc_val, pbc_val, pbc_val], device=DEVICE)
+    pbc = torch.tensor([[pbc_val, pbc_val, pbc_val]], device=DEVICE)
     system_idx = torch.zeros(2, dtype=torch.long, device=DEVICE)
 
     mapping, sys_map, _shifts = nl_implementation(
@@ -418,15 +415,46 @@ def test_nl_pbc_edge_cases(
     assert (sys_map == 0).all()
 
 
+@pytest.mark.parametrize(
+    ("cell_shape", "pbc_shape", "match"),
+    [
+        ((2, 3, 3), (3,), r"pbc must have shape \(2, 3\)"),
+        ((2, 3, 3), (6,), r"pbc must have shape \(2, 3\)"),
+        ((2, 3, 3), (1, 3), r"pbc must have shape \(2, 3\)"),
+        ((3, 3), (2, 3), r"cell must have shape \(2, 3, 3\)"),
+        ((6, 3), (2, 3), r"cell must have shape \(2, 3, 3\)"),
+        ((1, 3, 3), (2, 3), r"cell must have shape \(2, 3, 3\)"),
+    ],
+)
+@pytest.mark.parametrize("nl_implementation", _all_nl_backends())
+def test_nl_rejects_unbatched_cell_and_pbc(
+    cell_shape: tuple[int, ...],
+    pbc_shape: tuple[int, ...],
+    match: str,
+    nl_implementation: Callable[..., Any],
+) -> None:
+    """Every backend requires one cell matrix and one pbc row per system."""
+    with pytest.raises(ValueError, match=match):
+        nl_implementation(
+            positions=torch.rand(4, 3, device=DEVICE, dtype=DTYPE),
+            cell=torch.eye(3, device=DEVICE, dtype=DTYPE)
+            .repeat(math.prod(cell_shape) // 9, 1)
+            .reshape(cell_shape),
+            pbc=torch.ones(pbc_shape, dtype=torch.bool, device=DEVICE),
+            cutoff=1.0,
+            system_idx=torch.tensor([0, 0, 1, 1], device=DEVICE),
+        )
+
+
 @pytest.mark.skipif(not neighbors.VESIN_AVAILABLE, reason="Vesin not available")
 def test_vesin_nl_float32() -> None:
     """Test that vesin_nl (not vesin_nl_ts) accepts float32 inputs."""
     pos = torch.tensor(
         [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]], device=DEVICE, dtype=torch.float32
     )
-    cell = torch.eye(3, device=DEVICE, dtype=torch.float32) * 2.0
+    cell = torch.eye(3, device=DEVICE, dtype=torch.float32).unsqueeze(0) * 2.0
     cutoff = 1.5
-    pbc = torch.tensor([True, True, True], device=DEVICE)
+    pbc = torch.tensor([[True, True, True]], device=DEVICE)
     system_idx = torch.zeros(2, dtype=torch.long, device=DEVICE)
 
     mapping, _sys_map, _shifts = neighbors.vesin_nl(
@@ -440,8 +468,8 @@ def _minimal_neighbor_list_inputs(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, torch.Tensor]:
     """Create minimal valid tensor inputs for neighbor-list API smoke checks."""
     positions = torch.zeros((1, 3), dtype=torch.float32, device=device)
-    cell = torch.eye(3, dtype=torch.float32, device=device)
-    pbc = torch.tensor([False, False, False], dtype=torch.bool, device=device)
+    cell = torch.eye(3, dtype=torch.float32, device=device).unsqueeze(0)
+    pbc = torch.tensor([[False, False, False]], dtype=torch.bool, device=device)
     cutoff = 1.0
     system_idx = torch.zeros(1, dtype=torch.long, device=device)
     return positions, cell, pbc, cutoff, system_idx
@@ -465,11 +493,11 @@ def test_optional_neighbor_backends_expose_flags_and_entrypoints() -> None:
     [
         (
             ("vesin_nl", "vesin_nl_ts"),
-            "Vesin is not installed. Install it with: pip install vesin",
+            "Vesin is not installed. Install it with: uv pip install vesin",
         ),
         (
             ("alchemiops_nl_n2", "alchemiops_nl_cell_list"),
-            "nvalchemiops is not installed. Install it with: pip install nvalchemiops",
+            "nvalchemiops is not installed. Install it with: uv pip install nvalchemiops",
         ),
     ],
 )
@@ -503,8 +531,8 @@ def test_fallback_when_alchemiops_unavailable(monkeypatch: pytest.MonkeyPatch) -
         device=device,
         dtype=dtype,
     )
-    cell = torch.eye(3, device=device, dtype=dtype) * 3.0
-    pbc = torch.tensor([False, False, False], device=device)
+    cell = torch.eye(3, device=device, dtype=dtype).unsqueeze(0) * 3.0
+    pbc = torch.tensor([[False, False, False]], device=device)
     cutoff = 1.5
     system_idx = torch.zeros(4, dtype=torch.long, device=device)
 
@@ -543,8 +571,8 @@ def test_torchsim_nl_gpu() -> None:
         device=device,
         dtype=dtype,
     )
-    cell = torch.eye(3, device=device, dtype=dtype) * 3.0
-    pbc = torch.tensor([True, True, True], device=device)
+    cell = torch.eye(3, device=device, dtype=dtype).unsqueeze(0) * 3.0
+    pbc = torch.tensor([[True, True, True]], device=device)
     cutoff = 1.5
     system_idx = torch.zeros(2, dtype=torch.long, device=device)
 
@@ -580,8 +608,8 @@ def test_torchsim_nl_fallback_when_vesin_unavailable(
         device=device,
         dtype=dtype,
     )
-    cell = torch.eye(3, device=device, dtype=dtype) * 3.0
-    pbc = torch.tensor([False, False, False], device=device)
+    cell = torch.eye(3, device=device, dtype=dtype).unsqueeze(0) * 3.0
+    pbc = torch.tensor([[False, False, False]], device=device)
     cutoff = 1.5
     system_idx = torch.zeros(4, dtype=torch.long, device=device)
 
@@ -615,8 +643,8 @@ def _no_neighbor_inputs() -> tuple[
         device=DEVICE,
         dtype=DTYPE,
     )
-    cell = torch.eye(3, device=DEVICE, dtype=DTYPE) * 20.0
-    pbc = torch.tensor([False, False, False], device=DEVICE)
+    cell = torch.eye(3, device=DEVICE, dtype=DTYPE).unsqueeze(0) * 20.0
+    pbc = torch.tensor([[False, False, False]], device=DEVICE)
     cutoff = 1.0
     system_idx = torch.zeros(2, dtype=torch.long, device=DEVICE)
     return positions, cell, pbc, cutoff, system_idx

@@ -6,6 +6,8 @@ Vesin library. It includes both TorchScript-compatible and standard implementati
 Vesin is available at: https://github.com/Luthaf/vesin
 """
 
+from typing import Any
+
 import torch
 
 from torch_sim import transforms
@@ -23,9 +25,9 @@ try:
     from vesin_torch import NeighborList as VesinNeighborListTorch
 except ImportError:
     try:
-        from vesin.torch import NeighborList as VesinNeighborListTorch
+        from vesin.torch import NeighborList as VesinNeighborListTorch  # ty: ignore[import-not-found]
     except ImportError:
-        VesinNeighborListTorch = None  # ty: ignore[conflicting-declarations]
+        VesinNeighborListTorch = None
 
 VESIN_AVAILABLE = VesinNeighborList is not None
 VESIN_TORCHSCRIPT_AVAILABLE = VesinNeighborListTorch is not None
@@ -48,8 +50,8 @@ if VESIN_AVAILABLE:
 
         Args:
             positions: Atomic positions tensor [n_atoms, 3]
-            cell: Unit cell vectors [n_systems, 3, 3] or [3, 3]
-            pbc: Boolean tensor [n_systems, 3] or [3]
+            cell: Row-vector cells [n_systems, 3, 3]
+            pbc: Boolean tensor [n_systems, 3]
             cutoff: Maximum distance for considering atoms as neighbors
             system_idx: Tensor [n_atoms] indicating which system each atom belongs to
             self_interaction: If True, include self-pairs. Default: False
@@ -80,7 +82,7 @@ if VESIN_AVAILABLE:
         """
         if VesinNeighborList is None:
             raise RuntimeError(
-                "vesin is not installed. Install it with: [uv] pip install vesin"
+                "vesin is not installed. Install it with: uv pip install vesin"
             )
         device = positions.device
         dtype = positions.dtype
@@ -173,11 +175,11 @@ if VESIN_AVAILABLE:
 else:
 
     def vesin_nl(
-        *args,  # noqa: ARG001
-        **kwargs,  # noqa: ARG001
+        *args: Any,  # noqa: ARG001
+        **kwargs: Any,  # noqa: ARG001
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when Vesin is not available."""
-        raise ImportError("Vesin is not installed. Install it with: pip install vesin")
+        raise ImportError("Vesin is not installed. Install it with: uv pip install vesin")
 
 
 if VESIN_TORCHSCRIPT_AVAILABLE:
@@ -197,8 +199,8 @@ if VESIN_TORCHSCRIPT_AVAILABLE:
 
         Args:
             positions: Atomic positions tensor [n_atoms, 3]
-            cell: Unit cell vectors [n_systems, 3, 3] or [3, 3]
-            pbc: Boolean tensor [n_systems, 3] or [3]
+            cell: Row-vector cells [n_systems, 3, 3]
+            pbc: Boolean tensor [n_systems, 3]
             cutoff: Maximum distance for considering atoms as neighbors
             system_idx: Tensor [n_atoms] indicating which system each atom belongs to
             self_interaction: If True, include self-pairs. Default: False
@@ -313,8 +315,8 @@ if VESIN_TORCHSCRIPT_AVAILABLE:
 else:
     # Provide stub functions that raise informative errors
     def vesin_nl_ts(
-        *args,  # noqa: ARG001
-        **kwargs,  # noqa: ARG001
+        *args: Any,  # noqa: ARG001
+        **kwargs: Any,  # noqa: ARG001
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when Vesin is not available."""
-        raise ImportError("Vesin is not installed. Install it with: pip install vesin")
+        raise ImportError("Vesin is not installed. Install it with: uv pip install vesin")

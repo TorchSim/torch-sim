@@ -228,7 +228,7 @@ final_state = ts.optimize(
     model=mace_model,
     optimizer=ts.Optimizer.fire,
     max_steps=10 if SMOKE_TEST else 1000,
-    init_kwargs=dict(cell_filter=ts.CellFilter.unit),
+    init_kwargs={"cell_filter": ts.CellFilter.unit},
 )
 
 log.info(f"Final optimized energies: {[e.item() for e in final_state.energy]} eV")
@@ -254,7 +254,7 @@ final_state = ts.optimize(
         last_energy - state.energy < 1e-6 * MetalUnits.energy
     ),
     max_steps=10 if SMOKE_TEST else 1000,
-    init_kwargs=dict(cell_filter=ts.CellFilter.unit),
+    init_kwargs={"cell_filter": ts.CellFilter.unit},
 )
 
 log.info(f"Final converged energies: {[e.item() for e in final_state.energy]} eV")

@@ -324,8 +324,7 @@ def random_packed_structure_multi(
     device: torch.device | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> FireState:
-    """Generates a random packed atomic structure with multiple species
-    and minimizes overlaps.
+    """Generates a random packed multi-species atomic structure and minimizes overlaps.
 
     This function creates a random atomic structure with multiple atomic species within a
     given cell and optionally minimizes atomic overlaps using a species-specific
@@ -853,7 +852,9 @@ def get_relaxed_structure(
     # Get device and dtype from model
     device, dtype = model.device, model.dtype
 
-    logger = {"energy": torch.zeros((max_iter, 1), device=device, dtype=dtype)}
+    logger = {
+        "energy": torch.zeros((max_iter, state.n_systems), device=device, dtype=dtype)
+    }
 
     results = model(state)
     init_energy = [e.item() for e in results["energy"]]
@@ -873,12 +874,7 @@ def get_relaxed_structure(
         state, logger = step_fn(idx, state, logger)
 
     # Get final results with stress computation enabled
-    final_results = model(
-        positions=state.positions,
-        cell=state.cell,
-        atomic_numbers=state.atomic_numbers,
-        compute_stress=True,
-    )
+    final_results = model(state)
 
     final_energy = [e.item() for e in final_results["energy"]]
     final_stress = final_results["stress"]

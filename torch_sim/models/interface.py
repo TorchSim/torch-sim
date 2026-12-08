@@ -29,7 +29,7 @@ Notes:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -166,7 +166,7 @@ class ModelInterface(torch.nn.Module, ABC):
         return getattr(self, "_memory_scales_with", "n_atoms_x_density")
 
     @abstractmethod
-    def forward(self, state: SimState, **kwargs) -> dict[str, torch.Tensor]:
+    def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
         """Calculate energies, forces, and stresses for a atomistic system.
 
         This is the main computational method that all model implementations must provide.
@@ -300,7 +300,7 @@ class SumModel(ModelInterface):
                 best = scaling
         return best
 
-    def forward(self, state: SimState, **kwargs) -> dict[str, torch.Tensor]:
+    def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
         """Sum the outputs of all child models.
 
         Each child model is called with the same ``state`` and ``**kwargs``.
@@ -340,7 +340,7 @@ class SerialSumModel(SumModel):
         ```
     """
 
-    def forward(self, state: SimState, **kwargs) -> dict[str, torch.Tensor]:
+    def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
         """Run child models serially, exposing extras from earlier models."""
         combined: dict[str, torch.Tensor] = {}
         serial_state = state.clone()

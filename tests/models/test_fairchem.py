@@ -28,11 +28,19 @@ def eqv2_uma_model_pbc() -> FairChemModel:
     return FairChemModel(model="uma-s-1p1", task_name="omat", device=DEVICE)
 
 
-test_fairchem_uma_model_outputs = pytest.mark.skipif(
-    _IMPORT_ERROR is not None or get_token() is None,
-    reason="Requires HuggingFace authentication for UMA model access",
+# Remove once fairchem-core ships per-system pbc and the extra requires that release
+test_fairchem_uma_model_outputs = pytest.mark.xfail(
+    raises=RuntimeError,
+    strict=True,
+    reason="fairchem-core reads state.pbc as one (3,) row, fixed in "
+    "https://github.com/facebookresearch/fairchem/pull/2421",
 )(
-    make_validate_model_outputs_test(
-        model_fixture_name="eqv2_uma_model_pbc", device=DEVICE, dtype=DTYPE
+    pytest.mark.skipif(
+        _IMPORT_ERROR is not None or get_token() is None,
+        reason="Requires HuggingFace authentication for UMA model access",
+    )(
+        make_validate_model_outputs_test(
+            model_fixture_name="eqv2_uma_model_pbc", device=DEVICE, dtype=DTYPE
+        )
     )
 )

@@ -7,6 +7,7 @@ operations and conversion to/from various atomistic formats.
 import copy
 import functools
 import importlib
+import itertools
 import typing
 from collections import defaultdict
 from collections.abc import Callable, Generator, Sequence
@@ -75,6 +76,41 @@ def require_system_idx(system_idx: torch.Tensor | None) -> torch.Tensor:
     return system_idx
 
 
+# Appended to group-layout errors: how to build valid groups from arbitrary labels
+_GROUP_LAYOUT_FIX = (
+    ". To group systems by arbitrary labels, reorder them first: "
+    "`_, groups = torch.unique(labels, return_inverse=True); "
+    "order = torch.argsort(groups, stable=True); state = state[order]; "
+    "state.group_idx = groups[order]`"
+)
+
+
+def _validate_group_idx(value: torch.Tensor, n_systems: int) -> int:
+    """Validate ``group_idx`` and return ``n_groups``.
+
+    Groups are numbered from 0 and each one is a contiguous block of systems, the
+    layout that ``concatenate_states`` builds and that batching and splitting rely on.
+    """
+    if value.shape != (n_systems,):
+        raise ValueError(
+            f"Group indices must have shape (n_systems={n_systems},), "
+            f"got {tuple(value.shape)}"
+        )
+    if n_systems <= 1:  # the common single-system state needs no step check
+        if n_systems == 1 and value.item() != 0:
+            raise ValueError("Group indices must be consecutive integers starting from 0")
+        return n_systems
+    steps = value.diff()
+    bad_steps = ((steps < 0) | (steps > 1)).any().long()
+    first, last, bad = torch.stack([value[0], value[-1], bad_steps]).tolist()
+    if first != 0 or bad:
+        raise ValueError(
+            "Group indices must be consecutive integers starting from 0, with each "
+            "group a contiguous block of systems" + _GROUP_LAYOUT_FIX
+        )
+    return last + 1
+
+
 def _wrap_init_for_extras(cls: type) -> None:
     """Wrap a dataclass __init__ to route unknown kwargs into extras dicts.
 
@@ -120,7 +156,7 @@ def _wrap_init_for_extras(cls: type) -> None:
     cls.__init__ = _wrapped_init  # type: ignore[assignment]
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True)  # noqa: PLR0904
 class SimState:
     """State representation for atomistic systems with batched operations support.
 
@@ -144,11 +180,15 @@ class SimState:
             the row vector convention `[[a1, a2, a3], [b1, b2, b3], [c1, c2, c3]]`
             used by ASE.
         pbc (bool | list[bool] | torch.Tensor): indicates periodic boundary
-            conditions in each axis. If a boolean is provided, all axes are
-            assumed to have the same periodic boundary conditions.
+            conditions per system and axis, stored with shape (n_systems, 3).
+            A boolean, a list of three booleans, or a tensor of shape (3,) is
+            broadcast to all systems.
         atomic_numbers (torch.Tensor): Atomic numbers with shape (n_atoms,)
         system_idx (torch.Tensor): Maps each atom index to its system index.
             Has shape (n_atoms,), must be unique consecutive integers starting from 0.
+        group_idx (torch.Tensor): Maps each system index to its optimizer group index.
+            Has shape (n_systems,), numbered from 0 with each group a contiguous
+            block of systems. Defaults to one group per system.
         constraints (list["Constraint"] | None): List of constraints applied to the
             system. Constraints affect degrees of freedom and modify positions.
 
@@ -164,6 +204,16 @@ class SimState:
         - positions, masses, and atomic_numbers must have shape (n_atoms, 3).
         - cell must be in the conventional matrix form.
         - system indices must be unique consecutive integers starting from 0.
+        - Optimizer groups (`group_idx`): individual cells/frames are indexed by
+          ``system_idx``, while ``group_idx`` binds consecutive coupled systems (such
+          as the images of a Nudged Elastic Band path) into a single optimizer and
+          autobatching unit. Optimizers like FIRE adapt velocities and step sizes
+          per group, and autobatchers keep all systems of a group together while
+          batching independent groups simultaneously. Gradient descent, BFGS and
+          L-BFGS still step each system on its own: a group only converges and
+          batches together, so a system that converged early keeps stepping until
+          its whole group has. Defaults to one group per system
+          (``0..n_systems-1``).
 
     Examples:
         >>> state = initialize_state(
@@ -180,9 +230,10 @@ class SimState:
     positions: torch.Tensor
     masses: torch.Tensor
     cell: torch.Tensor
-    pbc: torch.Tensor  # coerced from bool/list[bool] by __setattr__
     atomic_numbers: torch.Tensor
     system_idx: torch.Tensor = field(default=None)  # type: ignore[assignment]  # coerced from None by __setattr__
+    pbc: torch.Tensor  # coerced from bool/list[bool] by __setattr__
+    group_idx: torch.Tensor = field(default=None)  # type: ignore[assignment]  # coerced from None by __setattr__
     _constraints: list["Constraint"] = field(default_factory=list)
     _system_extras: dict[str, torch.Tensor] = field(default_factory=dict)
     _atom_extras: dict[str, torch.Tensor] = field(default_factory=dict)
@@ -196,9 +247,10 @@ class SimState:
             positions: torch.Tensor,
             masses: torch.Tensor,
             cell: torch.Tensor,
-            pbc: torch.Tensor | list[bool] | bool,
             atomic_numbers: torch.Tensor,
+            pbc: torch.Tensor | list[bool] | bool,
             system_idx: torch.Tensor | None = None,
+            group_idx: torch.Tensor | None = None,
             _constraints: list[Constraint] | None = None,
             _rng: PRNGLike = None,
             **kwargs: Any,
@@ -210,8 +262,9 @@ class SimState:
         "atomic_numbers",
         "system_idx",
     }
-    _system_attributes: ClassVar[set[str]] = {"cell"}
-    _global_attributes: ClassVar[set[str]] = {"pbc", "_rng"}
+    _system_attributes: ClassVar[set[str]] = {"cell", "pbc", "group_idx"}
+    _group_attributes: ClassVar[set[str]] = set()
+    _global_attributes: ClassVar[set[str]] = {"_rng"}
 
     @property
     def rng(self) -> torch.Generator:
@@ -240,10 +293,20 @@ class SimState:
                     else:
                         del extras[name]
                     return
-        if name == "pbc" and not isinstance(value, torch.Tensor):
-            if isinstance(value, bool):
-                value = [value] * 3
-            value = torch.tensor(value, dtype=torch.bool, device=self.device)
+        if name == "pbc":
+            value = torch.as_tensor(
+                [value] * 3 if isinstance(value, bool) else value, device=self.device
+            )
+            if value.dtype != torch.bool:
+                raise TypeError(f"pbc must be a boolean tensor, got {value.dtype}")
+            # Broadcast a single (3,) row to all systems. pbc is declared after
+            # system_idx, so n_systems is available already during __init__.
+            if value.shape == (3,) and getattr(self, "system_idx", None) is not None:
+                # cell may still be a single (3, 3) matrix until __post_init__
+                n_systems = self.cell.shape[0] if self.cell.ndim == 3 else 1
+                value = value.unsqueeze(0).expand(n_systems, -1).contiguous()
+            if "_n_groups" in self.__dict__:  # after __post_init__
+                ts.transforms.check_pbc_shape(value, self.n_systems)
         elif name == "system_idx":
             if value is None:
                 if hasattr(self, "positions"):
@@ -255,6 +318,29 @@ class SimState:
                 steps = value.diff()
                 if value[0] != 0 or ((steps < 0) | (steps > 1)).any():
                     raise ValueError("System indices must be unique consecutive integers")
+        elif name == "group_idx" and (value is not None or "_n_groups" in self.__dict__):
+            if value is None:  # back to the default of one group per system
+                value = torch.arange(self.n_systems, device=self.device)
+            elif not isinstance(value, torch.Tensor):
+                value = torch.as_tensor(value, device=self.__dict__["positions"].device)
+            if (
+                value.is_floating_point()
+                or value.is_complex()
+                or value.dtype == torch.bool
+            ):
+                raise TypeError(f"Group indices must be integers, got {value.dtype}")
+            value = value.to(dtype=torch.int64)
+            # __post_init__ validates the initial value, later assignments here
+            if "_n_groups" in self.__dict__:
+                n_groups = _validate_group_idx(value, self.n_systems)
+                for attr_name in self._group_attributes:
+                    attr_val = self.__dict__.get(attr_name)
+                    if isinstance(attr_val, torch.Tensor) and len(attr_val) != n_groups:
+                        raise ValueError(
+                            f"Group attribute '{attr_name}' leading dim must be "
+                            f"n_groups={n_groups}, got {attr_val.shape[0]}"
+                        )
+                object.__setattr__(self, "_n_groups", n_groups)
         super().__setattr__(name, value)
 
     def __post_init__(self) -> None:  # noqa: C901
@@ -286,9 +372,18 @@ class SimState:
                 f"Cell must have shape (n_systems={n_systems}, 3, 3), "
                 f"got {self.cell.shape}"
             )
+        if self.group_idx is None:
+            group_idx = torch.arange(n_systems, device=self.device)
+            object.__setattr__(self, "group_idx", group_idx)
+            n_groups = n_systems
+        else:
+            n_groups = _validate_group_idx(self.group_idx, n_systems)
+        object.__setattr__(self, "_n_groups", n_groups)
 
         if self.constraints:
             validate_constraints(self.constraints, state=self)
+
+        ts.transforms.check_pbc_shape(self.pbc, n_systems)
 
         # if devices aren't all the same, raise an error, in a clean way
         devices = {
@@ -300,6 +395,7 @@ class SimState:
                 "atomic_numbers",
                 "pbc",
                 "system_idx",
+                "group_idx",
             )
         }
         if len(set(devices.values())) > 1:
@@ -316,6 +412,14 @@ class SimState:
                 raise ValueError(
                     f"System extra '{key}' leading dim must be "
                     f"n_systems={n_systems}, got {val.shape[0]}"
+                )
+        for name, val in get_attrs_for_scope(self, "per-group"):
+            if not isinstance(val, torch.Tensor):
+                continue
+            if val.shape[0] != self.n_groups:
+                raise ValueError(
+                    f"Group attribute '{name}' leading dim must be "
+                    f"n_groups={self.n_groups}, got {val.shape[0]}"
                 )
         for key, val in self._atom_extras.items():
             if key in all_attrs or hasattr(type(self), key):
@@ -334,6 +438,7 @@ class SimState:
         return (
             cls._atom_attributes
             | cls._system_attributes
+            | cls._group_attributes
             | cls._global_attributes
             | {"_constraints", "_system_extras", "_atom_extras"}
         )
@@ -365,12 +470,12 @@ class SimState:
 
     @property
     def system_extras(self) -> dict[str, torch.Tensor]:
-        """Get the system extras."""
+        """The system extras."""
         return self._system_extras
 
     @property
     def atom_extras(self) -> dict[str, torch.Tensor]:
-        """Get the atom extras."""
+        """The atom extras."""
         return self._atom_extras
 
     def has_extras(self, key: str) -> bool:
@@ -409,8 +514,9 @@ class SimState:
 
     @property
     def wrap_positions(self) -> torch.Tensor:
-        """Atomic positions wrapped according to periodic boundary conditions if pbc=True,
-        otherwise returns unwrapped positions with shape (n_atoms, 3).
+        """Atomic positions with shape (n_atoms, 3), wrapped along periodic directions.
+
+        Positions are returned unwrapped if pbc is False in all directions.
         """
         if not self.pbc.any():
             return self.positions
@@ -448,13 +554,18 @@ class SimState:
         return self.cell.shape[0]
 
     @property
+    def n_groups(self) -> int:
+        """Number of optimizer groups in the state."""
+        return self.__dict__["_n_groups"]
+
+    @property
     def volume(self) -> torch.Tensor:
         """Volume of the system."""
         return ts.quantities.cell_volume(self.cell)
 
     @property
     def attributes(self) -> dict[str, Any]:
-        """Get all public attributes of the state."""
+        """All public attributes of the state."""
         return {attr: getattr(self, attr) for attr in self._get_all_attributes()}
 
     @property
@@ -515,7 +626,7 @@ class SimState:
 
     @property
     def constraints(self) -> list[Constraint]:
-        """Get the constraints for the SimState.
+        """The constraints for the SimState.
 
         Returns:
             list["Constraint"]: List of constraints applied to the system.
@@ -548,6 +659,7 @@ class SimState:
         scale_atoms: bool = False,  # noqa: FBT001, FBT002
     ) -> None:
         """Set the unit cell of the system, optionally scaling atomic positions.
+
         Torch version of ASE Atoms.set_cell.
 
         Args:
@@ -717,7 +829,19 @@ class SimState:
         Returns:
             list[SimState]: A list of SimState objects, one per system
         """
-        return _split_state(self)
+        return _split_state(self, by="system")
+
+    def split_groups(self) -> list[Self]:
+        """Split the SimState into a list of single-group SimStates.
+
+        Each returned state holds all systems of one optimizer group, with
+        ``group_idx`` reset to a single group. With the default single-system groups
+        this is equivalent to :meth:`split`.
+
+        Returns:
+            list[SimState]: A list of SimState objects, one per group.
+        """
+        return _split_state(self, by="group")
 
     def pop(self, system_indices: int | list[int] | slice | torch.Tensor) -> list[Self]:
         """Pop off states with the specified system indices.
@@ -742,9 +866,9 @@ class SimState:
         # Get the modified state and popped states
         modified_state, popped_states = _pop_states(self, system_indices)
 
-        # Update all attributes of self with the modified state's attributes
-        for attr_name, attr_value in modified_state.attributes.items():
-            setattr(self, attr_name, attr_value)
+        # Update self atomically from the already-validated modified_state (set-ordered
+        # per-attribute setattr would temporarily mismatch cell/group_idx/group attrs).
+        self.__dict__.update(modified_state.__dict__)
 
         return popped_states
 
@@ -782,9 +906,10 @@ class SimState:
 
         return _slice_state(self, system_indices)
 
-    def __init_subclass__(cls, **kwargs) -> None:
-        """Enforce that all derived states cannot have tensor attributes that can also be
-        None. This is because torch.concatenate cannot concat between a tensor and a None.
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Enforce that derived states have no tensor attributes that can also be None.
+
+        This is because torch.concatenate cannot concat between a tensor and a None.
 
         Also enforce all of child classes's attributes are specified in _atom_attributes,
         _system_attributes, or _global_attributes.
@@ -799,7 +924,7 @@ class SimState:
 
         # exceptions exist because the type hint doesn't actually reflect the real type
         # (since we change their type in the post_init)
-        exceptions = {"system_idx"}
+        exceptions = {"system_idx", "group_idx"}
 
         type_hints = typing.get_type_hints(cls)
         for attr_name, attr_type_hint in type_hints.items():
@@ -824,13 +949,19 @@ class SimState:
     @classmethod
     def _assert_all_attributes_have_defined_scope(cls) -> None:
         all_defined_attributes = (
-            cls._atom_attributes | cls._system_attributes | cls._global_attributes
+            cls._atom_attributes
+            | cls._system_attributes
+            | cls._group_attributes
+            | cls._global_attributes
         )
         # 1) assert that no attribute is defined twice in all_defined_attributes
         duplicates = (
             (cls._atom_attributes & cls._system_attributes)
+            | (cls._atom_attributes & cls._group_attributes)
             | (cls._atom_attributes & cls._global_attributes)
+            | (cls._system_attributes & cls._group_attributes)
             | (cls._system_attributes & cls._global_attributes)
+            | (cls._group_attributes & cls._global_attributes)
         )
         if duplicates:
             raise TypeError(
@@ -895,7 +1026,7 @@ class DeformGradMixin:
 
     @property
     def reference_row_vector_cell(self) -> torch.Tensor:
-        """Get the original unit cell in terms of row vectors."""
+        """The original unit cell in terms of row vectors."""
         return self.reference_cell.mT
 
     @reference_row_vector_cell.setter
@@ -923,6 +1054,24 @@ class DeformGradMixin:
             The deformation gradient
         """
         return self._deform_grad(self.reference_row_vector_cell, self.row_vector_cell)
+
+
+def require_full_pbc(state: SimState, feature: str) -> None:
+    """Raise if any system is not fully periodic.
+
+    Args:
+        state (SimState): The state to validate.
+        feature (str): Name of the feature used in the error message.
+
+    Raises:
+        ValueError: If any system has a non-periodic axis.
+    """
+    if not state.pbc.all():
+        bad = torch.where(~state.pbc.all(dim=1))[0]
+        raise ValueError(
+            f"{feature} requires fully periodic systems; systems "
+            f"{bad.tolist()} have pbc {state.pbc[bad].tolist()}."
+        )
 
 
 def _normalize_system_indices(
@@ -1060,8 +1209,10 @@ def detach_state_graph[T: SimState](state: T) -> T:
 
 
 def _map_tensor_fields(value: Any, fn: Callable[[torch.Tensor], torch.Tensor]) -> Any:
-    """Apply ``fn`` to each tensor field of a dataclass of per-system tensors, such as
-    a ``NoseHooverChain``, returning other values unchanged.
+    """Apply ``fn`` to each tensor field of a dataclass of per-system tensors.
+
+    Works on dataclasses such as a ``NoseHooverChain``; other values are returned
+    unchanged.
     """
     if not is_dataclass(value) or isinstance(value, type):
         return value
@@ -1076,23 +1227,25 @@ def _map_tensor_fields(value: Any, fn: Callable[[torch.Tensor], torch.Tensor]) -
 
 
 def get_attrs_for_scope(
-    state: SimState, scope: Literal["per-atom", "per-system", "global"]
+    state: SimState, scope: Literal["per-atom", "per-system", "per-group", "global"]
 ) -> Generator[tuple[str, Any], None, None]:
     """Get attributes for a given scope.
 
     Args:
         state (SimState): The state to get attributes for
-        scope (Literal["per-atom", "per-system", "global"]): The scope to get
+        scope (Literal["per-atom", "per-system", "per-group", "global"]): Scope to get
             attributes for
 
-    Returns:
-        Generator[tuple[str, Any], None, None]: A generator of attribute names and values
+    Yields:
+        tuple[str, Any]: Attribute names and values
     """
     match scope:
         case "per-atom":
             attr_names = state._atom_attributes  # noqa: SLF001
         case "per-system":
             attr_names = state._system_attributes  # noqa: SLF001
+        case "per-group":
+            attr_names = state._group_attributes  # noqa: SLF001
         case "global":
             attr_names = state._global_attributes  # noqa: SLF001
         case _:
@@ -1106,7 +1259,7 @@ def get_attrs_for_scope(
         yield from state.atom_extras.items()
 
 
-def _filter_attrs_by_index(
+def _filter_attrs_by_index(  # noqa: C901
     state: SimState,
     atom_indices: torch.Tensor,
     system_indices: torch.Tensor,
@@ -1132,12 +1285,27 @@ def _filter_attrs_by_index(
     atom_remap[atom_indices] = torch.arange(len(atom_indices), device=state.device)
     if len(system_indices) == 0:
         system_remap = torch.empty(0, device=state.device, dtype=torch.long)
+        old_group_indices = torch.empty(0, device=state.device, dtype=torch.long)
+        new_group_idx = torch.empty(0, device=state.device, dtype=torch.long)
     else:
         max_idx = int(system_indices.max().item()) + 1
         system_remap = torch.empty(max_idx, device=state.device, dtype=torch.long)
         system_remap[system_indices] = torch.arange(
             len(system_indices), device=state.device
         )
+        if state.n_groups == state.n_systems:  # every system is its own group
+            old_group_indices = system_indices
+            new_group_idx = torch.arange(len(system_indices), device=state.device)
+        else:
+            old_group_indices, new_group_idx = torch.unique_consecutive(
+                state.group_idx[system_indices], return_inverse=True
+            )
+            if len(torch.unique(old_group_indices)) != len(old_group_indices):
+                raise ValueError(
+                    "Selected systems interleave optimizer groups, select the systems "
+                    "of each group as one contiguous block, or clear the groups first "
+                    "with `state.group_idx = None`"
+                )
 
     # select_constraint uses boolean masks (which lose ordering), so we must
     # remap constraint atom_idx / system_idx afterward to match the actual
@@ -1169,10 +1337,20 @@ def _filter_attrs_by_index(
     for name, val in get_attrs_for_scope(state, "per-system"):
         if name in state.system_extras:
             continue
+        if name == "group_idx":
+            filtered_attrs[name] = new_group_idx
+        else:
+            filtered_attrs[name] = (
+                val[system_indices]
+                if isinstance(val, torch.Tensor)
+                else _map_tensor_fields(val, lambda t: t[system_indices] if t.ndim else t)
+            )
+
+    for name, val in get_attrs_for_scope(state, "per-group"):
         filtered_attrs[name] = (
-            val[system_indices]
+            val[old_group_indices]
             if isinstance(val, torch.Tensor)
-            else _map_tensor_fields(val, lambda t: t[system_indices] if t.ndim else t)
+            else _map_tensor_fields(val, lambda t: t[old_group_indices] if t.ndim else t)
         )
 
     filtered_attrs["_system_extras"] = {
@@ -1185,98 +1363,202 @@ def _filter_attrs_by_index(
     return filtered_attrs
 
 
-def _split_state[T: SimState](state: T) -> list[T]:  # noqa: C901
-    """Split a SimState into a list of states, each containing a single system.
-
-    Divides a multi-system state into individual single-system states, preserving
-    appropriate properties for each system.
+def _split_state[T: SimState](
+    state: T, *, by: Literal["system", "group"] = "system"
+) -> list[T]:
+    """Split a SimState into a list of states, one per system or per optimizer group.
 
     Args:
-        state (SimState): The SimState to split
+        state (SimState): The SimState to split.
+        by (Literal["system", "group"]): The granularity to split at.
 
     Returns:
-        list[SimState]: A list of SimState objects, each containing a single
-            system
+        list[SimState]: One SimState per system or per group.
     """
-    system_sizes = state.n_atoms_per_system.tolist()
+    n_atoms_per_system = state.n_atoms_per_system
+    if by == "system":
+        output_system_sizes = [1] * state.n_systems
+        output_atom_sizes = n_atoms_per_system.tolist()
+    else:  # groups are contiguous blocks of systems
+        output_system_sizes = torch.bincount(
+            state.group_idx, minlength=state.n_groups
+        ).tolist()
+        output_atom_sizes = (
+            torch.zeros_like(n_atoms_per_system[: state.n_groups])
+            .index_add_(0, state.group_idx, n_atoms_per_system)
+            .tolist()
+        )
+    n_outputs = len(output_system_sizes)
+    system_offsets = [0, *itertools.accumulate(output_system_sizes)]
 
-    split_per_atom = {}
+    # system_idx and group_idx restart from 0 in every output
+    first_system = torch.tensor(system_offsets[:-1], device=state.device)
+    output_of_system = torch.arange(n_outputs, device=state.device).repeat_interleave(
+        torch.tensor(output_system_sizes, device=state.device)
+    )
+    local_system_idx = state.system_idx - first_system[output_of_system][state.system_idx]
+    split_per_atom = {"system_idx": torch.split(local_system_idx, output_atom_sizes)}
     for attr_name, attr_value in get_attrs_for_scope(state, "per-atom"):
-        if attr_name == "system_idx" or attr_name in state.atom_extras:
-            continue
-        split_per_atom[attr_name] = torch.split(attr_value, system_sizes, dim=0)
+        if attr_name != "system_idx" and attr_name not in state.atom_extras:
+            split_per_atom[attr_name] = torch.split(attr_value, output_atom_sizes)
 
-    split_per_system = {}
+    # Single systems get the default single group without validating it
+    split_per_system = {
+        "group_idx": [None] * n_outputs
+        if by == "system"
+        else torch.zeros_like(state.group_idx).split(output_system_sizes)
+    }
     for attr_name, attr_value in get_attrs_for_scope(state, "per-system"):
-        if attr_name in state.system_extras:
+        if attr_name == "group_idx" or attr_name in state.system_extras:
             continue
         if isinstance(attr_value, torch.Tensor):
-            split_per_system[attr_name] = torch.split(attr_value, 1, dim=0)
+            split_per_system[attr_name] = torch.split(attr_value, output_system_sizes)
         else:  # Non-tensor attributes are replicated, but their tensor fields split
             split_per_system[attr_name] = [
                 _map_tensor_fields(
-                    attr_value, lambda t, i=i: t[i : i + 1] if t.ndim else t
+                    attr_value,
+                    lambda t, start=start, stop=stop: t[start:stop] if t.ndim else t,
                 )
-                for i in range(state.n_systems)
+                for start, stop in itertools.pairwise(system_offsets)
             ]
 
+    # Each output takes the group row of its first system
+    per_group_attrs = list(get_attrs_for_scope(state, "per-group"))
+    group_rows = state.group_idx[first_system].tolist() if per_group_attrs else []
+    for attr_name, attr_value in per_group_attrs:
+        split_per_system[attr_name] = [
+            attr_value[row : row + 1]
+            if isinstance(attr_value, torch.Tensor)
+            else _map_tensor_fields(
+                attr_value, lambda t, row=row: t[row : row + 1] if t.ndim else t
+            )
+            for row in group_rows
+        ]
+
     global_attrs = dict(get_attrs_for_scope(state, "global"))
+    split_system_extras = {
+        key: torch.split(val, output_system_sizes)
+        for key, val in state.system_extras.items()
+    }
+    split_atom_extras = {
+        key: torch.split(val, output_atom_sizes) for key, val in state.atom_extras.items()
+    }
+    system_atom_offsets = (
+        [0, *itertools.accumulate(n_atoms_per_system.tolist())]
+        if state.constraints
+        else []
+    )
 
-    split_system_extras: dict[str, list[torch.Tensor]] = {}
-    for key, val in state.system_extras.items():
-        split_system_extras[key] = list(torch.split(val, 1, dim=0))
-
-    split_atom_extras: dict[str, list[torch.Tensor]] = {}
-    for key, val in state.atom_extras.items():
-        split_atom_extras[key] = list(torch.split(val, system_sizes, dim=0))
-
-    # Create a state for each system
     states: list[T] = []
-    n_systems = len(system_sizes)
-    zero_tensor = torch.tensor([0], device=state.device, dtype=torch.int64)
-    cumsum_atoms = torch.cat((zero_tensor, torch.cumsum(state.n_atoms_per_system, dim=0)))
-    for sys_idx in range(n_systems):
-        # Build per-system attributes (padded attributes stay padded for consistency)
-        per_system_dict = {
-            attr_name: split_per_system[attr_name][sys_idx]
-            for attr_name in split_per_system
-        }
-
-        system_attrs = {
-            # Create a system tensor with all zeros for this system
-            "system_idx": torch.zeros(
-                system_sizes[sys_idx], device=state.device, dtype=torch.int64
-            ),
-            # Add the split per-atom attributes
-            **{
-                attr_name: split_per_atom[attr_name][sys_idx]
-                for attr_name in split_per_atom
-            },
-            # Add the split per-system attributes (with unpadding applied)
-            **per_system_dict,
-            # Add the global attributes
+    for out_idx, (start, stop) in enumerate(itertools.pairwise(system_offsets)):
+        attrs = {
+            **{name: values[out_idx] for name, values in split_per_atom.items()},
+            **{name: values[out_idx] for name, values in split_per_system.items()},
             **global_attrs,
             "_system_extras": {
-                key: split_system_extras[key][sys_idx] for key in split_system_extras
+                key: values[out_idx] for key, values in split_system_extras.items()
             },
             "_atom_extras": {
-                key: split_atom_extras[key][sys_idx] for key in split_atom_extras
+                key: values[out_idx] for key, values in split_atom_extras.items()
             },
+            "_constraints": _split_constraints(
+                state, range(start, stop), system_atom_offsets
+            )
+            if state.constraints
+            else [],
         }
-
-        start_idx = int(cumsum_atoms[sys_idx].item())
-        end_idx = int(cumsum_atoms[sys_idx + 1].item())
-        atom_idx = torch.arange(start_idx, end_idx, device=state.device)
-        new_constraints: list[Constraint] = []
-        for constraint in state.constraints:
-            sub = constraint.select_sub_constraint(atom_idx, sys_idx)
-            if sub is not None:
-                new_constraints.append(sub)
-
-        system_attrs["_constraints"] = new_constraints
-        states.append(type(state)(**system_attrs))
+        states.append(type(state)(**attrs))
 
     return states
+
+
+def _select_systems[T: SimState](state: T, system_mask: torch.Tensor) -> T:
+    """Copy the systems where ``system_mask`` is True, in their order, as a new state."""
+    atom_indices = torch.where(system_mask[state.system_idx])[0]
+    system_indices = torch.where(system_mask)[0]
+    return type(state)(**_filter_attrs_by_index(state, atom_indices, system_indices))
+
+
+def _slice_system_range[T: SimState](
+    state: T, start: int, stop: int, system_atom_offsets: Sequence[int]
+) -> T:
+    """Copy the consecutive systems ``start`` to ``stop - 1`` of a state.
+
+    Unlike indexing, the cost depends only on the size of the slice, not the state.
+
+    Args:
+        state (SimState): The state to slice.
+        start (int): First system of the slice.
+        stop (int): System after the last one of the slice.
+        system_atom_offsets (Sequence[int]): First atom of every system of
+            ``state``, followed by ``n_atoms``.
+
+    Returns:
+        SimState: The systems as a new state, with groups numbered from 0.
+    """
+    atom_start, atom_stop = system_atom_offsets[start], system_atom_offsets[stop]
+    first_group, last_group = state.group_idx[[start, stop - 1]].tolist()
+
+    def take(values: Any, first: int, last: int) -> Any:
+        if isinstance(values, torch.Tensor):
+            return values[first:last].clone()
+        return _map_tensor_fields(
+            values, lambda t: t[first:last].clone() if t.ndim else t
+        )
+
+    attrs: dict[str, Any] = dict(get_attrs_for_scope(state, "global"))
+    for name, val in get_attrs_for_scope(state, "per-atom"):
+        if name not in state.atom_extras:
+            attrs[name] = take(val, atom_start, atom_stop)
+    for name, val in get_attrs_for_scope(state, "per-system"):
+        if name not in state.system_extras:
+            attrs[name] = take(val, start, stop)
+    for name, val in get_attrs_for_scope(state, "per-group"):
+        attrs[name] = take(val, first_group, last_group + 1)
+    attrs["system_idx"] -= start
+    attrs["group_idx"] -= first_group
+    attrs["_system_extras"] = {
+        key: take(val, start, stop) for key, val in state.system_extras.items()
+    }
+    attrs["_atom_extras"] = {
+        key: take(val, atom_start, atom_stop) for key, val in state.atom_extras.items()
+    }
+    attrs["_constraints"] = (
+        _split_constraints(state, range(start, stop), system_atom_offsets)
+        if state.constraints
+        else []
+    )
+    return type(state)(**attrs)
+
+
+def _split_constraints(
+    state: SimState, systems: range, system_atom_offsets: list[int]
+) -> list[Constraint]:
+    """Select the constraints of consecutive systems, relative to their first atom."""
+    per_system_constraints = []
+    for sys_idx in systems:
+        atom_idx = torch.arange(
+            system_atom_offsets[sys_idx],
+            system_atom_offsets[sys_idx + 1],
+            device=state.device,
+        )
+        per_system_constraints.append(
+            [
+                sub
+                for constraint in state.constraints
+                if (sub := constraint.select_sub_constraint(atom_idx, sys_idx))
+                is not None
+            ]
+        )
+    if len(per_system_constraints) == 1:
+        return per_system_constraints[0]
+    # Merge the systems' constraints into one frame, as concatenate_states does
+    n_atoms = [system_atom_offsets[idx + 1] - system_atom_offsets[idx] for idx in systems]
+    return merge_constraints(
+        per_system_constraints,
+        torch.tensor(n_atoms, device=state.device),
+        torch.ones(len(systems), device=state.device, dtype=torch.int64),
+    )
 
 
 def _pop_states[T: SimState](
@@ -1353,15 +1635,13 @@ def _slice_state[T: SimState](state: T, system_indices: list[int] | torch.Tensor
 
     # Build atom indices in requested order (preserves system_indices order)
     system_indices = system_indices.reshape(-1)
-    cumsum = torch.cat(
-        (state.n_atoms_per_system.new_zeros(1), state.n_atoms_per_system.cumsum(0))
-    )
-    atom_indices = torch.cat(
-        [
-            torch.arange(cumsum[i].item(), cumsum[i + 1].item(), device=state.device)
-            for i in system_indices
-        ]
-    )
+    n_atoms_per_system = state.n_atoms_per_system
+    first_atom = n_atoms_per_system.cumsum(0) - n_atoms_per_system
+    counts = n_atoms_per_system[system_indices]
+    # each selected atom's offset from its position in the output
+    shift = first_atom[system_indices] - (counts.cumsum(0) - counts)
+    atom_indices = torch.repeat_interleave(shift, counts)
+    atom_indices += torch.arange(len(atom_indices), device=state.device)
 
     filtered_attrs = _filter_attrs_by_index(state, atom_indices, system_indices)
     return type(state)(**filtered_attrs)
@@ -1370,9 +1650,7 @@ def _slice_state[T: SimState](state: T, system_indices: list[int] | torch.Tensor
 def _pad_before_tail(
     tensor: torch.Tensor, dim: int, size: int, n_tail: int
 ) -> torch.Tensor:
-    """Zero-pad ``tensor`` to ``size`` along ``dim``, keeping its last ``n_tail``
-    entries at the end.
-    """
+    """Zero-pad ``dim`` of ``tensor`` to ``size`` before its last ``n_tail`` entries."""
     pad_shape = list(tensor.shape)
     pad_shape[dim] = size - tensor.shape[dim]
     head, tail = tensor.split([tensor.shape[dim] - n_tail, n_tail], dim=dim)
@@ -1420,17 +1698,23 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
     # Pre-allocate lists for tensors to concatenate
     per_atom_tensors = defaultdict(list)
     per_system_tensors = defaultdict(list)
+    per_group_tensors = defaultdict(list)
     system_extras_tensors: dict[str, list[torch.Tensor]] = defaultdict(list)
     atom_extras_tensors: dict[str, list[torch.Tensor]] = defaultdict(list)
     new_system_indices = []
+    new_group_indices = []
     system_offset = 0
+    group_offset = 0
     num_atoms_per_state = []
 
     # Process all states in a single pass
-    for state in states:
+    for source_state in states:
         # Move state to target device if needed
-        if state.device != target_device:
-            state = state.to(target_device)
+        state = (
+            source_state
+            if source_state.device == target_device
+            else source_state.to(target_device)
+        )
 
         # Collect per-atom properties
         for prop, val in get_attrs_for_scope(state, "per-atom"):
@@ -1441,9 +1725,12 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
 
         # Collect per-system properties
         for prop, val in get_attrs_for_scope(state, "per-system"):
-            if prop in state.system_extras:
+            if prop == "group_idx" or prop in state.system_extras:
                 continue
             per_system_tensors[prop].append(val)
+
+        for prop, val in get_attrs_for_scope(state, "per-group"):
+            per_group_tensors[prop].append(val)
 
         # Collect extras
         for key, val in state.system_extras.items():
@@ -1455,9 +1742,11 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
         num_systems = state.n_systems
         new_indices = state.system_idx + system_offset
         new_system_indices.append(new_indices)
+        new_group_indices.append(state.group_idx + group_offset)
         num_atoms_per_state.append(state.n_atoms)
 
         system_offset += num_systems
+        group_offset += state.n_groups
 
     # Concatenate collected tensors
     for prop, tensors in per_atom_tensors.items():
@@ -1469,7 +1758,7 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
     # Cell optimizer states keep their cell DOFs after the atom DOFs
     has_cell_dofs = "cell_positions" in first_state._system_attributes  # noqa: SLF001
 
-    for prop, tensors in per_system_tensors.items():
+    for prop, tensors in per_system_tensors.items():  # noqa: PLR1702
         # if tensors:
         if isinstance(tensors[0], torch.Tensor):
             # TODO(AG): Is there a clean way to handle this?
@@ -1485,11 +1774,12 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
                     max_size = max(t.shape[-1] for t in tensors)
                     n_tail = 9 if has_cell_dofs else 0
                     padded_tensors = []
-                    for t in tensors:
-                        if t.shape[-1] < max_size:
-                            t = _pad_before_tail(t, 1, max_size, n_tail)
-                            t = _pad_before_tail(t, 2, max_size, n_tail)
-                        padded_tensors.append(t)
+                    for tensor in tensors:
+                        padded = tensor
+                        if padded.shape[-1] < max_size:
+                            padded = _pad_before_tail(padded, 1, max_size, n_tail)
+                            padded = _pad_before_tail(padded, 2, max_size, n_tail)
+                        padded_tensors.append(padded)
                     concatenated[prop] = torch.cat(padded_tensors, dim=0)
                 elif ndim == 4:
                     # Shape [S, H, M, 3] required for L-BFGS history
@@ -1497,22 +1787,26 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
                     max_m = max(t.shape[2] for t in tensors)  # max atoms dim
                     max_h = max(t.shape[1] for t in tensors)  # max history dim
                     padded_tensors = []
-                    for t in tensors:
-                        s_dim, h_dim, m_dim, last_dim = t.shape
+                    for tensor in tensors:
+                        s_dim, h_dim, m_dim, last_dim = tensor.shape
+                        padded = tensor
                         if h_dim == 0:
                             # Special case: empty history, just create new shape
-                            t = torch.zeros(
+                            padded = torch.zeros(
                                 (s_dim, max_h, max_m, last_dim),
-                                device=t.device,
-                                dtype=t.dtype,
+                                device=tensor.device,
+                                dtype=tensor.dtype,
                             )
                         elif m_dim < max_m or h_dim < max_h:
                             pad_h = max_h - h_dim
                             # For [S, H, M, 3]: pad M (dim 2) and H (dim 1)
                             # H is padded at the front, so the newest pair stays last
-                            t = _pad_before_tail(t, 2, max_m, 3 if has_cell_dofs else 0)
-                            t = torch.nn.functional.pad(t, (0, 0, 0, 0, pad_h, 0))
-                        padded_tensors.append(t)
+                            n_tail = 3 if has_cell_dofs else 0
+                            padded = _pad_before_tail(tensor, 2, max_m, n_tail)
+                            padded = torch.nn.functional.pad(
+                                padded, (0, 0, 0, 0, pad_h, 0)
+                            )
+                        padded_tensors.append(padded)
                     concatenated[prop] = torch.cat(padded_tensors, dim=0)
                 else:
                     # Unknown shape, just concatenate without padding
@@ -1533,8 +1827,16 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
         else:  # Non-tensor attributes, take first one (they should all be identical)
             concatenated[prop] = tensors[0]
 
+    for prop, tensors in per_group_tensors.items():
+        concatenated[prop] = (
+            torch.cat(tensors, dim=0)
+            if isinstance(tensors[0], torch.Tensor)
+            else tensors[0]
+        )
+
     # Concatenate system indices
     concatenated["system_idx"] = torch.cat(new_system_indices)
+    concatenated["group_idx"] = torch.cat(new_group_indices)
 
     # Concatenate extras
     concatenated["_system_extras"] = {

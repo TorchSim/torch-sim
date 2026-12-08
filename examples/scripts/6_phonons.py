@@ -88,11 +88,11 @@ final_state = ts.optimize(
     model=model,
     optimizer=ts.Optimizer.fire,
     max_steps=max_steps,
-    init_kwargs=dict(
-        cell_filter=ts.CellFilter.frechet,
-        constant_volume=True,
-        hydrostatic_strain=True,
-    ),
+    init_kwargs={
+        "cell_filter": ts.CellFilter.frechet,
+        "constant_volume": True,
+        "hydrostatic_strain": True,
+    },
 )
 
 log.info(f"Relaxation complete. Final energy: {final_state.energy.item():.4f} eV")
@@ -205,7 +205,7 @@ try:
     bands_dict = ph.get_band_structure_dict()
     log.info("Phonon band structure calculated:")
     log.info(f"  Number of paths: {len(bands_dict['frequencies'])}")
-    log.info(f"  Number of bands: {len(bands_dict['frequencies'][0][0])}")
+    log.info(f"  Number of bands: {len(bands_dict['frequencies'][0][0])}")  # ty: ignore[not-subscriptable]
 
     # Visualize if not in CI mode
     if not SMOKE_TEST:
@@ -221,7 +221,7 @@ try:
             fig_dos.update_layout(
                 xaxis_title="Frequency (THz)",
                 yaxis_title="DOS",
-                font=dict(size=18),
+                font={"size": 18},
                 width=800,
                 height=600,
             )
@@ -239,7 +239,7 @@ try:
             fig_bands.update_layout(
                 xaxis_title="Wave Vector",
                 yaxis_title="Frequency (THz)",
-                font=dict(size=18),
+                font={"size": 18},
                 width=800,
                 height=600,
             )

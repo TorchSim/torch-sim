@@ -162,7 +162,7 @@ def _run_and_compare_optimizers(
                 convergence_fn=convergence_fn,
                 steps_between_swaps=1,
                 fire_flavor="ase_fire",  # optimizer kwargs
-                init_kwargs=dict(cell_filter=cell_filter),
+                init_kwargs={"cell_filter": cell_filter},
                 **optim_kwargs,
             )
             state = updated_ts_state.clone()
@@ -589,7 +589,7 @@ def test_bfgs_vs_ase_parametrized(
                 max_steps=steps,
                 convergence_fn=convergence_fn,
                 steps_between_swaps=1,
-                init_kwargs=dict(cell_filter=cell_filter),
+                init_kwargs={"cell_filter": cell_filter},
             )
             ase_optimizer.run(fmax=force_tol, steps=steps)
 
@@ -665,7 +665,7 @@ def test_lbfgs_vs_ase_parametrized(
                 max_steps=steps,
                 convergence_fn=convergence_fn,
                 steps_between_swaps=1,
-                init_kwargs=dict(cell_filter=cell_filter, alpha=70.0, step_size=1.0),
+                init_kwargs={"cell_filter": cell_filter, "alpha": 70.0, "step_size": 1.0},
                 max_step=0.2,
             )
             ase_optimizer.run(fmax=force_tol, steps=steps)

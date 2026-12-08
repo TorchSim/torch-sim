@@ -29,7 +29,7 @@ import torch_sim as ts
 from torch_sim.autobatching import BinningAutoBatcher
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import OptimState
-from torch_sim.state import SimState
+from torch_sim.state import SimState, require_full_pbc
 from torch_sim.typing import BravaisType
 
 
@@ -124,7 +124,7 @@ def get_bravais_type(  # noqa: PLR0911
 
     # Orthorhombic: a ≠ b ≠ c, alpha = beta = gamma = 90°
     if (
-        abs(alpha - 90) < angle_tol
+        abs(alpha - 90) < angle_tol  # noqa: PLR0916
         and abs(beta - 90) < angle_tol
         and abs(gamma - 90) < angle_tol
         and abs(a - b) > length_tol
@@ -1147,6 +1147,7 @@ def calculate_elastic_tensor(
     Returns:
         torch.Tensor: Elastic tensor
     """
+    require_full_pbc(state, "Elastic tensor calculation")
     device, dtype = state.device, state.dtype
 
     # Calculate deformations for the bravais type

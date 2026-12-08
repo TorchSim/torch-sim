@@ -63,7 +63,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model-path",
         default=None,
-        help="Path to model checkpoint. Uses bundled MACE-MP-0 small if omitted.",
+        help="Path to model checkpoint. Downloads MACE-MP-0b small if omitted.",
     )
     parser.add_argument(
         "--device",
@@ -149,9 +149,9 @@ def load_model(
             mace_mp,
         )
 
-        from torch_sim.models.mace import MaceModel, MaceUrls
+        from torch_sim.models.mace import MaceModel
 
-        path = model_path or MaceUrls.mace_mp_small
+        path = model_path or "small-0b"  # MACE-MP-0b small
         local_path = download_mace_mp_checkpoint(path)
         dtype_str = str(dtype).split(".")[-1]
         model = MaceModel(model=local_path, device=device, dtype=dtype, enable_cueq=False)
@@ -300,7 +300,7 @@ def _save_and_print(all_results: list[dict[str, Any]], model_name: str) -> None:
     results_df.to_csv(csv_path, index=False)
     print(f"\nResults saved to {csv_path}")
 
-    _summary_cols = [
+    candidate_cols = [
         "model",
         "dtype",
         "size",
@@ -310,7 +310,7 @@ def _save_and_print(all_results: list[dict[str, Any]], model_name: str) -> None:
         "fwd_median_s_per_system",
         "ts_speedup_vs_ase",
     ]
-    summary_cols = [c for c in _summary_cols if c in results_df.columns]
+    summary_cols = [c for c in candidate_cols if c in results_df.columns]
     print("\nSummary:")
     print(results_df[summary_cols].to_string(index=False))
     print(json.dumps(all_results, indent=2, default=str))

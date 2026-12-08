@@ -146,7 +146,7 @@ def test_pbc_wrap_batched_orthorhombic(si_double_sim_state: ts.SimState) -> None
 
     # Apply wrapping
     wrapped = tst.pbc_wrap_batched(
-        test_positions, cell=state.cell, system_idx=state.system_idx
+        test_positions, cell=state.cell, system_idx=state.system_idx, pbc=state.pbc
     )
 
     # Check first modified atom is properly wrapped
@@ -193,7 +193,12 @@ def test_pbc_wrap_batched_triclinic() -> None:
     batch = torch.tensor([0, 1], device=DEVICE)
 
     # Apply wrapping
-    wrapped = tst.pbc_wrap_batched(positions, cell=cell, system_idx=batch)
+    wrapped = tst.pbc_wrap_batched(
+        positions,
+        cell=cell,
+        system_idx=batch,
+        pbc=torch.ones(len(cell), 3, dtype=torch.bool, device=DEVICE),
+    )
 
     # Calculate expected results by wrapping each system independently
     expected1 = tst.wrap_positions(positions[0:1], cell1.T)
@@ -223,7 +228,12 @@ def test_pbc_wrap_batched_edge_case() -> None:
     system_idx = torch.tensor([0, 1], device=DEVICE)
 
     # Apply wrapping
-    wrapped = tst.pbc_wrap_batched(positions, cell=cell, system_idx=system_idx)
+    wrapped = tst.pbc_wrap_batched(
+        positions,
+        cell=cell,
+        system_idx=system_idx,
+        pbc=torch.ones(len(cell), 3, dtype=torch.bool, device=DEVICE),
+    )
 
     # Expected results (wrapping to 0.0 rather than 2.0)
     expected = torch.tensor(
@@ -244,28 +254,36 @@ def test_pbc_wrap_batched_invalid_inputs() -> None:
     positions = torch.ones(4, 3, device=DEVICE)
     cell = torch.stack([torch.eye(3, device=DEVICE)] * 2)
     system_idx = torch.tensor([0, 0, 1, 1], device=DEVICE)
+    pbc = torch.ones(2, 3, dtype=torch.bool, device=DEVICE)
 
     # Test integer tensors
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match="floating point"):
         tst.pbc_wrap_batched(
-            torch.ones(4, 3, dtype=torch.int64, device=DEVICE), cell, system_idx
+            torch.ones(4, 3, dtype=torch.int64, device=DEVICE), cell, system_idx, pbc
         )
 
     # Test dimension mismatch - positions
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="dimensionality"):
         tst.pbc_wrap_batched(
             torch.ones(4, 2, device=DEVICE),  # Wrong dimension (2 instead of 3)
             cell,
             system_idx,
+            pbc,
         )
 
     # Test mismatch between system indices and cell
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="number of cells"):
         tst.pbc_wrap_batched(
             positions,
             torch.stack([torch.eye(3, device=DEVICE)] * 3),  # 3 cell but only 2 batches
             system_idx,
+            pbc,
         )
+
+    # pbc must have one row per system: shared, flattened and short rows are rejected
+    for bad_pbc in (pbc[0], pbc.reshape(-1), pbc[:1]):
+        with pytest.raises(ValueError, match=r"pbc must have shape \(2, 3\)"):
+            tst.pbc_wrap_batched(positions, cell, system_idx, bad_pbc)
 
 
 def test_pbc_wrap_batched_multi_atom(si_double_sim_state: ts.SimState) -> None:
@@ -287,7 +305,7 @@ def test_pbc_wrap_batched_multi_atom(si_double_sim_state: ts.SimState) -> None:
 
     # Apply wrapping
     wrapped = tst.pbc_wrap_batched(
-        test_positions, cell=state.cell, system_idx=state.system_idx
+        test_positions, cell=state.cell, system_idx=state.system_idx, pbc=state.pbc
     )
 
     # Check all positions are within the cell boundaries
@@ -322,7 +340,7 @@ def test_pbc_wrap_batched_preserves_relative_positions(
 
     # Apply wrapping
     wrapped = tst.pbc_wrap_batched(
-        test_positions, cell=state.cell, system_idx=state.system_idx
+        test_positions, cell=state.cell, system_idx=state.system_idx, pbc=state.pbc
     )
 
     # Check that relative positions within each system are preserved
@@ -1416,7 +1434,9 @@ def test_unwrap_positions(
 
     # Same cell
     state = ts.nvt_langevin_init(state=sim_state, model=lj_model, kT=kT)
-    state.positions = tst.pbc_wrap_batched(state.positions, state.cell, state.system_idx)
+    state.positions = tst.pbc_wrap_batched(
+        state.positions, state.cell, state.system_idx, state.pbc
+    )
     positions = [state.positions.detach().clone()]
     for _step in range(n_steps):
         state = ts.nvt_langevin_step(model=lj_model, state=state, dt=dt, kT=kT)
@@ -1425,7 +1445,7 @@ def test_unwrap_positions(
     positions = torch.stack(positions)
     wrapped_positions = torch.stack(
         [
-            tst.pbc_wrap_batched(positions, state.cell, state.system_idx)
+            tst.pbc_wrap_batched(positions, state.cell, state.system_idx, state.pbc)
             for positions in positions
         ]
     )
@@ -1440,7 +1460,9 @@ def test_unwrap_positions(
     state = ts.npt_langevin_anisotropic_init(
         state=sim_state, model=lj_model, kT=kT, dt=dt
     )
-    state.positions = tst.pbc_wrap_batched(state.positions, state.cell, state.system_idx)
+    state.positions = tst.pbc_wrap_batched(
+        state.positions, state.cell, state.system_idx, state.pbc
+    )
     positions = [state.positions.detach().clone()]
     cells = [state.cell.detach().clone()]
     for _step in range(n_steps):
@@ -1457,7 +1479,7 @@ def test_unwrap_positions(
     positions = torch.stack(positions)
     wrapped_positions = torch.stack(
         [
-            tst.pbc_wrap_batched(positions, cell, state.system_idx)
+            tst.pbc_wrap_batched(positions, cell, state.system_idx, state.pbc)
             for positions, cell in zip(positions, cells, strict=True)
         ]
     )

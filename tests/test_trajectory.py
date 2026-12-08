@@ -9,6 +9,7 @@ import pytest
 import torch
 
 import torch_sim as ts
+from tests.conftest import DEVICE
 from torch_sim.autobatching import InFlightAutoBatcher
 from torch_sim.integrators import MDState
 from torch_sim.models.interface import ModelInterface
@@ -51,7 +52,7 @@ def test_initialization(test_file: Path) -> None:
     """Test trajectory file initialization."""
     traj = TorchSimTrajectory(test_file, mode="w")
     assert os.path.isfile(test_file)
-    assert traj._file.isopen  # noqa: SLF001
+    assert traj._file.isopen
     traj.close()
 
 
@@ -109,6 +110,26 @@ def test_write_state_multiple(
     assert trajectory.get_array("atomic_numbers").shape == (1, 10)
     assert trajectory.get_array("cell").shape == (2, 3, 3)
     assert trajectory.get_array("pbc").shape == (3,)
+
+
+def test_write_state_selects_system_from_batch(
+    trajectory: TorchSimTrajectory, si_double_sim_state: SimState
+) -> None:
+    """system_index writes only that system's arrays and pbc; batches need it."""
+    batch = si_double_sim_state.clone()
+    batch.pbc = torch.tensor([[True, True, True], [True, True, False]], device=DEVICE)
+    batch.positions[batch.system_idx == 1] += 0.5
+    with pytest.raises(ValueError, match="System index must be specified"):
+        trajectory.write_state(batch, steps=0)
+
+    trajectory.write_state(batch, steps=0, system_index=1)
+    written = trajectory.get_state(0)
+    expected = batch[1]
+    assert written.n_atoms == expected.n_atoms
+    assert written.pbc.tolist() == [[True, True, False]]
+    torch.testing.assert_close(
+        written.positions, expected.positions.to(written.positions)
+    )
 
 
 def test_optional_arrays(trajectory: TorchSimTrajectory, random_state: MDState) -> None:
@@ -187,12 +208,12 @@ def test_invalid_writes(trajectory: TorchSimTrajectory) -> None:
 def test_context_manager(test_file: Path) -> None:
     """Test context manager protocol."""
     with TorchSimTrajectory(test_file, mode="w") as traj:
-        assert traj._file.isopen  # noqa: SLF001
+        assert traj._file.isopen
         rng = np.random.default_rng(seed=0)
         positions = rng.random((10, 3)).astype(np.float32)
         traj.write_arrays({"positions": positions}, steps=0)
 
-    assert not traj._file.isopen  # noqa: SLF001
+    assert not traj._file.isopen
 
 
 def test_get_steps(trajectory: TorchSimTrajectory) -> None:
@@ -459,7 +480,7 @@ def test_get_atoms(trajectory: TorchSimTrajectory, random_state: MDState) -> Non
     np.testing.assert_allclose(
         atoms.get_atomic_numbers(), random_state.atomic_numbers.numpy()
     )
-    np.testing.assert_array_equal(atoms.pbc, random_state.pbc.detach().cpu().numpy())
+    np.testing.assert_array_equal(atoms.pbc, random_state.pbc[0].detach().cpu().numpy())
 
 
 def test_get_state(trajectory: TorchSimTrajectory, random_state: MDState) -> None:
@@ -522,7 +543,7 @@ def test_write_ase_trajectory(
     assert len(ase_traj) == 2
 
     # Test frame contents
-    for _, atoms in enumerate(ase_traj):
+    for atoms in ase_traj:
         # Check basic properties match
         assert len(atoms) == len(random_state.atomic_numbers)
         np.testing.assert_allclose(
@@ -532,7 +553,7 @@ def test_write_ase_trajectory(
         np.testing.assert_allclose(
             atoms.get_atomic_numbers(), random_state.atomic_numbers.numpy()
         )
-        np.testing.assert_array_equal(atoms.pbc, random_state.pbc.numpy())
+        np.testing.assert_array_equal(atoms.pbc, random_state.pbc[0].numpy())
 
     # Clean up
     ase_traj.close()
@@ -753,6 +774,26 @@ def test_property_model_consistency(
         traj.close()
 
 
+def test_reporter_mixed_pbc_batch(
+    ar_supercell_sim_state: SimState, benzene_sim_state: SimState, tmp_path: Path
+) -> None:
+    """Each per-system trajectory file stores that system's (3,) pbc row."""
+    state = ts.concatenate_states([ar_supercell_sim_state, benzene_sim_state])
+    filenames = [tmp_path / "periodic.hdf5", tmp_path / "molecule.hdf5"]
+    reporter = TrajectoryReporter(filenames, state_frequency=1)
+    reporter.report(state, 0)
+    reporter.close()
+
+    expected_rows = ([True] * 3, [False] * 3)
+    for filename, expected in zip(filenames, expected_rows, strict=True):
+        with TorchSimTrajectory(filename, mode="r") as traj:
+            pbc_arr = traj.get_array("pbc")
+            assert pbc_arr.shape == (3,)
+            assert pbc_arr.tolist() == expected
+            round_trip = traj.get_state(frame=0)
+        assert round_trip.pbc.tolist() == [expected]
+
+
 def test_reporter_with_model(
     si_double_sim_state: SimState, tmp_path: Path, lj_model: LennardJonesModel
 ) -> None:
@@ -883,12 +924,12 @@ def test_optimize_append_to_trajectory(
         )
 
         for traj in trajectory_reporter.trajectories:
-            with TorchSimTrajectory(traj.filename, mode="r") as traj:
+            with TorchSimTrajectory(traj.filename, mode="r") as read_traj:
                 # Check that the trajectory file has 5 frames
-                np.testing.assert_allclose(traj.get_steps("positions"), range(6))
+                np.testing.assert_allclose(read_traj.get_steps("positions"), range(6))
 
         trajectory_reporter_2 = ts.TrajectoryReporter(
-            traj_files, state_frequency=1, trajectory_kwargs=dict(mode="a")
+            traj_files, state_frequency=1, trajectory_kwargs={"mode": "a"}
         )
         _ = ts.optimize(
             system=opt_state,
@@ -899,9 +940,9 @@ def test_optimize_append_to_trajectory(
             steps_between_swaps=100,
         )
         for traj in trajectory_reporter_2.trajectories:
-            with TorchSimTrajectory(traj.filename, mode="r") as traj:
+            with TorchSimTrajectory(traj.filename, mode="r") as read_traj:
                 # Check that the trajectory file now has 7 frames
-                np.testing.assert_allclose(traj.get_steps("positions"), range(8))
+                np.testing.assert_allclose(read_traj.get_steps("positions"), range(8))
 
 
 def test_integrate_append_to_trajectory(
@@ -931,12 +972,12 @@ def test_integrate_append_to_trajectory(
         )
 
         for traj in trajectory_reporter.trajectories:
-            with TorchSimTrajectory(traj.filename, mode="r") as traj:
+            with TorchSimTrajectory(traj.filename, mode="r") as read_traj:
                 # Check that the trajectory file has 5 frames
-                np.testing.assert_allclose(traj.get_steps("positions"), range(6))
+                np.testing.assert_allclose(read_traj.get_steps("positions"), range(6))
 
         trajectory_reporter_2 = ts.TrajectoryReporter(
-            traj_files, state_frequency=1, trajectory_kwargs=dict(mode="a")
+            traj_files, state_frequency=1, trajectory_kwargs={"mode": "a"}
         )
         # run 7 more steps of integration.
         _ = ts.integrate(
@@ -949,9 +990,9 @@ def test_integrate_append_to_trajectory(
             trajectory_reporter=trajectory_reporter_2,
         )
         for traj in trajectory_reporter_2.trajectories:
-            with TorchSimTrajectory(traj.filename, mode="r") as traj:
+            with TorchSimTrajectory(traj.filename, mode="r") as read_traj:
                 # Check that the trajectory file now has 12 (5 + 7) frames
-                np.testing.assert_allclose(traj.get_steps("positions"), range(13))
+                np.testing.assert_allclose(read_traj.get_steps("positions"), range(13))
 
 
 def test_truncate_trajectory(
@@ -991,7 +1032,7 @@ def test_truncate_trajectory(
                 target_length = 4
                 target_steps = [0, 1, 2, 3]
                 # Special cases: global arrays
-                if array_name in ["atomic_numbers", "masses"]:
+                if array_name in {"atomic_numbers", "masses"}:
                     target_length = 1
                     target_steps = [0]
                 if array_name == "pbc":
@@ -1105,7 +1146,7 @@ def test_integrate_uneven_trajectory_append(
             traj.truncate_to_step(3)
 
         trajectory_reporter_2 = ts.TrajectoryReporter(
-            traj_files, state_frequency=1, trajectory_kwargs=dict(mode="a")
+            traj_files, state_frequency=1, trajectory_kwargs={"mode": "a"}
         )
         # Should raise a ValueError:
         with pytest.raises(
@@ -1199,7 +1240,7 @@ def _run_integrate(
         traj_files,
         state_frequency=state_freq,
         prop_calculators={prop_freq: {"potential_energy": lambda state: state.energy}},
-        trajectory_kwargs=dict(mode=mode),
+        trajectory_kwargs={"mode": mode},
     )
     return ts.integrate(
         system=system,

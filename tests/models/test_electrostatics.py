@@ -39,7 +39,7 @@ def _make_charged_state(
     charges = torch.empty(n, dtype=dtype, device=device)
     charges[::2] = 1.0
     charges[1::2] = -1.0
-    state._atom_extras["partial_charges"] = charges  # noqa: SLF001
+    state._atom_extras["partial_charges"] = charges
     return state
 
 
@@ -64,7 +64,7 @@ def _add_partial_charges(state: ts.SimState) -> ts.SimState:
     charges = torch.zeros(n, dtype=state.positions.dtype, device=state.device)
     charges[::2] = 0.5
     charges[1::2] = -0.5
-    state._atom_extras["partial_charges"] = charges  # noqa: SLF001
+    state._atom_extras["partial_charges"] = charges
     return state
 
 
@@ -108,6 +108,49 @@ def test_dsf_nonzero_energy() -> None:
 @pytest.mark.parametrize(
     ("model_cls", "kwargs"),
     [
+        pytest.param(EwaldModel, {"cutoff": 8.0, "accuracy": 1e-6}, id="ewald"),
+        pytest.param(
+            PMEModel,
+            {"cutoff": 8.0, "accuracy": 1e-6, "mesh_spacing": 1.0},
+            id="pme",
+        ),
+    ],
+)
+def test_mixed_pbc_batch_matches_systems_alone(
+    model_cls: type[EwaldModel | PMEModel],
+    kwargs: dict[str, float],
+    benzene_sim_state: ts.SimState,
+) -> None:
+    """A batch mixing bulk, slab and molecule matches each system evaluated alone."""
+    model = model_cls(
+        **kwargs,
+        device=DEVICE,
+        dtype=DTYPE,
+        compute_forces=True,
+        compute_stress=True,
+    )
+    bulk = _make_charged_state()
+    slab = bulk.clone()
+    slab.pbc = [True, True, False]
+    molecule = _add_partial_charges(benzene_sim_state)
+    systems = [bulk, slab, molecule]
+
+    out = model(ts.concatenate_states(systems))
+    atom_start = 0
+    for sys_idx, system in enumerate(systems):
+        ref = model(system)
+        atoms = slice(atom_start, atom_start + system.n_atoms)
+        torch.testing.assert_close(out["energy"][sys_idx], ref["energy"][0])
+        torch.testing.assert_close(out["forces"][atoms], ref["forces"])
+        torch.testing.assert_close(out["stress"][sys_idx], ref["stress"][0])
+        atom_start += system.n_atoms
+    # the slab correction must apply to the slab only
+    assert not torch.allclose(out["energy"][0], out["energy"][1])
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "kwargs"),
+    [
         pytest.param(DSFCoulombModel, {"cutoff": 8.0, "alpha": 0.2}, id="dsf"),
         pytest.param(EwaldModel, {"cutoff": 8.0, "accuracy": 1e-6}, id="ewald"),
         pytest.param(
@@ -140,7 +183,7 @@ def test_electrostatics_stress_matches_finite_strain_sign(
         pbc=True,
         atomic_numbers=torch.tensor([11, 17, 11, 17], dtype=torch.int64, device=DEVICE),
     )
-    state._atom_extras["partial_charges"] = charges  # noqa: SLF001
+    state._atom_extras["partial_charges"] = charges
 
     model = model_cls(
         **kwargs,
@@ -165,7 +208,7 @@ def test_electrostatics_stress_matches_finite_strain_sign(
             atomic_numbers=state.atomic_numbers,
             system_idx=state.system_idx,
         )
-        strained_state._atom_extras["partial_charges"] = charges  # noqa: SLF001
+        strained_state._atom_extras["partial_charges"] = charges
         return model(strained_state)["energy"][0]
 
     step = 1e-3
@@ -276,7 +319,7 @@ def test_slab_matches_2d_lattice_sum(model_cls: type[EwaldModel | PMEModel]) -> 
         pbc=[True, True, False],
         atomic_numbers=torch.tensor([11, 17, 11, 17], dtype=torch.int64, device=DEVICE),
     )
-    state._atom_extras["partial_charges"] = charges  # noqa: SLF001
+    state._atom_extras["partial_charges"] = charges
 
     model = model_cls(device=DEVICE, dtype=DTYPE)
     out = model(state)

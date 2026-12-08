@@ -63,8 +63,8 @@ def torchsim_nl(
 
     Args:
         positions: Atomic positions tensor [n_atoms, 3]
-        cell: Unit cell vectors [n_systems, 3, 3] or [3, 3]
-        pbc: Boolean tensor [n_systems, 3] or [3]
+        cell: Row-vector cells [n_systems, 3, 3]
+        pbc: Boolean tensor [n_systems, 3]
         cutoff: Maximum distance for considering atoms as neighbors
         system_idx: Tensor [n_atoms] indicating which system each atom belongs to
         self_interaction: If True, include self-pairs. Default: False
@@ -85,8 +85,7 @@ def torchsim_nl(
         - Fallback works on NVIDIA CUDA, AMD ROCm, and CPU
         - For non-periodic systems (pbc=False), shifts will be zero vectors
         - The neighbor list includes both (i,j) and (j,i) pairs
-        - Accepts both single-system [3, 3] or batched [n_systems, 3, 3] cell formats
-        - Accepts both single [3] or batched [n_systems, 3] PBC formats
+        - cell must be [n_systems, 3, 3] and pbc [n_systems, 3], one per system
     """
     if ALCHEMIOPS_AVAILABLE:
         return alchemiops_nl_n2(
@@ -112,7 +111,6 @@ def torchsim_nl(
 
 __all__ = [
     "ALCHEMIOPS_AVAILABLE",
-    "ALCHEMIOPS_TORCH_AVAILABLE",
     "VESIN_AVAILABLE",
     "VESIN_TORCHSCRIPT_AVAILABLE",
     "alchemiops_nl_cell_list",

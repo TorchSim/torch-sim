@@ -1,5 +1,7 @@
 """Electric-field corrections for polarization-aware models."""
 
+from typing import Any
+
 import torch
 
 from torch_sim.models.interface import ModelInterface
@@ -8,8 +10,7 @@ from torch_sim.typing import AtomExtras, SystemExtras
 
 
 class UniformPolarizationModel(ModelInterface):
-    """Calculates the energy and force contributions from the application
-    of a constant electric field to a polarizable system.
+    """Energy and force terms from a constant electric field on a polarizable system.
 
     This model is intended to run after an upstream model inside
     :class:`~torch_sim.models.interface.SerialSumModel`.
@@ -119,7 +120,7 @@ class UniformPolarizationModel(ModelInterface):
                 field[state.system_idx],
             )
 
-    def forward(self, state: SimState, **kwargs) -> dict[str, torch.Tensor]:
+    def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
         """Return additive uniform-field corrections for a polarization model."""
         del kwargs
         output: dict[str, torch.Tensor] = {
