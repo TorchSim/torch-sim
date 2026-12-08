@@ -153,12 +153,13 @@ jobs:
       - name: Run example
         if: ${{ !contains(matrix.example, 'fairchem') || github.event.pull_request.head.repo.fork == false }}
         env:
+          EXAMPLE: ${{ matrix.example }}
           HF_TOKEN: ${{ secrets.HUGGING_FACE_TOKEN }}
         run: |
-          if [[ "${{ matrix.example }}" == *"fairchem"* ]]; then
+          if [[ "$EXAMPLE" == *"fairchem"* ]]; then
             uv pip install huggingface_hub --system
           fi
-          uv run --with-editable . ${{ matrix.example }}
+          uv run --with-editable . "$EXAMPLE"
 
   all-required-pass:
     if: always()
@@ -166,13 +167,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check all required jobs passed
-        run: |
-          if [[ "${{ needs.test-core.result }}" != "success" ]]; then
-            echo "test-core failed or was cancelled"
-            exit 1
-          fi
-          if [[ "${{ needs.test-examples.result }}" != "success" ]]; then
-            echo "test-examples failed or was cancelled"
-            exit 1
-          fi
-          echo "All required jobs passed"
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'map_values(.result) | ., all(.[]; . == "success")' <<< "$NEEDS"
