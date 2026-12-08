@@ -4,57 +4,57 @@
 ## Unreleased
 
 ### Breaking Changes
-* `CorrelationCalculator` no longer mean-centers each window, so properties must have zero mean, and divides lag k by its N - k overlapping samples (unbiased estimator). Correlations are computed when requested rather than on every `update`, and the `correlations` and `cross_correlations` attributes are gone: use `get_auto_correlations()` and `get_cross_correlations()`. Normalized cross-correlations divide by `sqrt(C_aa(0) * C_bb(0))`.
-* `HeatFluxAutoCorrelation` raises unless its model outputs per-atom `energies` and `stresses` (e.g. built with `compute_stress=True`, `per_atom_energies=True` and `per_atom_stresses=True`, or a `SumModel` of such models) instead of switching them on in the user's model.
-* `fire_init` no longer takes `fire_flavor`, which it validated but never used: pass the flavor to `fire_step` (or as an `optimize` step kwarg).
-* Optimizer inits raise `TypeError` on keyword arguments they would ignore: extra kwargs without a `cell_filter`, and unknown cell filter options such as a misspelled `hydrostatic_strain`.
-* `integrate` converts the units of annotated kwargs for `(init, step)` tuples too, as it already did for `Integrator` members: callers who pre-converted `tau`, `gamma`, `external_pressure` etc. for the tuple form must pass them in user units. `INTEGRATOR_KWARG_UNITS` and `IntegratorKwargUnits` are removed.
-* `optimize` re-initializes an optimizer state unless it is the state this optimizer's init would build from `init_kwargs` (state type, cell filter and its stored settings: `scalar_pressure`, `hydrostatic_strain`, `constant_volume`, `cell_factor`, `frechet_method`), so switching optimizers or adding or changing a cell filter or pressure between calls now takes effect. Other init kwargs (e.g. FIRE's `dt_start`, BFGS's `max_step`, L-BFGS's `step_size`) keep the state's values when continuing: pass `SimState.from_state(state)` to re-initialize with new ones.
-* `SimState` indexing and `pop` treat boolean lists and tensors as system masks: `state[[True, False]]` now selects system 0 instead of systems 1 and 0.
-* `nve_init` returns an `NVEState`, whose temperature counts 3N - 3 degrees of freedom like the Nosé-Hoover, V-rescale and C-rescale states, since NVE keeps the total momentum at zero. These momentum-conserving inits also remove the center-of-mass momentum from momenta they continue from, e.g. after Langevin, which thermalizes it. Freshly sampled NVE temperatures of N-atom systems read N / (N - 1) higher than before.
-* `concatenate_states` requires states of exactly the same type, so e.g. an `NVEState` and an `MDState`, which count degrees of freedom differently, no longer merge into one of them.
-* `VelocityAutoCorrelation` and `HeatFluxAutoCorrelation` raise `ValueError` when the atoms per system or atomic numbers change between samples, e.g. when one calculator is shared across autobatched runs, instead of mixing them. Swaps between systems of equal size and composition go undetected.
-* Trajectory property calculators run once per report on the whole batch and must return one row per system or per atom (any shape for a single system); other shapes raise `ValueError`. `report_final_frame` requires a single-system state.
-* `SumModel` and `SerialSumModel` sum per-atom `energies` and `stresses`, and raise when only some children produce an additive output instead of returning a partial sum.
-* `particle_life_pair_force` repels at short range and scales the hump by `sigma`; `ParticleLifeModel` defaults `cutoff` to `sigma` and rejects unknown kwargs.
+* `CorrelationCalculator` no longer mean-centers each window, so properties must have zero mean, and divides lag k by its N - k overlapping samples (unbiased estimator). Correlations are computed when requested rather than on every `update`, and the `correlations` and `cross_correlations` attributes are gone: use `get_auto_correlations()` and `get_cross_correlations()`. Normalized cross-correlations divide by `sqrt(C_aa(0) * C_bb(0))`. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `HeatFluxAutoCorrelation` raises unless its model outputs per-atom `energies` and `stresses` (e.g. built with `compute_stress=True`, `per_atom_energies=True` and `per_atom_stresses=True`, or a `SumModel` of such models) instead of switching them on in the user's model. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `fire_init` no longer takes `fire_flavor`, which it validated but never used: pass the flavor to `fire_step` (or as an `optimize` step kwarg). (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* Optimizer inits raise `TypeError` on keyword arguments they would ignore: extra kwargs without a `cell_filter`, and unknown cell filter options such as a misspelled `hydrostatic_strain`. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `integrate` converts the units of annotated kwargs for `(init, step)` tuples too, as it already did for `Integrator` members: callers who pre-converted `tau`, `gamma`, `external_pressure` etc. for the tuple form must pass them in user units. `INTEGRATOR_KWARG_UNITS` and `IntegratorKwargUnits` are removed. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `optimize` re-initializes an optimizer state unless it is the state this optimizer's init would build from `init_kwargs` (state type, cell filter and its stored settings: `scalar_pressure`, `hydrostatic_strain`, `constant_volume`, `cell_factor`, `frechet_method`), so switching optimizers or adding or changing a cell filter or pressure between calls now takes effect. Other init kwargs (e.g. FIRE's `dt_start`, BFGS's `max_step`, L-BFGS's `step_size`) keep the state's values when continuing: pass `SimState.from_state(state)` to re-initialize with new ones. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `SimState` indexing and `pop` treat boolean lists and tensors as system masks: `state[[True, False]]` now selects system 0 instead of systems 1 and 0. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `nve_init` returns an `NVEState`, whose temperature counts 3N - 3 degrees of freedom like the Nosé-Hoover, V-rescale and C-rescale states, since NVE keeps the total momentum at zero. These momentum-conserving inits also remove the center-of-mass momentum from momenta they continue from, e.g. after Langevin, which thermalizes it. Freshly sampled NVE temperatures of N-atom systems read N / (N - 1) higher than before. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `concatenate_states` requires states of exactly the same type, so e.g. an `NVEState` and an `MDState`, which count degrees of freedom differently, no longer merge into one of them. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `VelocityAutoCorrelation` and `HeatFluxAutoCorrelation` raise `ValueError` when the atoms per system or atomic numbers change between samples, e.g. when one calculator is shared across autobatched runs, instead of mixing them. Swaps between systems of equal size and composition go undetected. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* Trajectory property calculators run once per report on the whole batch and must return one row per system or per atom (any shape for a single system); other shapes raise `ValueError`. `report_final_frame` requires a single-system state. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `SumModel` and `SerialSumModel` sum per-atom `energies` and `stresses`, and raise when only some children produce an additive output instead of returning a partial sum. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `particle_life_pair_force` repels at short range and scales the hump by `sigma`; `ParticleLifeModel` defaults `cutoff` to `sigma` and rejects unknown kwargs. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 
 ### Bug Fixes
-* Fix the heat current in `HeatFluxAutoCorrelation`: include kinetic energy, use the Voigt order `calc_heat_flux` expects, and convert per-atom stresses to energy units.
-* `VelocityAutoCorrelation` and `HeatFluxAutoCorrelation` average over atoms, components and windows before normalizing, removing a downward bias from per-component normalization.
-* Fix the ambient-pressure sign in `get_elastic_coeffs`, which gave wrong elastic constants for one-sided strains of pre-stressed crystals.
-* Fix the inverted energy check in `a2c.valid_subcell`.
-* Nosé-Hoover, V-rescale and C-rescale count the center-of-mass degrees of freedom once: no longer twice when re-initialized from a thermostat state, and not on top of `FixCom` or `FixAtoms`. Single-atom systems keep all 3.
-* Momenta sampled by MD inits go through the state's constraints, so atoms fixed by `FixAtoms` start at rest.
-* NVT and NPT Langevin inits keep the sampled center-of-mass momentum, which Langevin noise thermalizes, instead of starting (N - 1) / N too cold.
-* L-BFGS skips history pairs without positive curvature, which could make it step uphill.
-* Cell filters with `hydrostatic_strain` or `constant_volume` work when torch's default dtype differs from the model's.
-* `initialize_state` honors `device` and `dtype` for a list of states.
-* `state_to_phonopy` keeps per-atom masses.
-* `charge` and `spin` stay system extras for single-atom systems.
-* `optimize` reopens the right trajectory files when resuming with a partial in-flight batch.
-* `integrate`, `optimize` and `static` accept a `TrajectoryReporter` without files.
-* Stateful property calculators such as `VelocityAutoCorrelation` no longer mix systems when each system has its own trajectory file, nor sample the last step twice when the final frame is forced, and the default `kinetic_energy` property is per system.
-* `matrix_log_33` treats nearly equal eigenvalues as repeated, fixing errors up to 1e-4 that stalled cell relaxations with `FixSymmetry`.
-* The default alchemiops neighbor list sizes its buffer from the system density, with headroom for liquids, and retries with the reported count instead of overflowing at high density.
-* `build_triplets` returns correct `trip_out_agg` indices.
-* Pair potentials with an asymmetric `pair_fn` and a full neighbor list give conservative forces.
+* Fix the heat current in `HeatFluxAutoCorrelation`: include kinetic energy, use the Voigt order `calc_heat_flux` expects, and convert per-atom stresses to energy units. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `VelocityAutoCorrelation` and `HeatFluxAutoCorrelation` average over atoms, components and windows before normalizing, removing a downward bias from per-component normalization. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* Fix the ambient-pressure sign in `get_elastic_coeffs`, which gave wrong elastic constants for one-sided strains of pre-stressed crystals. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* Fix the inverted energy check in `a2c.valid_subcell`. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* Nosé-Hoover, V-rescale and C-rescale count the center-of-mass degrees of freedom once: no longer twice when re-initialized from a thermostat state, and not on top of `FixCom` or `FixAtoms`. Single-atom systems keep all 3. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* Momenta sampled by MD inits go through the state's constraints, so atoms fixed by `FixAtoms` start at rest. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* NVT and NPT Langevin inits keep the sampled center-of-mass momentum, which Langevin noise thermalizes, instead of starting (N - 1) / N too cold. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* L-BFGS skips history pairs without positive curvature, which could make it step uphill. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* Cell filters with `hydrostatic_strain` or `constant_volume` work when torch's default dtype differs from the model's. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `initialize_state` honors `device` and `dtype` for a list of states. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `state_to_phonopy` keeps per-atom masses. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `charge` and `spin` stay system extras for single-atom systems. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `optimize` reopens the right trajectory files when resuming with a partial in-flight batch. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `integrate`, `optimize` and `static` accept a `TrajectoryReporter` without files. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* Stateful property calculators such as `VelocityAutoCorrelation` no longer mix systems when each system has its own trajectory file, nor sample the last step twice when the final frame is forced, and the default `kinetic_energy` property is per system. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `matrix_log_33` treats nearly equal eigenvalues as repeated, fixing errors up to 1e-4 that stalled cell relaxations with `FixSymmetry`. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* The default alchemiops neighbor list sizes its buffer from the system density, with headroom for liquids, and retries with the reported count instead of overflowing at high density. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `build_triplets` returns correct `trip_out_agg` indices. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* Pair potentials with an asymmetric `pair_fn` and a full neighbor list give conservative forces. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 
 ## v0.6.2
 
 This patch release adds a C-rescale barostat, improves trajectory reporting and Pymatgen IO support, and fixes optimizer, autobatching, and ASE FIRE deformation behavior.
 
 ### New Features
-* Add a C-rescale barostat for temperature control during NPT simulations.
-* Support system and atom extras in Pymatgen IO functions.
-* Improve trajectory reporter functionality and coverage.
+* Add a C-rescale barostat for temperature control during NPT simulations by @PascalSalzbrenner in [#601](https://github.com/TorchSim/torch-sim/pull/601)
+* Support system and atom extras in Pymatgen IO functions by @akwarii in [#605](https://github.com/TorchSim/torch-sim/pull/605)
+* Improve trajectory reporter functionality and coverage by @PascalSalzbrenner in [#599](https://github.com/TorchSim/torch-sim/pull/599)
 
 ### Enhancements
-* Free cached memory during batch-size probing to reduce peak memory use.
-* Restore tutorial examples to MACE-MPA-0 to match their docstrings.
+* Free cached memory during batch-size probing to reduce peak memory use by @avnoordenne in [#596](https://github.com/TorchSim/torch-sim/pull/596)
+* Restore tutorial examples to MACE-MPA-0 to match their docstrings by @lil-lon in [#607](https://github.com/TorchSim/torch-sim/pull/607)
 
 ### Bug Fixes
-* Fix forces from ASE FIRE optimization with deformable cells.
-* Improve optimizer and cell-filter handling across FIRE, BFGS, and L-BFGS workflows.
+* Fix forces from ASE FIRE optimization with deformable cells by @curtischong in [#602](https://github.com/TorchSim/torch-sim/pull/602)
+* Improve optimizer and cell-filter handling across FIRE, BFGS, and L-BFGS workflows by @curtischong in [#602](https://github.com/TorchSim/torch-sim/pull/602)
 
 ## v0.6.1
 
