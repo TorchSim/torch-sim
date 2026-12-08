@@ -1,5 +1,7 @@
 """Shared fixtures for the enhanced-sampling tests."""
 
+from typing import Literal
+
 import pytest
 import torch
 from ase.build import molecule
@@ -107,7 +109,7 @@ class RecordingReporter(TrajectoryReporter):
         self.models: list[ModelInterface | None] = []
 
     @property
-    def mode(self) -> str:
+    def mode(self) -> Literal["r", "w", "a"]:
         """Write mode, which integrate checks for resuming."""
         return "w"
 

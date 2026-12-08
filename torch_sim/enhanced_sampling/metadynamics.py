@@ -83,14 +83,14 @@ class LogFermiWallModel(ModelInterface):
         center = torch.as_tensor(
             [0.0, 0.0, 0.0] if center is None else center, device=device, dtype=dtype
         )
-        if center.shape[-1:] != (3,) or center.ndim not in (1, 2):
+        if center.shape[-1:] != (3,) or center.ndim not in {1, 2}:
             raise ValueError(
                 f"center must have shape [3] or [n_systems, 3], got {center.shape}"
             )
         self.center = center.reshape(-1, 3)
         self.energy_label = energy_label
 
-    def forward(self, state: SimState, **_kwargs) -> dict[str, torch.Tensor]:
+    def forward(self, state: SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
         """Return wall energies [n_systems] and analytic forces [n_atoms, 3]."""
         n_systems, system_idx = state.n_systems, state.system_idx
         center = _per_system(self.center, n_systems, "center")[system_idx]
@@ -130,7 +130,7 @@ def _positive(
 
 def _per_system(values: torch.Tensor, n_systems: int, name: str) -> torch.Tensor:
     """Expand a shared or per-system parameter [1 or n_systems, ...] to n_systems."""
-    if len(values) not in (1, n_systems):
+    if len(values) not in {1, n_systems}:
         raise ValueError(f"{name} has {len(values)} values for {n_systems} systems")
     return values.expand(n_systems, *values.shape[1:])
 
@@ -326,7 +326,7 @@ class RMSDBiasModel(ModelInterface):
         refs = ref if self.refs is None else torch.cat([self.refs, ref])
         self.refs = refs[-self.n_refs :]
 
-    def forward(self, state: SimState, **_kwargs) -> dict[str, torch.Tensor]:
+    def forward(self, state: SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
         """Return bias energies [n_systems] and forces [n_atoms, 3].
 
         Deposits the current structure afterwards on deposition calls.

@@ -19,6 +19,10 @@ import torch
 from torch import nn
 
 
+# fewest samples with a nonzero skewness: that of one or two samples is always zero
+MIN_SKEWNESS_SAMPLES = 3
+
+
 @dataclass(frozen=True)
 class SkewencoderConfig:
     """Architecture and training settings of a :class:`Skewencoder`.
@@ -61,8 +65,8 @@ class SkewencoderConfig:
         for name in ("input_dim", "max_epochs", "patience"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name}={getattr(self, name)} must be >= 1")
-        if self.batch_size < 3:
-            raise ValueError(f"{self.batch_size=} must be >= 3")
+        if self.batch_size < MIN_SKEWNESS_SAMPLES:
+            raise ValueError(f"{self.batch_size=} must be >= {MIN_SKEWNESS_SAMPLES}")
 
 
 def _mlp(dims: list[int], activation: str) -> nn.Sequential:
@@ -199,8 +203,8 @@ class Skewencoder(nn.Module):
             self.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay
         )
         n_global, n_local = len(global_x), len(local_x)
-        if n_local < 3:
-            raise ValueError(f"{n_local=} must be >= 3 for a nonzero skewness")
+        if n_local < MIN_SKEWNESS_SAMPLES:
+            raise ValueError(f"{n_local=} must be >= {MIN_SKEWNESS_SAMPLES}")
         device = global_x.device
         best_loss, n_stale, n_epochs = math.inf, 0, 0
         while n_epochs < cfg.max_epochs and n_stale < cfg.patience:

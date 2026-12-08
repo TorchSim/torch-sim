@@ -20,6 +20,7 @@ import torch
 
 import torch_sim as ts
 from torch_sim.enhanced_sampling.skewencoder import (
+    MIN_SKEWNESS_SAMPLES,
     Skewencoder,
     SkewencoderConfig,
     SkewencoderTrainingReport,
@@ -38,9 +39,6 @@ if TYPE_CHECKING:
     from torch_sim.state import SimState, StateLike
     from torch_sim.trajectory import TrajectoryReporter
 
-
-# fewest descriptor samples per segment: the skewness of two is always zero
-_MIN_SEGMENT_SAMPLES = 3
 _WALL_ENERGY_LABEL = "loxodynamics_wall_energy"
 
 
@@ -137,7 +135,7 @@ class LoxodynamicsWallModel(ModelInterface):
         self.offset = offset
         self.energy_label = energy_label
 
-    def forward(self, state: SimState, **_kwargs) -> dict[str, torch.Tensor]:
+    def forward(self, state: SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
         """Return the wall energy [1], forces [n_atoms, 3] and latent CV [1]."""
         if state.n_systems != 1:
             raise ValueError(f"needs a single system, got {state.n_systems}")
@@ -205,18 +203,18 @@ def _check_budget(**counts: int) -> None:
     if bad := {key: val for key, val in counts.items() if val < 1}:
         raise ValueError(f"must be >= 1: {bad}")
     n_steps, n_initial = counts["n_steps"], counts["initial_unbiased_steps"]
-    if counts["global_buffer_capacity"] < _MIN_SEGMENT_SAMPLES:
+    if counts["global_buffer_capacity"] < MIN_SKEWNESS_SAMPLES:
         raise ValueError(
             f"global_buffer_capacity={counts['global_buffer_capacity']} must hold at "
-            f"least {_MIN_SEGMENT_SAMPLES} samples"
+            f"least {MIN_SKEWNESS_SAMPLES} samples"
         )
     if n_steps < n_initial:
         raise ValueError(f"{n_steps=} is shorter than the unbiased segment ({n_initial})")
     n_samples = min(n_initial, counts["segment_steps"]) // counts["sample_stride"]
-    if n_samples < _MIN_SEGMENT_SAMPLES:
+    if n_samples < MIN_SKEWNESS_SAMPLES:
         raise ValueError(
             f"a segment yields only {n_samples} samples (steps // sample_stride) but "
-            f"needs {_MIN_SEGMENT_SAMPLES} to define a skewness"
+            f"needs {MIN_SKEWNESS_SAMPLES} to define a skewness"
         )
 
 

@@ -20,7 +20,11 @@ from torch_sim.enhanced_sampling.loxodynamics import (
     PairDistanceDescriptor,
     run_loxodynamics,
 )
-from torch_sim.enhanced_sampling.skewencoder import Skewencoder, SkewencoderConfig
+from torch_sim.enhanced_sampling.skewencoder import (
+    Skewencoder,
+    SkewencoderConfig,
+    SkewencoderTrainingReport,
+)
 from torch_sim.integrators.md import MDState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
@@ -138,10 +142,10 @@ def test_stiffness_check_at_the_stability_limit(
         encoder, descriptor, mu=latent, sigma=0, skewness=1, kappa=kappa, offset=0
     )
     if accepted:
-        loxodynamics._check_stiffness(wall, water_state, dt)  # noqa: SLF001
+        loxodynamics._check_stiffness(wall, water_state, dt)
     else:
         with pytest.raises(ValueError, match="stability limit"):
-            loxodynamics._check_stiffness(wall, water_state, dt)  # noqa: SLF001
+            loxodynamics._check_stiffness(wall, water_state, dt)
 
 
 @pytest.mark.parametrize(
@@ -174,14 +178,14 @@ def test_run_loxodynamics(  # noqa: PLR0915
     training_sets: list[tuple[int, int]] = []
     real_fit = Skewencoder.fit
 
-    def spy_fit(self, global_x, local_x, **kwargs):
+    def spy_fit(self, global_x, local_x, **kwargs) -> SkewencoderTrainingReport:
         training_sets.append((len(global_x), len(local_x)))
         return real_fit(self, global_x, local_x, **kwargs)
 
     monkeypatch.setattr(Skewencoder, "fit", spy_fit)
     # every new wall is checked against the stability limit
     n_checks = []
-    real_check = loxodynamics._check_stiffness  # noqa: SLF001
+    real_check = loxodynamics._check_stiffness
 
     def counting_check(*args) -> None:
         n_checks.append(1)
@@ -299,7 +303,7 @@ def test_run_loxodynamics_reports_like_integrate(
         trajectory_reporter=trajectory_reporter,
     )
     if not as_dict:  # finished like integrate's reporters
-        assert not trajectory_reporter.trajectories[0]._file.isopen  # noqa: SLF001
+        assert not trajectory_reporter.trajectories[0]._file.isopen
     with TorchSimTrajectory(filename, mode="r") as traj:
         assert traj.get_steps("positions").tolist() == [0, 10, 20, 25]
         assert traj.get_steps("cv").tolist() == list(range(26))

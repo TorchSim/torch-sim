@@ -137,7 +137,9 @@ def test_bxd_keeps_moving_at_a_floor() -> None:
     model = HarmonicModel(state.positions.clone(), k=2.0)
     frames: list[torch.Tensor] = []
 
-    def recording_step(state: BoxedMDState, model: ModelInterface, **kwargs):
+    def recording_step(
+        state: BoxedMDState, model: ModelInterface, **kwargs: object
+    ) -> BoxedMDState:
         state = bxd_langevin_step(state, model, **kwargs)
         frames.append(state.positions)
         return state
@@ -199,7 +201,7 @@ def test_bxd_places_floors_and_rolls_back(  # noqa: PLR0915
         return state
 
     thermostatted: list[tuple[torch.Tensor, list[float]]] = []
-    real_ou_step = bxd._ou_step  # noqa: SLF001
+    real_ou_step = bxd._ou_step
 
     def spy_ou_step(state: MDState, *args: torch.Tensor) -> MDState:
         state = real_ou_step(state, *args)

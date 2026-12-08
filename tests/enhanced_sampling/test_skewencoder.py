@@ -105,7 +105,7 @@ def test_fit(
     loss_sizes: list[tuple[int, int]] = []
     real_loss = Skewencoder.loss
 
-    def spy_loss(self, global_x, local_x):
+    def spy_loss(self, global_x, local_x) -> tuple[torch.Tensor, ...]:
         loss_sizes.append((len(global_x), len(local_x)))
         return real_loss(self, global_x, local_x)
 
