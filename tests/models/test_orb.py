@@ -79,8 +79,18 @@ test_orb_direct_consistency = make_model_calculator_consistency_test(
     energy_atol=ModelTolerance.LOOSE,
 )
 
-test_validate_conservative_model_outputs = make_validate_model_outputs_test(
-    model_fixture_name="orbv3_conservative_inf_omat_model",
+# Remove once orb-models ships per-system pbc and the extra requires that release
+_needs_upstream_pbc = pytest.mark.xfail(
+    raises=RuntimeError,
+    strict=True,
+    reason="orb-models reads state.pbc as one (3,) row, fixed in https://github.com/orbital-materials/orb-models/pull/183",
+)
+
+
+test_validate_conservative_model_outputs = _needs_upstream_pbc(
+    make_validate_model_outputs_test(
+        model_fixture_name="orbv3_conservative_inf_omat_model",
+    )
 )
 
 
