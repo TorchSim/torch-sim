@@ -194,6 +194,7 @@ filterwarnings = [
     "ignore:The 'safety_factor' argument to estimate_max_neighbors:DeprecationWarning",  # orb
     "ignore:No PBC detected, using a large supercell:UserWarning",  # mattersim on molecules
     "ignore:pkg_resources is deprecated as an API",  # torchtnt, imported by fairchem
+    "ignore:Using extra keyword arguments on `Field` is deprecated",  # old ray via fairchem
     "ignore:Setting global torch default dtype:UserWarning",  # orb pretrained loaders
     "ignore:GraphConverter is deprecated:DeprecationWarning",  # mattersim internals
     "ignore:datetime.datetime.utcfromtimestamp:DeprecationWarning",  # old mattersim
