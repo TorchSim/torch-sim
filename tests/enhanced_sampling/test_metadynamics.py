@@ -256,8 +256,11 @@ def test_rmsd_restart_on_another_device() -> None:
 
 
 def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
-    """Masks biasing < 2 atoms in a system, a new batch without reset and counts < 1."""
+    """Non-boolean masks, masks biasing < 2 atoms in a system, a new batch without
+    reset and counts < 1."""
     state = _states("CH3CH2OH", "H2O")
+    with pytest.raises(TypeError, match="atom_mask must be a boolean tensor"):
+        RMSDBiasModel(0.1, 1.0, update_interval=1, atom_mask=torch.ones(3, dtype=int))
     for n_water_atoms in (0, 1):
         mask = state.system_idx == 0
         mask[9 : 9 + n_water_atoms] = True  # ethanol has 9 atoms
@@ -283,7 +286,10 @@ def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
     fresh = RMSDBiasModel(0.1, 1.0, update_interval=1, device=DEVICE)
     moved = _perturbed(_states("H2O"), 0)
     for model in (bias, fresh):
-        assert model(_states("H2O"))["energy"].item() == 0  # (re-)seeds
+        # (re-)seeding returns the bias at the new reference, k_push, which the
+        # next call at the same structure reproduces
+        assert model(_states("H2O"))["energy"].item() == 0.1
+        assert model(_states("H2O"))["energy"].item() == pytest.approx(0.1, abs=1e-12)
     torch.testing.assert_close(bias(moved), fresh(moved), rtol=0, atol=0)
 
     for kwargs in ({"n_refs": 0}, {"update_interval": 0}):
@@ -345,8 +351,12 @@ def test_bias_parameters_are_validated(make_model: Callable, match: str) -> None
     ids=["wall", "rmsd"],
 )
 def test_batched_matches_single_systems(make_model) -> None:
-    """A batch gives each system the energy and forces it gets on its own."""
+    """A batch gives each system the energy and forces it gets on its own, in the
+    state's dtype."""
     moves = [_perturbed(_states("CH3CH2OH", "H2O", "CO2"), seed) for seed in range(3)]
+    # the float64 parameters follow a float32 state, also on the seeding call
+    out = make_model()(moves[0].to(dtype=torch.float32))
+    assert out["energy"].dtype == out["forces"].dtype == torch.float32
 
     def last_output(model: ModelInterface, idx: int | None) -> dict[str, torch.Tensor]:
         for moved in moves:

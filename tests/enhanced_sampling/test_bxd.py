@@ -117,6 +117,9 @@ def test_bxd_ratchets_the_floor(
         placed = visit + int(torch.nonzero(energies[visit:] > floor)[0])
         assert (energies[placed:] >= floor).all()
     # integrating the state again continues its run under the same floor
+    resumed = bxd_langevin_init(final, harmonic_model, kT=0.03)
+    for name in bxd._BXD_FIELDS:
+        assert torch.equal(getattr(resumed, name), getattr(final, name)), name
     final.rng = 3
     more = _bxd(final, harmonic_model, n_steps=20, window_steps=window_steps)
     assert more.energy_floor.item() >= final.energy_floor.item()
@@ -217,6 +220,11 @@ def test_bxd_places_floors_and_rolls_back(  # noqa: PLR0915
         states.append(state.clone())
     floors = [st.energy_floor.item() for st in states]
     assert floors == [-float("inf")] * 3 + [2.0] * 2 + [3.5] * 4
+    # the window maximum ignores the undone step 6 and the accepted step 8,
+    # which lies below it; each placed floor restarts the window count at 1
+    window_max = [st.window_max.item() for st in states]
+    assert window_max == [-float("inf"), 1.0, 2.0, 3.0, 3.5, 4.0, 4.0, 4.5, 4.5]
+    assert [st.window_len.item() for st in states] == [0, 1, 2, 1, 2, 1, 1, 2, 3]
     assert [st.n_floors.item() for st in states] == [0, 0, 0, 1, 1, 2, 2, 2, 2]
     # only step 6 is undone: step 8, exactly at the floor, is accepted
     assert [st.n_rejected.item() for st in states] == [0] * 6 + [1] * 3

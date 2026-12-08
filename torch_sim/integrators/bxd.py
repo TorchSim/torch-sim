@@ -191,11 +191,15 @@ def bxd_langevin_step(
     """Take one BXDE Langevin step for every system.
 
     Without a floor this is exactly
-    :func:`~torch_sim.integrators.nvt.nvt_langevin_step`. Every step calls
-    ``model`` once, undone steps included, so a history-dependent bias such as
-    :class:`~torch_sim.enhanced_sampling.metadynamics.RMSDBiasModel` also counts
-    (and may store) the rejected configurations. An undone step draws extra
-    noise for its O-step from ``state.rng``.
+    :func:`~torch_sim.integrators.nvt.nvt_langevin_step`. Floors bound the
+    model's total energy, bias included, so combine BXDE only with static biases
+    such as :class:`~torch_sim.enhanced_sampling.metadynamics.LogFermiWallModel`:
+    each deposit of a history-dependent bias such as
+    :class:`~torch_sim.enhanced_sampling.metadynamics.RMSDBiasModel` lifts the
+    energy, which ratchets the floors up and then undoes the very descents the
+    bias drives. Every step calls ``model`` once, undone steps included. A step
+    that undoes any system draws extra O-step noise from ``state.rng`` for every
+    atom, so a system's later noise depends on its batch-mates' undone steps.
 
     Args:
         state: Current state.

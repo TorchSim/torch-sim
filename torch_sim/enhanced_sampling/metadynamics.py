@@ -93,9 +93,10 @@ class LogFermiWallModel(ModelInterface):
     def forward(self, state: SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
         """Return wall energies [n_systems] and analytic forces [n_atoms, 3]."""
         n_systems, system_idx = state.n_systems, state.system_idx
-        center = _per_system(self.center, n_systems, "center")[system_idx]
+        center = _per_system(self.center.to(state.positions), n_systems, "center")
+        center = center[system_idx]
         radius, k_wall, beta = (
-            _per_system(param, n_systems, name)[system_idx]
+            _per_system(param.to(state.positions), n_systems, name)[system_idx]
             for param, name in (
                 (self.radius, "radius"),
                 (self.k_wall, "k_wall"),
@@ -161,8 +162,10 @@ def _kabsch(
     cov = outer.new_zeros(len(refs), n_systems, 3, 3).index_add(1, system_idx, outer)
     u_mat, _, vh_mat = torch.linalg.svd(cov)
     v_mat = vh_mat.mT
-    # flip the axis of the smallest singular value if the optimum is a reflection
-    det = torch.linalg.det(v_mat @ u_mat.mT)
+    # flip the axis of the smallest singular value if the optimum is a reflection;
+    # the triple product avoids linalg.det, which falls back to the CPU on MPS
+    rot = v_mat @ u_mat.mT
+    det = torch.linalg.vecdot(torch.linalg.cross(rot[..., 0], rot[..., 1]), rot[..., 2])
     ones = torch.ones_like(det)
     v_mat = v_mat * torch.stack([ones, ones, det], dim=-1).unsqueeze(-2)
     return v_mat @ u_mat.mT
@@ -178,9 +181,10 @@ class RMSDBiasModel(ModelInterface):
     visited basins and pushes the dynamics toward new structures.
 
     The first call stores the current structure as the only reference and
-    returns zero bias. Every later call evaluates the bias and then, unless
-    ``update_interval`` is None, deposits the current structure on every
-    ``update_interval``-th call, keeping the newest ``n_refs`` references.
+    returns the bias there, ``k_push`` with zero forces. Every later call
+    evaluates the bias and then, unless ``update_interval`` is None, deposits
+    the current structure on every ``update_interval``-th call, keeping the
+    newest ``n_refs`` references.
     TorchSim integrators call the model once per step plus once at
     initialization, so calls count MD steps. The references belong to the
     first batch's biased atoms (their systems and atomic numbers): :meth:`reset`
@@ -246,6 +250,8 @@ class RMSDBiasModel(ModelInterface):
         self._memory_scales_with = "n_atoms"
         self.k_push = _positive(k_push, "k_push", device, dtype)
         self.alpha = _positive(alpha, "alpha", device, dtype)
+        if atom_mask is not None and atom_mask.dtype != torch.bool:
+            raise TypeError(f"atom_mask must be a boolean tensor, got {atom_mask.dtype}")
         self.n_refs = n_refs
         self.update_interval = update_interval
         self.atom_mask = atom_mask
@@ -333,9 +339,11 @@ class RMSDBiasModel(ModelInterface):
         """
         if self.refs is None:
             self.push_reference(state)
-            zeros = state.positions.new_zeros(state.n_systems)
+            # at its own reference each system's bias is k_push, with zero force
+            k_push = self.k_push.to(state.positions)
+            energy = _per_system(k_push, state.n_systems, "k_push").clone()
             forces = torch.zeros_like(state.positions)
-            return {"energy": zeros, "forces": forces, self.energy_label: zeros}
+            return {"energy": energy, "forces": forces, self.energy_label: energy}
 
         positions, system_idx, counts = self._biased(state)
         n_systems = state.n_systems

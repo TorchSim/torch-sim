@@ -44,10 +44,12 @@ def test_config_and_activation_validation() -> None:
     with pytest.raises(ValueError, match=r"batch_size=2 must be >= 3"):
         SkewencoderConfig(input_dim=4, batch_size=2)
     global_x, local_x = _data()
+    encoder = _encoder()
     with pytest.raises(ValueError, match=r"n_local=2 must be >= 3"):
-        _encoder().fit(global_x, local_x[:2])
-    for activation in ("ShiftedSoftplus", "Linear"):
-        with pytest.raises(ValueError, match=r"not a torch\.nn activation"):
+        encoder.fit(global_x, local_x[:2])
+    assert encoder.std.eq(1).all()  # rejected before the scalings change
+    for activation in ("ShiftedSoftplus", "Linear", "MultiheadAttention", "GLU"):
+        with pytest.raises(ValueError, match=r"not an elementwise torch\.nn activation"):
             SkewencoderConfig(input_dim=4, activation=activation)
 
 
@@ -112,6 +114,9 @@ def test_fit(
     monkeypatch.setattr(Skewencoder, "loss", spy_loss)
     report = model.fit(global_x, local_x, generator=torch.Generator().manual_seed(1))
     assert adam_kwargs == [{"lr": 0.01, "weight_decay": 0.02}]
+    # Adam updates every weight, the decoder's included
+    for key, value in model.named_parameters():
+        assert not torch.equal(value, initial[key]), key
     # each epoch: 4 steps on 16 global and 16 local samples, then the full sets
     # for early stopping; the full sets once more for the report
     epoch = [(16, 16)] * 4 + [(64, 20)]

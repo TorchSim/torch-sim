@@ -21,6 +21,16 @@ from torch import nn
 
 # fewest samples with a nonzero skewness: that of one or two samples is always zero
 MIN_SKEWNESS_SAMPLES = 3
+# activations that map each hidden unit on its own and build without arguments
+_ELEMENTWISE_ACTIVATIONS = frozenset(nn.modules.activation.__all__) - {
+    "GLU",
+    "LogSoftmax",
+    "MultiheadAttention",
+    "Softmax",
+    "Softmax2d",
+    "Softmin",
+    "Threshold",
+}
 
 
 @dataclass(frozen=True)
@@ -60,8 +70,10 @@ class SkewencoderConfig:
 
     def __post_init__(self) -> None:
         """Validate the activation name and the counts."""
-        if self.activation not in nn.modules.activation.__all__:
-            raise ValueError(f"{self.activation=} is not a torch.nn activation")
+        if self.activation not in _ELEMENTWISE_ACTIVATIONS:
+            raise ValueError(
+                f"{self.activation=} is not an elementwise torch.nn activation"
+            )
         for name in ("input_dim", "max_epochs", "patience"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name}={getattr(self, name)} must be >= 1")
@@ -193,6 +205,9 @@ class Skewencoder(nn.Module):
                 latent value (to round-off), which leaves no range to scale.
         """
         cfg = self.config
+        n_global, n_local = len(global_x), len(local_x)
+        if n_local < MIN_SKEWNESS_SAMPLES:
+            raise ValueError(f"{n_local=} must be >= {MIN_SKEWNESS_SAMPLES}")
         mean = global_x.mean(dim=0)
         # a descriptor that never changes has a std of pure round-off: floor it
         # well above that so the noise is not blown up to unit variance
@@ -202,9 +217,6 @@ class Skewencoder(nn.Module):
         optimizer = torch.optim.Adam(
             self.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay
         )
-        n_global, n_local = len(global_x), len(local_x)
-        if n_local < MIN_SKEWNESS_SAMPLES:
-            raise ValueError(f"{n_local=} must be >= {MIN_SKEWNESS_SAMPLES}")
         device = global_x.device
         best_loss, n_stale, n_epochs = math.inf, 0, 0
         while n_epochs < cfg.max_epochs and n_stale < cfg.patience:

@@ -263,22 +263,30 @@ def _init_langevin(
 
 
 def _check_stiffness(
-    wall: LoxodynamicsWallModel, state: MDState, dt: torch.Tensor
+    wall: LoxodynamicsWallModel,
+    positions: torch.Tensor,
+    masses: torch.Tensor,
+    dt: torch.Tensor,
 ) -> None:
-    """Raise if the wall is too stiff for the timestep at the current state.
+    """Raise if the wall is too stiff for the timestep where it acts on ``positions``.
 
-    Near the current state the wall's Hessian is ``2 kappa g g^T`` plus a term
-    proportional to the wall depth, where ``g`` is the gradient of the latent
-    with respect to the positions. Its mass-weighted frequency is
-    ``omega = sqrt(2 kappa sum_i |g_i|^2 / m_i)``, and Verlet-type splittings
-    such as BAOAB are unstable for ``omega * dt >= 2``.
+    Where the wall acts (depth >= 0), its Hessian is ``2 kappa g g^T`` plus a term
+    proportional to the depth, where ``g`` is the gradient of the latent with
+    respect to the positions. The first term's mass-weighted frequency,
+    ``omega = sqrt(2 kappa sum_i |g_i|^2 / m_i)``, estimates the wall's, and
+    Verlet-type splittings such as BAOAB are unstable for ``omega * dt >= 2``.
+    The largest estimate over the frames [n_frames, n_atoms, 3] is checked, so a
+    wall that the current state is already past still counts where it acts.
     """
     with torch.enable_grad():
-        positions = state.positions.detach().requires_grad_()
-        latent = wall.skewencoder(wall.descriptor(positions).unsqueeze(0)).sum()
-        (grad,) = torch.autograd.grad(latent, positions)
-    omega_sq = 2 * wall.kappa * (grad.pow(2).sum(dim=-1) / state.masses).sum()
-    omega_dt = (omega_sq.sqrt() * dt).item()
+        positions = positions.detach().requires_grad_()
+        descriptors = torch.stack([wall.descriptor(frame) for frame in positions])
+        latent = wall.skewencoder(descriptors).flatten()
+        (grad,) = torch.autograd.grad(latent.sum(), positions)
+    depth = wall.sigma + wall.offset - wall.sign * (latent.detach() - wall.mu)
+    omega_sq = 2 * wall.kappa * (grad.pow(2).sum(dim=-1) / masses).sum(dim=-1)
+    omega_sq = torch.where(depth >= 0, omega_sq, 0)
+    omega_dt = (omega_sq.max().sqrt() * dt).item()
     if not omega_dt < 2:
         raise ValueError(
             f"the new wall's frequency times the timestep is {omega_dt:.3g} >= 2, "
@@ -396,6 +404,8 @@ def run_loxodynamics(  # noqa: C901
         sample_stride=sample_stride,
         global_buffer_capacity=global_buffer_capacity,
     )
+    if not 0 < kappa < float("inf"):
+        raise ValueError(f"{kappa=} must be positive and finite")
     state, step_kwargs = _init_langevin(
         system, model, temperature=temperature, timestep=timestep, gamma=gamma
     )
@@ -420,11 +430,13 @@ def run_loxodynamics(  # noqa: C901
     wall: LoxodynamicsWallModel | None = None
     while True:
         local: list[torch.Tensor] = []
+        local_positions: list[torch.Tensor] = []
         n_segment = min(segment_steps if iterations else n_initial, n_steps - step)
         for seg_step in range(1, n_segment + 1):
             state = nvt_langevin_step(state, biased_model, **step_kwargs)
             if seg_step % sample_stride == 0:
                 local.append(descriptor(state.positions).detach())
+                local_positions.append(state.positions.detach())
             if trajectory_reporter is not None:
                 trajectory_reporter.report(state, step + seg_step, model)
         step += n_segment
@@ -463,7 +475,8 @@ def run_loxodynamics(  # noqa: C901
             device=model.device,
             dtype=model.dtype,
         )
-        _check_stiffness(wall, state, step_kwargs["dt"])
+        frames = torch.stack([*local_positions, state.positions.detach()])
+        _check_stiffness(wall, frames, state.masses, step_kwargs["dt"])
         # the next step starts from the current forces, which must include the wall
         _swap_wall(state, old_wall_output, wall(state))
         biased_model = SumModel(model, wall)

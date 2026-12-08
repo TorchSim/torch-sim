@@ -24,6 +24,7 @@ from torch_sim.enhanced_sampling.skewencoder import (
     Skewencoder,
     SkewencoderConfig,
     SkewencoderTrainingReport,
+    skewness,
 )
 from torch_sim.integrators.md import MDState
 from torch_sim.models.interface import ModelInterface
@@ -118,11 +119,21 @@ def test_wall_stays_bounded_as_sigma_vanishes(
         wall(two)
 
 
-@pytest.mark.parametrize(("omega_dt", "accepted"), [(1.98, True), (2.02, False)])
+@pytest.mark.parametrize(
+    ("omega_dt", "offset", "accepted"),
+    [(1.98, 0, True), (2.02, 0, False), (2.02, -0.1, True)],
+    ids=["below-limit", "above-limit", "wall-not-acting"],
+)
 def test_stiffness_check_at_the_stability_limit(
-    encoder: Skewencoder, water_state: ts.SimState, omega_dt: float, *, accepted: bool
+    encoder: Skewencoder,
+    water_state: ts.SimState,
+    omega_dt: float,
+    offset: float,
+    *,
+    accepted: bool,
 ) -> None:
-    """A wall passes the check just below omega * dt = 2 and fails just above."""
+    """A wall passes the check just below omega * dt = 2 and fails just above, unless
+    the frames lie past it, where it exerts no force."""
     descriptor = PairDistanceDescriptor(PAIRS)
     positions = water_state.positions.flatten()
     with torch.no_grad():
@@ -139,13 +150,15 @@ def test_stiffness_check_at_the_stability_limit(
     dt = positions.new_tensor(0.1)
     kappa = ((omega_dt / dt) ** 2 / omega_sq_per_kappa).item()
     wall = LoxodynamicsWallModel(
-        encoder, descriptor, mu=latent, sigma=0, skewness=1, kappa=kappa, offset=0
+        encoder, descriptor, mu=latent, sigma=0, skewness=1, kappa=kappa, offset=offset
     )
+    # the frame repeated: the check takes the largest frequency over the frames
+    frames = water_state.positions.expand(2, -1, -1)
     if accepted:
-        loxodynamics._check_stiffness(wall, water_state, dt)
+        loxodynamics._check_stiffness(wall, frames, water_state.masses, dt)
     else:
         with pytest.raises(ValueError, match="stability limit"):
-            loxodynamics._check_stiffness(wall, water_state, dt)
+            loxodynamics._check_stiffness(wall, frames, water_state.masses, dt)
 
 
 @pytest.mark.parametrize(
@@ -240,6 +253,8 @@ def test_run_loxodynamics(  # noqa: PLR0915
         )
     assert last.mu == pytest.approx(latent.mean().item(), rel=1e-12)
     assert last.sigma == pytest.approx(latent.std(unbiased=False).item(), rel=1e-12)
+    # the skewness, whose sign orients the wall, is that of the same latent
+    assert last.skewness == pytest.approx(skewness(latent).item(), rel=1e-12)
     # the wall's extras are NaN until the first wall is up
     for state in reporter.states[:51]:
         assert state.loxodynamics_cv.isnan().all()
@@ -325,6 +340,8 @@ def test_run_loxodynamics_reports_like_integrate(
         ({"skewencoder_config": _config(input_dim=4)}, "input_dim"),
         ({"state": "two"}, "single system"),
         ({"kappa": 1e4}, "beyond the integrator's stability limit"),
+        ({"kappa": -1.0}, "kappa=-1.0 must be positive"),
+        ({"kappa": float("nan")}, "kappa=nan must be positive"),
     ],
 )
 def test_run_loxodynamics_rejects_bad_input(
@@ -347,8 +364,18 @@ def test_run_loxodynamics_rejects_bad_input(
         run_loxodynamics(state, model, PairDistanceDescriptor(PAIRS), **settings | kwargs)
 
 
-def test_run_loxodynamics_float32_is_reproducible() -> None:
+def test_run_loxodynamics_float32_is_reproducible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A float32 run is fixed by state.rng alone and leaves the global RNG alone."""
+    n_local: list[int] = []
+    real_fit = Skewencoder.fit
+
+    def spy_fit(self, global_x, local_x, **kwargs) -> SkewencoderTrainingReport:
+        n_local.append(len(local_x))
+        return real_fit(self, global_x, local_x, **kwargs)
+
+    monkeypatch.setattr(Skewencoder, "fit", spy_fit)
     # an indexed device, which SumModel tells apart from the unindexed one
     device = torch.device("cpu:0")
     state = ts.io.atoms_to_state([molecule("H2O")], device, torch.float32)
@@ -377,8 +404,9 @@ def test_run_loxodynamics_float32_is_reproducible() -> None:
     assert torch.equal(result.final_state.positions, replay.final_state.positions)
     for key, value in result.skewencoder.state_dict().items():
         assert torch.equal(replay.skewencoder.state_dict()[key], value), key
-    # a 10-step unbiased segment, then 5-step segments
+    # a 10-step unbiased segment, then 5-step segments, in both runs
     assert len(result.iterations) == 2
+    assert n_local == [10, 5] * 2
     assert result.global_descriptors.dtype == torch.float32
     assert result.final_state.positions.dtype == torch.float32
     assert next(result.skewencoder.parameters()).dtype == torch.float32
