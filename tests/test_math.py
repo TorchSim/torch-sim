@@ -410,7 +410,9 @@ class TestLogM33:
         # measured max relative error 9e-12, at gaps just past the eps**(1/3) threshold
         max_abs = np.abs(ref).max(axis=(1, 2), keepdims=True)
         assert_allclose(log_mats / max_abs, ref / max_abs, rtol=0, atol=2e-11)
-        assert_allclose(log_mats / max_abs, log_mats.mT / max_abs, rtol=0, atol=2e-11)
+        assert_allclose(
+            log_mats / max_abs, log_mats.swapaxes(-1, -2) / max_abs, rtol=0, atol=2e-11
+        )
 
     @pytest.mark.parametrize(
         "eigvals", [(1e-6, 3e-6, 1.0), (1e-6, 1e-6 * (1 + 1e-9), 1.0), (1e-3, 1.0, 1.0)]
