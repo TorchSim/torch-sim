@@ -1,7 +1,7 @@
 """Implementations of NVT integrators."""
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -25,12 +25,12 @@ from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState
 
 
-def _ou_step(
-    state: MDState,
+def _ou_step[T: MDState](
+    state: T,
     dt: TimeArg,
     kT: EnergyArg,
     gamma: float | torch.Tensor,
-) -> MDState:
+) -> T:
     """Apply stochastic noise and friction for Langevin dynamics.
 
     This function implements the Ornstein-Uhlenbeck process for Langevin dynamics,
@@ -135,14 +135,14 @@ def nvt_langevin_init(
 
 
 @dcite("10.1098/rspa.2016.0138")
-def nvt_langevin_step(
-    state: MDState,
+def nvt_langevin_step[T: MDState](
+    state: T,
     model: ModelInterface,
     *,
     dt: TimeArg,
     kT: EnergyArg,
     gamma: InverseTimeArg | None = None,
-) -> MDState:
+) -> T:
     r"""Perform one complete Langevin dynamics integration step using the BAOAB scheme.
 
     Implements the BAOAB splitting of the Langevin equation from
@@ -266,8 +266,8 @@ class NVTNoseHooverState(MDState):
     chain: NoseHooverChain
     _chain_fns: NoseHooverChainFns
 
-    _system_attributes = MDState._system_attributes | {"chain"}  # noqa: SLF001
-    _global_attributes = MDState._global_attributes | {"_chain_fns"}  # noqa: SLF001
+    _system_attributes: ClassVar[set[str]] = {"chain"}
+    _global_attributes: ClassVar[set[str]] = {"_chain_fns"}
 
     @property
     def velocities(self) -> torch.Tensor:

@@ -4,7 +4,7 @@ import logging
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import torch
 
@@ -54,7 +54,7 @@ class NPTState(MDState):
     # System state variables
     stress: torch.Tensor
 
-    _system_attributes = MDState._system_attributes | {  # noqa: SLF001
+    _system_attributes: ClassVar[set[str]] = {
         "stress",
     }
 
@@ -110,7 +110,7 @@ class NPTLangevinAnisotropicState(NPTState):
     cell_velocities: torch.Tensor  # (n_systems, 3)
     cell_masses: torch.Tensor
 
-    _system_attributes = NPTState._system_attributes | {  # noqa: SLF001
+    _system_attributes: ClassVar[set[str]] = {
         "cell_positions",
         "cell_velocities",
         "cell_masses",
@@ -672,7 +672,7 @@ class NPTLangevinIsotropicState(NPTState):
     cell_velocities: torch.Tensor  # dε/dt
     cell_masses: torch.Tensor
 
-    _system_attributes = NPTState._system_attributes | {  # noqa: SLF001
+    _system_attributes: ClassVar[set[str]] = {
         "cell_positions",
         "cell_velocities",
         "cell_masses",
@@ -1157,7 +1157,7 @@ class NPTNoseHooverIsotropicState(NPTState):
     barostat: NoseHooverChain
     barostat_fns: NoseHooverChainFns
 
-    _system_attributes = NPTState._system_attributes | {  # noqa: SLF001
+    _system_attributes: ClassVar[set[str]] = {
         "reference_cell",
         "cell_position",
         "cell_momentum",
@@ -1165,7 +1165,7 @@ class NPTNoseHooverIsotropicState(NPTState):
         "thermostat",
         "barostat",
     }
-    _global_attributes = NPTState._global_attributes | {  # noqa: SLF001
+    _global_attributes: ClassVar[set[str]] = {
         "thermostat_fns",
         "barostat_fns",
     }
@@ -1316,8 +1316,8 @@ def _npt_nose_hoover_isotropic_sinhx_x(x: torch.Tensor) -> torch.Tensor:
 
     Example:
         >>> x = torch.tensor([0.0, 0.1, 0.2])
-        >>> y = sinhx_x(x)
-        >>> print(y)  # tensor([1, 1.0017, 1.0067])
+        >>> _npt_nose_hoover_isotropic_sinhx_x(x)
+        tensor([1.0000, 1.0017, 1.0067])
     """
     return (
         1
@@ -2051,7 +2051,7 @@ class NPTCRescaleState(NPTState):
     initial_cell_inv: torch.Tensor  # shape: [n_systems, 3, 3]
     initial_volume: torch.Tensor  # shape: [n_systems]
 
-    _system_attributes = NPTState._system_attributes | {  # noqa: SLF001
+    _system_attributes: ClassVar[set[str]] = {
         "isothermal_compressibility",
         "tau_p",
         "initial_cell",

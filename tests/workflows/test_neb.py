@@ -1,4 +1,5 @@
 import io
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,7 @@ from ase.optimize import FIRE
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
-from torch_sim.constraints import FixAtoms
+from torch_sim.constraints import Constraint, FixAtoms
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.workflows.neb import interpolate_path, neb_forces, run_neb
@@ -58,7 +59,7 @@ def make_state(
     *,
     pbc: bool = False,
     cell_length: float = 10.0,
-    constraints: list[FixAtoms] | None = None,
+    constraints: Sequence[Constraint] = (),
 ) -> ts.SimState:
     n_atoms = len(positions)
     state = ts.SimState(
@@ -68,7 +69,7 @@ def make_state(
         pbc=pbc,
         atomic_numbers=torch.full((n_atoms,), atomic_number, device=DEVICE),
     )
-    state.constraints = constraints or []
+    state.constraints = list(constraints)
     return state
 
 
@@ -138,13 +139,13 @@ def test_interpolate_path_minimum_image(
     cell: list[list[float]], *, pbc: bool, fractional_ends: list[tuple[float, ...]]
 ) -> None:
     """Bands follow the shortest periodic image, as ASE's find_mic, in any cell."""
-    cell = np.asarray(cell)
-    initial_pos, final_pos = np.asarray(fractional_ends) @ cell
+    cell_array = np.asarray(cell)
+    initial_pos, final_pos = np.asarray(fractional_ends) @ cell_array
     ends = [
         ts.SimState(
             positions=torch.tensor(pos[None], device=DEVICE, dtype=DTYPE),
             masses=torch.ones(1, device=DEVICE, dtype=DTYPE),
-            cell=torch.tensor(cell.T, device=DEVICE, dtype=DTYPE),
+            cell=torch.tensor(cell_array.T, device=DEVICE, dtype=DTYPE),
             pbc=pbc,
             atomic_numbers=torch.tensor([18], device=DEVICE),
         )
@@ -153,7 +154,7 @@ def test_interpolate_path_minimum_image(
 
     bands = interpolate_path(*ends, n_images=1)
 
-    expected, _ = find_mic(final_pos - initial_pos, cell, pbc=pbc)
+    expected, _ = find_mic(final_pos - initial_pos, cell_array, pbc=pbc)
     positions = bands.positions.cpu().numpy()
     # the final endpoint becomes the periodic image of final closest to initial
     np.testing.assert_allclose(positions[2] - positions[0], expected, rtol=0, atol=1e-12)
@@ -206,7 +207,8 @@ def test_interpolate_path_rejects_invalid_endpoints(
 ) -> None:
     """Endpoints that can't form a fixed-cell band fail fast."""
     with pytest.raises(ValueError, match=match):
-        interpolate_path(fixed_pair(), final, n_images=n_images)
+        # non-int n_images on purpose
+        interpolate_path(fixed_pair(), final, n_images=n_images)  # ty: ignore[invalid-argument-type]
 
 
 def test_interpolate_path_accepts_equivalent_fixed_atoms() -> None:
@@ -341,10 +343,9 @@ def test_run_neb_finds_the_saddle_of_every_band() -> None:
 class ModelCalculator(Calculator):
     """ASE calculator for a TorchSim model."""
 
-    implemented_properties = ("energy", "forces")
-
     def __init__(self, model: ModelInterface) -> None:
         super().__init__()
+        self.implemented_properties = ["energy", "forces"]
         self.model = model
 
     def calculate(
@@ -354,6 +355,7 @@ class ModelCalculator(Calculator):
         system_changes: list[str] = all_changes,
     ) -> None:
         super().calculate(atoms, properties, system_changes)
+        assert self.atoms is not None
         output = self.model(ts.io.atoms_to_state(self.atoms, DEVICE, DTYPE))
         self.results = {
             "energy": output["energy"].item(),
@@ -610,13 +612,14 @@ def test_run_neb_reports_every_image(tmp_path: Path) -> None:
     """A trajectory reporter writes one file per image, endpoints included."""
     filenames = [tmp_path / f"image_{idx}.h5" for idx in range(5)]
 
-    run_neb(
-        *endpoints(10),
-        DoubleWellModel(),
-        n_images=3,
-        max_steps=4,
-        trajectory_reporter={"filenames": filenames, "state_frequency": 1},
-    )
+    with pytest.warns(UserWarning, match="reached the maximum number of steps"):
+        run_neb(
+            *endpoints(10),
+            DoubleWellModel(),
+            n_images=3,
+            max_steps=4,
+            trajectory_reporter={"filenames": filenames, "state_frequency": 1},
+        )
 
     for filename in filenames:
         with ts.TorchSimTrajectory(filename, mode="r") as traj:

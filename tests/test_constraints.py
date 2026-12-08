@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import get_args
+from typing import Any, get_args
 
 import pytest
 import torch
@@ -29,20 +29,24 @@ DT = torch.tensor(0.001, dtype=DTYPE)
 
 
 def _run_quasi_newton(
-    state: ts.SimState, model: ModelInterface, optimizer: str, max_steps: int = 500
+    state: ts.BFGSState | ts.LBFGSState, model: ModelInterface, max_steps: int = 500
 ) -> ts.SimState:
     """Run BFGS/LBFGS until energy change converges or max steps reached."""
-    step_fn = ts.bfgs_step if optimizer == "bfgs" else ts.lbfgs_step
     energies = [1000, state.energy.item()]
     for _ in range(max_steps):
         if abs(energies[-2] - energies[-1]) <= 1e-6:
             break
-        state = step_fn(state=state, model=model)
+        if isinstance(state, ts.BFGSState):
+            state = ts.bfgs_step(state=state, model=model)
+        else:
+            state = ts.lbfgs_step(state=state, model=model)
         energies.append(state.energy.item())
     return state
 
 
-def test_fix_com(ar_supercell_sim_state: ts.SimState, lj_model: LennardJonesModel):
+def test_fix_com(
+    ar_supercell_sim_state: ts.SimState, lj_model: LennardJonesModel
+) -> None:
     """Test adjustment of positions and momenta with FixCom constraint."""
     ar_supercell_sim_state.constraints = [FixCom([0])]
     initial_positions = ar_supercell_sim_state.positions.clone()
@@ -64,7 +68,9 @@ def test_fix_com(ar_supercell_sim_state: ts.SimState, lj_model: LennardJonesMode
     )
 
 
-def test_fix_atoms(ar_supercell_sim_state: ts.SimState, lj_model: LennardJonesModel):
+def test_fix_atoms(
+    ar_supercell_sim_state: ts.SimState, lj_model: LennardJonesModel
+) -> None:
     """Test adjustment of positions and momenta with FixAtoms constraint."""
     indices_to_fix = torch.tensor([0, 5, 10], dtype=torch.long)
     ar_supercell_sim_state.constraints = [FixAtoms(atom_idx=indices_to_fix)]
@@ -102,7 +108,9 @@ def test_fix_atoms(ar_supercell_sim_state: ts.SimState, lj_model: LennardJonesMo
     )
 
 
-def test_fix_com_nvt_langevin(cu_sim_state: ts.SimState, lj_model: LennardJonesModel):
+def test_fix_com_nvt_langevin(
+    cu_sim_state: ts.SimState, lj_model: LennardJonesModel
+) -> None:
     """Test FixCom constraint in NVT Langevin dynamics."""
     n_steps = 1000
     dt = torch.tensor(0.001, dtype=DTYPE)
@@ -149,7 +157,9 @@ def test_fix_com_nvt_langevin(cu_sim_state: ts.SimState, lj_model: LennardJonesM
     assert (torch.mean(temperatures[len(temperatures) // 2 :]) - 300) / 300 < 0.30
 
 
-def test_fix_atoms_nvt_langevin(cu_sim_state: ts.SimState, lj_model: LennardJonesModel):
+def test_fix_atoms_nvt_langevin(
+    cu_sim_state: ts.SimState, lj_model: LennardJonesModel
+) -> None:
     """Test FixAtoms constraint in NVT Langevin dynamics."""
     n_steps = 1000
     dt = torch.tensor(0.001, dtype=DTYPE)
@@ -182,7 +192,8 @@ def test_fix_atoms_nvt_langevin(cu_sim_state: ts.SimState, lj_model: LennardJone
     assert (torch.mean(temperatures[len(temperatures) // 2 :]) - 300) / 300 < 0.30
 
 
-def test_state_manipulation_with_constraints(ar_double_sim_state: ts.SimState):
+@pytest.mark.filterwarnings("ignore:Using FixCom together with other constraints")
+def test_state_manipulation_with_constraints(ar_double_sim_state: ts.SimState) -> None:
     """Test that constraints are properly propagated during state manipulation."""
     # Set up constraints on the original state
     ar_double_sim_state.constraints = [
@@ -448,7 +459,7 @@ def test_fix_atoms_bfgs_lbfgs_optimization(
         else ts.lbfgs_init(current_sim_state, lj_model)
     )
     initial_position = state.positions[indices].clone()
-    state = _run_quasi_newton(state, lj_model, optimizer)
+    state = _run_quasi_newton(state, lj_model)
 
     final_position = state.positions[indices]
     assert torch.allclose(final_position, initial_position, atol=1e-5)
@@ -489,7 +500,7 @@ def test_fix_com_bfgs_lbfgs_optimization(
         system_idx=state.system_idx,
         n_systems=state.n_systems,
     )
-    state = _run_quasi_newton(state, lj_model, optimizer)
+    state = _run_quasi_newton(state, lj_model)
 
     final_com = get_centers_of_mass(
         positions=state.positions,
@@ -528,6 +539,13 @@ def test_constraint_validation_warnings(ar_double_sim_state: ts.SimState) -> Non
         validate_constraints(
             [FixCom([0]), FixAtoms(atom_idx=[0, 1])], ar_double_sim_state
         )
+    if torch.cuda.is_available() or torch.backends.mps.is_available():
+        # constraints built from lists keep CPU indices on an accelerator state
+        accel_state = ar_double_sim_state.to(
+            torch.device("cuda" if torch.cuda.is_available() else "mps"), torch.float32
+        )
+        with pytest.warns(UserWarning, match="FixCom together with other constraints"):
+            validate_constraints([FixCom([0]), FixAtoms(atom_idx=[0, 1])], accel_state)
 
 
 def test_constraint_validation_errors(
@@ -556,7 +574,7 @@ def test_system_constraint_validation_with_unbatched_cell(
     ar_supercell_sim_state: ts.SimState,
 ) -> None:
     """System constraints are validated correctly for an unbatched cell."""
-    kwargs = {
+    kwargs: dict[str, Any] = {
         "positions": ar_supercell_sim_state.positions.clone(),
         "masses": ar_supercell_sim_state.masses,
         "cell": ar_supercell_sim_state.cell[0],  # (3, 3) cell without the batch dim
@@ -615,7 +633,8 @@ def test_integrators_with_constraints(
         for _ in range(n_steps):
             state = ts.nvt_nose_hoover_step(state, lj_model, dt=dt, kT=kT)
     elif integrator == "npt_langevin_anisotropic":
-        state = ts.npt_langevin_anisotropic_init(cu_sim_state, lj_model, kT=kT, dt=dt)
+        with pytest.warns(UserWarning, match="compatible with NPT Langevin"):
+            state = ts.npt_langevin_anisotropic_init(cu_sim_state, lj_model, kT=kT, dt=dt)
         for _ in range(n_steps):
             state = ts.npt_langevin_anisotropic_step(
                 state,
@@ -625,7 +644,10 @@ def test_integrators_with_constraints(
                 external_pressure=torch.tensor(0.0, dtype=DTYPE),
             )
     else:  # npt_nose_hoover_isotropic
-        state = ts.npt_nose_hoover_isotropic_init(cu_sim_state, lj_model, kT=kT, dt=dt)
+        with pytest.warns(UserWarning, match="compatible with NPT Nosé Hoover"):
+            state = ts.npt_nose_hoover_isotropic_init(
+                cu_sim_state, lj_model, kT=kT, dt=dt
+            )
         for _ in range(n_steps):
             state = ts.npt_nose_hoover_isotropic_step(
                 state,
@@ -645,6 +667,7 @@ def test_integrators_with_constraints(
         assert torch.allclose(final, initial, atol=1e-5)
 
 
+@pytest.mark.filterwarnings("ignore:Using FixCom together with other constraints")
 def test_multiple_constraints_and_dof(
     cu_sim_state: ts.SimState, lj_model: LennardJonesModel
 ) -> None:
@@ -684,6 +707,7 @@ def test_multiple_constraints_and_dof(
     assert torch.allclose(final_com, initial_com, atol=1e-5)
 
 
+@pytest.mark.filterwarnings("ignore:Constraints are present in the system")
 @pytest.mark.parametrize(
     ("make_constraints", "removed_dof"),
     [
@@ -741,6 +765,7 @@ def test_single_atom_system_keeps_com_dof(lj_model: LennardJonesModel) -> None:
         assert torch.isfinite(md_state.momenta).all()
 
 
+@pytest.mark.filterwarnings("ignore:Constraints are present in the system")
 @pytest.mark.parametrize(
     "init_fn",
     [
@@ -792,7 +817,13 @@ def _assert_dof_per_system(
         ([], 0),
         ([FixAtoms(atom_idx=[0, 1])], 6),
         ([FixCom([0])], 3),
-        ([FixCom([0]), FixAtoms(atom_idx=[0])], 6),
+        pytest.param(
+            [FixCom([0]), FixAtoms(atom_idx=[0])],
+            6,
+            marks=pytest.mark.filterwarnings(
+                "ignore:Using FixCom together with other constraints"
+            ),
+        ),
     ],
 )
 def test_count_degrees_of_freedom_single_system(
@@ -803,6 +834,7 @@ def test_count_degrees_of_freedom_single_system(
     _assert_dof_per_system(cu_sim_state, constraint_list, [total_dof - removed_dof])
 
 
+@pytest.mark.filterwarnings("ignore:Using FixCom together with other constraints")
 def test_count_degrees_of_freedom_multi_system_sum(
     mixed_double_sim_state: ts.SimState,
 ) -> None:
@@ -849,6 +881,7 @@ def test_count_degrees_of_freedom_none_constraints_returns_unconstrained(
     assert torch.equal(dof, expected_dof)
 
 
+@pytest.mark.filterwarnings("ignore:Using FixCom together with other constraints")
 def test_count_degrees_of_freedom_helper_clamps_but_state_method_raises(
     cu_sim_state: ts.SimState,
 ) -> None:
@@ -1058,6 +1091,7 @@ def test_system_constraint_update_and_select() -> None:
     atom_mask = torch.ones(10, dtype=torch.bool)
     system_mask = torch.tensor([True, False, True], dtype=torch.bool)
     updated_constraint = constraint.select_constraint(atom_mask, system_mask)
+    assert updated_constraint is not None
 
     # System indices should be renumbered: [0, 2] -> [0, 1]
     assert torch.all(updated_constraint.system_idx == torch.tensor([0, 1]))
@@ -1091,6 +1125,7 @@ def test_atom_indexed_constraint_update_and_select() -> None:
     )
     system_mask = torch.ones(2, dtype=torch.bool)
     updated_constraint = constraint.select_constraint(atom_mask, system_mask)
+    assert updated_constraint is not None
 
     # Atom indices should be renumbered: original indices 0, 1, 5, 8 become
     # 0, 1, 4, 7 after dropping atom 4 (indices above 4 shift down by 1)
@@ -1339,7 +1374,9 @@ class TestConstraintToDeviceDtype:
         ar_supercell_sim_state.set_constrained_positions(
             ar_supercell_sim_state.positions.clone()
         )
-        assert ar_supercell_sim_state.constraints[0].coms is not None
+        fix_com = ar_supercell_sim_state.constraints[0]
+        assert isinstance(fix_com, FixCom)
+        assert fix_com.coms is not None
 
         new_state = ar_supercell_sim_state.to(dtype=torch.float32)
         c = new_state.constraints[0]
@@ -1371,4 +1408,5 @@ class TestConstraintToDeviceDtype:
         assert c.symm_maps[0].dtype == torch.long
         # original constraint unchanged
         orig = state.constraints[0]
+        assert isinstance(orig, FixSymmetry)
         assert orig.rotations[0].dtype == torch.float64

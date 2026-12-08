@@ -158,6 +158,7 @@ def build_mixed_triplets(
     edge_index_in: torch.Tensor,
     edge_index_out: torch.Tensor,
     n_atoms: int,
+    # positional: TorchScript rejects keyword-only arguments with defaults
     to_outedge: bool = False,  # noqa: FBT001, FBT002
     cell_offsets_in: torch.Tensor | None = None,
     cell_offsets_out: torch.Tensor | None = None,

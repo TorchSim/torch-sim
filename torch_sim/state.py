@@ -18,7 +18,7 @@ import torch
 from torch._prims_common import DeviceLikeType
 
 import torch_sim as ts
-from torch_sim.typing import AtomExtras, PRNGLike, StateLike, SystemExtras
+from torch_sim.typing import Coerced, PRNGLike, StateLike, SystemExtras
 
 
 if TYPE_CHECKING:
@@ -27,7 +27,9 @@ if TYPE_CHECKING:
     from pymatgen.core import Structure
 
 from torch_sim.constraints import (
+    AtomConstraint,
     Constraint,
+    SystemConstraint,
     _dof_per_system,
     merge_constraints,
     validate_constraints,
@@ -36,6 +38,20 @@ from torch_sim.constraints import (
 
 # Canonical model output keys that are handled explicitly by integrators/runners
 _CANONICAL_MODEL_KEYS = frozenset({"energy", "forces", "stress"})
+
+
+# Default of dataclass fields that start as None and are filled in after construction,
+# by __setattr__ coercion or an optimizer init function. Typed Any so each field keeps
+# the type it has once set.
+DEFERRED: Any = None
+
+# SimState class attribute naming the fields of each scope
+SCOPE_SETS = {
+    "per-atom": "_atom_attributes",
+    "per-system": "_system_attributes",
+    "per-group": "_group_attributes",
+    "global": "_global_attributes",
+}
 
 
 def coerce_prng(rng: PRNGLike, device: DeviceLikeType | None) -> torch.Generator:
@@ -67,13 +83,6 @@ def coerce_prng(rng: PRNGLike, device: DeviceLikeType | None) -> torch.Generator
         return torch.Generator(device=device).manual_seed(seed)
 
     raise ValueError(f"Invalid rng type: {type(rng)}")
-
-
-def require_system_idx(system_idx: torch.Tensor | None) -> torch.Tensor:
-    """Return non-null system indices or raise with a clear invariant message."""
-    if system_idx is None:
-        raise RuntimeError("system_idx is set by SimState.__post_init__")
-    return system_idx
 
 
 # Appended to group-layout errors: how to build valid groups from arbitrary labels
@@ -122,7 +131,7 @@ def _is_atom_extra(key: str, leading: int, n_atoms: int, n_systems: int | None) 
     return leading == n_atoms
 
 
-def _wrap_init_for_extras(cls: type) -> None:
+def _wrap_init_for_extras(cls: "type[SimState]") -> None:
     """Wrap a dataclass __init__ to route unknown kwargs into extras dicts.
 
     Unknown tensor kwargs are classified by leading dimension into
@@ -164,7 +173,7 @@ def _wrap_init_for_extras(cls: type) -> None:
                 sys_extras[key] = val
         original_init(self, *args, **kwargs)
 
-    cls.__init__ = _wrapped_init  # type: ignore[assignment]
+    cls.__init__ = _wrapped_init  # ty: ignore[invalid-assignment]
 
 
 @dataclass(kw_only=True)  # noqa: PLR0904
@@ -227,9 +236,9 @@ class SimState:
           (``0..n_systems-1``).
 
     Examples:
-        >>> state = initialize_state(
-        ...     [ase_atoms_1, ase_atoms_2, ase_atoms_3], device, dtype
-        ... )
+        >>> from ase.build import bulk
+        >>> atoms = [bulk("Cu"), bulk("Si"), bulk("Fe")]
+        >>> state = initialize_state(atoms, torch.device("cpu"), torch.float64)
         >>> state.n_systems
         3
         >>> new_state = state[[0, 1]]
@@ -242,9 +251,9 @@ class SimState:
     masses: torch.Tensor
     cell: torch.Tensor
     atomic_numbers: torch.Tensor
-    system_idx: torch.Tensor = field(default=None)  # type: ignore[assignment]  # coerced from None by __setattr__
-    pbc: torch.Tensor  # coerced from bool/list[bool] by __setattr__
-    group_idx: torch.Tensor = field(default=None)  # type: ignore[assignment]  # coerced from None by __setattr__
+    system_idx: Coerced[torch.Tensor, torch.Tensor | None] = DEFERRED
+    pbc: Coerced[torch.Tensor, torch.Tensor | list[bool] | bool]
+    group_idx: Coerced[torch.Tensor, torch.Tensor | None] = DEFERRED
     _constraints: list["Constraint"] = field(default_factory=list)
     _system_extras: dict[str, torch.Tensor] = field(default_factory=dict)
     _atom_extras: dict[str, torch.Tensor] = field(default_factory=dict)
@@ -621,7 +630,8 @@ class SimState:
     def set_constrained_cell(
         self,
         new_cell: torch.Tensor,
-        scale_atoms: bool = False,  # noqa: FBT001, FBT002
+        *,
+        scale_atoms: bool = False,
     ) -> None:
         """Set the cell, apply constraints, and optionally scale atomic positions.
 
@@ -667,7 +677,8 @@ class SimState:
     def set_cell(
         self,
         cell: torch.Tensor,
-        scale_atoms: bool = False,  # noqa: FBT001, FBT002
+        *,
+        scale_atoms: bool = False,
     ) -> None:
         """Set the unit cell of the system, optionally scaling atomic positions.
 
@@ -752,14 +763,16 @@ class SimState:
         Returns:
             New state of the target class with copied and additional attributes
 
-        Example:
-            >>> from torch_sim.integrators.md import MDState
-            >>> md_state = MDState.from_state(
-            ...     sim_state,
-            ...     energy=model_output["energy"],
-            ...     forces=model_output["forces"],
-            ...     momenta=torch.zeros_like(sim_state.positions),
-            ... )
+        Example::
+
+            from torch_sim.integrators.md import MDState
+
+            md_state = MDState.from_state(
+                sim_state,
+                energy=model_output["energy"],
+                forces=model_output["forces"],
+                momenta=torch.zeros_like(sim_state.positions),
+            )
         """
         attrs: dict[str, Any] = {}
         for attr_name, attr_value in state.attributes.items():
@@ -788,8 +801,8 @@ class SimState:
     def to_atoms(
         self,
         *,
-        system_extras_map: dict[SystemExtras, str] | None = None,
-        atom_extras_map: dict[AtomExtras, str] | None = None,
+        system_extras_map: dict[str, str] | None = None,
+        atom_extras_map: dict[str, str] | None = None,
     ) -> list["Atoms"]:
         """Convert the SimState to a list of ASE Atoms objects.
 
@@ -807,8 +820,8 @@ class SimState:
     def to_structures(
         self,
         *,
-        system_extras_map: dict[SystemExtras, str] | None = None,
-        atom_extras_map: dict[AtomExtras, str] | None = None,
+        system_extras_map: dict[str, str] | None = None,
+        atom_extras_map: dict[str, str] | None = None,
     ) -> list["Structure"]:
         """Convert the SimState to a list of pymatgen Structure objects.
 
@@ -918,30 +931,24 @@ class SimState:
         return _slice_state(self, system_indices)
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
-        """Enforce that derived states have no tensor attributes that can also be None.
+        """Merge scope sets along the MRO and validate them.
 
-        This is because torch.concatenate cannot concat between a tensor and a None.
-
-        Also enforce all of child classes's attributes are specified in _atom_attributes,
-        _system_attributes, or _global_attributes.
+        Subclasses list only the attributes they add to each scope set. Enforce that
+        derived states have no tensor attributes that can also be None (torch.cat
+        can't concatenate a tensor with None) and that every attribute has a scope.
         """
+        for scope in SCOPE_SETS.values():
+            merged = set().union(*(vars(base).get(scope, ()) for base in cls.__mro__))
+            setattr(cls, scope, merged)
         cls._assert_no_tensor_attributes_can_be_none()
         cls._assert_all_attributes_have_defined_scope()
         super().__init_subclass__(**kwargs)
 
     @classmethod
     def _assert_no_tensor_attributes_can_be_none(cls) -> None:
-        # We need to use get_type_hints to correctly inspect the types
-
-        # exceptions exist because the type hint doesn't actually reflect the real type
-        # (since we change their type in the post_init)
-        exceptions = {"system_idx", "group_idx"}
-
         type_hints = typing.get_type_hints(cls)
         for attr_name, attr_type_hint in type_hints.items():
             origin = typing.get_origin(attr_type_hint)
-            if attr_name in exceptions:
-                continue
             is_union = origin is typing.Union
             if not is_union and origin is not None:
                 # For Python 3.10+ `|` syntax, origin is types.UnionType
@@ -1255,18 +1262,9 @@ def get_attrs_for_scope(
     Yields:
         tuple[str, Any]: Attribute names and values
     """
-    match scope:
-        case "per-atom":
-            attr_names = state._atom_attributes  # noqa: SLF001
-        case "per-system":
-            attr_names = state._system_attributes  # noqa: SLF001
-        case "per-group":
-            attr_names = state._group_attributes  # noqa: SLF001
-        case "global":
-            attr_names = state._global_attributes  # noqa: SLF001
-        case _:
-            raise ValueError(f"Unknown scope: {scope!r}")
-    for attr_name in attr_names:
+    if scope not in SCOPE_SETS:
+        raise ValueError(f"Unknown scope: {scope!r}")
+    for attr_name in getattr(state, SCOPE_SETS[scope]):
         yield attr_name, getattr(state, attr_name)
 
     if scope == "per-system":
@@ -1338,9 +1336,9 @@ def _filter_attrs_by_index(  # noqa: C901
     new_atom_idx = atom_remap[torch.where(atom_mask)[0]]
     new_system_idx = system_remap[torch.where(system_mask)[0]]
     for c in filtered_attrs["_constraints"]:
-        if hasattr(c, "atom_idx") and isinstance(c.atom_idx, torch.Tensor):
+        if isinstance(c, AtomConstraint):
             c.atom_idx = new_atom_idx[c.atom_idx]
-        if hasattr(c, "system_idx") and isinstance(c.system_idx, torch.Tensor):
+        elif isinstance(c, SystemConstraint):
             c.system_idx = new_system_idx[c.system_idx]
 
     for name, val in get_attrs_for_scope(state, "per-atom"):
@@ -1467,7 +1465,7 @@ def _split_state[T: SimState](
 
     states: list[T] = []
     for out_idx, (start, stop) in enumerate(itertools.pairwise(system_offsets)):
-        attrs = {
+        attrs: dict[str, Any] = {
             **{name: values[out_idx] for name, values in split_per_atom.items()},
             **{name: values[out_idx] for name, values in split_per_system.items()},
             **global_attrs,
@@ -1548,7 +1546,7 @@ def _slice_system_range[T: SimState](
 
 
 def _split_constraints(
-    state: SimState, systems: range, system_atom_offsets: list[int]
+    state: SimState, systems: range, system_atom_offsets: Sequence[int]
 ) -> list[Constraint]:
     """Select the constraints of consecutive systems, relative to their first atom."""
     per_system_constraints = []
@@ -1771,8 +1769,9 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
 
     # Get padded attributes if defined on the state class
     padded_attrs = getattr(first_state, "_padded_system_attributes", set())
-    # Cell optimizer states keep their cell DOFs after the atom DOFs
-    has_cell_dofs = "cell_positions" in first_state._system_attributes  # noqa: SLF001
+    # Cell optimizer states keep their cell DOFs after the atom DOFs. Check the scope
+    # set, since hasattr is also true for an extra named cell_positions
+    has_cell_dofs = "cell_positions" in getattr(first_state, SCOPE_SETS["per-system"])
 
     for prop, tensors in per_system_tensors.items():  # noqa: PLR1702
         # if tensors:
@@ -1906,7 +1905,8 @@ def initialize_state(
         system: list[SimState] = typing.cast("list[SimState]", system)
         return ts.concatenate_states([state.to(device, dtype) for state in system])
 
-    converters = [
+    # (module, class, converter): matched against system at runtime via isinstance
+    converters: list[tuple[str, str, Callable[..., SimState]]] = [
         ("pymatgen.core", "Structure", ts.io.structures_to_state),
         ("ase", "Atoms", ts.io.atoms_to_state),
         ("phonopy.structure.atoms", "PhonopyAtoms", ts.io.phonopy_to_state),

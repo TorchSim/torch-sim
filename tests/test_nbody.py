@@ -368,7 +368,7 @@ def test_build_quadruplets_exact_torsion() -> None:
         cell_offsets_in=main_cell,
         cell_offsets_out=qint_cell,
     )
-    d_to_b = ti["trip_in"][result["quad_d_to_b_trip_idx"][0].item()]
+    d_to_b = ti["trip_in"][int(result["quad_d_to_b_trip_idx"][0])]
     assert main[1, d_to_b].item() == 1
 
 

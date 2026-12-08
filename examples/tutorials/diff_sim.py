@@ -19,7 +19,7 @@ from torch_sim.optimizers.gradient_descent import (
 )
 from torch._functorch import config
 
-config.donated_buffer = False
+config.donated_buffer = False  # ty: ignore[invalid-assignment]  # torch types it Literal[True]
 # %% [markdown]
 """
 # Differentiable Simulation
@@ -72,8 +72,8 @@ def draw_system(
             fillstyle="none",
         )
 
-    plt.xlim([0, box_size])
-    plt.ylim([0, box_size])
+    plt.xlim((0, box_size))
+    plt.ylim((0, box_size))
     plt.axis("off")
     plt.gca().set_facecolor((1, 1, 1))
 
@@ -93,8 +93,8 @@ $$
 """
 # %%
 plt.gca().axhline(y=0, color="k")
-plt.xlim([0, 1.5])
-plt.ylim([-0.2, 0.8])
+plt.xlim((0, 1.5))
+plt.ylim((-0.2, 0.8))
 
 dr = torch.linspace(0, 3.0, 80)
 _z = torch.zeros_like(dr, dtype=torch.long)
@@ -211,7 +211,7 @@ U_std = torch.std(raft_energy_tensor, dim=1)
 plt.plot(diameters.detach().numpy(), U_mean, linewidth=3)
 plt.fill_between(diameters.detach().numpy(), U_mean + U_std, U_mean - U_std, alpha=0.4)
 
-plt.xlim([0.4, 1.0])
+plt.xlim((0.4, 1.0))
 plt.xlabel(r"$D$", fontsize=20)
 plt.ylabel(r"$U$", fontsize=20)
 plt.show()
@@ -291,7 +291,7 @@ plt.fill_between(
 )
 
 
-plt.xlim([0.4, 1.0])
+plt.xlim((0.4, 1.0))
 plt.xlabel(r"$D$", fontsize=20)
 plt.ylabel(r"$\langle{dU}/{dD}\rangle$", fontsize=20)
 
@@ -299,7 +299,7 @@ plt.subplot(2, 1, 2)
 plt.plot(diameters.detach().numpy(), U_mean, linewidth=3)
 plt.fill_between(diameters.detach().numpy(), U_mean + U_std, U_mean - U_std, alpha=0.4)
 
-plt.xlim([0.4, 1.0])
+plt.xlim((0.4, 1.0))
 plt.xlabel(r"$D$", fontsize=20)
 plt.ylabel(r"$U$", fontsize=20)
 

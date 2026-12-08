@@ -98,11 +98,13 @@ def get_diameter(composition: Composition) -> float:
         >>> comp = Composition("Fe2O3")
         >>> diameter = get_diameter(comp)  # Returns minimum Fe-O or O-O separation
         >>> print(f"{diameter:.2f}")
+        2.11
 
         >>> # Single-element example: Cu metal
         >>> comp = Composition("Cu")
         >>> diameter = get_diameter(comp)  # Returns 2 * metallic radius
         >>> print(f"{diameter:.2f}")
+        2.56
 
     Notes:
         - For multi-element systems, uses ionic radii to handle both metals and non-metals
@@ -170,6 +172,8 @@ def get_diameter_matrix(
         >>> comp = Composition("Fe2O3")
         >>> diameters = get_diameter_matrix(comp)
         >>> print(diameters)  # Shows Fe-Fe, Fe-O, and O-O separations
+        tensor([[2.5200, 2.0000],
+                [2.0000, 1.2000]])
     """
     # Extract unique elements and create empty diameter matrix
     elements = composition.elements
@@ -683,7 +687,8 @@ def get_unit_cell_relaxed_structure(
     state: ts.SimState,
     model: ModelInterface,
     max_iter: int = 200,
-    verbose: bool = True,  # noqa: FBT001, FBT002
+    *,
+    verbose: bool = True,
 ) -> tuple[ts.FireState, dict[str, torch.Tensor], list[float], list[float]]:
     """Relax both atomic positions and cell parameters using FIRE algorithm.
 
@@ -755,7 +760,8 @@ def get_frechet_cell_relaxed_structure(
     state: ts.SimState,
     model: ModelInterface,
     max_iter: int = 200,
-    verbose: bool = True,  # noqa: FBT001, FBT002
+    *,
+    verbose: bool = True,
 ) -> tuple[ts.FireState, dict[str, torch.Tensor], list[float], list[float]]:
     """Relax both atomic positions and cell parameters using FIRE algorithm.
 
@@ -828,7 +834,8 @@ def get_relaxed_structure(
     state: ts.SimState,
     model: ModelInterface,
     max_iter: int = 200,
-    verbose: bool = True,  # noqa: FBT001, FBT002
+    *,
+    verbose: bool = True,
 ) -> tuple[FireState, dict[str, torch.Tensor], list[float], list[float]]:
     """Relax atomic positions at fixed cell parameters using FIRE algorithm.
 

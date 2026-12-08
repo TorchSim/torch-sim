@@ -280,7 +280,7 @@ class SumModel(ModelInterface):
     def retain_graph(self, value: bool) -> None:
         for m in self._children():
             if hasattr(m, "retain_graph"):
-                m.retain_graph = value  # type: ignore[union-attr]
+                m.retain_graph = value  # ty: ignore[invalid-assignment]
 
     @property
     def memory_scales_with(self) -> MemoryScaling:
@@ -333,7 +333,7 @@ class SumModel(ModelInterface):
                     f"partial. Missing from: {missing}"
                 )
             if values:
-                combined[key] = sum(values)
+                combined[key] = sum(values[1:], start=values[0])
         return combined
 
 

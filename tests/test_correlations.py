@@ -86,10 +86,7 @@ def corr_calc() -> CorrelationCalculator:
     def velocity_getter(state: MockState) -> torch.Tensor:
         return state.velocities
 
-    # MockState has .velocities; CorrelationCalculator expects SimState
-    properties: dict[str, Callable[[MockState], torch.Tensor]] = {
-        "velocity": velocity_getter,
-    }
+    properties = {"velocity": velocity_getter}
 
     return CorrelationCalculator(
         window_size=window_size,
@@ -459,7 +456,7 @@ def test_velocity_autocorrelation(mock_state_factory: Callable) -> None:
 
 
 @pytest.mark.parametrize("normalize", [False, True])
-def test_mass_weighted_velocity_autocorrelation(normalize) -> None:
+def test_mass_weighted_velocity_autocorrelation(*, normalize: bool) -> None:
     """Test that atomic masses weight each atom's ACF."""
     window_size = 8
     masses = torch.tensor([1.0, 4.0], device=DEVICE)
@@ -478,7 +475,8 @@ def test_mass_weighted_velocity_autocorrelation(normalize) -> None:
     )
 
     for velocities in velocity_history:
-        vacf_calc(MockState(velocities, DEVICE, masses))
+        # MockState duck-types the MDState that __call__ is annotated with
+        vacf_calc(MockState(velocities, DEVICE, masses))  # ty: ignore[invalid-argument-type]
 
     expected_acf = torch.stack(
         [
@@ -510,7 +508,7 @@ def test_velocity_autocorrelation_is_unbiased() -> None:
     for _ in range(4 * window_size):
         noise = torch.randn(n_atoms, 3, dtype=torch.float64, generator=gen)
         velocities = phi * velocities + (1 - phi**2).sqrt() * noise
-        vacf_calc(MockState(velocities, torch.device("cpu")))
+        vacf_calc(MockState(velocities, torch.device("cpu")))  # ty: ignore[invalid-argument-type]
 
     exact = phi ** torch.arange(window_size, dtype=torch.float64)
     # sampling noise is ~0.01 here; per-window centering and the missing 1 / (N - k)
@@ -578,10 +576,14 @@ def test_velocity_autocorrelation_batched(
         for calc, single_state in zip(single_calcs, state.split(), strict=True):
             calc(single_state)
 
-    expected = torch.stack([calc.vacf for calc in single_calcs])
+    single_vacfs = [calc.vacf for calc in single_calcs]
+    # the shape check also fails if any vacf is None
+    expected = torch.stack([vacf for vacf in single_vacfs if vacf is not None])
     assert expected.shape == (state.n_systems, window_size)
-    assert batched_calc.vacf.shape == (state.n_systems, window_size)
-    torch.testing.assert_close(batched_calc.vacf, expected)
+    batched_vacf = batched_calc.vacf
+    assert batched_vacf is not None
+    assert batched_vacf.shape == (state.n_systems, window_size)
+    torch.testing.assert_close(batched_vacf, expected)
 
 
 @pytest.fixture

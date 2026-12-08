@@ -134,7 +134,6 @@ def _prepare_pairs(
     cutoff: float,
     neighbor_list_fn: Callable,
     reduce_to_half_list: bool,
-    device: torch.device,
 ) -> tuple[
     torch.Tensor,  # positions
     torch.Tensor,  # mapping [2, n_pairs]
@@ -155,11 +154,7 @@ def _prepare_pairs(
     row_cell = sim_state.row_vector_cell
     atomic_numbers = sim_state.atomic_numbers
 
-    system_idx = (
-        sim_state.system_idx
-        if sim_state.system_idx is not None
-        else torch.zeros(positions.shape[0], dtype=torch.long, device=device)
-    )
+    system_idx = sim_state.system_idx
 
     mapping, system_mapping, shifts_idx = neighbor_list_fn(
         positions=positions,
@@ -385,7 +380,6 @@ class PairPotentialModel(ModelInterface):
             cutoff=self.cutoff,
             neighbor_list_fn=self.neighbor_list_fn,
             reduce_to_half_list=half,
-            device=self._device,
         )
 
         need_grad = self._compute_forces or self._compute_stress
@@ -571,7 +565,6 @@ class PairForcesModel(ModelInterface):
             cutoff=self.cutoff,
             neighbor_list_fn=self.neighbor_list_fn,
             reduce_to_half_list=half,
-            device=self._device,
         )
 
         pair_forces = self.force_fn(distances, zi, zj)

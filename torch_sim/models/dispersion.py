@@ -176,7 +176,8 @@ class D3DispersionModel(ModelInterface):
             a2=self.a2,
             s8=self.s8,
             s6=self.s6,
-            d3_params=self.d3_params,
+            # the import-failure placeholder D3Parameters is never instantiated
+            d3_params=self.d3_params,  # ty: ignore[invalid-argument-type]
             neighbor_list=edge_index_int,
             neighbor_ptr=neighbor_ptr,
             cell=cell_bohr,

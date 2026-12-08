@@ -133,10 +133,6 @@ pep8-naming.ignore-names = ["get_kT", "kT"]
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/*" = [
-    "ANN001",
-    "ANN002",
-    "ANN003",
-    "ANN201",
     "D",
     "DOC",
     "INP001",
@@ -174,8 +170,27 @@ iz = "iz"
 tio = "tio"  # TiO2 fixtures
 
 [tool.pytest.ini_options]
-addopts = ["-p no:warnings", "-m not physical_validation"]
-testpaths = ["tests"]
+addopts = [
+    "-m not physical_validation",
+    "--strict-markers",
+    "--strict-config",
+    "--doctest-modules",
+    # model wrappers warn on import without their extras; the analysis script runs on import
+    "--ignore=torch_sim/models",
+    "--ignore=tests/physical_validation_analysis.py",
+]
+xfail_strict = true
+filterwarnings = [
+    "error",
+    # third-party warnings outside torch-sim's control
+    "ignore:_pytest.python.CallSpec2 has been renamed",  # anyio pytest plugin
+    "ignore:Due to '_pack_':DeprecationWarning",  # warp ctypes structs on Python 3.14
+    "ignore:warp.config.quiet is deprecated:DeprecationWarning",  # set by nvalchemiops
+    "ignore:`torch.jit.",  # torch.jit on Python 3.14, a FutureWarning in newer torch
+    "ignore:Skipping device Apple Paravirtual device:UserWarning",  # torch on macOS CI VMs
+    "ignore:record_context_cpp is not support:UserWarning",  # torch.compile on macOS arm64
+]
+testpaths = ["tests", "torch_sim"]
 markers = [
     "physical_validation: long-running physical validation tests (run with: uv run pytest -m physical_validation)",
 ]
@@ -211,40 +226,35 @@ conflicts = [
 dev = ["prek>=0.6.1"]
 typecheck = ["torch-sim-atomistic[docs,test]", "ty==1.3.0"]
 
+[tool.coverage.run]
+branch = true
+
+[tool.ty.analysis]
+# optional model extras, imported behind ImportError guards
+allowed-unresolved-imports = [
+    "fairchem.**",
+    "mace.**",
+    "huggingface_hub.**",
+    "mattersim.**",
+    "metatomic.**",
+    "metatomic_ase",
+    "metatomic_torchsim",
+    "nequip.**",
+    "nequix.**",
+    "orb_models.**",
+    "sevenn.**",
+    "upet",
+    # dependencies of example scripts, declared in their PEP 723 headers
+    "matbench_discovery.**",
+    "mp_api.**",
+    "pymatviz",
+    "seekpath",
+]
+
 [tool.ty.rules]
 unused-ignore-comment = "error"
 
-[[tool.ty.overrides]]
-include = [
-    "torch_sim/autobatching.py",
-    "torch_sim/models/**/*.py",
-    "torch_sim/optimizers/**/*.py",
-    "torch_sim/state.py",
-    "torch_sim/workflows/**/*.py",
-]
 
-[tool.ty.overrides.rules]
-import-not-found = "ignore"
-invalid-argument-type = "ignore"
-invalid-assignment = "ignore"
-
-[[tool.ty.overrides]]
-include = ["tests/**/*.py"]
-
-[tool.ty.overrides.rules]
-import-not-found = "ignore"
-invalid-argument-type = "ignore"
-invalid-assignment = "ignore"
-missing-attribute = "ignore"
-missing-union-attribute = "ignore"
-no-matching-overload = "ignore"
-
-[[tool.ty.overrides]]
-include = ["examples/**/*.py"]
-[tool.ty.overrides.rules]
-import-not-found = "ignore"
-invalid-argument-type = "ignore"
-invalid-assignment = "ignore"
 
 [tool.prek]
 default_stages = ["pre-commit"]

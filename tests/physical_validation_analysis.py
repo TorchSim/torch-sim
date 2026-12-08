@@ -16,11 +16,14 @@
 # `tests/physical_validation_data/plots/`.
 
 # %%
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import physical_validation
+from matplotlib.figure import Figure
+from physical_validation.data import SimulationData
 from physical_validation.util.error import InputError
 from scipy import stats
 
@@ -48,7 +51,7 @@ TEMP_LOW, TEMP_HIGH = 58.3, 60.0
 PRESSURES_BAR = (0, 90)  # pressure sweep at TEMP_HIGH
 
 
-def load(label):
+def load(label: str) -> dict[str, np.ndarray]:
     """Load a saved run with its degrees of freedom and temperature in K.
 
     Langevin integrators don't conserve the center-of-mass momentum, so they keep
@@ -61,14 +64,16 @@ def load(label):
     return run
 
 
-def save(fig, name):
+def save(fig: Figure, name: str) -> None:
     """Save a figure to PLOTS_DIR."""
     PLOTS_DIR.mkdir(parents=True, exist_ok=True)
     fig.savefig(PLOTS_DIR / f"{name}.png", bbox_inches="tight")
     print(f"saved {PLOTS_DIR / name}.png")
 
 
-def build_sim_data(run, temperature, pressure=0.0):
+def build_sim_data(
+    run: dict[str, np.ndarray], temperature: float, pressure: float = 0.0
+) -> SimulationData:
     """Build physical_validation SimulationData from a saved run (pressure in bar)."""
     units = physical_validation.data.UnitData(
         kb=K_B_EV,
@@ -89,7 +94,7 @@ def build_sim_data(run, temperature, pressure=0.0):
     system = physical_validation.data.SystemData(
         natoms=n_atoms,
         nconstraints=0,
-        ndof_reduction_tra=3 * n_atoms - run["n_dof"],
+        ndof_reduction_tra=3 * n_atoms - int(run["n_dof"]),
         ndof_reduction_rot=0,
         mass=run["masses"],
     )
@@ -117,7 +122,7 @@ def build_sim_data(run, temperature, pressure=0.0):
     )
 
 
-def plot_time_series(series, ensemble):
+def plot_time_series(series: dict[str, list[tuple[str, str]]], ensemble: str) -> Figure:
     """Plot temperature, total energy and (NPT) volume per run.
 
     Args:
@@ -145,7 +150,7 @@ def plot_time_series(series, ensemble):
     return fig
 
 
-def plot_ke_distribution(integrators, ensemble):
+def plot_ke_distribution(integrators: list[str], ensemble: str) -> Figure:
     """Plot each run's KE histogram against Maxwell-Boltzmann, Gamma(N_f/2, k_B T)."""
     fig, axes = plt.subplots(
         1, len(integrators), figsize=(5 * len(integrators), 4), squeeze=False
@@ -171,7 +176,7 @@ def plot_ke_distribution(integrators, ensemble):
     return fig
 
 
-def plot_ensemble_check(integrators, ensemble):
+def plot_ensemble_check(integrators: list[str], ensemble: str) -> Figure:
     """Plot total-energy histograms at both temperatures and their log ratio.
 
     P(E) ∝ g(E) exp(-E/k_B T), so ln(P_low/P_high) is linear in E with the negative
@@ -252,7 +257,11 @@ save(fig, "npt_volume_quick")
 
 
 # %% Summary: physical_validation checks with decorrelation, |deviation| < 3 sigma passes
-def verdict(check, *sims, **kwargs):
+def verdict(
+    check: Callable[..., float | Iterable[float]],
+    *sims: SimulationData,
+    **kwargs: object,
+) -> str:
     """Run a physical_validation check and format PASS/FAIL with its worst sigma."""
     try:
         deviations = check(*sims, verbosity=0, **kwargs)
@@ -261,6 +270,8 @@ def verdict(check, *sims, **kwargs):
         if "traj1" not in exc.argument:
             raise
         return f"FAIL ({exc.message.splitlines()[0]})"
+    # strict=True checks return a p-value instead of deviations in sigma
+    assert not isinstance(deviations, int | float), "verdict needs strict=False checks"
     worst = max(abs(dev) for dev in deviations)
     return f"{'PASS' if worst < THRESHOLD else 'FAIL'} (max {worst:.2f} sigma)"
 

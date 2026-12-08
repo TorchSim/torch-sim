@@ -21,13 +21,13 @@ from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.state import detach_state_graph
 
 
-def test_exact_fit():
+def test_exact_fit() -> None:
     values = [1, 2, 1]
     bins = to_constant_volume_bins(values, 2)
     assert len(bins) == 2
 
 
-def test_weight_pos():
+def test_weight_pos() -> None:
     values = [[1, "x"], [2, "y"], [1, "z"]]
     bins = to_constant_volume_bins(values, 2, weight_pos=0)
     for vol_bin in bins:
@@ -37,7 +37,7 @@ def test_weight_pos():
             assert isinstance(item[1], str)
 
 
-def test_key_func():
+def test_key_func() -> None:
     values = [{"x": "a", "y": 1}, {"x": "b", "y": 5}, {"x": "b", "y": 3}]
     bins = to_constant_volume_bins(values, 2, key=operator.itemgetter("y"))
 
@@ -48,13 +48,13 @@ def test_key_func():
             assert "y" in item
 
 
-def test_no_fit():
+def test_no_fit() -> None:
     values = [42, 24]
     bins = to_constant_volume_bins(values, 20)
     assert bins == [[42], [24]]
 
 
-def test_bounds_and_tuples():
+def test_bounds_and_tuples() -> None:
     c = [
         ("a", 10, "foo"),
         ("b", 10, "log"),
@@ -124,7 +124,7 @@ def test_calculate_scaling_metric(si_sim_state: ts.SimState) -> None:
 
     # Test invalid metric (intentionally pass invalid value to test error handling)
     with pytest.raises(ValueError, match="Invalid metric"):
-        calculate_memory_scalers(si_sim_state, "invalid_metric")
+        calculate_memory_scalers(si_sim_state, "invalid_metric")  # ty: ignore[invalid-argument-type]
 
 
 def test_calculate_scaling_metric_non_periodic(benzene_sim_state: ts.SimState) -> None:

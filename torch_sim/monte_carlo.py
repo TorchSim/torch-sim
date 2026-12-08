@@ -9,14 +9,19 @@ The `swap_mc_init` and `swap_mc_step` functions can be used
 with `integrate` but if a trajectory is being reported, the
 `TorchSimTrajectory.write_state` method must be called with `variable_masses=True`.
 
-Examples:
-    >>> import torch_sim as ts
-    >>> mc_state = ts.swap_mc_init(model, initial_state, seed=42)
-    >>> for _ in range(1000):
-    ...     mc_state = ts.swap_mc_step(model, mc_state, kT=0.1 * units.energy)
+Example::
+
+    import torch
+    import torch_sim as ts
+
+    rng = torch.Generator(device=initial_state.device).manual_seed(42)
+    mc_state = ts.swap_mc_init(initial_state, model)
+    for _ in range(1000):
+        mc_state = ts.swap_mc_step(mc_state, model, kT=0.1, rng=rng)  # kT in eV
 """
 
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import torch
 
@@ -54,8 +59,8 @@ class SwapMCState(SimState):
         default_factory=_create_uninitialized_permutation
     )
 
-    _atom_attributes = SimState._atom_attributes | {"last_permutation"}  # noqa: SLF001
-    _system_attributes = SimState._system_attributes | {"energy"}  # noqa: SLF001
+    _atom_attributes: ClassVar[set[str]] = {"last_permutation"}
+    _system_attributes: ClassVar[set[str]] = {"energy"}
 
     def __post_init__(self) -> None:
         """Initialize SwapMCState and set default last_permutation if needed."""
@@ -216,10 +221,11 @@ def swap_mc_init(
         SwapMCState: Initialized state for swap Monte Carlo simulation containing
             positions, energy, and permutation tracking
 
-    Examples:
-        >>> mc_state = swap_monte_carlo_init(model=energy_model, state=initial_state)
-        >>> for _ in range(100):
-        >>>     mc_state = swap_monte_carlo_step(model, mc_state, kT=0.1)
+    Example::
+
+        mc_state = swap_mc_init(initial_state, energy_model)
+        for _ in range(100):
+            mc_state = swap_mc_step(mc_state, energy_model, kT=0.1)
     """
     model_output = model(state)
 
@@ -237,14 +243,14 @@ def swap_mc_init(
     return mc_state
 
 
-def swap_mc_step(
-    state: SwapMCState,
+def swap_mc_step[T: SwapMCState](
+    state: T,
     model: ModelInterface,
     *,
     kT: float,
     seed: int | None = None,
     rng: torch.Generator | None = None,
-) -> SwapMCState:
+) -> T:
     """Perform a single swap Monte Carlo step.
 
     Proposes atom swaps, evaluates the energy change, and uses the Metropolis

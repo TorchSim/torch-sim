@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import traceback
+from typing import TYPE_CHECKING, TypedDict
 
 import pytest
 import torch
@@ -10,6 +12,11 @@ import torch
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE, make_left_handed
 from tests.models.conftest import make_validate_model_outputs_test
+from torch_sim.neighbors import torchsim_nl
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 try:
@@ -25,6 +32,8 @@ pytestmark = pytest.mark.skipif(
     _IMPORT_ERROR is not None, reason=f"nvalchemiops not installed: {_IMPORT_ERROR}"
 )
 
+NeighborList = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
 
 def _make_d3_params(device: torch.device = DEVICE) -> D3Parameters:
     """Build minimal D3 reference parameters for testing (elements up to Fe=26)."""
@@ -38,10 +47,39 @@ def _make_d3_params(device: torch.device = DEVICE) -> D3Parameters:
     )
 
 
+class BJParams(TypedDict):
+    """BJ damping parameters of D3DispersionModel."""
+
+    a1: float
+    a2: float
+    s8: float
+    s6: float
+
+
 # BJ damping parameters from
 # https://github.com/dftd3/simple-dftd3/blob/main/assets/parameters.toml
-PBE_BJ = {"a1": 0.4289, "s8": 0.7875, "a2": 4.4407, "s6": 1.0}
-R2SCAN_BJ = {"a1": 0.49484001, "s8": 0.78981345, "a2": 5.73083694, "s6": 1.0}
+PBE_BJ = BJParams(a1=0.4289, s8=0.7875, a2=4.4407, s6=1.0)
+R2SCAN_BJ = BJParams(a1=0.49484001, s8=0.78981345, a2=5.73083694, s6=1.0)
+
+
+def _make_spy_nl(seen: list[int | None]) -> Callable[..., NeighborList]:
+    """Wrap torchsim_nl to record the max_neighbors each call receives."""
+
+    def spy_nl(
+        positions: torch.Tensor,
+        cell: torch.Tensor,
+        pbc: torch.Tensor,
+        cutoff: float,
+        system_idx: torch.Tensor,
+        *,
+        max_neighbors: int | None = None,
+    ) -> NeighborList:
+        seen.append(max_neighbors)
+        return torchsim_nl(
+            positions, cell, pbc, cutoff, system_idx, max_neighbors=max_neighbors
+        )
+
+    return spy_nl
 
 
 @pytest.fixture
@@ -188,33 +226,35 @@ def test_d3_molecular_neighbor_cap_is_exact(monkeypatch: pytest.MonkeyPatch) -> 
     from ase.build import molecule
 
     import torch_sim.models.dispersion as dispersion_module
-    from torch_sim.neighbors import torchsim_nl
 
     state = ts.io.atoms_to_state(
         [molecule("H2O"), molecule("C6H6"), molecule("CH3CH2OH")],
         device=DEVICE,
         dtype=DTYPE,
     )
-    kwargs = {
+    make_model = functools.partial(
+        D3DispersionModel,
         **PBE_BJ,
-        "d3_params": _make_d3_params(),
-        "cutoff": 50.0,
-        "device": DEVICE,
-        "dtype": DTYPE,
-        "compute_stress": False,
-    }
+        d3_params=_make_d3_params(),
+        cutoff=50.0,
+        device=DEVICE,
+        dtype=DTYPE,
+    )
     seen: list[int | None] = []
+    spy_nl = _make_spy_nl(seen)
 
-    def spy_nl(*args: object, **nl_kwargs: object) -> object:
-        seen.append(nl_kwargs.get("max_neighbors"))
-        return torchsim_nl(*args, **nl_kwargs)
-
-    def uncapped_nl(*args: object) -> object:
+    def uncapped_nl(
+        positions: torch.Tensor,
+        cell: torch.Tensor,
+        pbc: torch.Tensor,
+        cutoff: float,
+        system_idx: torch.Tensor,
+    ) -> NeighborList:
         # A different callable than torchsim_nl, so the model leaves the width alone.
-        return torchsim_nl(*args)
+        return torchsim_nl(positions, cell, pbc, cutoff, system_idx)
 
-    capped = D3DispersionModel(**kwargs)
-    uncapped = D3DispersionModel(**kwargs, neighbor_list_fn=uncapped_nl)
+    capped = make_model(compute_stress=False)
+    uncapped = make_model(compute_stress=False, neighbor_list_fn=uncapped_nl)
     monkeypatch.setattr(dispersion_module, "torchsim_nl", spy_nl)
     capped.neighbor_list_fn = spy_nl
 
@@ -226,21 +266,16 @@ def test_d3_molecular_neighbor_cap_is_exact(monkeypatch: pytest.MonkeyPatch) -> 
     torch.testing.assert_close(out_capped["forces"], out_uncapped["forces"])
 
     # Molecules have no cell volume, so their stress is zero rather than NaN
-    stress = D3DispersionModel(**{**kwargs, "compute_stress": True})(state)["stress"]
+    stress = make_model(compute_stress=True)(state)["stress"]
     torch.testing.assert_close(stress, torch.zeros_like(stress))
 
 
 def test_d3_molecular_cap_never_widens_default(monkeypatch: pytest.MonkeyPatch) -> None:
     """Systems larger than the bulk-density estimate keep the default width."""
     import torch_sim.models.dispersion as dispersion_module
-    from torch_sim.neighbors import torchsim_nl
 
     seen: list[int | None] = []
-
-    def spy_nl(*args: object, **nl_kwargs: object) -> object:
-        seen.append(nl_kwargs.get("max_neighbors"))
-        return torchsim_nl(*args, **nl_kwargs)
-
+    spy_nl = _make_spy_nl(seen)
     monkeypatch.setattr(dispersion_module, "torchsim_nl", spy_nl)
     model = D3DispersionModel(
         **PBE_BJ,
@@ -268,21 +303,14 @@ def test_d3_molecular_cap_never_widens_default(monkeypatch: pytest.MonkeyPatch) 
 
 def test_d3_periodic_state_keeps_default_neighbor_width() -> None:
     """Periodic states must not be capped: images add neighbors beyond n_atoms - 1."""
-    from torch_sim.neighbors import torchsim_nl
-
     seen: list[int | None] = []
-
-    def spy_nl(*args: object, **nl_kwargs: object) -> object:
-        seen.append(nl_kwargs.get("max_neighbors"))
-        return torchsim_nl(*args, **nl_kwargs)
-
     model = D3DispersionModel(
         **PBE_BJ,
         d3_params=_make_d3_params(),
         cutoff=12.0,
         device=DEVICE,
         dtype=DTYPE,
-        neighbor_list_fn=spy_nl,
+        neighbor_list_fn=_make_spy_nl(seen),
     )
     state = ts.SimState(
         positions=torch.tensor([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], dtype=DTYPE),

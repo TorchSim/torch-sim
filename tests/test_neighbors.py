@@ -117,7 +117,7 @@ def periodic_atoms_unwrap_subset() -> list[Atoms]:
 
 
 @pytest.fixture
-def periodic_atoms_set():
+def periodic_atoms_set() -> list[Atoms]:
     return [
         bulk("Si", "diamond", a=6, cubic=True),
         bulk("Si", "diamond", a=6),

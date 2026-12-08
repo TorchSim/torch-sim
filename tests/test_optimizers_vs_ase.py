@@ -7,22 +7,31 @@ from ase.filters import FrechetCellFilter, UnitCellFilter
 from ase.optimize import BFGS as ASE_BFGS
 from ase.optimize import FIRE
 from ase.optimize import LBFGS as ASE_LBFGS
-from pymatgen.analysis.structure_matcher import StructureMatcher
+from pymatgen.core.structure_matcher import StructureMatcher
 
 import torch_sim as ts
-from tests.conftest import DTYPE
+from tests.conftest import DTYPE, MACE_WARNINGS, ignore_import_warnings
 
 
-try:
-    from mace.calculators.foundations_models import mace_mp
+with ignore_import_warnings(*MACE_WARNINGS) as warning_marks:
+    try:
+        from mace.calculators.foundations_models import mace_mp
 
-    from torch_sim.models.mace import MaceModel
-except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
-    pytest.skip(f"MACE not installed: {traceback.format_exc()}", allow_module_level=True)
+        from torch_sim.models.mace import MaceModel
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
+        pytest.skip(
+            f"MACE not installed: {traceback.format_exc()}", allow_module_level=True
+        )
 
 
 if TYPE_CHECKING:
     from mace.calculators import MACECalculator
+
+# runs step to fixed checkpoints to compare trajectories, not to convergence
+pytestmark = [
+    pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps"),
+    *warning_marks,
+]
 
 
 @pytest.fixture
@@ -61,7 +70,7 @@ def _compare_ase_and_ts_states(
         angle_tol=tolerances["angle_tol"],
         scale=False,
     )
-    tensor_kwargs = {"device": state.device, "dtype": state.dtype}
+    device, dtype = state.device, state.dtype
 
     final_custom_energy = state.energy.item()
     final_custom_forces_max = torch.norm(state.forces, dim=-1).max().item()
@@ -74,12 +83,10 @@ def _compare_ase_and_ts_states(
     final_ase_energy = final_ase_atoms.get_potential_energy()
     ase_forces_raw = final_ase_atoms.get_forces()
     final_ase_forces_max = torch.norm(
-        torch.tensor(ase_forces_raw, **tensor_kwargs),
+        torch.tensor(ase_forces_raw, device=device, dtype=dtype),
         dim=-1,
     ).max()
-    ts_state = ts.io.atoms_to_state(
-        final_ase_atoms, device=tensor_kwargs["device"], dtype=tensor_kwargs["dtype"]
-    )
+    ts_state = ts.io.atoms_to_state(final_ase_atoms, device=device, dtype=dtype)
     ase_structure = ts.io.state_to_structures(ts_state)[0]
 
     # Compare energies

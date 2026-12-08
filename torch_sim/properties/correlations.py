@@ -18,7 +18,7 @@ References:
     .. [2] `pwtools: Phonon DOS <https://elcorto.github.io/pwtools/written/background/phonon_dos.html>`_
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import torch
@@ -26,7 +26,6 @@ import torch
 from torch_sim.elastic import full_3x3_to_voigt_6_stress
 from torch_sim.integrators.md import MDState
 from torch_sim.quantities import calc_heat_flux
-from torch_sim.state import SimState
 
 
 class CircularBuffer:
@@ -123,7 +122,7 @@ def _normalize(acf: torch.Tensor, dim: int = -1) -> torch.Tensor:
     return torch.where(zero_lag.abs() > 1e-10, acf / zero_lag, acf)
 
 
-class CorrelationCalculator[S: SimState]:
+class CorrelationCalculator[S]:
     """Efficient on-the-fly correlation function calculator.
 
     Manage the calculation of time correlation functions during
@@ -165,7 +164,7 @@ class CorrelationCalculator[S: SimState]:
         self,
         *,
         window_size: int,
-        properties: dict[str, Callable[[S], torch.Tensor]],
+        properties: Mapping[str, Callable[[S], torch.Tensor]],
         device: torch.device,
         normalize: bool = True,
     ) -> None:
@@ -180,7 +179,7 @@ class CorrelationCalculator[S: SimState]:
                 cross-correlations by ``sqrt(C_aa(0) * C_bb(0))``
         """
         self.window_size = window_size
-        self.properties = properties or {}
+        self.properties = dict(properties)
         self.device = device
         self.normalize = normalize
 

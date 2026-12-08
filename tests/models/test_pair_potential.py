@@ -36,7 +36,7 @@ def bmhtf_pair(
     dr: torch.Tensor,
     zi: torch.Tensor,  # noqa: ARG001
     zj: torch.Tensor,  # noqa: ARG001
-    A: float,
+    A: torch.Tensor | float,
     B: float,
     C: float,
     D: float,
@@ -142,16 +142,17 @@ def test_half_list_matches_full(si_double_sim_state: ts.SimState, key: str) -> N
     fn = functools.partial(lennard_jones_pair, sigma=sigma, epsilon=epsilon)
     needs_forces = key in {"forces", "stress", "stresses"}
     needs_stress = key in {"stress", "stresses"}
-    common = {
-        "pair_fn": fn,
-        "cutoff": cutoff,
-        "dtype": si_double_sim_state.dtype,
-        "compute_forces": needs_forces,
-        "compute_stress": needs_stress,
-        "per_atom_stresses": (key == "stresses"),
-    }
-    model_full = PairPotentialModel(**common)
-    model_half = PairPotentialModel(**common, reduce_to_half_list=True)
+    make_model = functools.partial(
+        PairPotentialModel,
+        pair_fn=fn,
+        cutoff=cutoff,
+        dtype=si_double_sim_state.dtype,
+        compute_forces=needs_forces,
+        compute_stress=needs_stress,
+        per_atom_stresses=(key == "stresses"),
+    )
+    model_full = make_model()
+    model_half = make_model(reduce_to_half_list=True)
     out_full = model_full(si_double_sim_state)
     out_half = model_half(si_double_sim_state)
     torch.testing.assert_close(out_half[key], out_full[key], rtol=1e-6, atol=1e-7)
@@ -233,15 +234,16 @@ def test_forces_model_half_list_matches_full(
     sim_state = request.getfixturevalue(sim_state_name)
     fn = functools.partial(particle_life_pair_force, A=1.0, beta=0.3, sigma=5.26)
     needs_stress = key in {"stress", "stresses"}
-    common = {
-        "force_fn": fn,
-        "cutoff": 5.26,
-        "dtype": DTYPE,
-        "compute_stress": needs_stress,
-        "per_atom_stresses": (key == "stresses"),
-    }
-    model_full = PairForcesModel(**common)
-    model_half = PairForcesModel(**common, reduce_to_half_list=True)
+    make_model = functools.partial(
+        PairForcesModel,
+        force_fn=fn,
+        cutoff=5.26,
+        dtype=DTYPE,
+        compute_stress=needs_stress,
+        per_atom_stresses=(key == "stresses"),
+    )
+    model_full = make_model()
+    model_half = make_model(reduce_to_half_list=True)
     out_full = model_full(sim_state)
     out_half = model_half(sim_state)
     torch.testing.assert_close(out_half[key], out_full[key], rtol=1e-10, atol=1e-13)

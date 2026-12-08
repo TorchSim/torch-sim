@@ -26,9 +26,14 @@ except ImportError as exc:
         It raises an ImportError if accessed.
         """
 
-        def __init__(self, err: ImportError = exc, *_args: Any, **_kwargs: Any) -> None:
+        def __init__(self, *_args: Any, _err: ImportError = exc, **_kwargs: Any) -> None:
             """Dummy init for type checking."""
-            raise err
+            raise _err
+
+        def forward(self, *_args: Any, **_kwargs: Any) -> Any:
+            """Unreachable — __init__ always raises."""
+            raise NotImplementedError
+
 else:
     # Create a backwards-compatible wrapper around MaceTorchSimModel
     class MaceModel(MaceTorchSimModel):

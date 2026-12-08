@@ -1,5 +1,7 @@
 """Tests for the SumModel composite model."""
 
+from typing import Any
+
 import pytest
 import torch
 
@@ -165,7 +167,7 @@ def test_sum_model_sums_per_atom_outputs(
     sum_cls: type[SumModel], si_sim_state: ts.SimState
 ) -> None:
     """Per-atom energies and stresses are summed, not replaced by the last model."""
-    per_atom = {"device": DEVICE, "dtype": DTYPE, "compute_stress": True}
+    per_atom: dict[str, Any] = {"device": DEVICE, "dtype": DTYPE, "compute_stress": True}
     per_atom |= {"per_atom_energies": True, "per_atom_stresses": True}
     lj = LennardJonesModel(sigma=3.405, epsilon=0.0104, cutoff=8.5, **per_atom)
     morse = MorseModel(sigma=2.55, epsilon=0.436, alpha=1.359, cutoff=6.0, **per_atom)
@@ -180,7 +182,7 @@ def test_sum_model_partial_additive_outputs(
     sum_cls: type[SumModel], si_sim_state: ts.SimState
 ) -> None:
     """An additive output only some children produce is dropped if off, else raises."""
-    kwargs = {
+    kwargs: dict[str, Any] = {
         "sigma": 3.4,
         "epsilon": 0.01,
         "cutoff": 8.5,

@@ -14,7 +14,7 @@ from torch_sim.state import coerce_prng
 from torch_sim.units import MetalUnits
 
 
-def test_initialize_momenta_basic():
+def test_initialize_momenta_basic() -> None:
     """Test basic functionality of initialize_momenta."""
     seed = 42
 
@@ -58,7 +58,7 @@ def test_initialize_momenta_basic():
         assert torch.allclose(momenta[system_mask], expected)
 
 
-def test_initialize_momenta_single_atoms():
+def test_initialize_momenta_single_atoms() -> None:
     """Test that initialize_momenta preserves momentum for systems with single atoms."""
     seed = 42
 
@@ -233,7 +233,7 @@ def test_npt_langevin_isotropic(
 
 def test_npt_langevin_multi_kt(
     ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-):
+) -> None:
     n_steps = 200
     dt = torch.tensor(0.001, dtype=DTYPE)
     kT = torch.tensor([300, 10_000], dtype=DTYPE) * MetalUnits.temperature
@@ -289,7 +289,9 @@ def test_npt_langevin_multi_kt(
     assert torch.allclose(mean_temps, kT / MetalUnits.temperature, rtol=0.5)
 
 
-def test_nvt_langevin(ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel):
+def test_nvt_langevin(
+    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
+) -> None:
     n_steps = 100
     dt = torch.tensor(0.001, dtype=DTYPE)
     kT = torch.tensor(300, dtype=DTYPE) * MetalUnits.temperature
@@ -344,7 +346,7 @@ def test_nvt_langevin(ar_double_sim_state: ts.SimState, lj_model: LennardJonesMo
 
 def test_nvt_langevin_multi_kt(
     ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-):
+) -> None:
     n_steps = 200
     dt = torch.tensor(0.001, dtype=DTYPE)
     kT = torch.tensor([300, 10_000], dtype=DTYPE) * MetalUnits.temperature
@@ -380,7 +382,9 @@ def test_nvt_langevin_multi_kt(
     assert torch.allclose(mean_temps, kT / MetalUnits.temperature, rtol=0.5)
 
 
-def test_nvt_nose_hoover(ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel):
+def test_nvt_nose_hoover(
+    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
+) -> None:
     dtype = torch.float64
     n_steps = 100
     dt = torch.tensor(0.001, dtype=dtype)
@@ -459,7 +463,7 @@ def test_nvt_nose_hoover(ar_double_sim_state: ts.SimState, lj_model: LennardJone
 
 def test_nvt_nose_hoover_multi_equivalent_to_single(
     mixed_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-):
+) -> None:
     """Test that nvt_nose_hoover with multiple identical kT values behaves like
     running different single kT, assuming same initial state
     (most importantly same momenta)."""
@@ -519,7 +523,7 @@ def test_nvt_nose_hoover_multi_equivalent_to_single(
 
 def test_nvt_nose_hoover_multi_kt(
     ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-):
+) -> None:
     dtype = torch.float64
     n_steps = 200
     dt = torch.tensor(0.001, dtype=dtype)
@@ -570,7 +574,9 @@ def test_nvt_nose_hoover_multi_kt(
         assert invariant_std / invariant_traj.mean() < 0.1
 
 
-def test_nvt_vrescale(ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel):
+def test_nvt_vrescale(
+    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
+) -> None:
     n_steps = 100
     dt = torch.tensor(0.001, dtype=DTYPE)
     kT = torch.tensor(300, dtype=DTYPE) * MetalUnits.temperature
@@ -1033,7 +1039,9 @@ def test_npt_crescale_isotropic(
     assert pos_diff > 0.0001  # Systems should remain separated
 
 
-def test_npt_nose_hoover(ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel):
+def test_npt_nose_hoover(
+    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
+) -> None:
     dtype = torch.float64
     n_steps = 100
     dt = torch.tensor(0.001, dtype=dtype)
@@ -1143,7 +1151,7 @@ def test_npt_nose_hoover_step_accepts_float_inputs(
 
 def test_npt_nose_hoover_multi_equivalent_to_single(
     mixed_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-):
+) -> None:
     """Test that nvt_nose_hoover with multiple identical kT values behaves like
     running different single kT, assuming same initial state
     (most importantly same momenta)."""
@@ -1222,7 +1230,7 @@ def test_npt_nose_hoover_multi_equivalent_to_single(
 
 def test_npt_nose_hoover_multi_kt(
     ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-):
+) -> None:
     dtype = torch.float64
     n_steps = 200
     dt = torch.tensor(0.001, dtype=dtype)
@@ -1356,7 +1364,7 @@ def test_momentum_step_timestep(
         )
 
 
-def test_nve(ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel):
+def test_nve(ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel) -> None:
     n_steps = 100
     dt = torch.tensor(0.001, dtype=DTYPE)
     kT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
@@ -1435,7 +1443,7 @@ def test_compare_single_vs_batched_integrators(
         torch.testing.assert_close(single_state.energy, final_state.energy)
 
 
-def test_compute_cell_force_atoms_per_system():
+def test_compute_cell_force_atoms_per_system() -> None:
     """Test that compute_cell_force correctly scales by number of atoms per system."""
 
     # Setup minimal state with two systems having 8:1 atom ratio
@@ -1475,7 +1483,7 @@ def test_compute_cell_force_atoms_per_system():
 
 def test_nvt_langevin_reproducibility(
     ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-):
+) -> None:
     """Two runs with the same prng seed must produce identical trajectories."""
     n_steps = 10
     dt = torch.tensor(0.001, dtype=DTYPE)
@@ -1502,7 +1510,7 @@ def test_nvt_langevin_reproducibility(
 
 def test_npt_langevin_reproducibility(
     ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-):
+) -> None:
     """Two runs with the same seed must produce identical NPT Langevin trajectories."""
     n_steps = 20
     dt = torch.tensor(0.001, dtype=DTYPE)

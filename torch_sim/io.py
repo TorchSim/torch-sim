@@ -28,8 +28,6 @@ if TYPE_CHECKING:
     from phonopy.structure.atoms import PhonopyAtoms
     from pymatgen.core import Structure
 
-    from torch_sim.typing import AtomExtras, SystemExtras
-
 
 @dcite(
     "10.1088/1361-648X/aa680e",
@@ -39,8 +37,8 @@ if TYPE_CHECKING:
 def state_to_atoms(
     state: ts.SimState,
     *,
-    system_extras_map: dict[SystemExtras, str] | None = None,
-    atom_extras_map: dict[AtomExtras, str] | None = None,
+    system_extras_map: dict[str, str] | None = None,
+    atom_extras_map: dict[str, str] | None = None,
 ) -> list[Atoms]:
     """Convert a SimState to a list of ASE Atoms objects.
 
@@ -74,11 +72,7 @@ def state_to_atoms(
     masses = state.masses.detach().cpu().numpy()
     cell = state.cell.detach().cpu().numpy()  # Shape: (n_systems, 3, 3)
     atomic_numbers = state.atomic_numbers.detach().cpu().numpy()
-    system_indices = (
-        state.system_idx.detach().cpu().numpy()
-        if state.system_idx is not None
-        else np.zeros(state.positions.shape[0], dtype=np.int64)
-    )
+    system_indices = state.system_idx.detach().cpu().numpy()
     pbc_np = state.pbc.detach().cpu().numpy()  # Shape: (n_systems, 3)
 
     atoms_list = []
@@ -125,8 +119,8 @@ def state_to_atoms(
 def state_to_structures(
     state: ts.SimState,
     *,
-    system_extras_map: dict[SystemExtras, str] | None = None,
-    atom_extras_map: dict[AtomExtras, str] | None = None,
+    system_extras_map: dict[str, str] | None = None,
+    atom_extras_map: dict[str, str] | None = None,
 ) -> list[Structure]:
     """Convert a SimState to a list of Pymatgen Structure objects.
 
@@ -160,11 +154,7 @@ def state_to_structures(
     positions = state.positions.detach().cpu().numpy()
     cell = state.cell.detach().cpu().numpy()  # Shape: (n_systems, 3, 3)
     atomic_numbers = state.atomic_numbers.detach().cpu().numpy()
-    system_indices = (
-        state.system_idx.detach().cpu().numpy()
-        if state.system_idx is not None
-        else np.zeros(state.positions.shape[0], dtype=np.int64)
-    )
+    system_indices = state.system_idx.detach().cpu().numpy()
 
     # Get unique system indices and counts
     uniq_systems = np.unique(system_indices)
@@ -244,11 +234,7 @@ def state_to_phonopy(state: ts.SimState) -> list[PhonopyAtoms]:
     cell = state.cell.detach().cpu().numpy()  # Shape: (n_systems, 3, 3)
     atomic_numbers = state.atomic_numbers.detach().cpu().numpy()
     masses = state.masses.detach().cpu().numpy()
-    system_indices = (
-        state.system_idx.detach().cpu().numpy()
-        if state.system_idx is not None
-        else np.zeros(state.positions.shape[0], dtype=np.int64)
-    )
+    system_indices = state.system_idx.detach().cpu().numpy()
 
     phonopy_atoms_list: list[PhonopyAtoms] = []
     for sys_idx in np.unique(system_indices):
@@ -283,8 +269,8 @@ def atoms_to_state(
     device: torch.device | None = None,
     dtype: torch.dtype | None = None,
     *,
-    system_extras_map: dict[SystemExtras, str] | None = None,
-    atom_extras_map: dict[AtomExtras, str] | None = None,
+    system_extras_map: dict[str, str] | None = None,
+    atom_extras_map: dict[str, str] | None = None,
 ) -> ts.SimState:
     """Convert an ASE Atoms object or list of Atoms objects to a SimState.
 
@@ -385,8 +371,8 @@ def structures_to_state(
     device: torch.device | None = None,
     dtype: torch.dtype | None = None,
     *,
-    system_extras_map: dict[SystemExtras, str] | None = None,
-    atom_extras_map: dict[AtomExtras, str] | None = None,
+    system_extras_map: dict[str, str] | None = None,
+    atom_extras_map: dict[str, str] | None = None,
 ) -> ts.SimState:
     """Create a SimState from pymatgen Structure(s).
 

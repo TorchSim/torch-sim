@@ -40,7 +40,8 @@ in CI on a CPU. Using the AutoBatcher is generally not supported on CPUs.
 import torch_sim as ts
 
 
-ts.autobatching.determine_max_batch_size = lambda *args, **kwargs: 3  # type: ignore[invalid-assignment]
+# skip the GPU memory probe so the tutorial runs on CPU
+ts.autobatching.determine_max_batch_size = lambda *args, **kwargs: 3  # ty: ignore[invalid-assignment]
 
 
 # %% [markdown]

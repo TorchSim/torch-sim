@@ -39,8 +39,8 @@ def get_fractional_coordinates(
         >>> cell = torch.tensor([[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]])
         >>> frac = get_fractional_coordinates(pos, cell)
         >>> print(frac)
-        tensor([[0.25, 0.25, 0.25],
-                [0.50, 0.00, 0.00]])
+        tensor([[0.2500, 0.2500, 0.2500],
+                [0.5000, 0.0000, 0.0000]])
     """
     if cell.ndim == 3:  # Handle batched cell tensors
         # For batched cells, we need to determine if this is:
@@ -102,8 +102,8 @@ def inverse_box(box: torch.Tensor) -> torch.Tensor:
         >>> # Matrix inverse
         >>> mat = torch.tensor([[1.0, 2.0], [0.0, 1.0]])
         >>> inverse_box(mat)
-        tensor([[ 1, -2],
-                [ 0,  1]])
+        tensor([[ 1., -2.],
+                [ 0.,  1.]])
     """
     if (torch.is_tensor(box) and box.ndim == 0) or box.numel() == 1 or box.ndim == 1:
         return 1 / box
@@ -388,8 +388,8 @@ def translate_pretty(
         >>> coords = torch.tensor([[0.1, 1.2, -0.3], [0.7, 0.8, 0.9]])
         >>> pbc = [True, True, True]
         >>> translate_pretty(coords, pbc)
-        tensor([[0.1000, 0.2000, 0.7000],
-                [0.7000, 0.8000, 0.9000]])
+        tensor([[0.4000, 0.4000, 0.0000],
+                [0.0000, 0.0000, 0.2000]])
     """
     if not isinstance(pbc, torch.Tensor):
         pbc = torch.tensor(pbc, dtype=torch.bool, device=fractional.device)
@@ -685,7 +685,8 @@ def build_naive_neighborhood(
     pbc: torch.Tensor,
     cutoff: float,
     n_atoms: torch.Tensor,
-    self_interaction: bool,  # noqa: FBT001
+    *,
+    self_interaction: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build a vectorized O(N^2) neighborhood list for batched atomic systems.
 
@@ -909,6 +910,7 @@ def linked_cell(  # noqa: PLR0915
     cell: torch.Tensor,
     cutoff: float,
     num_repeats: torch.Tensor,
+    # positional: TorchScript rejects keyword-only arguments with defaults
     self_interaction: bool = False,  # noqa: FBT001, FBT002
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Determine atomic neighborhoods within a cutoff using the linked cell algorithm.
@@ -1075,7 +1077,8 @@ def build_linked_cell_neighborhood_serial(
     pbc: torch.Tensor,
     cutoff: float,
     n_atoms: torch.Tensor,
-    self_interaction: bool = False,  # noqa: FBT001, FBT002
+    *,
+    self_interaction: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build the neighbor list of atomic structures using the linked cell algorithm.
 
@@ -1360,7 +1363,8 @@ def build_linked_cell_neighborhood_batched(
     pbc: torch.Tensor,
     cutoff: float,
     n_atoms: torch.Tensor,
-    self_interaction: bool = False,  # noqa: FBT001, FBT002
+    *,
+    self_interaction: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fully batched linked-cell neighbor list construction.
 
@@ -1413,7 +1417,8 @@ def build_linked_cell_neighborhood(
     pbc: torch.Tensor,
     cutoff: float,
     n_atoms: torch.Tensor,
-    self_interaction: bool = False,  # noqa: FBT001, FBT002
+    *,
+    self_interaction: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Backward-compatible alias for the batched linked-cell implementation."""
     if cell.shape[0] == 1:
@@ -1423,7 +1428,7 @@ def build_linked_cell_neighborhood(
             pbc,
             cutoff,
             n_atoms,
-            self_interaction,
+            self_interaction=self_interaction,
         )
     return build_linked_cell_neighborhood_batched(
         positions,
@@ -1431,7 +1436,7 @@ def build_linked_cell_neighborhood(
         pbc,
         cutoff,
         n_atoms,
-        self_interaction,
+        self_interaction=self_interaction,
     )
 
 
@@ -1549,7 +1554,7 @@ def high_precision_sum(
     Example:
         >>> x = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
         >>> high_precision_sum(x)
-        tensor(6., dtype=torch.float32)
+        tensor(6.)
     """
     if torch.is_complex(x):
         high_precision_dtype = torch.complex128
@@ -1591,7 +1596,7 @@ def safe_mask(
         >>> x = torch.tensor([1.0, 2.0, -1.0])
         >>> mask = torch.tensor([True, True, False])
         >>> safe_mask(mask, torch.log, x)
-        tensor([0, 0.6931, 0])
+        tensor([0.0000, 0.6931, 0.0000])
     """
     masked = torch.where(mask, operand, torch.zeros_like(operand))
     return torch.where(mask, fn(masked), torch.full_like(operand, placeholder))
