@@ -83,6 +83,7 @@ This release makes periodic boundary conditions per-system, adds batched climbin
 * Bump the `upet` lower bound to 0.3.0 for the `metatomic` extra by @lil-lon in [#619](https://github.com/TorchSim/torch-sim/pull/619)
 
 ### 📖 Documentation
+* Render the numbered example scripts as executed tutorials (models and neighbor lists, optimization, MD ensembles, batched relaxation and elastic constants, phonons) and list every tutorial in the docs by @janosh in [#661](https://github.com/TorchSim/torch-sim/pull/661)
 * Add `AGENTS.md` with testing and pull request guidelines by @lil-lon in [#647](https://github.com/TorchSim/torch-sim/pull/647)
 * Update the Steering Committee description in the governance docs by @CompRhys in [`9167a3a`](https://github.com/TorchSim/torch-sim/commit/9167a3a)
 
