@@ -607,6 +607,12 @@ def test_heat_flux_autocorrelation_requires_per_atom_outputs(
         HeatFluxAutoCorrelation(model=lj_model, window_size=4, device=DEVICE)
     assert not lj_model.per_atom_energies
     assert not lj_model.per_atom_stresses
+    no_stress = LennardJonesModel(
+        sigma=3.405, epsilon=0.0104, dtype=DTYPE, per_atom_energies=True,
+        per_atom_stresses=True, compute_stress=False,
+    )  # fmt: skip
+    with pytest.raises(ValueError, match="compute_stress=True"):
+        HeatFluxAutoCorrelation(model=no_stress, window_size=4, device=DEVICE)
 
 
 def test_heat_flux_is_energy_moment_derivative() -> None:

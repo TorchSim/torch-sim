@@ -1124,7 +1124,7 @@ def _normalize_system_indices(
                     f"Boolean mask must have shape ({n_systems},), "
                     f"got {tuple(system_indices.shape)}"
                 )
-            return system_indices.nonzero().flatten()
+            return system_indices.to(device=device).nonzero().flatten()
         # Handle negative indices in tensors
         return torch.where(system_indices < 0, n_systems + system_indices, system_indices)
     raise TypeError(f"Unsupported index type: {type(system_indices)}")

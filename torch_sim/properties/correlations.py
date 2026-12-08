@@ -483,12 +483,14 @@ class HeatFluxAutoCorrelation(_WindowedAutoCorrelation):
                 ``per_atom_stresses=True``
         """
         if not (
-            getattr(model, "per_atom_energies", False)
+            getattr(model, "compute_stress", False)
+            and getattr(model, "per_atom_energies", False)
             and getattr(model, "per_atom_stresses", False)
         ):
             raise ValueError(
                 "HeatFluxAutoCorrelation needs per-atom energies and stresses: pass a "
-                "model built with per_atom_energies=True and per_atom_stresses=True"
+                "model built with compute_stress=True, per_atom_energies=True and "
+                "per_atom_stresses=True"
             )
         self.model = model
 

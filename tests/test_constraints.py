@@ -16,6 +16,7 @@ from torch_sim.constraints import (
     merge_constraints,
     validate_constraints,
 )
+from torch_sim.integrators.md import initialize_momenta
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.optimizers import FireFlavor
@@ -756,11 +757,20 @@ def test_single_atom_system_keeps_com_dof(lj_model: LennardJonesModel) -> None:
 def test_md_init_samples_momenta_through_constraints(
     cu_sim_state: ts.SimState, lj_model: LennardJonesModel, init_fn: Callable
 ) -> None:
-    """Atoms fixed by FixAtoms start at rest."""
+    """Fixed atoms start at rest, mobile ones keep their sample without COM removal."""
     cu_sim_state.constraints = [FixAtoms(atom_idx=[0, 1])]
+    cu_sim_state.rng = 7
     momenta = init_fn(cu_sim_state, lj_model, kT=KT, dt=DT).momenta
     assert torch.all(momenta[:2] == 0)
-    assert momenta[2:].abs().min() > 0
+    raw = initialize_momenta(
+        cu_sim_state.positions,
+        cu_sim_state.masses,
+        cu_sim_state.system_idx,
+        KT,
+        torch.Generator().manual_seed(7),
+        remove_com=torch.tensor([False]),
+    )
+    torch.testing.assert_close(momenta[2:], raw[2:], rtol=0, atol=0)
 
 
 def _assert_dof_per_system(
