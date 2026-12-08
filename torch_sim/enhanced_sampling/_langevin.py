@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -48,14 +49,14 @@ def init_langevin(
     state = ts.initialize_state(state, model.device, model.dtype)
     if seed is not None:
         state.rng = seed
-    metal = UnitSystem.metal
-    step_kwargs: dict[str, Any] = {
-        "dt": torch.as_tensor(timestep, device=state.device, dtype=state.dtype),
-        "kT": temperature * metal.temperature,
-        "gamma": gamma,
-    }
+    # converted in the same order as integrate, so float32 runs match it bitwise
+    step_kwargs: dict[str, Any] = {"gamma": gamma}
     for key, meta in INTEGRATOR_KWARG_UNITS[Integrator.nvt_langevin].items():
         for channel, factor in meta.factors:
             if channel == "step" and step_kwargs.get(key) is not None:
                 step_kwargs[key] = step_kwargs[key] * factor
+    metal = UnitSystem.metal
+    as_tensor = partial(torch.as_tensor, device=state.device, dtype=state.dtype)
+    step_kwargs["dt"] = as_tensor(timestep * metal.time)
+    step_kwargs["kT"] = as_tensor(temperature) * metal.temperature
     return nvt_langevin_init(state, model, kT=step_kwargs["kT"]), step_kwargs

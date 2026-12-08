@@ -10,6 +10,21 @@ from torch_sim.integrators.md import MDState
 from torch_sim.models.interface import ModelInterface
 
 
+def _other_device() -> torch.device | None:
+    """A device other than DEVICE, or None on a CPU-only machine."""
+    if DEVICE.type != "cpu":
+        return torch.device("cpu")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("mps") if torch.backends.mps.is_available() else None
+
+
+OTHER_DEVICE = _other_device()
+needs_other_device = pytest.mark.skipif(
+    OTHER_DEVICE is None, reason="needs a second device"
+)
+
+
 class HarmonicModel(ModelInterface):
     """Per-atom harmonic well ``E = 1/2 k sum (x - x0)^2``.
 

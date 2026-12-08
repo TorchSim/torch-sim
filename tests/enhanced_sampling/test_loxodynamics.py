@@ -6,7 +6,12 @@ from ase.build import molecule
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
-from tests.enhanced_sampling.conftest import HarmonicModel, RecordingReporter
+from tests.enhanced_sampling.conftest import (
+    OTHER_DEVICE,
+    HarmonicModel,
+    RecordingReporter,
+    needs_other_device,
+)
 from torch_sim.enhanced_sampling import loxodynamics
 from torch_sim.enhanced_sampling.loxodynamics import (
     LoxodynamicsWallModel,
@@ -42,6 +47,8 @@ def test_pair_distance_descriptor() -> None:
     for bad in (torch.tensor([0, 1]), torch.zeros(0, 2), torch.zeros(2, 3)):
         with pytest.raises(ValueError, match="n_pairs"):
             PairDistanceDescriptor(bad)
+    with pytest.raises(ValueError, match="two different atoms"):
+        PairDistanceDescriptor(torch.tensor([[0, 1], [2, 2]]))
 
 
 @pytest.fixture
@@ -109,6 +116,36 @@ def test_wall_stays_bounded_as_sigma_vanishes(
     two = ts.io.atoms_to_state([molecule("H2O")] * 2, DEVICE, DTYPE)
     with pytest.raises(ValueError, match="single system"):
         wall(two)
+
+
+@pytest.mark.parametrize(("omega_dt", "accepted"), [(1.98, True), (2.02, False)])
+def test_stiffness_check_at_the_stability_limit(
+    encoder: Skewencoder, water_state: ts.SimState, omega_dt: float, *, accepted: bool
+) -> None:
+    """A wall passes the check just below omega * dt = 2 and fails just above."""
+    descriptor = PairDistanceDescriptor(PAIRS)
+    positions = water_state.positions.flatten()
+    with torch.no_grad():
+        latent = encoder(descriptor(water_state.positions)[None]).item()
+
+    def edge_energy(flat: torch.Tensor) -> torch.Tensor:
+        """Wall energy per kappa on the wall's edge, where its Hessian is 2 g g^T."""
+        return (encoder(descriptor(flat.reshape(-1, 3))[None]) - latent).pow(2).sum()
+
+    hessian = torch.autograd.functional.hessian(edge_energy, positions)
+    inv_sqrt_mass = water_state.masses.repeat_interleave(3).rsqrt()
+    mass_weighted = inv_sqrt_mass[:, None] * hessian * inv_sqrt_mass
+    omega_sq_per_kappa = torch.linalg.eigvalsh(mass_weighted).max()
+    dt = positions.new_tensor(0.1)
+    kappa = ((omega_dt / dt) ** 2 / omega_sq_per_kappa).item()
+    wall = LoxodynamicsWallModel(
+        encoder, descriptor, mu=latent, sigma=0, skewness=1, kappa=kappa, offset=0
+    )
+    if accepted:
+        loxodynamics._check_stiffness(wall, water_state, dt)  # noqa: SLF001
+    else:
+        with pytest.raises(ValueError, match="stability limit"):
+            loxodynamics._check_stiffness(wall, water_state, dt)  # noqa: SLF001
 
 
 @pytest.mark.parametrize(
@@ -234,6 +271,8 @@ def test_run_loxodynamics(  # noqa: PLR0915
     ("kwargs", "match"),
     [
         ({"segment_steps": 2}, "segment yields only 2"),
+        ({"segment_steps": 2, "initial_unbiased_steps": 10}, "segment yields only 2"),
+        ({"initial_unbiased_steps": 2}, "segment yields only 2"),
         ({"global_buffer_capacity": 0}, "global_buffer_capacity"),
         ({"global_buffer_capacity": 1}, "must hold at least"),
         ({"n_steps": 4}, "shorter than the unbiased segment"),
@@ -265,7 +304,7 @@ def test_run_loxodynamics_rejects_bad_input(
 
 
 def test_run_loxodynamics_float32_is_reproducible() -> None:
-    """A float32 run is fixed by its seed alone, whatever the global RNG state."""
+    """A float32 run is fixed by its seed alone and leaves the global RNG alone."""
     # an indexed device, which SumModel tells apart from the unindexed one
     device = torch.device("cpu:0")
     state = ts.io.atoms_to_state([molecule("H2O")], device, torch.float32)
@@ -273,13 +312,15 @@ def test_run_loxodynamics_float32_is_reproducible() -> None:
     results = []
     for global_seed in (1, 2):
         torch.manual_seed(global_seed)
+        global_rng = torch.get_rng_state()
         results.append(
             run_loxodynamics(
                 state,
                 model,
                 PairDistanceDescriptor(PAIRS.to(device)),
-                n_steps=15,
+                n_steps=20,
                 segment_steps=5,
+                initial_unbiased_steps=10,
                 timestep=0.0005,
                 temperature=300.0,
                 kappa=1e-3,
@@ -288,11 +329,34 @@ def test_run_loxodynamics_float32_is_reproducible() -> None:
                 skewencoder_config=_config(),
             )
         )
+        assert torch.equal(torch.get_rng_state(), global_rng)
     result, replay = results
     assert torch.equal(result.final_state.positions, replay.final_state.positions)
     for key, value in result.skewencoder.state_dict().items():
         assert torch.equal(replay.skewencoder.state_dict()[key], value), key
-    assert len(result.iterations) == 2
+    # a 10-step unbiased segment, then 5-step segments
+    assert [it.n_local_samples for it in result.iterations] == [10, 5]
     assert result.global_descriptors.dtype == torch.float32
     assert result.final_state.positions.dtype == torch.float32
     assert next(result.skewencoder.parameters()).dtype == torch.float32
+
+
+@needs_other_device
+def test_run_loxodynamics_moves_the_state_to_the_model() -> None:
+    """A state on another device than the model and descriptor runs on theirs."""
+    state = ts.io.atoms_to_state([molecule("H2O")], DEVICE, torch.float32)
+    model = HarmonicModel(state.positions, device=OTHER_DEVICE, dtype=torch.float32)
+    result = run_loxodynamics(
+        state,
+        model,
+        PairDistanceDescriptor(PAIRS.to(OTHER_DEVICE)),
+        n_steps=10,
+        segment_steps=5,
+        timestep=0.0005,
+        temperature=300.0,
+        kappa=1e-3,
+        min_local_samples=3,
+        skewencoder_config=_config(),
+    )
+    assert result.final_state.device.type == OTHER_DEVICE.type
+    assert len(result.iterations) == 1

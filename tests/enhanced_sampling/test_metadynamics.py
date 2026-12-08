@@ -1,3 +1,4 @@
+import io
 from collections.abc import Callable
 
 import numpy as np
@@ -8,6 +9,7 @@ from scipy.spatial.transform import Rotation
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
+from tests.enhanced_sampling.conftest import OTHER_DEVICE, needs_other_device
 from torch_sim.enhanced_sampling.metadynamics import LogFermiWallModel, RMSDBiasModel
 from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
@@ -89,6 +91,15 @@ def test_wall_negligible_inside_and_restoring_outside() -> None:
     # deep outside the force saturates at k_wall * beta along -r_hat
     r_hat = state.positions / state.positions.norm(dim=-1, keepdim=True)
     torch.testing.assert_close(outside, -0.5 * 20.0 * r_hat, rtol=1e-12, atol=0)
+
+    # methane's carbon sits on the center, where the force is zero, not NaN
+    methane = _states("CH4")
+    assert not methane.positions[0].any()
+    forces = LogFermiWallModel(radius=0.5, k_wall=0.5, beta=20.0, device=DEVICE)(methane)[
+        "forces"
+    ]
+    assert not forces[0].any()
+    assert forces[1:].norm(dim=-1).min() > 1
 
 
 def _rmsd_oracle(
@@ -231,12 +242,30 @@ def test_rmsd_deposition_schedule(
     assert torch.equal(newest.refs, bias.refs[-1:])
 
 
+@needs_other_device
+def test_rmsd_restart_on_another_device() -> None:
+    """References saved on one device continue the bias on the model's device."""
+    dtype, base = torch.float32, _states("CH3CH2OH").to(dtype=torch.float32)
+    bias = RMSDBiasModel(0.1, 1.0, device=DEVICE, dtype=dtype)
+    for seed in range(3):
+        bias(_perturbed(base, seed).to(dtype=dtype))
+    buffer = io.BytesIO()
+    torch.save(bias.state_dict(), buffer)
+    buffer.seek(0)
+    restored = RMSDBiasModel(0.1, 1.0, device=DEVICE, dtype=dtype)
+    restored.load_state_dict(torch.load(buffer, map_location=OTHER_DEVICE))
+    probe = _perturbed(base, 9).to(dtype=dtype)
+    torch.testing.assert_close(restored(probe), bias(probe), rtol=0, atol=0)
+
+
 def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
-    """Empty per-system masks, a new batch without reset and counts < 1 raise."""
+    """Masks biasing < 2 atoms in a system, a new batch without reset and counts < 1."""
     state = _states("CH3CH2OH", "H2O")
-    mask = state.system_idx == 0
-    with pytest.raises(ValueError, match=r"selects no atoms in system\(s\) \[1\]"):
-        RMSDBiasModel(0.1, 1.0, atom_mask=mask, device=DEVICE)(state)
+    for n_water_atoms in (0, 1):
+        mask = state.system_idx == 0
+        mask[9 : 9 + n_water_atoms] = True  # ethanol has 9 atoms
+        with pytest.raises(ValueError, match=r"fewer than 2 .* system\(s\) \[1\]"):
+            RMSDBiasModel(0.1, 1.0, atom_mask=mask, device=DEVICE)(state)
 
     bias = RMSDBiasModel(0.1, 1.0, device=DEVICE)
     bias(state)

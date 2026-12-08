@@ -24,7 +24,6 @@ from torch_sim.enhanced_sampling.skewencoder import (
     Skewencoder,
     SkewencoderConfig,
     SkewencoderTrainingReport,
-    skewness,
 )
 from torch_sim.integrators.nvt import nvt_langevin_step
 from torch_sim.models.interface import ModelInterface, SumModel
@@ -54,13 +53,15 @@ class PairDistanceDescriptor(torch.nn.Module):
             raise ValueError(
                 f"pairs must have shape [n_pairs >= 1, 2], got {pairs.shape}"
             )
+        # an atom's distance to itself is a constant zero
+        if (pairs[:, 0] == pairs[:, 1]).any():
+            raise ValueError("pairs must join two different atoms")
         self.register_buffer("pairs", pairs.long())
 
     def forward(self, positions: torch.Tensor) -> torch.Tensor:
         """Return the pair distances [n_pairs] for positions [n_atoms, 3]."""
         diff = positions[self.pairs[:, 0]] - positions[self.pairs[:, 1]]
-        # the epsilon keeps the gradient finite for coinciding atoms
-        return (diff.pow(2).sum(dim=-1) + 1e-12).sqrt()
+        return diff.norm(dim=-1)
 
 
 class LoxodynamicsWallModel(ModelInterface):
@@ -169,7 +170,8 @@ class LoxodynamicsResult:
         final_state: State after the last step.
         iterations: One entry per wall, in order.
         global_descriptors: Retained descriptor samples [n_samples, input_dim].
-        skewencoder: The encoder after its last training.
+        skewencoder: The encoder after its last training, or its untrained
+            initialization if the run ended with the unbiased segment.
     """
 
     final_state: MDState
@@ -364,7 +366,7 @@ def run_loxodynamics(  # noqa: C901
     ):
         raise ValueError(f"{checkpoint_dir=} already holds skewencoder checkpoints")
 
-    n_desc = descriptor(state.positions).numel()
+    n_desc = descriptor(state.positions.to(model.device, model.dtype)).numel()
     skewencoder_config = skewencoder_config or SkewencoderConfig(input_dim=n_desc)
     if skewencoder_config.input_dim != n_desc:
         raise ValueError(f"{skewencoder_config.input_dim=} != {n_desc} descriptors")
@@ -409,7 +411,7 @@ def run_loxodynamics(  # noqa: C901
         iteration = LoxodynamicsIteration(
             mu=latent.mean().item(),
             sigma=latent.std(unbiased=False).item(),
-            skewness=skewness(latent).item(),
+            skewness=training.local_skewness,
             n_local_samples=len(local),
             n_global_samples=len(global_samples),
             training=training,

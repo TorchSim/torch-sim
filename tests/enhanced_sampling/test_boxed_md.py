@@ -38,14 +38,14 @@ def test_velocity_inversion_is_an_elastic_reflection() -> None:
         (("CH3CH2OH", "H2O"), {}, "single system"),
         (("CH3CH2OH",), {"n_steps": -1}, "n_steps"),
         (("CH3CH2OH",), {"i_samp": 0}, "i_samp"),
-        (("CH3CH2OH",), {"nan_model": True}, "step 1 gave the non-finite energy nan"),
+        (("CH3CH2OH",), {"shift": float("nan")}, "step 1 gave the non-finite energy nan"),
+        (("CH3CH2OH",), {"shift": 1e200}, "step 1 gave the non-finite energy inf"),
     ],
 )
 def test_run_boxed_md_rejects_bad_input(names: tuple, kwargs: dict, match: str) -> None:
-    """Batches, a negative step budget, i_samp < 1 and NaN energies are rejected."""
+    """Batches, a negative step budget, i_samp < 1 and non-finite energies raise."""
     state = ts.io.atoms_to_state([molecule(name) for name in names], DEVICE, DTYPE)
-    nan = float("nan") if kwargs.pop("nan_model", False) else 0.0
-    model = HarmonicModel(state.positions.clone() + nan)
+    model = HarmonicModel(state.positions.clone() + kwargs.pop("shift", 0.0))
     settings = {"n_steps": 10, "i_samp": 2, "timestep": 0.001, "temperature": 300}
     with pytest.raises(ValueError, match=match):
         run_boxed_md(state, model, **settings | kwargs)

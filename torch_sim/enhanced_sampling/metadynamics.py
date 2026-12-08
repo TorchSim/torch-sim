@@ -202,7 +202,7 @@ class RMSDBiasModel(ModelInterface):
         update_interval: Deposit a reference every this many calls after the
             seeding call. Defaults to 1.
         atom_mask: Boolean mask [n_atoms] over the batch's atoms selecting the
-            biased atoms; every system needs at least one. Unselected atoms feel
+            biased atoms; every system needs at least two. Unselected atoms feel
             no bias. Defaults to all atoms.
         energy_label: Extra output key that also carries this bias's energy.
             Defaults to "rmsd_bias_energy".
@@ -264,8 +264,10 @@ class RMSDBiasModel(ModelInterface):
     def set_extra_state(self, state: dict[str, Any]) -> None:
         """Restore what :meth:`get_extra_state` saved, keeping the newest n_refs."""
         refs, system_idx = state["refs"], state["system_idx"]
-        self.refs = None if refs is None else refs[-self.n_refs :]
-        self.n_calls = state["n_calls"]
+        if refs is not None:  # load_state_dict may map them to another device
+            refs = refs[-self.n_refs :].to(self._device, self._dtype)
+            system_idx = system_idx.to(self._device)
+        self.refs, self.n_calls = refs, state["n_calls"]
         self._layout = (
             None if system_idx is None else (system_idx, torch.bincount(system_idx))
         )
@@ -279,8 +281,8 @@ class RMSDBiasModel(ModelInterface):
 
         Raises:
             ValueError: If ``k_push`` or ``alpha`` has neither one nor
-                ``n_systems`` values, ``atom_mask`` selects no atom in some
-                system, or the batch layout differs from the stored references'.
+                ``n_systems`` values, some system has fewer than two biased
+                atoms, or the batch layout differs from the stored references'.
         """
         positions, system_idx = state.positions, state.system_idx
         if self.atom_mask is not None:
@@ -289,9 +291,10 @@ class RMSDBiasModel(ModelInterface):
             for param, name in ((self.k_push, "k_push"), (self.alpha, "alpha")):
                 _per_system(param, state.n_systems, name)
             counts = torch.bincount(system_idx, minlength=state.n_systems)
-            if (counts == 0).any():
-                empty = torch.nonzero(counts == 0).flatten().tolist()
-                raise ValueError(f"atom_mask selects no atoms in system(s) {empty}")
+            # after centering, one atom has an RMSD of 0 and a constant bias
+            if (counts < 2).any():
+                sparse = torch.nonzero(counts < 2).flatten().tolist()
+                raise ValueError(f"fewer than 2 biased atoms in system(s) {sparse}")
             self._layout = (system_idx.clone(), counts)
         elif not torch.equal(system_idx, self._layout[0]):
             raise ValueError(

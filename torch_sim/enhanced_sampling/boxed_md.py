@@ -76,7 +76,7 @@ class BoxedMDResult:
     Attributes:
         final_state: State after the last step.
         floors: Placed boundaries [n_boundaries] in eV, in placement order, which
-            is non-decreasing.
+            is increasing.
     """
 
     final_state: MDState

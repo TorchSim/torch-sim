@@ -13,18 +13,22 @@ from torch_sim.enhanced_sampling.skewencoder import SkewencoderConfig
 from torch_sim.integrators.nvt import nvt_langevin_init
 
 
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
 @pytest.mark.parametrize("stale_md_state", [False, True])
 @pytest.mark.parametrize("runner", ["boxed_md", "loxodynamics"])
 def test_unbiased_steps_match_integrate(
     water_state: ts.SimState,
     reporter: RecordingReporter,
     runner: str,
+    dtype: torch.dtype,
     *,
     stale_md_state: bool,
 ) -> None:
     """Without a boundary or wall, both runners step exactly like integrate."""
-    model = HarmonicModel(water_state.positions.clone() + 0.2, k=2.0)
-    settings = {"timestep": 0.002, "temperature": 500.0, "gamma": 20.0, "seed": 3}
+    water_state = water_state.to(dtype=dtype)
+    model = HarmonicModel(water_state.positions.clone() + 0.2, k=2.0, dtype=dtype)
+    # values whose unit conversions round differently in float32 if reordered
+    settings = {"timestep": 0.003, "temperature": 123.4, "gamma": 20.0, "seed": 3}
     if stale_md_state:
         # momenta to keep, but energy and forces as if from another model
         water_state.rng = 0
@@ -67,7 +71,8 @@ def test_unbiased_steps_match_integrate(
     expected = ts.integrate(
         water_state, model, integrator=ts.Integrator.nvt_langevin, n_steps=12, **settings
     )
-    assert reporter.states[0].energy.item() == pytest.approx(0.36, rel=1e-12)
+    energy = reporter.states[0].energy.item()
+    assert energy == pytest.approx(0.36, rel=10 * torch.finfo(dtype).eps)
     final = reporter.states[-1]
     for attr in ("positions", "momenta", "forces", "energy"):
         assert torch.equal(getattr(final, attr), getattr(expected, attr)), attr
