@@ -12,6 +12,7 @@ extra model evaluations per band and step.
 """
 
 import math
+from itertools import starmap
 from typing import Any
 
 import torch
@@ -106,15 +107,14 @@ def interpolate_path(initial: SimState, final: SimState, n_images: int) -> SimSt
         raise ValueError(f"n_images must be a positive integer, got {n_images!r}")
 
     raw_displacement = final.positions - initial.positions
+    per_system_dr = raw_displacement.split(initial.n_atoms_per_system.tolist())
     displacement = torch.cat(
-        [
-            _minimum_image(dr, cell, initial.pbc)
-            for dr, cell in zip(
-                raw_displacement.split(initial.n_atoms_per_system.tolist()),
-                initial.cell,
-                strict=True,
+        list(
+            starmap(
+                _minimum_image,
+                zip(per_system_dr, initial.cell, initial.pbc, strict=True),
             )
-        ]
+        )
     )
     for con in initial.constraints:
         fixed = con.atom_idx if isinstance(con, FixAtoms) else None

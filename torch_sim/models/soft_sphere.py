@@ -275,7 +275,6 @@ class SoftSphereMultiModel(PairPotentialModel):
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
         *,
-        pbc: torch.Tensor | bool = True,
         compute_forces: bool = True,
         compute_stress: bool = False,
         per_atom_energies: bool = False,
@@ -299,8 +298,6 @@ class SoftSphereMultiModel(PairPotentialModel):
                 Shape [n_species, n_species]. Defaults to 2.0 for all pairs.
             device: Device for computations. Defaults to CPU.
             dtype: Floating-point dtype. Defaults to torch.float64.
-            pbc: Periodic boundary conditions (kept for backward compat). Defaults
-                to True.
             compute_forces: Whether to compute atomic forces. Defaults to True.
             compute_stress: Whether to compute the stress tensor. Defaults to False.
             per_atom_energies: Whether to return per-atom energies. Defaults to False.
@@ -311,7 +308,6 @@ class SoftSphereMultiModel(PairPotentialModel):
             cutoff: Interaction cutoff. Defaults to max of sigma_matrix.
             retain_graph: Keep computation graph for differentiable simulation.
         """
-        self.pbc = torch.tensor([pbc] * 3) if isinstance(pbc, bool) else pbc
         self.use_neighbor_list = use_neighbor_list
 
         unique_z = torch.unique(atomic_numbers).sort().values.long()

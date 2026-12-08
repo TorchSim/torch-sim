@@ -153,7 +153,6 @@ def _prepare_pairs(
 
     positions = sim_state.positions
     row_cell = sim_state.row_vector_cell
-    pbc = sim_state.pbc
     atomic_numbers = sim_state.atomic_numbers
 
     system_idx = (
@@ -162,14 +161,10 @@ def _prepare_pairs(
         else torch.zeros(positions.shape[0], dtype=torch.long, device=device)
     )
 
-    pbc_batched = (
-        pbc.unsqueeze(0).expand(sim_state.n_systems, -1) if pbc.ndim == 1 else pbc
-    )
-
     mapping, system_mapping, shifts_idx = neighbor_list_fn(
         positions=positions,
         cell=row_cell,
-        pbc=pbc_batched,
+        pbc=sim_state.pbc,
         cutoff=cutoff,
         system_idx=system_idx,
     )

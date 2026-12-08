@@ -9,6 +9,7 @@ import pytest
 import torch
 
 import torch_sim as ts
+from tests.conftest import DEVICE
 from torch_sim.autobatching import InFlightAutoBatcher
 from torch_sim.integrators import MDState
 from torch_sim.models.interface import ModelInterface
@@ -109,6 +110,26 @@ def test_write_state_multiple(
     assert trajectory.get_array("atomic_numbers").shape == (1, 10)
     assert trajectory.get_array("cell").shape == (2, 3, 3)
     assert trajectory.get_array("pbc").shape == (3,)
+
+
+def test_write_state_selects_system_from_batch(
+    trajectory: TorchSimTrajectory, si_double_sim_state: SimState
+) -> None:
+    """system_index writes only that system's arrays and pbc; batches need it."""
+    batch = si_double_sim_state.clone()
+    batch.pbc = torch.tensor([[True, True, True], [True, True, False]], device=DEVICE)
+    batch.positions[batch.system_idx == 1] += 0.5
+    with pytest.raises(ValueError, match="System index must be specified"):
+        trajectory.write_state(batch, steps=0)
+
+    trajectory.write_state(batch, steps=0, system_index=1)
+    written = trajectory.get_state(0)
+    expected = batch[1]
+    assert written.n_atoms == expected.n_atoms
+    assert written.pbc.tolist() == [[True, True, False]]
+    torch.testing.assert_close(
+        written.positions, expected.positions.to(written.positions)
+    )
 
 
 def test_optional_arrays(trajectory: TorchSimTrajectory, random_state: MDState) -> None:
@@ -459,7 +480,7 @@ def test_get_atoms(trajectory: TorchSimTrajectory, random_state: MDState) -> Non
     np.testing.assert_allclose(
         atoms.get_atomic_numbers(), random_state.atomic_numbers.numpy()
     )
-    np.testing.assert_array_equal(atoms.pbc, random_state.pbc.detach().cpu().numpy())
+    np.testing.assert_array_equal(atoms.pbc, random_state.pbc[0].detach().cpu().numpy())
 
 
 def test_get_state(trajectory: TorchSimTrajectory, random_state: MDState) -> None:
@@ -532,7 +553,7 @@ def test_write_ase_trajectory(
         np.testing.assert_allclose(
             atoms.get_atomic_numbers(), random_state.atomic_numbers.numpy()
         )
-        np.testing.assert_array_equal(atoms.pbc, random_state.pbc.numpy())
+        np.testing.assert_array_equal(atoms.pbc, random_state.pbc[0].numpy())
 
     # Clean up
     ase_traj.close()
@@ -751,6 +772,26 @@ def test_property_model_consistency(
     # Close all trajectories
     for traj in single_reporters + multi_trajectories:
         traj.close()
+
+
+def test_reporter_mixed_pbc_batch(
+    ar_supercell_sim_state: SimState, benzene_sim_state: SimState, tmp_path: Path
+) -> None:
+    """Each per-system trajectory file stores that system's (3,) pbc row."""
+    state = ts.concatenate_states([ar_supercell_sim_state, benzene_sim_state])
+    filenames = [tmp_path / "periodic.hdf5", tmp_path / "molecule.hdf5"]
+    reporter = TrajectoryReporter(filenames, state_frequency=1)
+    reporter.report(state, 0)
+    reporter.close()
+
+    expected_rows = ([True] * 3, [False] * 3)
+    for filename, expected in zip(filenames, expected_rows, strict=True):
+        with TorchSimTrajectory(filename, mode="r") as traj:
+            pbc_arr = traj.get_array("pbc")
+            assert pbc_arr.shape == (3,)
+            assert pbc_arr.tolist() == expected
+            round_trip = traj.get_state(frame=0)
+        assert round_trip.pbc.tolist() == [expected]
 
 
 def test_reporter_with_model(

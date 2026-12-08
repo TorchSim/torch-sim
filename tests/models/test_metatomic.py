@@ -53,18 +53,30 @@ def test_metatomic_initialization() -> None:
     assert model.dtype == torch.float32
 
 
-test_metatomic_consistency = make_model_calculator_consistency_test(
-    test_name="metatomic",
-    model_fixture_name="metatomic_model",
-    calculator_fixture_name="metatomic_calculator",
-    sim_state_names=tuple(SIMSTATE_GENERATORS.keys()),
-    energy_atol=ModelTolerance.LOOSE,
-    dtype=torch.float32,
-    device=DEVICE,
+# Remove once metatomic-torchsim ships per-system pbc and the extra requires that release
+_needs_upstream_pbc = pytest.mark.xfail(
+    raises=ValueError,
+    strict=True,
+    reason="metatomic-torchsim reads state.pbc as one (3,) row, fixed in https://github.com/metatensor/metatomic/pull/417",
 )
 
-test_metatomic_model_outputs = make_validate_model_outputs_test(
-    model_fixture_name="metatomic_model",
-    dtype=torch.float32,
-    device=DEVICE,
+
+test_metatomic_consistency = _needs_upstream_pbc(
+    make_model_calculator_consistency_test(
+        test_name="metatomic",
+        model_fixture_name="metatomic_model",
+        calculator_fixture_name="metatomic_calculator",
+        sim_state_names=tuple(SIMSTATE_GENERATORS.keys()),
+        energy_atol=ModelTolerance.LOOSE,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+)
+
+test_metatomic_model_outputs = _needs_upstream_pbc(
+    make_validate_model_outputs_test(
+        model_fixture_name="metatomic_model",
+        dtype=torch.float32,
+        device=DEVICE,
+    )
 )

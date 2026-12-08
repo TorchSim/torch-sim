@@ -180,8 +180,9 @@ class SimState:
             the row vector convention `[[a1, a2, a3], [b1, b2, b3], [c1, c2, c3]]`
             used by ASE.
         pbc (bool | list[bool] | torch.Tensor): indicates periodic boundary
-            conditions in each axis. If a boolean is provided, all axes are
-            assumed to have the same periodic boundary conditions.
+            conditions per system and axis, stored with shape (n_systems, 3).
+            A boolean, a list of three booleans, or a tensor of shape (3,) is
+            broadcast to all systems.
         atomic_numbers (torch.Tensor): Atomic numbers with shape (n_atoms,)
         system_idx (torch.Tensor): Maps each atom index to its system index.
             Has shape (n_atoms,), must be unique consecutive integers starting from 0.
@@ -229,9 +230,9 @@ class SimState:
     positions: torch.Tensor
     masses: torch.Tensor
     cell: torch.Tensor
-    pbc: torch.Tensor  # coerced from bool/list[bool] by __setattr__
     atomic_numbers: torch.Tensor
     system_idx: torch.Tensor = field(default=None)  # type: ignore[assignment]  # coerced from None by __setattr__
+    pbc: torch.Tensor  # coerced from bool/list[bool] by __setattr__
     group_idx: torch.Tensor = field(default=None)  # type: ignore[assignment]  # coerced from None by __setattr__
     _constraints: list["Constraint"] = field(default_factory=list)
     _system_extras: dict[str, torch.Tensor] = field(default_factory=dict)
@@ -246,8 +247,8 @@ class SimState:
             positions: torch.Tensor,
             masses: torch.Tensor,
             cell: torch.Tensor,
-            pbc: torch.Tensor | list[bool] | bool,
             atomic_numbers: torch.Tensor,
+            pbc: torch.Tensor | list[bool] | bool,
             system_idx: torch.Tensor | None = None,
             group_idx: torch.Tensor | None = None,
             _constraints: list[Constraint] | None = None,
@@ -261,9 +262,9 @@ class SimState:
         "atomic_numbers",
         "system_idx",
     }
-    _system_attributes: ClassVar[set[str]] = {"cell", "group_idx"}
+    _system_attributes: ClassVar[set[str]] = {"cell", "pbc", "group_idx"}
     _group_attributes: ClassVar[set[str]] = set()
-    _global_attributes: ClassVar[set[str]] = {"pbc", "_rng"}
+    _global_attributes: ClassVar[set[str]] = {"_rng"}
 
     @property
     def rng(self) -> torch.Generator:
@@ -292,10 +293,20 @@ class SimState:
                     else:
                         del extras[name]
                     return
-        if name == "pbc" and not isinstance(value, torch.Tensor):
-            if isinstance(value, bool):
-                value = [value] * 3
-            value = torch.tensor(value, dtype=torch.bool, device=self.device)
+        if name == "pbc":
+            value = torch.as_tensor(
+                [value] * 3 if isinstance(value, bool) else value, device=self.device
+            )
+            if value.dtype != torch.bool:
+                raise TypeError(f"pbc must be a boolean tensor, got {value.dtype}")
+            # Broadcast a single (3,) row to all systems. pbc is declared after
+            # system_idx, so n_systems is available already during __init__.
+            if value.shape == (3,) and getattr(self, "system_idx", None) is not None:
+                # cell may still be a single (3, 3) matrix until __post_init__
+                n_systems = self.cell.shape[0] if self.cell.ndim == 3 else 1
+                value = value.unsqueeze(0).expand(n_systems, -1).contiguous()
+            if "_n_groups" in self.__dict__:  # after __post_init__
+                ts.transforms.check_pbc_shape(value, self.n_systems)
         elif name == "system_idx":
             if value is None:
                 if hasattr(self, "positions"):
@@ -371,6 +382,8 @@ class SimState:
 
         if self.constraints:
             validate_constraints(self.constraints, state=self)
+
+        ts.transforms.check_pbc_shape(self.pbc, n_systems)
 
         # if devices aren't all the same, raise an error, in a clean way
         devices = {
@@ -1041,6 +1054,24 @@ class DeformGradMixin:
             The deformation gradient
         """
         return self._deform_grad(self.reference_row_vector_cell, self.row_vector_cell)
+
+
+def require_full_pbc(state: SimState, feature: str) -> None:
+    """Raise if any system is not fully periodic.
+
+    Args:
+        state (SimState): The state to validate.
+        feature (str): Name of the feature used in the error message.
+
+    Raises:
+        ValueError: If any system has a non-periodic axis.
+    """
+    if not state.pbc.all():
+        bad = torch.where(~state.pbc.all(dim=1))[0]
+        raise ValueError(
+            f"{feature} requires fully periodic systems; systems "
+            f"{bad.tolist()} have pbc {state.pbc[bad].tolist()}."
+        )
 
 
 def _normalize_system_indices(

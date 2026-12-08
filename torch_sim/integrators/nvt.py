@@ -253,7 +253,7 @@ class NVTNoseHooverState(MDState):
         positions: Particle positions with shape [n_particles, n_dimensions]
         masses: Particle masses with shape [n_particles]
         cell: Simulation cell matrix with shape [n_dimensions, n_dimensions]
-        pbc: Whether to use periodic boundary conditions
+        pbc: Periodic axes of each system with shape [n_systems, 3]
         momenta: Particle momenta with shape [n_particles, n_dimensions]
         energy: Energy of the system
         forces: Forces on particles with shape [n_particles, n_dimensions]
@@ -580,7 +580,7 @@ class NVTVRescaleState(MDState):
         positions: Particle positions with shape [n_particles, n_dimensions]
         masses: Particle masses with shape [n_particles]
         cell: Simulation cell matrix with shape [n_dimensions, n_dimensions]
-        pbc: Whether to use periodic boundary conditions
+        pbc: Periodic axes of each system with shape [n_systems, 3]
         momenta: Particle momenta with shape [n_particles, n_dimensions]
         energy: Energy of the system
         forces: Forces on particles with shape [n_particles, n_dimensions]

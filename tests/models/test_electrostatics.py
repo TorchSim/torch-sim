@@ -108,6 +108,49 @@ def test_dsf_nonzero_energy() -> None:
 @pytest.mark.parametrize(
     ("model_cls", "kwargs"),
     [
+        pytest.param(EwaldModel, {"cutoff": 8.0, "accuracy": 1e-6}, id="ewald"),
+        pytest.param(
+            PMEModel,
+            {"cutoff": 8.0, "accuracy": 1e-6, "mesh_spacing": 1.0},
+            id="pme",
+        ),
+    ],
+)
+def test_mixed_pbc_batch_matches_systems_alone(
+    model_cls: type[EwaldModel | PMEModel],
+    kwargs: dict[str, float],
+    benzene_sim_state: ts.SimState,
+) -> None:
+    """A batch mixing bulk, slab and molecule matches each system evaluated alone."""
+    model = model_cls(
+        **kwargs,
+        device=DEVICE,
+        dtype=DTYPE,
+        compute_forces=True,
+        compute_stress=True,
+    )
+    bulk = _make_charged_state()
+    slab = bulk.clone()
+    slab.pbc = [True, True, False]
+    molecule = _add_partial_charges(benzene_sim_state)
+    systems = [bulk, slab, molecule]
+
+    out = model(ts.concatenate_states(systems))
+    atom_start = 0
+    for sys_idx, system in enumerate(systems):
+        ref = model(system)
+        atoms = slice(atom_start, atom_start + system.n_atoms)
+        torch.testing.assert_close(out["energy"][sys_idx], ref["energy"][0])
+        torch.testing.assert_close(out["forces"][atoms], ref["forces"])
+        torch.testing.assert_close(out["stress"][sys_idx], ref["stress"][0])
+        atom_start += system.n_atoms
+    # the slab correction must apply to the slab only
+    assert not torch.allclose(out["energy"][0], out["energy"][1])
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "kwargs"),
+    [
         pytest.param(DSFCoulombModel, {"cutoff": 8.0, "alpha": 0.2}, id="dsf"),
         pytest.param(EwaldModel, {"cutoff": 8.0, "accuracy": 1e-6}, id="ewald"),
         pytest.param(

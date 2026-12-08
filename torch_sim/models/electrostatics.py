@@ -77,6 +77,32 @@ def _direct_coulomb_result(
     return results
 
 
+def _masked_forward(
+    model: ModelInterface, state: SimState, has_pbc: torch.Tensor
+) -> dict[str, torch.Tensor]:
+    """Evaluate systems with a periodic axis with the model, the rest directly.
+
+    Systems without any periodic axis get the bare Coulomb sum, as when the whole
+    batch is non-periodic.
+    """
+    periodic = model.forward(state[torch.where(has_pbc)[0]])
+    isolated = _direct_coulomb_result(
+        state[torch.where(~has_pbc)[0]],
+        model.dtype,
+        model.compute_forces,
+        model.compute_stress,
+    )
+    atom_has_pbc = has_pbc[state.system_idx]
+    results = {}
+    for key, value in periodic.items():
+        mask = atom_has_pbc if key == "forces" else has_pbc
+        merged = value.new_empty((len(mask), *value.shape[1:]))
+        merged[mask] = value
+        merged[~mask] = isolated[key]
+        results[key] = merged
+    return results
+
+
 def _check_nonperiodic_cell_vectors(state: SimState) -> None:
     """Raise if a partially periodic state has a zero cell vector on a non-periodic axis.
 
@@ -267,6 +293,8 @@ class EwaldModel(ModelInterface):
             return _direct_coulomb_result(
                 state, self._dtype, self._compute_forces, self._compute_stress
             )
+        if not (has_pbc := state.pbc.any(dim=1)).all():
+            return _masked_forward(self, state, has_pbc)
         if not state.pbc.all():
             _check_nonperiodic_cell_vectors(state)
         charges = state.partial_charges
@@ -299,7 +327,7 @@ class EwaldModel(ModelInterface):
             compute_forces=self._compute_forces,
             compute_virial=self._compute_stress,
             accuracy=self.accuracy,
-            pbc=state.pbc.expand(state.n_systems, 3),
+            pbc=state.pbc,
             slab_correction=not state.pbc.all(),
         )
         if not isinstance(out, tuple):
@@ -408,6 +436,8 @@ class PMEModel(ModelInterface):
             return _direct_coulomb_result(
                 state, self._dtype, self._compute_forces, self._compute_stress
             )
+        if not (has_pbc := state.pbc.any(dim=1)).all():
+            return _masked_forward(self, state, has_pbc)
         if not state.pbc.all():
             _check_nonperiodic_cell_vectors(state)
         charges = state.partial_charges
@@ -440,7 +470,7 @@ class PMEModel(ModelInterface):
             "compute_virial": self._compute_stress,
             "accuracy": self.accuracy,
             "spline_order": self.spline_order,
-            "pbc": state.pbc.expand(state.n_systems, 3),
+            "pbc": state.pbc,
             "slab_correction": not state.pbc.all(),
         }
         if self.mesh_spacing is not None:
