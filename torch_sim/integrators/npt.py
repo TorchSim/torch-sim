@@ -20,8 +20,9 @@ from torch_sim.integrators.md import (
     PressureArg,
     TimeArg,
     construct_nose_hoover_chain,
-    initialize_momenta,
+    momentum_conserving_dof,
     momentum_step,
+    sample_momenta,
 )
 from torch_sim.integrators.nvt import _vrescale_update
 from torch_sim.models.interface import ModelInterface
@@ -455,15 +456,7 @@ def npt_langevin_anisotropic_init(
 
     model_output = model(state)
 
-    momenta = getattr(state, "momenta", None)
-    if momenta is None:
-        momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT,
-            state.rng,
-        )
+    momenta = sample_momenta(state, kT)
 
     reference_cell = state.cell.clone()
     dim = state.positions.shape[1]
@@ -939,15 +932,7 @@ def npt_langevin_isotropic_init(
 
     model_output = model(state)
 
-    momenta = getattr(state, "momenta", None)
-    if momenta is None:
-        momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT,
-            state.rng,
-        )
+    momenta = sample_momenta(state, kT)
 
     reference_cell = state.cell.clone()
 
@@ -1215,9 +1200,8 @@ class NPTNoseHooverIsotropicState(NPTState):
         return scale * self.reference_cell
 
     def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
-        """Calculate degrees of freedom per system."""
-        dof = super().get_number_of_degrees_of_freedom()
-        return dof - 3  # Subtract 3 degrees of freedom for center of mass motion
+        """Degrees of freedom per system, without the center-of-mass motion."""
+        return momentum_conserving_dof(self)
 
 
 def _npt_nose_hoover_isotropic_cell_info(
@@ -1731,18 +1715,10 @@ def npt_nose_hoover_isotropic_init(
     # Initialize momenta
     momenta = kwargs.get("momenta")
     if momenta is None:
-        momenta = getattr(state, "momenta", None)
-    if momenta is None:
-        momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT_tensor,
-            state.rng,
-        )
+        momenta = sample_momenta(state, kT_tensor)
 
     # Compute total DOF for thermostat initialization and a zero KE placeholder
-    dof_per_system = state.get_number_of_degrees_of_freedom() - 3
+    dof_per_system = momentum_conserving_dof(state)
 
     KE_thermostat = ts.calc_kinetic_energy(
         masses=state.masses,
@@ -2084,13 +2060,8 @@ class NPTCRescaleState(NPTState):
     }
 
     def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
-        """Calculate degrees of freedom for each system in the batch.
-
-        Returns:
-            torch.Tensor: Degrees of freedom for each system, shape [n_systems]
-        """
-        # Subtract 3 for center of mass motion
-        return super().get_number_of_degrees_of_freedom() - 3
+        """Degrees of freedom per system, without the center-of-mass motion."""
+        return momentum_conserving_dof(self)
 
 
 def rotate_gram_schmidt(box: torch.Tensor) -> torch.Tensor:
@@ -2963,15 +2934,7 @@ def npt_crescale_init(
     model_output = model(state)
 
     # Initialize momenta if not provided
-    momenta = getattr(state, "momenta", None)
-    if momenta is None:
-        momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT,
-            state.rng,
-        )
+    momenta = sample_momenta(state, kT)
 
     # Store initial cell for deviatoric correction
     initial_cell = state.cell.clone()

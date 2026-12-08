@@ -10,7 +10,6 @@ import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
 
 import torch
 
@@ -114,24 +113,25 @@ def _get_constrained_stress(
     return stress
 
 
+def check_filter_kwargs(cell_filter: object, filter_kwargs: dict[str, object]) -> None:
+    """Raise if an optimizer init got extra kwargs but no cell filter to pass them to."""
+    if filter_kwargs and cell_filter is None:
+        raise TypeError(
+            f"Unexpected keyword arguments {sorted(filter_kwargs)}: extra init kwargs "
+            "are cell filter options and need a cell_filter"
+        )
+
+
 def _apply_constraints(
     virial: torch.Tensor, *, hydrostatic_strain: bool, constant_volume: bool
 ) -> torch.Tensor:
     """Apply hydrostatic strain and constant volume constraints to virial."""
-    n_systems, device = virial.shape[0], virial.device
-
+    eye = torch.eye(3, device=virial.device, dtype=virial.dtype)
     if hydrostatic_strain:
-        diag_mean = torch.diagonal(virial, dim1=1, dim2=2).mean(dim=1, keepdim=True)
-        virial = diag_mean.unsqueeze(-1) * torch.eye(3, device=device).unsqueeze(
-            0
-        ).expand(n_systems, -1, -1)
-
+        virial = torch.diagonal(virial, dim1=1, dim2=2).mean(dim=1)[:, None, None] * eye
     if constant_volume:
-        diag_mean = torch.diagonal(virial, dim1=1, dim2=2).mean(dim=1, keepdim=True)
-        virial = virial - diag_mean.unsqueeze(-1) * torch.eye(3, device=device).unsqueeze(
-            0
-        ).expand(n_systems, -1, -1)
-
+        trace_mean = torch.diagonal(virial, dim1=1, dim2=2).mean(dim=1)
+        virial = virial - trace_mean[:, None, None] * eye
     return virial
 
 
@@ -187,7 +187,6 @@ def unit_cell_filter_init[T: AnyCellState](
     hydrostatic_strain: bool = False,
     constant_volume: bool = False,
     scalar_pressure: float = 0.0,
-    **_kwargs: Any,
 ) -> None:
     """Initialize unit cell filter state."""
     device, dtype = model.device, model.dtype
@@ -237,7 +236,6 @@ def frechet_cell_filter_init[T: AnyCellState](
     constant_volume: bool = False,
     scalar_pressure: float = 0.0,
     frechet_method: str | None = None,
-    **_kwargs: Any,
 ) -> None:
     """Initialize Frechet cell filter state."""
     device, dtype = model.device, model.dtype

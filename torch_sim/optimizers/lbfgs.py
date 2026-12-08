@@ -19,6 +19,7 @@ import torch_sim as ts
 from torch_sim.optimizers.cell_filters import (
     CellLBFGSState,
     _clamp_deform_grad_log,
+    check_filter_kwargs,
     compute_cell_forces,
     deform_grad,
     frechet_cell_filter_init,
@@ -157,6 +158,7 @@ def lbfgs_init(
            optimization, and the step is scaled by `step_size` (damping).
            This matches `ase.optimize.LBFGS(alpha=70.0, damping=1.0)`.
     """
+    check_filter_kwargs(cell_filter, filter_kwargs)
     device, dtype = model.device, model.dtype
 
     n_systems = state.n_systems  # S
@@ -271,7 +273,7 @@ def lbfgs_step(  # noqa: PLR0915, C901
 
     Computes the search direction via the two-loop recursion, applies a
     fixed step with optional per-system capping, evaluates new forces and
-    energy, and updates the limited-memory history with a curvature check.
+    energy, and appends the new (s, y) pair to the limited-memory history.
 
     When cell_filter is active, forces are transformed using the deformation
     gradient to work in the same scaled coordinate space as ASE's cell filters.
@@ -290,8 +292,9 @@ def lbfgs_step(  # noqa: PLR0915, C901
         model: Model that computes energies, forces, and optionally stress
         max_history: Number of (s, y) pairs retained for the two-loop recursion.
         max_step: If set, caps the maximum per-atom displacement per iteration.
-        curvature_eps: Threshold for the curvature ⟨y, s⟩ used to accept new
-            history pairs.
+        curvature_eps: History pairs with curvature ⟨y, s⟩ at or below this are
+            skipped, so the inverse Hessian estimate stays positive definite and
+            every step points downhill.
 
     Returns:
         Updated LBFGSState after one optimization step
@@ -352,6 +355,7 @@ def lbfgs_step(  # noqa: PLR0915, C901
     cur_history_len = state.s_history.shape[1]  # H
     q = g.clone()  # [S, M_ext, 3] or [S, M, 3]
     alphas: list[torch.Tensor] = []  # list of [S] tensors
+    rhos: list[torch.Tensor] = []  # list of [S] tensors, 0 for skipped pairs
 
     # First loop (from newest to oldest)
     for i in range(cur_history_len - 1, -1, -1):
@@ -360,29 +364,24 @@ def lbfgs_step(  # noqa: PLR0915, C901
 
         # ys = y^T s per system: [S]
         ys = _per_system_vdot(y_i, s_i, ext_mask)  # [S]
-        rho = torch.where(
-            ys.abs() > curvature_eps,
-            1.0 / (ys + eps),
-            torch.zeros_like(ys),
-        )  # [S]
+        rho = torch.where(ys > curvature_eps, 1.0 / ys, torch.zeros_like(ys))  # [S]
         sq = _per_system_vdot(s_i, q, ext_mask)  # [S]
         alpha = rho * sq  # [S]
         alphas.append(alpha)
+        rhos.append(rho)
 
         # q <- q - alpha * y_i (broadcast alpha to [S, 1, 1])
         q = q - alpha.view(-1, 1, 1) * y_i  # [S, M_ext, 3]
 
-    # Initial H0 scaling: gamma = (s^T y)/(y^T y) using the last pair
+    # Initial H0 scaling: gamma = (s^T y)/(y^T y) from the last pair, if its
+    # curvature is positive
     if cur_history_len > 0:
         s_last = state.s_history[:, -1]  # [S, M_ext, 3]
         y_last = state.y_history[:, -1]  # [S, M_ext, 3]
         sy = _per_system_vdot(s_last, y_last, ext_mask)  # [S]
         yy = _per_system_vdot(y_last, y_last, ext_mask)  # [S]
-        gamma_dynamic = torch.where(
-            yy.abs() > curvature_eps,
-            sy / (yy + eps),
-            torch.ones_like(yy),
-        )  # [S]
+        # yy > 0 wherever sy > 0, by Cauchy-Schwarz
+        gamma_dynamic = torch.where(sy > curvature_eps, sy / yy, torch.ones_like(yy))
     else:
         gamma_dynamic = torch.ones((n_systems,), device=device, dtype=dtype)  # [S]
 
@@ -400,14 +399,8 @@ def lbfgs_step(  # noqa: PLR0915, C901
         s_i = state.s_history[:, i]  # [S, M_ext, 3]
         y_i = state.y_history[:, i]  # [S, M_ext, 3]
 
-        ys = _per_system_vdot(y_i, s_i, ext_mask)  # [S]
-        rho = torch.where(
-            ys.abs() > curvature_eps,
-            1.0 / (ys + eps),
-            torch.zeros_like(ys),
-        )  # [S]
         yz = _per_system_vdot(y_i, z, ext_mask)  # [S]
-        beta = rho * yz  # [S]
+        beta = rhos[cur_history_len - 1 - i] * yz  # [S]
 
         alpha_i = alphas[cur_history_len - 1 - i]  # [S]
         coeff = (alpha_i - beta).view(-1, 1, 1)  # [S, 1, 1]
@@ -569,8 +562,8 @@ def lbfgs_step(  # noqa: PLR0915, C901
         )  # [S, M, 3]
 
     # Append history and trim if needed
-    # Note: ASE's L-BFGS doesn't have a curvature check for adding to history.
-    # Invalid curvatures are handled in the two-loop by checking rho.
+    # Like ASE, every pair enters the history. Pairs without positive curvature
+    # are skipped in the two-loop recursion by zeroing rho.
     # History tensors: [S, H, M_ext, 3] or [S, H, M, 3]
     cur_history_len = state.s_history.shape[1]  # H
     if cur_history_len == 0:

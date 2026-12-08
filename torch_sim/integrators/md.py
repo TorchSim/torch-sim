@@ -168,6 +168,36 @@ def initialize_momenta(
     )
 
 
+def sample_momenta(state: SimState, kT: torch.Tensor) -> torch.Tensor:
+    """Return ``state.momenta`` if set, else sample them at ``kT`` from ``state.rng``.
+
+    Sampled momenta go through the state's constraints like any momentum update, so
+    e.g. atoms fixed by ``FixAtoms`` start at rest.
+    """
+    momenta = getattr(state, "momenta", None)
+    if momenta is None:
+        momenta = initialize_momenta(
+            state.positions, state.masses, state.system_idx, kT, state.rng
+        )
+        for constraint in state.constraints:
+            constraint.adjust_momenta(state, momenta)
+    return momenta
+
+
+def momentum_conserving_dof(state: SimState) -> torch.Tensor:
+    """Degrees of freedom per system for dynamics that conserve total momentum.
+
+    Removes the 3 center-of-mass DOF from the constrained count, except in systems
+    whose constraints already remove DOF: ``FixCom`` removes the center-of-mass DOF
+    itself, and fixed atoms pin the frame, so total momentum isn't conserved. Single
+    atoms keep them too, since ``initialize_momenta`` leaves their momentum alone.
+    Uses the base ``SimState`` count so states that override it don't subtract twice.
+    """
+    dof = SimState.get_number_of_degrees_of_freedom(state)
+    n_atoms = state.n_atoms_per_system
+    return torch.where((dof == 3 * n_atoms) & (n_atoms > 1), dof - 3, dof)
+
+
 def momentum_step[T: MDState](state: T, dt: TimeArg) -> T:
     """Update particle momenta using current forces.
 

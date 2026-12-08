@@ -115,6 +115,7 @@ def bfgs_init(
     Returns:
         BFGSState or CellBFGSState if cell_filter is provided
     """
+    cell_filters.check_filter_kwargs(cell_filter, filter_kwargs)
     device: torch.device = model.device
     dtype: torch.dtype = model.dtype
 

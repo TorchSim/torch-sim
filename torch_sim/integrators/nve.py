@@ -8,9 +8,9 @@ from torch_sim.integrators.md import (
     EnergyArg,
     MDState,
     TimeArg,
-    initialize_momenta,
     momentum_step,
     position_step,
+    sample_momenta,
 )
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState
@@ -51,15 +51,7 @@ def nve_init(
 
     kT_tensor = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
 
-    momenta = getattr(state, "momenta", None)
-    if momenta is None:
-        momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT_tensor,
-            state.rng,
-        )
+    momenta = sample_momenta(state, kT_tensor)
 
     md_state = MDState.from_state(
         state,
