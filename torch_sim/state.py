@@ -1753,8 +1753,9 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
 
     # Get padded attributes if defined on the state class
     padded_attrs = getattr(first_state, "_padded_system_attributes", set())
-    # Cell optimizer states keep their cell DOFs after the atom DOFs
-    has_cell_dofs = hasattr(first_state, "cell_positions")
+    # Cell optimizer states keep their cell DOFs after the atom DOFs. Check the scope
+    # set, since hasattr is also true for an extra named cell_positions
+    has_cell_dofs = "cell_positions" in getattr(first_state, SCOPE_SETS["per-system"])
 
     for prop, tensors in per_system_tensors.items():  # noqa: PLR1702
         # if tensors:

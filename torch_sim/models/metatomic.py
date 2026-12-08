@@ -20,9 +20,9 @@ except ImportError as exc:
     class MetatomicModel(ModelInterface):
         """Placeholder when metatomic-torchsim is not installed."""
 
-        def __init__(self, *_args: Any, err: ImportError = exc, **_kwargs: Any) -> None:
+        def __init__(self, *_args: Any, _err: ImportError = exc, **_kwargs: Any) -> None:
             """Raise the original ImportError."""
-            raise err
+            raise _err
 
         def forward(self, *_args: Any, **_kwargs: Any) -> Any:
             """Unreachable — __init__ always raises."""

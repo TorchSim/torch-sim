@@ -14,7 +14,7 @@ Example::
     import torch
     import torch_sim as ts
 
-    rng = torch.Generator().manual_seed(42)
+    rng = torch.Generator(device=initial_state.device).manual_seed(42)
     mc_state = ts.swap_mc_init(initial_state, model)
     for _ in range(1000):
         mc_state = ts.swap_mc_step(mc_state, model, kT=0.1, rng=rng)  # kT in eV

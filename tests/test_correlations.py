@@ -505,7 +505,8 @@ def test_mass_weighted_velocity_autocorrelation(*, normalize: bool) -> None:
     )
 
     for velocities in velocity_history:
-        vacf_calc(MockState(velocities, DEVICE, masses))  # ty: ignore[invalid-argument-type] # duck-typed MDState mock
+        # MockState duck-types the MDState that __call__ is annotated with
+        vacf_calc(MockState(velocities, DEVICE, masses))  # ty: ignore[invalid-argument-type]
 
     centered = velocity_history - velocity_history.mean(dim=0, keepdim=True)
     expected_acf = torch.stack(

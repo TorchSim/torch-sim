@@ -25,7 +25,7 @@ def test_placeholder_raises_import_error(module_name: str, class_name: str) -> N
         module = importlib.import_module(f"torch_sim.models.{module_name}")
     model_cls = getattr(module, class_name)
     # only placeholders take the import error as a keyword
-    if "err" not in inspect.signature(model_cls.__init__).parameters:
+    if "_err" not in inspect.signature(model_cls.__init__).parameters:
         pytest.skip(f"{module_name} extra is installed")
     for args in [(), ("model-name",), ("model-name", "cpu")]:
         with pytest.raises(ImportError):

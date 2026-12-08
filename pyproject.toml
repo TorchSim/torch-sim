@@ -189,6 +189,10 @@ filterwarnings = [
     "ignore:`torch.jit.",  # torch.jit on Python 3.14, a FutureWarning in newer torch
     "ignore:Environment variable TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD:UserWarning",  # set by mace on import
     "ignore:Skipping device Apple Paravirtual device:UserWarning",  # torch on macOS CI VMs
+    "ignore:record_context_cpp is not support:UserWarning",  # torch.compile on macOS arm64
+    "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning",  # fairchem
+    "ignore:The 'safety_factor' argument to estimate_max_neighbors:DeprecationWarning",  # orb
+    "ignore:No PBC detected, using a large supercell:UserWarning",  # mattersim on molecules
     "ignore:pkg_resources is deprecated as an API",  # torchtnt, imported by fairchem
     "ignore:Setting global torch default dtype:UserWarning",  # orb pretrained loaders
     "ignore:GraphConverter is deprecated:DeprecationWarning",  # mattersim internals
