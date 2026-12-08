@@ -80,7 +80,7 @@ if VESIN_AVAILABLE:
         """
         if VesinNeighborList is None:
             raise RuntimeError(
-                "vesin is not installed. Install it with: [uv] pip install vesin"
+                "vesin is not installed. Install it with: uv pip install vesin"
             )
         device = positions.device
         dtype = positions.dtype
@@ -177,7 +177,7 @@ else:
         **kwargs,  # noqa: ARG001
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when Vesin is not available."""
-        raise ImportError("Vesin is not installed. Install it with: pip install vesin")
+        raise ImportError("Vesin is not installed. Install it with: uv pip install vesin")
 
 
 if VESIN_TORCHSCRIPT_AVAILABLE:
@@ -317,4 +317,4 @@ else:
         **kwargs,  # noqa: ARG001
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when Vesin is not available."""
-        raise ImportError("Vesin is not installed. Install it with: pip install vesin")
+        raise ImportError("Vesin is not installed. Install it with: uv pip install vesin")

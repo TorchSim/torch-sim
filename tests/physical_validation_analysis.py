@@ -5,7 +5,7 @@
 # `tests/physical_validation_data/`. Generate them (CUDA, long-running), then run this
 # script or its cells:
 #
-#     pytest -m physical_validation -v --validation-plots
+#     uv run pytest -m physical_validation -v --validation-plots
 #     uv run tests/physical_validation_analysis.py
 #
 # `--validation-plots` saves physical_validation's own KE and ensemble plots, which

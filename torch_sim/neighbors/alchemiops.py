@@ -188,7 +188,7 @@ else:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when nvalchemiops is not available."""
         raise ImportError(
-            "nvalchemiops is not installed. Install it with: pip install nvalchemiops"
+            "nvalchemiops is not installed. Install it with: uv pip install nvalchemiops"
         )
 
     def alchemiops_nl_cell_list(
@@ -197,5 +197,5 @@ else:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when nvalchemiops is not available."""
         raise ImportError(
-            "nvalchemiops is not installed. Install it with: pip install nvalchemiops"
+            "nvalchemiops is not installed. Install it with: uv pip install nvalchemiops"
         )

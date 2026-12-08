@@ -4,7 +4,7 @@ Uses the physical_validation library (https://github.com/shirtsgroup/physical_va
 to verify that integrators produce physically correct results. These tests require CUDA
 and are long-running. Run with:
 
-    pytest -m physical_validation -v
+    uv run pytest -m physical_validation -v
 
 Options:
     --validation-plots          Save plots to tests/physical_validation_data/plots/
@@ -12,7 +12,7 @@ Options:
 
 Run a specific integrator:
 
-    pytest -m physical_validation -v -k "nvt_langevin"
+    uv run pytest -m physical_validation -v -k "nvt_langevin"
 
 Tested integrators:
 

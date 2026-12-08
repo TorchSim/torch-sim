@@ -1315,7 +1315,7 @@ class TorchSimTrajectory:
             from ase.io.trajectory import Trajectory
         except ImportError:
             raise ImportError(
-                "ASE is required to convert to ASE trajectory. Run `pip install ase`"
+                "ASE is required to convert to ASE trajectory. Run `uv pip install ase`"
             ) from None
 
         # Create ASE trajectory

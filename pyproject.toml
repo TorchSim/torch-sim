@@ -161,7 +161,7 @@ tio = "tio"  # TiO2 fixtures
 addopts = ["-p no:warnings", "-m not physical_validation"]
 testpaths = ["tests"]
 markers = [
-    "physical_validation: long-running physical validation tests (run with: pytest -m physical_validation)",
+    "physical_validation: long-running physical validation tests (run with: uv run pytest -m physical_validation)",
 ]
 
 [tool.uv]
@@ -288,5 +288,4 @@ language = "python"
 additional_dependencies = ["uv"]
 pass_filenames = false
 always_run = true
-require_serial = true
 env = { UV_FROZEN = "0", UV_NO_SYNC = "0" }

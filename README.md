@@ -110,7 +110,7 @@ This metric describes model performance by capturing speed and memory usage simu
 ### PyPI Installation
 
 ```sh
-pip install torch-sim-atomistic
+uv pip install torch-sim-atomistic
 ```
 
 ### Installing from source
@@ -118,7 +118,7 @@ pip install torch-sim-atomistic
 ```sh
 git clone https://github.com/TorchSim/torch-sim
 cd torch-sim
-pip install .
+uv pip install .
 ```
 
 ## Examples

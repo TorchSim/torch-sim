@@ -4,13 +4,9 @@ This directory contains consolidated example scripts demonstrating the key featu
 
 ## Quick Start
 
-All scripts can be run directly with Python or using `uv`:
+Run any script with `uv`, which installs the dependencies declared in its header:
 
 ```bash
-# Run with Python
-python 1_introduction.py
-
-# Run with uv (automatically installs dependencies)
 uv run 1_introduction.py
 ```
 
@@ -168,25 +164,15 @@ Advanced features and utility functions.
 Install TorchSim and dependencies:
 
 ```bash
-pip install torch-sim
-```
-
-Or use `uv` for automatic dependency management:
-
-```bash
-uv pip install torch-sim
+uv pip install torch-sim-atomistic
 ```
 
 ### Running Individual Scripts
 
-Each script is self-contained with its dependencies specified in the header. You can run them directly:
+Each script is self-contained with its dependencies specified in the header. Run them with:
 
 ```bash
-# With Python
-python examples/new_scripts/1_introduction.py
-
-# With uv (auto-installs dependencies)
-uv run examples/new_scripts/1_introduction.py
+uv run examples/scripts/1_introduction.py
 ```
 
 ### Smoke Testing (Fast Mode)
@@ -194,7 +180,7 @@ uv run examples/new_scripts/1_introduction.py
 All scripts support a fast "smoke test" mode for CI or quick verification:
 
 ```bash
-CI=1 python 1_introduction.py
+CI=1 uv run 1_introduction.py
 ```
 
 This reduces the number of steps and simplifies calculations for quick execution.
