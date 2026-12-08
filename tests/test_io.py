@@ -187,22 +187,24 @@ def test_extras_map_export_roundtrip() -> None:
 
 @pytest.mark.parametrize(
     ("sim_state_name", "conversion_functions"),
-    itertools.product(
-        [
-            "ar_supercell_sim_state",
-            "si_sim_state",
-            "ti_sim_state",
-            "sio2_sim_state",
-            "fe_supercell_sim_state",
-            "cu_sim_state",
-            "ar_double_sim_state",
-            "mixed_double_sim_state",
-        ],
-        [
-            (ts.io.state_to_atoms, ts.io.atoms_to_state),
-            (ts.io.state_to_structures, ts.io.structures_to_state),
-            (ts.io.state_to_phonopy, ts.io.phonopy_to_state),
-        ],
+    list(
+        itertools.product(
+            [
+                "ar_supercell_sim_state",
+                "si_sim_state",
+                "ti_sim_state",
+                "sio2_sim_state",
+                "fe_supercell_sim_state",
+                "cu_sim_state",
+                "ar_double_sim_state",
+                "mixed_double_sim_state",
+            ],
+            [
+                (ts.io.state_to_atoms, ts.io.atoms_to_state),
+                (ts.io.state_to_structures, ts.io.structures_to_state),
+                (ts.io.state_to_phonopy, ts.io.phonopy_to_state),
+            ],
+        )
     ),
 )
 def test_state_round_trip(

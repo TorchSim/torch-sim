@@ -997,9 +997,13 @@ class InFlightAutoBatcher[T: SimState]:
         # Groups waiting for a batch: (group id, memory scaler, state of a streamed
         # group, None for groups that are sliced from the loaded state)
         self._pending: deque[tuple[int, float, T | None]] = deque()
-        if isinstance(states, SimState | Sequence):
+        if isinstance(states, Iterator):
+            self.states_iterator = states
+            self.memory_scalers = []
+            self._group_offsets = [0]
+        else:
             batched = (
-                states if isinstance(states, SimState) else ts.concatenate_states(states)
+                ts.concatenate_states(states) if isinstance(states, Sequence) else states
             )
             self._batched = batched
             self.memory_scalers = _group_memory_scalers(
@@ -1030,10 +1034,6 @@ class InFlightAutoBatcher[T: SimState]:
                 self.max_memory_scaler = max(
                     max_memory_scaler * self.max_memory_padding, *self.memory_scalers
                 )
-        else:
-            self.states_iterator = iter(states)
-            self.memory_scalers = []
-            self._group_offsets = [0]
         self.iteration_count = [0] * len(self.memory_scalers)
 
         self.current_scalers = []

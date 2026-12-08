@@ -614,13 +614,14 @@ def test_run_neb_reports_every_image(tmp_path: Path) -> None:
     """A trajectory reporter writes one file per image, endpoints included."""
     filenames = [tmp_path / f"image_{idx}.h5" for idx in range(5)]
 
-    run_neb(
-        *endpoints(10),
-        DoubleWellModel(),
-        n_images=3,
-        max_steps=4,
-        trajectory_reporter={"filenames": filenames, "state_frequency": 1},
-    )
+    with pytest.warns(UserWarning, match="reached the maximum number of steps"):
+        run_neb(
+            *endpoints(10),
+            DoubleWellModel(),
+            n_images=3,
+            max_steps=4,
+            trajectory_reporter={"filenames": filenames, "state_frequency": 1},
+        )
 
     for filename in filenames:
         with ts.TorchSimTrajectory(filename, mode="r") as traj:

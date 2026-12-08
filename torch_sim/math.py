@@ -681,6 +681,9 @@ def matrix_log_scipy(matrix: torch.Tensor) -> torch.Tensor:
 
     Returns:
         torch.Tensor: The matrix logarithm of the input matrix
+
+    Raises:
+        ValueError: If the matrix has no real logarithm (e.g. a negative eigenvalue)
     """
     import scipy.linalg
 
@@ -691,10 +694,18 @@ def matrix_log_scipy(matrix: torch.Tensor) -> torch.Tensor:
     matrix_cpu = matrix.detach().cpu().numpy()
 
     # Compute the logarithm using scipy
-    result_np = scipy.linalg.logm(matrix_cpu)
+    result = torch.from_numpy(scipy.linalg.logm(matrix_cpu))
+    if result.is_complex():
+        # round-off leaves imaginary parts near sqrt(eps), while a negative real
+        # eigenvalue puts O(pi) into them
+        imag_max = result.imag.abs().max().item()
+        tol = torch.finfo(dtype).eps ** 0.5
+        if imag_max > tol * max(1.0, result.real.abs().max().item()):
+            raise ValueError(f"matrix has no real logarithm ({imag_max=:.3g})")
+        result = result.real
 
-    # Convert back to tensor and move to original device
-    result = torch.tensor(result_np, dtype=dtype, device=device)
+    # Move back to the original device and dtype
+    result = result.to(device=device, dtype=dtype)
 
     # If input requires gradient, make the output require gradient too
     if requires_grad:

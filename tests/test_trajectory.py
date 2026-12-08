@@ -585,13 +585,11 @@ def test_report_no_properties(si_sim_state: SimState, tmp_path: Path) -> None:
     assert os.path.isfile(tmp_path / "no_properties.hdf5")
 
     # Open trajectory and check contents
-    trajectory = TorchSimTrajectory(tmp_path / "no_properties.hdf5", mode="r")
-
-    # Check state data
-    assert len(trajectory) == 5  # 5 frames
-    assert "positions" in trajectory.array_registry
-    assert "cell" in trajectory.array_registry
-    assert "atomic_numbers" in trajectory.array_registry
+    with TorchSimTrajectory(tmp_path / "no_properties.hdf5", mode="r") as trajectory:
+        assert len(trajectory) == 5  # 5 frames
+        assert "positions" in trajectory.array_registry
+        assert "cell" in trajectory.array_registry
+        assert "atomic_numbers" in trajectory.array_registry
 
 
 def test_report_no_filenames(si_sim_state: SimState, prop_calculators: dict) -> None:
@@ -1161,6 +1159,7 @@ def test_integrate_uneven_trajectory_append(
                 integrator=ts.Integrator.nvt_langevin,
                 trajectory_reporter=trajectory_reporter_2,
             )
+        trajectory_reporter_2.close()
 
 
 def test_integrate_save_initial_state(

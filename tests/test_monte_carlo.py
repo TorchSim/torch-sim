@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 import torch
 from pymatgen.core import Structure
@@ -232,13 +233,13 @@ def test_generate_swaps_ragged_systems():
 
     This ensures that we are properly calculating the system_starts for each system.
     """
-    s1 = Structure(torch.eye(3), ["H", "He"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+    s1 = Structure(np.eye(3), ["H", "He"], [[0, 0, 0], [0.5, 0.5, 0.5]])
     # use more elements for the second system so there's a higher chance that the swap
     # chooses an atom from the second system - and when we the actual index of that
     # atom in the SimState, we get an out-of-bounds index if we improperly
     # calculate the system_starts.
     s2 = Structure(
-        torch.eye(3),
+        np.eye(3),
         ["Li", "Be", "B", "C", "N"],
         [[0, 0, 0], [0.1, 0.1, 0.1], [0.2, 0.2, 0.2], [0.3, 0.3, 0.3], [0.4, 0.4, 0.4]],
     )

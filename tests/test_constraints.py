@@ -175,6 +175,7 @@ def test_fix_atoms_nvt_langevin(cu_sim_state: ts.SimState, lj_model: LennardJone
     assert (torch.mean(temperatures[len(temperatures) // 2 :]) - 300) / 300 < 0.30
 
 
+@pytest.mark.filterwarnings("ignore:Using FixCom together with other constraints")
 def test_state_manipulation_with_constraints(ar_double_sim_state: ts.SimState):
     """Test that constraints are properly propagated during state manipulation."""
     # Set up constraints on the original state
@@ -612,7 +613,8 @@ def test_integrators_with_constraints(
         for _ in range(n_steps):
             state = ts.nvt_nose_hoover_step(state, lj_model, dt=dt, kT=kT)
     elif integrator == "npt_langevin_anisotropic":
-        state = ts.npt_langevin_anisotropic_init(cu_sim_state, lj_model, kT=kT, dt=dt)
+        with pytest.warns(UserWarning, match="compatible with NPT Langevin"):
+            state = ts.npt_langevin_anisotropic_init(cu_sim_state, lj_model, kT=kT, dt=dt)
         for _ in range(n_steps):
             state = ts.npt_langevin_anisotropic_step(
                 state,
@@ -622,7 +624,10 @@ def test_integrators_with_constraints(
                 external_pressure=torch.tensor(0.0, dtype=DTYPE),
             )
     else:  # npt_nose_hoover_isotropic
-        state = ts.npt_nose_hoover_isotropic_init(cu_sim_state, lj_model, kT=kT, dt=dt)
+        with pytest.warns(UserWarning, match="compatible with NPT Nosé Hoover"):
+            state = ts.npt_nose_hoover_isotropic_init(
+                cu_sim_state, lj_model, kT=kT, dt=dt
+            )
         for _ in range(n_steps):
             state = ts.npt_nose_hoover_isotropic_step(
                 state,
@@ -642,6 +647,7 @@ def test_integrators_with_constraints(
         assert torch.allclose(final, initial, atol=1e-5)
 
 
+@pytest.mark.filterwarnings("ignore:Using FixCom together with other constraints")
 def test_multiple_constraints_and_dof(
     cu_sim_state: ts.SimState, lj_model: LennardJonesModel
 ) -> None:
@@ -700,7 +706,13 @@ def _assert_dof_per_system(
         ([], 0),
         ([FixAtoms(atom_idx=[0, 1])], 6),
         ([FixCom([0])], 3),
-        ([FixCom([0]), FixAtoms(atom_idx=[0])], 6),
+        pytest.param(
+            [FixCom([0]), FixAtoms(atom_idx=[0])],
+            6,
+            marks=pytest.mark.filterwarnings(
+                "ignore:Using FixCom together with other constraints"
+            ),
+        ),
     ],
 )
 def test_count_degrees_of_freedom_single_system(
@@ -711,6 +723,7 @@ def test_count_degrees_of_freedom_single_system(
     _assert_dof_per_system(cu_sim_state, constraint_list, [total_dof - removed_dof])
 
 
+@pytest.mark.filterwarnings("ignore:Using FixCom together with other constraints")
 def test_count_degrees_of_freedom_multi_system_sum(
     mixed_double_sim_state: ts.SimState,
 ) -> None:
@@ -757,6 +770,7 @@ def test_count_degrees_of_freedom_none_constraints_returns_unconstrained(
     assert torch.equal(dof, expected_dof)
 
 
+@pytest.mark.filterwarnings("ignore:Using FixCom together with other constraints")
 def test_count_degrees_of_freedom_helper_clamps_but_state_method_raises(
     cu_sim_state: ts.SimState,
 ) -> None:

@@ -1211,7 +1211,6 @@ def test_cell_optimizer_init_cell_factor_none(
     assert opt_state.stress is not None
 
 
-@pytest.mark.filterwarnings("ignore:WARNING: Non-positive volume detected")
 def test_unit_cell_fire_ase_non_positive_volume_warning(
     ar_supercell_sim_state: SimState,
     lj_model: ModelInterface,

@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -250,14 +251,20 @@ def test_integrate_double_nvt_multiple_temperatures(
     temps = torch.tensor([100.0, 200.0], dtype=DTYPE, device=DEVICE)
     for temperature in (temps, temps.expand(2, 2)):
         step_kTs.clear()
-        ts.integrate(
-            system=ar_double_sim_state,
-            model=lj_model,
-            integrator=(init, spy_step),
-            n_steps=2,
-            temperature=temperature,
-            timestep=0.001,
-        )
+        ambiguous = temperature.ndim == 1
+        with (
+            pytest.warns(UserWarning, match="n_systems is equal to n_steps")
+            if ambiguous
+            else nullcontext()
+        ):
+            ts.integrate(
+                system=ar_double_sim_state,
+                model=lj_model,
+                integrator=(init, spy_step),
+                n_steps=2,
+                temperature=temperature,
+                timestep=0.001,
+            )
         assert len(step_kTs) == 2
         for kT in step_kTs:
             torch.testing.assert_close(kT, temps * ts.units.MetalUnits.temperature)

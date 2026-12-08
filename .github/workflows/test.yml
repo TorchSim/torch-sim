@@ -43,7 +43,7 @@ jobs:
 
       - name: Run core tests
         run: |
-          pytest --cov=torch_sim --cov-report=xml
+          pytest --cov=torch_sim --cov-report=xml --cov-fail-under=83
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7

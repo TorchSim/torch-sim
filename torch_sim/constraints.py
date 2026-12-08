@@ -717,7 +717,7 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
     This function checks for:
     1. Overlapping atom indices across multiple constraints
     2. AtomConstraints spanning multiple systems (requires state)
-    3. Mixing FixCom with other constraints (warning only)
+    3. FixCom sharing a system with atom constraints (warning only)
 
     Args:
         constraints: List of constraints to validate
@@ -733,7 +733,7 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
         return
 
     indexed_constraints = []
-    has_com_constraint = False
+    com_constraints = []
 
     for constraint in constraints:
         if isinstance(constraint, AtomConstraint):
@@ -749,7 +749,7 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
             )
 
         if isinstance(constraint, FixCom):
-            has_com_constraint = True
+            com_constraints.append(constraint)
 
     # Check for overlapping atom indices
     if len(indexed_constraints) > 1:
@@ -763,8 +763,12 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
             warnings.warn(msg, UserWarning, stacklevel=3)
             logger.warning(msg)
 
-    # Warn about COM constraint with fixed atoms
-    if has_com_constraint and indexed_constraints:
+    # Warn about COM constraint sharing a system with atom constraints
+    if com_constraints and indexed_constraints:
+        com_systems = torch.cat([c.system_idx for c in com_constraints])
+        atom_idx = torch.cat([c.atom_idx for c in indexed_constraints])
+        if not torch.isin(com_systems, state.system_idx[atom_idx]).any():
+            return
         msg = (
             "Using FixCom together with other constraints may lead to "
             "unexpected behavior. The center of mass constraint is applied "

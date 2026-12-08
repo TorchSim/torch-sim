@@ -9,7 +9,7 @@ from typing import Any
 
 
 try:
-    from metatomic_torchsim import MetatomicModel  # pyright: ignore[reportMissingImports]
+    from metatomic_torchsim import MetatomicModel
 except ImportError as exc:
     warnings.warn(
         f"metatomic-torchsim import failed: {traceback.format_exc()}", stacklevel=2

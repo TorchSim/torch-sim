@@ -8,7 +8,7 @@ during optimization.
 
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
@@ -17,7 +17,7 @@ import torch
 import torch_sim.math as tsm
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers.state import BFGSState, FireState, LBFGSState, OptimState
-from torch_sim.state import DeformGradMixin, SimState
+from torch_sim.state import DEFERRED, DeformGradMixin, SimState
 
 
 MAX_LOG_DEFORM = 2.0
@@ -429,14 +429,14 @@ class CellOptimState(OptimState, DeformGradMixin):
     """State class for cell optimization."""
 
     cell_filter: CellFilterFuncs
-    cell_factor: torch.Tensor = field(default_factory=lambda: None)
-    pressure: torch.Tensor = field(default_factory=lambda: None)
+    cell_factor: torch.Tensor = DEFERRED
+    pressure: torch.Tensor = DEFERRED
     hydrostatic_strain: bool = False
     constant_volume: bool = False
     frechet_method: str | None = None
-    cell_positions: torch.Tensor = field(default_factory=lambda: None)
-    cell_forces: torch.Tensor = field(default_factory=lambda: None)
-    cell_masses: torch.Tensor = field(default_factory=lambda: None)
+    cell_positions: torch.Tensor = DEFERRED
+    cell_forces: torch.Tensor = DEFERRED
+    cell_masses: torch.Tensor = DEFERRED
 
     _system_attributes = OptimState._system_attributes | {  # noqa: SLF001
         "cell_factor",
@@ -497,7 +497,7 @@ class CellOptimState(OptimState, DeformGradMixin):
 class CellFireState(CellOptimState, FireState):
     """State class for FIRE optimization with cell optimization."""
 
-    cell_velocities: torch.Tensor = field(default_factory=lambda: None)
+    cell_velocities: torch.Tensor = DEFERRED
 
     _system_attributes = (
         CellOptimState._system_attributes  # noqa: SLF001
@@ -519,8 +519,8 @@ class CellBFGSState(CellOptimState, BFGSState):
     """
 
     # Previous cell state for Hessian update
-    prev_cell_positions: torch.Tensor = field(default_factory=lambda: None)
-    prev_cell_forces: torch.Tensor = field(default_factory=lambda: None)
+    prev_cell_positions: torch.Tensor = DEFERRED
+    prev_cell_forces: torch.Tensor = DEFERRED
 
     _atom_attributes = (
         CellOptimState._atom_attributes  # noqa: SLF001
@@ -547,8 +547,8 @@ class CellLBFGSState(CellOptimState, LBFGSState):
     """
 
     # Previous cell state for history update
-    prev_cell_positions: torch.Tensor = field(default_factory=lambda: None)
-    prev_cell_forces: torch.Tensor = field(default_factory=lambda: None)
+    prev_cell_positions: torch.Tensor = DEFERRED
+    prev_cell_forces: torch.Tensor = DEFERRED
 
     _atom_attributes = (
         CellOptimState._atom_attributes  # noqa: SLF001

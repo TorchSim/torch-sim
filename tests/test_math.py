@@ -361,17 +361,31 @@ class TestLogM33:
     def test_random_float(self):
         """Test matrix logarithm on random 3x3 matrices.
 
-        This test generates a random 3x3 matrix and compares the implementation
-        against scipy's implementation to ensure consistency.
+        This test generates a random 3x3 matrix with a real logarithm and compares
+        the implementation against scipy's implementation to ensure consistency.
         """
         torch.manual_seed(1234)
         n = 3
-        M = torch.randn(n, n, dtype=DTYPE, device=device)
+        M = torch.linalg.matrix_exp(torch.randn(n, n, dtype=DTYPE, device=device))
         M_logm = fm.matrix_log_33(M)
         scipy_logm = scipy.linalg.logm(M.detach().cpu().numpy())
         torch.testing.assert_close(
             M_logm, torch.tensor(scipy_logm, dtype=DTYPE, device=device)
         )
+
+    def test_no_real_logarithm_raises(self):
+        """Matrices with a negative real eigenvalue have no real logarithm."""
+        torch.manual_seed(1234)  # eigenvalues 0.13 +- 0.44j and -1.10
+        M = torch.randn(3, 3, dtype=DTYPE, device=device)
+        with pytest.raises(ValueError, match="no real logarithm"):
+            fm.matrix_log_33(M)
+        # scipy leaves ~1e-5 imaginary round-off for this float32 rotation by 3.1 rad
+        generator = torch.zeros(3, 3, dtype=torch.float64, device=device)
+        generator[0, 1], generator[1, 0] = -3.1, 3.1
+        rotation = torch.linalg.matrix_exp(generator).float()
+        with pytest.warns(RuntimeWarning, match="logm result may be inaccurate"):
+            log_rotation = fm.matrix_log_scipy(rotation)
+        torch.testing.assert_close(log_rotation, generator.float(), atol=1e-4, rtol=0)
 
     def test_nearly_degenerate(self):
         """Test matrix logarithm on nearly degenerate matrices.

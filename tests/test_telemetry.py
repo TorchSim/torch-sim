@@ -19,8 +19,9 @@ def reset_logging(tmp_path: Path):
 
     yield tmp_path
 
-    root.handlers.clear()
-    root.handlers.extend(original_handlers)
+    for handler in set(root.handlers) - set(original_handlers):
+        handler.close()
+    root.handlers[:] = original_handlers
     root.setLevel(original_level)
     telemetry._configured = original_configured
 

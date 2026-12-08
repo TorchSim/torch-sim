@@ -27,7 +27,9 @@ if TYPE_CHECKING:
     from pymatgen.core import Structure
 
 from torch_sim.constraints import (
+    AtomConstraint,
     Constraint,
+    SystemConstraint,
     _dof_per_system,
     merge_constraints,
     validate_constraints,
@@ -36,6 +38,12 @@ from torch_sim.constraints import (
 
 # Canonical model output keys that are handled explicitly by integrators/runners
 _CANONICAL_MODEL_KEYS = frozenset({"energy", "forces", "stress"})
+
+
+# Default of dataclass fields that start as None and are filled in after construction,
+# by __setattr__ coercion or an optimizer init function. Typed Any so each field keeps
+# the type it has once set.
+DEFERRED: Any = None
 
 
 def coerce_prng(rng: PRNGLike, device: DeviceLikeType | None) -> torch.Generator:
@@ -111,7 +119,7 @@ def _validate_group_idx(value: torch.Tensor, n_systems: int) -> int:
     return last + 1
 
 
-def _wrap_init_for_extras(cls: type) -> None:
+def _wrap_init_for_extras(cls: "type[SimState]") -> None:
     """Wrap a dataclass __init__ to route unknown kwargs into extras dicts.
 
     Unknown tensor kwargs are classified by leading dimension into
@@ -153,7 +161,7 @@ def _wrap_init_for_extras(cls: type) -> None:
                 sys_extras[key] = val
         original_init(self, *args, **kwargs)
 
-    cls.__init__ = _wrapped_init  # type: ignore[assignment]
+    cls.__init__ = _wrapped_init  # ty: ignore[invalid-assignment]
 
 
 @dataclass(kw_only=True)  # noqa: PLR0904
@@ -231,9 +239,9 @@ class SimState:
     masses: torch.Tensor
     cell: torch.Tensor
     atomic_numbers: torch.Tensor
-    system_idx: torch.Tensor = field(default=None)  # type: ignore[assignment]  # coerced from None by __setattr__
+    system_idx: torch.Tensor = DEFERRED  # coerced from None by __setattr__
     pbc: torch.Tensor  # coerced from bool/list[bool] by __setattr__
-    group_idx: torch.Tensor = field(default=None)  # type: ignore[assignment]  # coerced from None by __setattr__
+    group_idx: torch.Tensor = DEFERRED  # coerced from None by __setattr__
     _constraints: list["Constraint"] = field(default_factory=list)
     _system_extras: dict[str, torch.Tensor] = field(default_factory=dict)
     _atom_extras: dict[str, torch.Tensor] = field(default_factory=dict)
@@ -1322,9 +1330,9 @@ def _filter_attrs_by_index(  # noqa: C901
     new_atom_idx = atom_remap[torch.where(atom_mask)[0]]
     new_system_idx = system_remap[torch.where(system_mask)[0]]
     for c in filtered_attrs["_constraints"]:
-        if hasattr(c, "atom_idx") and isinstance(c.atom_idx, torch.Tensor):
+        if isinstance(c, AtomConstraint):
             c.atom_idx = new_atom_idx[c.atom_idx]
-        if hasattr(c, "system_idx") and isinstance(c.system_idx, torch.Tensor):
+        elif isinstance(c, SystemConstraint):
             c.system_idx = new_system_idx[c.system_idx]
 
     for name, val in get_attrs_for_scope(state, "per-atom"):
@@ -1451,7 +1459,7 @@ def _split_state[T: SimState](
 
     states: list[T] = []
     for out_idx, (start, stop) in enumerate(itertools.pairwise(system_offsets)):
-        attrs = {
+        attrs: dict[str, Any] = {
             **{name: values[out_idx] for name, values in split_per_atom.items()},
             **{name: values[out_idx] for name, values in split_per_system.items()},
             **global_attrs,
@@ -1532,7 +1540,7 @@ def _slice_system_range[T: SimState](
 
 
 def _split_constraints(
-    state: SimState, systems: range, system_atom_offsets: list[int]
+    state: SimState, systems: range, system_atom_offsets: Sequence[int]
 ) -> list[Constraint]:
     """Select the constraints of consecutive systems, relative to their first atom."""
     per_system_constraints = []
@@ -1890,7 +1898,8 @@ def initialize_state(
         system: list[SimState] = typing.cast("list[SimState]", system)
         return ts.concatenate_states(system)
 
-    converters = [
+    # (module, class, converter): matched against system at runtime via isinstance
+    converters: list[tuple[str, str, Callable[..., SimState]]] = [
         ("pymatgen.core", "Structure", ts.io.structures_to_state),
         ("ase", "Atoms", ts.io.atoms_to_state),
         ("phonopy.structure.atoms", "PhonopyAtoms", ts.io.phonopy_to_state),

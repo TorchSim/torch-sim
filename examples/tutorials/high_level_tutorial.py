@@ -314,7 +314,7 @@ Ignore the following cell, it just exists so that the example runs on CPU.
 
 
 # %%
-ts.autobatching.determine_max_batch_size = lambda *args, **kwargs: 10  # type: ignore[invalid-assignment]
+ts.autobatching.determine_max_batch_size = lambda *args, **kwargs: 10
 
 
 # %% [markdown]

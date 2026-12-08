@@ -24,6 +24,9 @@ except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
 if TYPE_CHECKING:
     from mace.calculators import MACECalculator
 
+# runs step to fixed checkpoints to compare trajectories, not to convergence
+pytestmark = pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")
+
 
 @pytest.fixture
 def ts_mace_mpa() -> MaceModel:

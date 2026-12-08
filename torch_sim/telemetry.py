@@ -67,7 +67,9 @@ def configure_logging(
     log_file = Path(log_file) if log_file is not None else _DEFAULT_LOG_FILE
 
     root = logging.getLogger()
-    root.handlers.clear()
+    for handler in root.handlers[:]:
+        root.removeHandler(handler)
+        handler.close()
     root.setLevel(logging.DEBUG)  # handlers filter individually
 
     # Rotating JSON file — always DEBUG so nothing is lost

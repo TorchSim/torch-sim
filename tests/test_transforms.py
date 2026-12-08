@@ -879,7 +879,7 @@ def test_minimum_image_displacement(
     Tests function with and without PBC and with different displacement vectors.
     """
     dr_tensor = torch.tensor(dr, dtype=DTYPE)
-    cell = torch.tensor(cell, dtype=DTYPE)
+    cell = torch.as_tensor(cell, dtype=DTYPE)
     result = tst.minimum_image_displacement(dr=dr_tensor, cell=cell, pbc=pbc)
     torch.testing.assert_close(result, torch.tensor(expected, dtype=DTYPE))
 

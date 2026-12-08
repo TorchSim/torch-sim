@@ -288,7 +288,7 @@ class SumModel(ModelInterface):
     def retain_graph(self, value: bool) -> None:
         for m in self._children():
             if hasattr(m, "retain_graph"):
-                m.retain_graph = value  # type: ignore[union-attr]
+                m.retain_graph = value  # ty: ignore[invalid-assignment]
 
     @property
     def memory_scales_with(self) -> MemoryScaling:

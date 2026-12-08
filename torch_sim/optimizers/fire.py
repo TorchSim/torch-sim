@@ -175,7 +175,7 @@ def fire_step(
         for p in (dt_max, alpha_start, f_inc, f_dec, f_alpha, n_min, max_step)
     )
 
-    step_func_kwargs = {
+    step_func_kwargs: dict[str, Any] = {
         "model": model,
         "dt_max": dt_max,
         "n_min": n_min,

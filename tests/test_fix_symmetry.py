@@ -379,7 +379,7 @@ class TestFixSymmetryComparisonWithASE:
         state, ts_c, ase_atoms, ase_c = p6bar_both_constraints
         stress_3x3 = np.array([[10.0, 1.0, 0.5], [1.0, 8.0, 0.3], [0.5, 0.3, 6.0]])
         stress_voigt = full_3x3_to_voigt_6_stress(stress_3x3).copy()
-        stress_ts = torch.tensor([stress_3x3.copy()], dtype=DTYPE)
+        stress_ts = torch.tensor(stress_3x3[None], dtype=DTYPE)
         ts_c.adjust_stress(state, stress_ts)
         ase_c.adjust_stress(ase_atoms, stress_voigt)
         assert np.allclose(
@@ -396,7 +396,7 @@ class TestFixSymmetryComparisonWithASE:
         state, ts_c, ase_atoms, ase_c = p6bar_both_constraints
         deformed = ase_atoms.get_cell().copy()
         deformed[0, 1] += 0.05
-        new_cell_ts = torch.tensor([deformed.copy().T], dtype=DTYPE)
+        new_cell_ts = torch.tensor(np.array(deformed).T[None], dtype=DTYPE)
         ts_c.adjust_cell(state, new_cell_ts)
         ase_cell = deformed.copy()
         ase_c.adjust_cell(ase_atoms, ase_cell)
@@ -574,6 +574,8 @@ def test_build_symmetry_map_chunked_matches_vectorized() -> None:
     assert torch.equal(vectorized, chunked)
 
 
+# MAX_STEPS caps runs that only check space groups, not convergence
+@pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")
 class TestFixSymmetryWithOptimization:
     """Test FixSymmetry with actual optimization routines."""
 
