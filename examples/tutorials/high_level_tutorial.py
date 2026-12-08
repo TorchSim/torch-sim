@@ -522,6 +522,33 @@ final_structure = final_state.to_structures()
 
 # %% [markdown]
 """
+## Logging
+
+The runners log their progress through Python's `logging` module. `configure_logging`
+prints INFO messages to the console and writes DEBUG and up to a JSON-lines file
+(`~/.torchsim/torch_sim.log` unless `log_file` is given). `get_logger` returns a logger
+for your own messages that goes to the same handlers.
+"""
+
+# %%
+from torch_sim.telemetry import configure_logging, get_logger
+
+configure_logging(log_level="INFO", log_file="tutorial.log")
+log = get_logger(name="tutorial")
+
+log.info("Running a short NVT simulation")
+final_state = ts.integrate(
+    system=cu_atoms,
+    model=lj_model,
+    integrator=ts.Integrator.nvt_langevin,
+    n_steps=10,
+    temperature=2000,
+    timestep=0.002,
+)
+
+
+# %% [markdown]
+"""
 ## Conclusion
 
 TorchSim's high-level API provides a simple yet powerful interface for running
