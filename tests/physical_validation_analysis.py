@@ -8,8 +8,9 @@
 #     uv run pytest -m physical_validation -v --validation-plots
 #     uv run tests/physical_validation_analysis.py
 #
-# `--validation-plots` saves physical_validation's own KE and ensemble plots, which
-# decorrelate the time series first. The quick plots here use every saved frame
+# `--validation-plots` saves physical_validation's own KE and ensemble plots. The
+# summary table here decorrelates every check, so its verdicts can differ from the
+# tests', which treat ensemble frames as uncorrelated. The quick plots use every frame
 # instead: consecutive MD frames are correlated, so histogram shapes are meaningful
 # but deviations computed from them overstate the significance. They are saved to
 # `tests/physical_validation_data/plots/`.
@@ -44,12 +45,19 @@ NPT_INTEGRATORS = [
     "npt_crescale_triclinic",
 ]
 TEMP_LOW, TEMP_HIGH = 58.3, 60.0
+PRESSURES_BAR = (0, 90)  # pressure sweep at TEMP_HIGH
 
 
 def load(label):
-    """Load a saved run and add its instantaneous temperature in K."""
-    run = dict(np.load(DATA_DIR / f"{label}.npz", allow_pickle=True))
-    run["temperature"] = 2 * run["kinetic_energy"] / (3 * run["natoms"] * K_B_EV)
+    """Load a saved run with its degrees of freedom and temperature in K.
+
+    Langevin integrators don't conserve the center-of-mass momentum, so they keep
+    all 3N translational degrees of freedom; the others lose 3.
+    """
+    run = dict(np.load(DATA_DIR / f"{label}.npz"))
+    langevin = "langevin" in str(run["integrator"])
+    run["n_dof"] = 3 * int(run["natoms"]) - (0 if langevin else 3)
+    run["temperature"] = 2 * run["kinetic_energy"] / (run["n_dof"] * K_B_EV)
     return run
 
 
@@ -60,12 +68,8 @@ def save(fig, name):
     print(f"saved {PLOTS_DIR / name}.png")
 
 
-def build_sim_data(run, temperature, ensemble, integrator, pressure=0.0):
-    """Build physical_validation SimulationData from a saved run.
-
-    Langevin integrators don't conserve the center-of-mass momentum, so they keep
-    all 3N translational degrees of freedom.
-    """
+def build_sim_data(run, temperature, pressure=0.0):
+    """Build physical_validation SimulationData from a saved run (pressure in bar)."""
     units = physical_validation.data.UnitData(
         kb=K_B_EV,
         energy_str="eV",
@@ -78,26 +82,27 @@ def build_sim_data(run, temperature, ensemble, integrator, pressure=0.0):
         temperature_conversion=1.0,
         pressure_str="bar",
         pressure_conversion=1,
-        time_str="fs",
-        time_conversion=1e-3,
+        time_str="ps",
+        time_conversion=1.0,
     )
     n_atoms = int(run["natoms"])
     system = physical_validation.data.SystemData(
         natoms=n_atoms,
         nconstraints=0,
-        ndof_reduction_tra=0 if "langevin" in integrator else 3,
+        ndof_reduction_tra=3 * n_atoms - run["n_dof"],
         ndof_reduction_rot=0,
         mass=run["masses"],
     )
+    npt = "volumes" in run
     ensemble_kwargs = {
-        "ensemble": ensemble,
+        "ensemble": "NPT" if npt else "NVT",
         "natoms": n_atoms,
         "temperature": temperature,
     }
-    if ensemble == "NVT":
-        ensemble_kwargs["volume"] = float(run["volume"])
-    else:
+    if npt:
         ensemble_kwargs["pressure"] = pressure
+    else:
+        ensemble_kwargs["volume"] = float(run["volume"])
     observables = {
         key: run[key] for key in ("kinetic_energy", "potential_energy", "total_energy")
     }
@@ -149,7 +154,7 @@ def plot_ke_distribution(integrators, ensemble):
     for ax, name in zip(axes[0], integrators, strict=True):
         run = load(f"{name}_T{TEMP_HIGH:.1f}K_ke")
         kinetic = run["kinetic_energy"]
-        n_dof = 3 * int(run["natoms"]) - (0 if "langevin" in name else 3)
+        n_dof = run["n_dof"]
         shape, scale = n_dof / 2, K_B_EV * float(run["target_temperature"])
         ax.hist(kinetic, bins=60, density=True, alpha=0.6, label="observed")
         energies = np.linspace(kinetic.min(), kinetic.max(), 300)
@@ -209,17 +214,7 @@ def plot_ensemble_check(integrators, ensemble):
     return fig
 
 
-def pressure_runs(name):
-    """Return [(pressure in bar, run label), ...] of a pressure sweep, by pressure."""
-    paths = DATA_DIR.glob(f"{name}_T{TEMP_HIGH:.1f}K_P*bar.npz")
-    runs = [
-        (float(path.stem.rsplit("_P", 1)[1].removesuffix("bar")), path.stem)
-        for path in paths
-    ]
-    return sorted(runs)
-
-
-# %% NVT
+# %% NVT and NPT at two temperatures
 for ensemble, integrators in (("NVT", NVT_INTEGRATORS), ("NPT", NPT_INTEGRATORS)):
     series = {
         name: [
@@ -233,7 +228,10 @@ for ensemble, integrators in (("NVT", NVT_INTEGRATORS), ("NPT", NPT_INTEGRATORS)
     save(plot_ensemble_check(integrators, ensemble), f"{ensemble.lower()}_ens_quick")
 
 # %% NPT pressure sweep: same T, different P
-sweeps = {name: pressure_runs(name) for name in NPT_INTEGRATORS}
+sweeps = {
+    name: [(p_bar, f"{name}_T{TEMP_HIGH:.1f}K_P{p_bar}bar") for p_bar in PRESSURES_BAR]
+    for name in NPT_INTEGRATORS
+}
 series = {
     name: [(f"P={p_bar:.0f}bar", label) for p_bar, label in runs]
     for name, runs in sweeps.items()
@@ -258,36 +256,39 @@ def verdict(check, *sims, **kwargs):
     """Run a physical_validation check and format PASS/FAIL with its worst sigma."""
     try:
         deviations = check(*sims, verbosity=0, **kwargs)
-    except InputError as exc:  # e.g. energy or volume distributions don't overlap
-        return f"FAIL ({exc.args[-1].splitlines()[0]})"
+    except InputError as exc:
+        # only report distributions that don't overlap, not setup errors
+        if "traj1" not in exc.argument:
+            raise
+        return f"FAIL ({exc.message.splitlines()[0]})"
     worst = max(abs(dev) for dev in deviations)
     return f"{'PASS' if worst < THRESHOLD else 'FAIL'} (max {worst:.2f} sigma)"
 
 
 print(f"{'Integrator':<28}{'KE distribution':<24}{'Ensemble (T)':<36}Ensemble (P)")
 for name in NVT_INTEGRATORS + NPT_INTEGRATORS:
-    ensemble = "NPT" if name.startswith("npt") else "NVT"
     ke_verdict = verdict(
         physical_validation.kinetic_energy.distribution,
-        build_sim_data(load(f"{name}_T{TEMP_HIGH:.1f}K_ke"), TEMP_HIGH, ensemble, name),
+        build_sim_data(load(f"{name}_T{TEMP_HIGH:.1f}K_ke"), TEMP_HIGH),
         strict=False,
     )
     temp_verdict = verdict(
         physical_validation.ensemble.check,
         *(
-            build_sim_data(load(f"{name}_T{temp:.1f}K_ens"), temp, ensemble, name)
+            build_sim_data(load(f"{name}_T{temp:.1f}K_ens"), temp)
             for temp in (TEMP_LOW, TEMP_HIGH)
         ),
         total_energy=False,
         data_is_uncorrelated=False,
     )
     pressure_verdict = "N/A"
-    if ensemble == "NPT":
-        (p_low, label_low), *_, (p_high, label_high) = sweeps[name]
+    if name in sweeps:
         pressure_verdict = verdict(
             physical_validation.ensemble.check,
-            build_sim_data(load(label_low), TEMP_HIGH, "NPT", name, pressure=p_low),
-            build_sim_data(load(label_high), TEMP_HIGH, "NPT", name, pressure=p_high),
+            *(
+                build_sim_data(load(label), TEMP_HIGH, p_bar)
+                for p_bar, label in sweeps[name]
+            ),
             total_energy=False,
             data_is_uncorrelated=False,
         )

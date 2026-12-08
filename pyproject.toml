@@ -149,7 +149,6 @@ disable = ["MD013", "MD033", "MD034", "MD041"]
 "docs/user/overview.md" = ["MD057"]
 
 [tool.typos.default.extend-words]
-arange = "arange"  # numpy
 atomate = "atomate"  # package name
 ba = "ba"  # neighbor-edge and basis names
 comput = "comput"  # J. Comput. Chem.
@@ -287,5 +286,5 @@ entry = "uv run --quiet --only-group typecheck ty check"
 language = "python"
 additional_dependencies = ["uv"]
 pass_filenames = false
-always_run = true
+types_or = ["python", "pyi", "toml"]
 env = { UV_FROZEN = "0", UV_NO_SYNC = "0" }

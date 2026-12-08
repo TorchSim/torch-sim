@@ -160,6 +160,8 @@ def _make_unit_data() -> physical_validation.data.UnitData:
         temperature_conversion=1.0,
         pressure_str="bar",
         pressure_conversion=1.0,
+        time_str="ps",
+        time_conversion=1.0,
     )
 
 
@@ -450,7 +452,10 @@ def _build_npt_simulation_data(
     temperature: float,
     pressure: float,
 ) -> physical_validation.data.SimulationData:
-    """Build a physical_validation SimulationData from NPT run results."""
+    """Build a physical_validation SimulationData from NPT run results.
+
+    ``pressure`` is in eV/Ang^3, like the integrators' ``external_pressure``.
+    """
     units = _make_unit_data()
 
     system = physical_validation.data.SystemData(
@@ -464,7 +469,7 @@ def _build_npt_simulation_data(
     ensemble_data = physical_validation.data.EnsembleData(
         ensemble="NPT",
         natoms=run_data["natoms"],
-        pressure=pressure,
+        pressure=_pressure_to_bar(pressure),
         temperature=temperature,
     )
 
