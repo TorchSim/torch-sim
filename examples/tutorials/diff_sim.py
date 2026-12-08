@@ -3,6 +3,15 @@
 # dependencies = ["matplotlib",]
 # ///
 
+# %% [markdown]
+"""
+# Differentiable Simulation
+
+In this tutorial, we will explore how to use TorchSim to perform differentiable simulations.
+This tutorial will reproduce the bubble raft example from [JAX-MD](https://github.com/jax-md/jax-md/blob/main/notebooks/meta_optimization.ipynb)
+and perform meta-optimization to find the optimal diameter.
+"""
+
 # %%
 import typing
 import torch
@@ -20,14 +29,6 @@ from torch_sim.optimizers.gradient_descent import (
 from torch._functorch import config
 
 config.donated_buffer = False  # ty: ignore[invalid-assignment]  # torch types it Literal[True]
-# %% [markdown]
-"""
-# Differentiable Simulation
-
-In this tutorial, we will explore how to use TorchSim to perform differentiable simulations.
-This tutorial will reproduce the bubble raft example from [JAX-MD](https://github.com/jax-md/jax-md/blob/main/notebooks/meta_optimization.ipynb)
-and perform meta-optimization to find the optimal diameter.
-"""
 
 
 # %%

@@ -143,9 +143,10 @@ atomic_numbers = torch.tensor(
     device=device,
     dtype=torch.int,
 )
-# cells are stacked along a batch dimension: (2, 3, 3)
+# cells are stacked along a batch dimension: (2, 3, 3). TorchSim stores cell vectors as
+# columns, so ASE's row-vector cells are transposed
 cell = torch.tensor(
-    np.stack([atoms.cell.array for atoms in atoms_list]), device=device, dtype=dtype
+    np.stack([atoms.cell.array.T for atoms in atoms_list]), device=device, dtype=dtype
 )
 # system_idx is 0 for the first 64 atoms and 1 for the last 64
 atoms_per_system = torch.tensor(
