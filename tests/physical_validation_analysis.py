@@ -169,9 +169,10 @@ def plot_ke_distribution(integrators, ensemble):
 def plot_ensemble_check(integrators, ensemble):
     """Plot total-energy histograms at both temperatures and their log ratio.
 
-    ln(P_low/P_high) should be linear in E with slope Δβ = 1/k_B T_low - 1/k_B T_high.
+    P(E) ∝ g(E) exp(-E/k_B T), so ln(P_low/P_high) is linear in E with the negative
+    slope 1/k_B T_high - 1/k_B T_low.
     """
-    delta_beta = 1 / (K_B_EV * TEMP_LOW) - 1 / (K_B_EV * TEMP_HIGH)
+    theory_slope = 1 / (K_B_EV * TEMP_HIGH) - 1 / (K_B_EV * TEMP_LOW)
     fig, axes = plt.subplots(
         1, len(integrators), figsize=(5 * len(integrators), 4), squeeze=False
     )
@@ -196,7 +197,7 @@ def plot_ensemble_check(integrators, ensemble):
                 centers[overlap],
                 slope * centers[overlap] + intercept,
                 "r-",
-                label=f"fit: {slope:.1f}\ntheory: {delta_beta:.1f}",
+                label=f"fit: {slope:.1f}\ntheory: {theory_slope:.1f}",
             )
             inset.set(xlabel="E (eV)", ylabel="ln(P_low/P_high)")
             inset.legend(fontsize=6)
