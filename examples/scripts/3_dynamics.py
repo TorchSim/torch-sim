@@ -235,19 +235,11 @@ state = ts.nvt_langevin_init(model=mace_model, state=state, kT=kT)
 log.info("Starting NVT Langevin simulation...")
 for step in range(N_steps):
     if step % 100 == 0:
-        temp = (
-            ts.calc_kT(
-                masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-            )
-            / Units.temperature
-        )
+        temp = state.calc_kT() / Units.temperature
         log.info(f"Step {step}: Temperature: {temp.item():.4f} K")
     state = ts.nvt_langevin_step(state=state, model=mace_model, dt=dt, kT=kT, gamma=gamma)
 
-final_temp = (
-    ts.calc_kT(masses=state.masses, momenta=state.momenta, system_idx=state.system_idx)
-    / Units.temperature
-)
+final_temp = state.calc_kT() / Units.temperature
 log.info(f"Final temperature: {final_temp.item():.4f} K")
 
 
@@ -274,22 +266,14 @@ state = ts.nvt_nose_hoover_init(state=state, model=mace_model, kT=kT, dt=dt)
 log.info("Starting NVT Nose-Hoover simulation...")
 for step in range(N_steps):
     if step % 100 == 0:
-        temp = (
-            ts.calc_kT(
-                masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-            )
-            / Units.temperature
-        )
+        temp = state.calc_kT() / Units.temperature
         invariant = float(ts.nvt_nose_hoover_invariant(state, kT=kT))
         log.info(
             f"Step {step}: Temperature: {temp.item():.4f} K, Invariant: {invariant:.4f}"
         )
     state = ts.nvt_nose_hoover_step(state=state, model=mace_model, dt=dt, kT=kT)
 
-final_temp = (
-    ts.calc_kT(masses=state.masses, momenta=state.momenta, system_idx=state.system_idx)
-    / Units.temperature
-)
+final_temp = state.calc_kT() / Units.temperature
 log.info(f"Final temperature: {final_temp.item():.4f} K")
 
 
@@ -332,12 +316,7 @@ state = ts.npt_nose_hoover_isotropic_init(
 log.info("Running NVT equilibration phase...")
 for step in range(N_steps_nvt):
     if step % 100 == 0:
-        temp = (
-            ts.calc_kT(
-                masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-            )
-            / Units.temperature
-        )
+        temp = state.calc_kT() / Units.temperature
         invariant = float(
             ts.npt_nose_hoover_isotropic_invariant(
                 state, kT=kT, external_pressure=target_pressure
@@ -362,12 +341,7 @@ state = ts.npt_nose_hoover_isotropic_init(
 log.info("Running NPT simulation...")
 for step in range(N_steps_npt):
     if step % 100 == 0:
-        temp = (
-            ts.calc_kT(
-                masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-            )
-            / Units.temperature
-        )
+        temp = state.calc_kT() / Units.temperature
         invariant = float(
             ts.npt_nose_hoover_isotropic_invariant(
                 state, kT=kT, external_pressure=target_pressure
@@ -393,10 +367,7 @@ for step in range(N_steps_npt):
         external_pressure=target_pressure,
     )
 
-final_temp = (
-    ts.calc_kT(masses=state.masses, momenta=state.momenta, system_idx=state.system_idx)
-    / Units.temperature
-)
+final_temp = state.calc_kT() / Units.temperature
 log.info(f"Final temperature: {final_temp.item():.4f} K")
 
 final_stress = mace_model_stress(state)["stress"]

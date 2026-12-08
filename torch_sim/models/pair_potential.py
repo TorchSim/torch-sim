@@ -312,7 +312,7 @@ class PairPotentialModel(ModelInterface):
                 All tensors are 1-D with length n_pairs.
             cutoff: Interaction cutoff distance in the same units as positions.
             device: Device for computations. Defaults to CPU.
-            dtype: Floating-point dtype. Defaults to torch.float32.
+            dtype: Floating-point dtype. Defaults to torch.float64.
             compute_forces: Whether to compute atomic forces. Defaults to True.
             compute_stress: Whether to compute the stress tensor. Defaults to False.
             per_atom_energies: Whether to return per-atom energies. Defaults to False.
@@ -505,7 +505,7 @@ class PairForcesModel(ModelInterface):
                 All tensors are 1-D with length n_pairs.
             cutoff: Interaction cutoff distance.
             device: Device for computations. Defaults to CPU.
-            dtype: Floating-point dtype. Defaults to torch.float32.
+            dtype: Floating-point dtype. Defaults to torch.float64.
             compute_stress: Whether to compute the virial stress tensor.
             per_atom_stresses: Whether to return per-atom stresses.
             neighbor_list_fn: Neighbor-list constructor. Defaults to torchsim_nl.

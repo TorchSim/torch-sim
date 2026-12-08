@@ -141,8 +141,9 @@ def _resumes_optimizer_state(
     chunked runs keep their velocities/Hessians, while e.g. adding a cell filter in a
     second relaxation stage, changing the pressure or switching optimizers
     re-initializes. Without ``init_kwargs`` any state of this optimizer continues.
-    Other init kwargs only set initial values (e.g. FIRE's ``dt_start``) and are
-    ignored when continuing.
+    Other init kwargs (e.g. FIRE's ``dt_start``, BFGS's ``max_step``) keep the
+    state's values when continuing: pass ``SimState.from_state(state)`` to
+    re-initialize with new ones.
     """
     plain_type, cell_type = _OPTIM_STATE_TYPES[optimizer]
     if not init_kwargs:
@@ -829,8 +830,6 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     if resume:
         state = initial_state
     else:
-        if isinstance(initial_state, OptimState):  # drop the old optimizer's fields
-            initial_state = SimState.from_state(initial_state)
         logger.info(
             "optimize: initializing optimizer state via chunked apply "
             "(BinningAutoBatcher); InFlightAutoBatcher will be used for optimization"

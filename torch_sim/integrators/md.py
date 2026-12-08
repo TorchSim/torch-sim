@@ -65,11 +65,22 @@ class MDState(SimState):
 
     _atom_attributes: ClassVar[set[str]] = {"momenta", "forces"}
     _system_attributes: ClassVar[set[str]] = {"energy"}
+    # Whether the dynamics conserve each system's total momentum, so its momenta
+    # start without center-of-mass motion and temperatures skip those 3 DOF (see
+    # ``sample_momenta`` and ``momentum_conserving_dof``). False for Langevin, whose
+    # noise thermalizes the center-of-mass motion.
+    momentum_conserving: ClassVar[bool] = False
 
     @property
     def velocities(self) -> torch.Tensor:
         """Velocities from momenta and masses with shape [n_particles, n_dimensions]."""
         return self.momenta / self.masses.unsqueeze(-1)
+
+    def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
+        """Degrees of freedom per system, minus the COM DOF if momentum is conserved."""
+        if self.momentum_conserving:
+            return momentum_conserving_dof(self)
+        return super().get_number_of_degrees_of_freedom()
 
     def set_constrained_momenta(self, new_momenta: torch.Tensor) -> None:
         """Set new momenta, applying any constraints as needed."""
@@ -143,57 +154,54 @@ def initialize_momenta(
         positions.shape, device=device, dtype=dtype, generator=generator
     ) * torch.sqrt(masses * kT).unsqueeze(-1)
 
-    systemwise_momenta = torch.zeros(
-        size=(int(system_idx[-1]) + 1, momenta.shape[1]), device=device, dtype=dtype
-    )
-
-    # create 3 copies of system_idx
-    system_idx_3 = system_idx.view(-1, 1).repeat(1, 3)
-    bincount = torch.bincount(system_idx)
-    system_masses = torch.zeros_like(bincount, dtype=masses.dtype).scatter_add_(
-        0, system_idx, masses
-    )
-    com_velocities = torch.scatter_reduce(
-        systemwise_momenta,
-        dim=0,
-        index=system_idx_3,
-        src=momenta,
-        reduce="sum",
-    ) / system_masses.view(-1, 1)
-
     if remove_com is None:
-        remove_com = bincount > 1
-    return torch.where(
-        remove_com[system_idx].view(-1, 1),
-        momenta - masses.view(-1, 1) * com_velocities[system_idx],
-        momenta,
-    )
+        remove_com = torch.bincount(system_idx) > 1
+    return remove_com_momentum(momenta, masses, system_idx, remove_com)
+
+
+def remove_com_momentum(
+    momenta: torch.Tensor,
+    masses: torch.Tensor,
+    system_idx: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    """Return momenta without the center-of-mass motion of the systems in ``mask``."""
+    n_systems = mask.shape[0]
+    total = momenta.new_zeros(n_systems, momenta.shape[1])
+    total = total.index_add(0, system_idx, momenta)
+    system_mass = masses.new_zeros(n_systems).index_add(0, system_idx, masses)
+    com_velocity = torch.where(mask[:, None], total / system_mass[:, None], 0)
+    return momenta - masses[:, None] * com_velocity[system_idx]
 
 
 def sample_momenta(
-    state: SimState, kT: torch.Tensor, *, remove_com: bool = True
+    state: SimState,
+    kT: torch.Tensor,
+    state_cls: type[MDState],
+    momenta: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Return ``state.momenta`` if set, else sample them at ``kT`` from ``state.rng``.
+    """Initial momenta of a ``state_cls`` state built from ``state``.
 
-    With ``remove_com``, center-of-mass momentum is removed in systems that conserve
-    it (see ``conserves_momentum``). Pass ``remove_com=False`` for dynamics that
-    thermalize the center-of-mass motion, like Langevin, so the sample matches their
-    stationary distribution over all 3N DOF. The momenta then go through the state's
-    constraints like any momentum update, so e.g. atoms fixed by ``FixAtoms`` start
-    at rest while the mobile atoms keep their full Maxwell-Boltzmann sample.
+    Takes ``momenta``, else ``state.momenta`` (e.g. from a previous run), else samples
+    them at ``kT`` from ``state.rng``. If ``state_cls`` conserves momentum, the
+    center-of-mass momentum is removed in systems that conserve it (see
+    ``conserves_momentum``), so their temperature's 3N - 3 DOF carry all the kinetic
+    energy, also when continuing from Langevin, which thermalizes it. The momenta
+    then go through the state's constraints like any momentum update, so e.g. atoms
+    fixed by ``FixAtoms`` start at rest while the mobile atoms keep their full
+    Maxwell-Boltzmann sample.
     """
-    momenta = getattr(state, "momenta", None)
+    remove_com = conserves_momentum(state) & state_cls.momentum_conserving
+    if momenta is None:
+        momenta = getattr(state, "momenta", None)
     if momenta is None:
         momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT,
-            state.rng,
-            remove_com=conserves_momentum(state) & remove_com,
+            state.positions, state.masses, state.system_idx, kT, state.rng, remove_com
         )
-        for constraint in state.constraints:
-            constraint.adjust_momenta(state, momenta)
+    else:
+        momenta = remove_com_momentum(momenta, state.masses, state.system_idx, remove_com)
+    for constraint in state.constraints:
+        constraint.adjust_momenta(state, momenta)
     return momenta
 
 

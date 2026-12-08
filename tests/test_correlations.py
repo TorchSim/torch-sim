@@ -17,7 +17,9 @@ from ase.cluster import Icosahedron
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
+from torch_sim.models.interface import SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.properties import correlations
 from torch_sim.properties.correlations import (
     CircularBuffer,
     CorrelationCalculator,
@@ -512,6 +514,36 @@ def test_mass_weighted_velocity_autocorrelation(
     assert torch.allclose(vacf_calc.vacf, expected, atol=1e-5)
 
 
+@pytest.mark.parametrize("cols_per_chunk", [None, 7])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.int64])
+@pytest.mark.parametrize("cross", [False, True])
+def test_correlate_matches_direct_sum(
+    monkeypatch: pytest.MonkeyPatch,
+    cols_per_chunk: int | None,
+    dtype: torch.dtype,
+    *,
+    cross: bool,
+) -> None:
+    """_correlate equals the direct unbiased sum, in column chunks or not."""
+    n_steps = 12
+    if cols_per_chunk:  # 5 * 3 = 15 columns in chunks of 7, 7 and 1
+        monkeypatch.setattr(correlations, "_FFT_CHUNK_SIZE", cols_per_chunk * n_steps)
+    gen = torch.Generator().manual_seed(0)
+    data1, data2 = (10 * torch.randn(2, n_steps, 5, 3, generator=gen)).to(dtype)
+    result = correlations._correlate(data1, data2 if cross else None)
+
+    x1, x2 = data1.double(), (data2 if cross else data1).double()
+    expected = torch.stack(
+        [
+            (x1[lag:] * x2[: n_steps - lag]).sum(0) / (n_steps - lag)
+            for lag in range(n_steps)
+        ]
+    )
+    assert result.is_floating_point()  # integer data isn't truncated
+    tol = 1e-12 if dtype == torch.float64 else 1e-5  # ints give default-dtype floats
+    torch.testing.assert_close(result.double(), expected, rtol=tol, atol=tol * 100)
+
+
 def test_velocity_autocorrelation_is_unbiased() -> None:
     """VACF of an AR(1) process matches its exact exp(-t/tau) and Green-Kubo integral."""
     window_size, tau, n_atoms = 100, 10.0, 500
@@ -621,20 +653,30 @@ def per_atom_lj_model() -> LennardJonesModel:
     )
 
 
+@pytest.mark.parametrize("per_atom", [False, True])
+@pytest.mark.parametrize("compute_stress", [False, True])
 def test_heat_flux_autocorrelation_requires_per_atom_outputs(
-    lj_model: LennardJonesModel,
+    ar_supercell_sim_state: ts.SimState, *, per_atom: bool, compute_stress: bool
 ) -> None:
-    """HFACF rejects models without per-atom outputs instead of switching them on."""
-    with pytest.raises(ValueError, match="per_atom_energies=True"):
-        HeatFluxAutoCorrelation(model=lj_model, window_size=4, device=DEVICE)
-    assert not lj_model.per_atom_energies
-    assert not lj_model.per_atom_stresses
-    no_stress = LennardJonesModel(
-        sigma=3.405, epsilon=0.0104, dtype=DTYPE, per_atom_energies=True,
-        per_atom_stresses=True, compute_stress=False,
-    )  # fmt: skip
-    with pytest.raises(ValueError, match="compute_stress=True"):
-        HeatFluxAutoCorrelation(model=no_stress, window_size=4, device=DEVICE)
+    """HFACF reads per-atom energies and stresses from any model, incl. SumModel."""
+
+    def make_lj() -> LennardJonesModel:
+        return LennardJonesModel(
+            sigma=3.405, epsilon=0.0104, cutoff=8.5, dtype=DTYPE,
+            compute_stress=compute_stress, per_atom_energies=per_atom,
+            per_atom_stresses=per_atom,
+        )  # fmt: skip
+
+    child = make_lj()
+    model = SumModel(child, make_lj())
+    hfacf = HeatFluxAutoCorrelation(model=model, window_size=4, device=DEVICE)
+    state = ts.nve_init(ar_supercell_sim_state, child, kT=0.01)
+    if per_atom and compute_stress:
+        assert hfacf(state).tolist() == [0]
+    else:  # the model's flags are left alone
+        with pytest.raises(ValueError, match="compute_stress=True, per_atom_energies"):
+            hfacf(state)
+        assert child.per_atom_energies is per_atom
 
 
 def test_heat_flux_is_energy_moment_derivative() -> None:

@@ -97,6 +97,10 @@ class CircularBuffer:
         return self.count == self.size
 
 
+# FFT buffers take ~9x their input, so larger inputs are transformed in column chunks
+_FFT_CHUNK_SIZE = 2**24
+
+
 def _correlate(data1: torch.Tensor, data2: torch.Tensor | None = None) -> torch.Tensor:
     """Unbiased time correlation ``C(k) = sum_t x1(t + k) x2(t) / (N - k)``, k >= 0.
 
@@ -110,17 +114,28 @@ def _correlate(data1: torch.Tensor, data2: torch.Tensor | None = None) -> torch.
     n_steps = data1.shape[0]
     n_fft = 2 * n_steps
     flat1 = data1.reshape(n_steps, -1)
-    flat2 = flat1 if data2 is None else data2.reshape(n_steps, -1)
-    corr = torch.empty_like(flat1)
-    n_overlap = torch.arange(n_steps, 0, -1, device=corr.device, dtype=corr.dtype)
-    # FFT buffers take ~9x their input: transform ~2**24 values at a time
-    chunk = max(1, 2**24 // n_steps)
-    for start in range(0, flat1.shape[1], chunk):
-        cols = slice(start, start + chunk)
-        fft1 = torch.fft.rfft(flat1[:, cols], n=n_fft, dim=0)
-        fft2 = fft1 if data2 is None else torch.fft.rfft(flat2[:, cols], n=n_fft, dim=0)
+    flat2 = None if data2 is None else data2.reshape(n_steps, -1)
+
+    def correlate_cols(start: int, stop: int) -> torch.Tensor:
+        fft1 = torch.fft.rfft(flat1[:, start:stop], n=n_fft, dim=0)
+        fft2 = (
+            fft1
+            if flat2 is None
+            else torch.fft.rfft(flat2[:, start:stop], n=n_fft, dim=0)
+        )
         lagged = torch.fft.irfft(fft1 * fft2.conj(), n=n_fft, dim=0)[:n_steps]
-        corr[:, cols] = lagged / n_overlap[:, None]
+        n_overlap = torch.arange(n_steps, 0, -1, device=lagged.device, dtype=lagged.dtype)
+        return lagged / n_overlap[:, None]
+
+    n_cols = flat1.shape[1]
+    chunk = max(1, _FFT_CHUNK_SIZE // n_steps)
+    first = correlate_cols(0, chunk)  # FFTs promote integer data to floats
+    if n_cols <= chunk:
+        return first.reshape(data1.shape)
+    corr = first.new_empty(n_steps, n_cols)
+    corr[:, :chunk] = first
+    for start in range(chunk, n_cols, chunk):
+        corr[:, start : start + chunk] = correlate_cols(start, start + chunk)
     return corr.reshape(data1.shape)
 
 
@@ -309,7 +324,7 @@ class _WindowedAutoCorrelation:
         )
         self.use_running_average = use_running_average
         self.normalize = normalize
-        self._window_count = 0
+        self.window_count = 0  # completed correlation windows
         self._avg = torch.zeros(window_size, device=device)
         self._atoms_per_system: torch.Tensor | None = None
 
@@ -328,7 +343,7 @@ class _WindowedAutoCorrelation:
             Number of completed correlation windows, repeated for each system
 
         Raises:
-            ValueError: If the state holds different systems than the first sample,
+            ValueError: If the atoms per system differ from the first sample,
                 e.g. when an autobatched run swaps systems in and out
         """
         if self._atoms_per_system is None:
@@ -348,17 +363,17 @@ class _WindowedAutoCorrelation:
             if state.n_systems == 1:  # keep the single-system shape (window_size,)
                 acf = acf.squeeze(0)
 
-            self._window_count += 1
-            if self.use_running_average and self._window_count > 1:
-                self._avg = self._avg + (acf - self._avg) / self._window_count
+            self.window_count += 1
+            if self.use_running_average and self.window_count > 1:
+                self._avg = self._avg + (acf - self._avg) / self.window_count
             else:
                 self._avg = acf
             self.corr_calc.reset()
 
-        return torch.full((state.n_systems,), self._window_count, device=state.device)
+        return torch.full((state.n_systems,), self.window_count, device=state.device)
 
     def _result(self) -> torch.Tensor:
-        if self.normalize and self._window_count:
+        if self.normalize and self.window_count:
             return _normalize(self._avg)
         return self._avg
 
@@ -503,20 +518,17 @@ class HeatFluxAutoCorrelation(_WindowedAutoCorrelation):
                 pair potential built with ``compute_stress=True``,
                 ``per_atom_energies=True`` and ``per_atom_stresses=True``
         """
-        if not (
-            getattr(model, "compute_stress", False)
-            and getattr(model, "per_atom_energies", False)
-            and getattr(model, "per_atom_stresses", False)
-        ):
-            raise ValueError(
-                "HeatFluxAutoCorrelation needs per-atom energies and stresses: pass a "
-                "model built with compute_stress=True, per_atom_energies=True and "
-                "per_atom_stresses=True"
-            )
         self.model = model
 
         def heat_flux(state: MDState) -> torch.Tensor:
             output = self.model(state)  # single forward pass for energies and stresses
+            if missing := {"energies", "stresses"} - output.keys():
+                raise ValueError(
+                    f"HeatFluxAutoCorrelation needs per-atom energies and stresses, "
+                    f"but the model output lacks {sorted(missing)}: build it with "
+                    "compute_stress=True, per_atom_energies=True and "
+                    "per_atom_stresses=True"
+                )
             kinetic = 0.5 * (state.momenta**2).sum(dim=1) / state.masses
             # model stresses are per unit volume and in [xx, yy, zz, yz, xz, xy] order,
             # calc_heat_flux reads energy units in [xx, yy, zz, xy, xz, yz] order

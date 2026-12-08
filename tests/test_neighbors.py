@@ -520,12 +520,11 @@ def test_neighbor_list_stub_import_errors_match_documentation(
 @pytest.mark.parametrize(
     "nl_fn", [neighbors.alchemiops_nl_n2, neighbors.alchemiops_nl_cell_list]
 )
-@pytest.mark.parametrize("periodic", [True, False])
+@pytest.mark.parametrize("systems", ["periodic", "cluster", "mixed"])
 def test_alchemiops_dense_systems_get_exact_neighbor_lists(
     nl_fn: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    periodic: bool,
+    systems: str,
 ) -> None:
     """Systems denser than 0.2 atoms/A^3 don't overflow the default width."""
     from torch_sim.neighbors import alchemiops
@@ -543,13 +542,19 @@ def test_alchemiops_dense_systems_get_exact_neighbor_lists(
         monkeypatch.setattr(alchemiops, name, counting(getattr(alchemiops, name)))
 
     # fcc at reduced density 1 with a 2.5 sigma cutoff has 54 neighbors per atom.
-    # Periodic: sized from the cell's density. Cluster: rerun with the exact count.
-    atoms = bulk("Ar", "fcc", a=2 ** (2 / 3), cubic=True).repeat(3)
-    atoms.pbc = periodic
-    pos, cell, pbc, batch, _ = ase_to_torch_batch([atoms], device=DEVICE, dtype=DTYPE)
+    # Periodic: sized from the densest cell, also next to a dilute one. Cluster: rerun
+    # with the exact count.
+    dense = bulk("Ar", "fcc", a=2 ** (2 / 3), cubic=True).repeat(3)
+    dilute = bulk("Ar", "fcc", a=1.5 * 2 ** (2 / 3), cubic=True).repeat(3)
+    cluster = dense.copy()
+    cluster.pbc = False
+    batch_atoms = {"periodic": [dense], "cluster": [cluster], "mixed": [dilute, dense]}
+    pos, cell, pbc, batch, _ = ase_to_torch_batch(
+        batch_atoms[systems], device=DEVICE, dtype=DTYPE
+    )
     args = (pos, cell, pbc, 2.5, batch)
     mapping, _, shifts = nl_fn(*args)
-    assert len(widths) == (1 if periodic else 2)  # the periodic width fits up front
+    assert len(widths) == (2 if systems == "cluster" else 1)  # periodic widths fit
     ref_mapping, _, ref_shifts = neighbors.torch_nl_n2(*args)
 
     def pairs(mapping: torch.Tensor, shifts: torch.Tensor) -> list[tuple]:
@@ -558,7 +563,7 @@ def test_alchemiops_dense_systems_get_exact_neighbor_lists(
 
     assert pairs(mapping, shifts) == pairs(ref_mapping, ref_shifts)
     max_per_atom = torch.bincount(ref_mapping[0]).max().item()
-    assert max_per_atom == 54 if periodic else max_per_atom > 16  # > default width
+    assert max_per_atom > 16 if systems == "cluster" else max_per_atom == 54
     from nvalchemiops.neighbors import NeighborOverflowError
 
     with pytest.raises(NeighborOverflowError, match="> 16"):

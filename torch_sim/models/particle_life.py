@@ -29,7 +29,7 @@ def particle_life_pair_force(
     beta: torch.Tensor | float = 0.3,
     sigma: torch.Tensor | float = 1.0,
 ) -> torch.Tensor:
-    """Asymmetric particle-life scalar force magnitude.
+    """Particle-life scalar force magnitude.
 
     This is a *force* function (not an energy), intended for use with
     :class:`PairForcesModel`, where positive values repel. With ``x = dr / sigma``,
@@ -56,7 +56,7 @@ def particle_life_pair_force(
 
 
 class ParticleLifeModel(PairForcesModel):
-    """Asymmetric particle-life force model.
+    """Particle-life force model.
 
     Convenience subclass that fixes the force function to
     :func:`particle_life_pair_force` so the caller only needs to supply

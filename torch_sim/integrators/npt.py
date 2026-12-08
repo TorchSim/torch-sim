@@ -456,8 +456,7 @@ def npt_langevin_anisotropic_init(
 
     model_output = model(state)
 
-    # Langevin noise thermalizes the center-of-mass motion too, so keep it
-    momenta = sample_momenta(state, kT, remove_com=False)
+    momenta = sample_momenta(state, kT, NPTLangevinAnisotropicState)
 
     reference_cell = state.cell.clone()
     dim = state.positions.shape[1]
@@ -933,8 +932,7 @@ def npt_langevin_isotropic_init(
 
     model_output = model(state)
 
-    # Langevin noise thermalizes the center-of-mass motion too, so keep it
-    momenta = sample_momenta(state, kT, remove_com=False)
+    momenta = sample_momenta(state, kT, NPTLangevinIsotropicState)
 
     reference_cell = state.cell.clone()
 
@@ -1171,15 +1169,7 @@ class NPTNoseHooverIsotropicState(NPTState):
         "thermostat_fns",
         "barostat_fns",
     }
-
-    @property
-    def velocities(self) -> torch.Tensor:
-        """Calculate particle velocities from momenta and masses.
-
-        Returns:
-            torch.Tensor: Particle velocities with shape [n_particles, n_dimensions]
-        """
-        return self.momenta / self.masses.unsqueeze(-1)
+    momentum_conserving: ClassVar[bool] = True
 
     @property
     def current_cell(self) -> torch.Tensor:
@@ -1200,10 +1190,6 @@ class NPTNoseHooverIsotropicState(NPTState):
         # Expand scale to [n_systems, 1, 1] for broadcasting
         scale = scale.unsqueeze(-1).unsqueeze(-1)
         return scale * self.reference_cell
-
-    def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
-        """Degrees of freedom per system, without the center-of-mass motion."""
-        return momentum_conserving_dof(self)
 
 
 def _npt_nose_hoover_isotropic_cell_info(
@@ -1715,9 +1701,9 @@ def npt_nose_hoover_isotropic_init(
     KE_cell = (cell_momentum.squeeze(-1) ** 2) / (2 * cell_mass)
 
     # Initialize momenta
-    momenta = kwargs.get("momenta")
-    if momenta is None:
-        momenta = sample_momenta(state, kT_tensor)
+    momenta = sample_momenta(
+        state, kT_tensor, NPTNoseHooverIsotropicState, kwargs.get("momenta")
+    )
 
     # Compute total DOF for thermostat initialization and a zero KE placeholder
     dof_per_system = momentum_conserving_dof(state)
@@ -2061,9 +2047,7 @@ class NPTCRescaleState(NPTState):
         "initial_volume",
     }
 
-    def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
-        """Degrees of freedom per system, without the center-of-mass motion."""
-        return momentum_conserving_dof(self)
+    momentum_conserving: ClassVar[bool] = True
 
 
 def rotate_gram_schmidt(box: torch.Tensor) -> torch.Tensor:
@@ -2936,7 +2920,7 @@ def npt_crescale_init(
     model_output = model(state)
 
     # Initialize momenta if not provided
-    momenta = sample_momenta(state, kT)
+    momenta = sample_momenta(state, kT, NPTCRescaleState)
 
     # Store initial cell for deviatoric correction
     initial_cell = state.cell.clone()

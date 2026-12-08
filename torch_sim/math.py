@@ -341,7 +341,7 @@ def _matrix_log_case3(
         lambda_val: First eigenvalue of T
         mu: Second eigenvalue of T
         nu: Third eigenvalue of T
-        num_tol: Numerical tolerance for stability checks, default=1e-6
+        num_tol: Numerical tolerance for stability checks, default=1e-16
 
     Returns:
         The logarithm of T
@@ -409,7 +409,7 @@ def _process_matrix_log_case(
 
 
 @dcite("10.1007/s10659-008-9169-x")
-def _matrix_log_33(T: torch.Tensor, dtype: torch.dtype = torch.float64) -> torch.Tensor:
+def _matrix_log_33(T: torch.Tensor) -> torch.Tensor:
     """Compute the logarithm of 3x3 matrix T based on its eigenvalue structure.
 
     The logarithm of this matrix is known exactly as given the in the references.
@@ -417,7 +417,6 @@ def _matrix_log_33(T: torch.Tensor, dtype: torch.dtype = torch.float64) -> torch
 
     Args:
         T: The matrix whose logarithm is to be computed, shape (3, 3) or (n_systems, 3, 3)
-        dtype: The data type to use for numerical tolerance, default=torch.float64
 
     Returns:
         The logarithm of T, same shape as input
@@ -425,7 +424,7 @@ def _matrix_log_33(T: torch.Tensor, dtype: torch.dtype = torch.float64) -> torch
     References:
         - https://link.springer.com/article/10.1007/s10659-008-9169-x
     """
-    num_tol = 1e-16 if dtype == torch.float64 else 1e-8
+    num_tol = 1e-16 if T.dtype == torch.float64 else 1e-8
 
     # Handle unbatched input by adding batch dimension
     unbatched = T.dim() == 2

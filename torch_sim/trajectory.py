@@ -337,13 +337,23 @@ class TrajectoryReporter:
         if self.filenames is None:
             return all_props
 
-        for idx, (substate, props) in enumerate(
-            zip(state.split(), all_props, strict=True)
-        ):
-            sys_step = step[idx] if isinstance(step, list) else step
-            self._write_system(idx, substate, sys_step, props, force=force)
+        steps = step if isinstance(step, list) else [step] * state.n_systems
+        due = [
+            bool(props) or self._state_due(sys_step, force=force)
+            for sys_step, props in zip(steps, all_props, strict=True)
+        ]
+        if any(due):  # split only when writing, as most steps write nothing
+            for idx, substate in enumerate(state.split()):
+                if due[idx]:
+                    self._write_system(
+                        idx, substate, steps[idx], all_props[idx], force=force
+                    )
 
         return all_props
+
+    def _state_due(self, step: int, *, force: bool) -> bool:
+        """Whether the state is written at ``step``, by cadence or when forced."""
+        return bool(self.state_frequency) and (force or step % self.state_frequency == 0)
 
     def _write_system(
         self,
@@ -368,10 +378,8 @@ class TrajectoryReporter:
         trajectory = self.trajectories[idx]
 
         # Write state to trajectory if it's time
-        if (
-            self.state_frequency
-            and (force or sys_step % self.state_frequency == 0)
-            and not (force and _holds_step(trajectory, "positions", sys_step))
+        if self._state_due(sys_step, force=force) and not (
+            force and _holds_step(trajectory, "positions", sys_step)
         ):
             trajectory.write_state(substate, sys_step, **self.state_kwargs)
         if props:
@@ -436,7 +444,6 @@ class TrajectoryReporter:
             list[dict[str, torch.Tensor]]: Property dictionaries, one per system.
         """
         n_sys, n_atoms = state.n_systems, state.n_atoms
-        sizes = state.n_atoms_per_system.tolist()
         all_props: list[dict[str, torch.Tensor]] = [{} for _ in range(n_sys)]
 
         steps = [step[idx] if isinstance(step, list) else step for idx in range(n_sys)]
@@ -464,7 +471,7 @@ class TrajectoryReporter:
                 if n_sys == 1:
                     splits = [result]
                 elif result.shape[0] == n_atoms:
-                    splits = torch.split(result, sizes)
+                    splits = torch.split(result, state.n_atoms_per_system.tolist())
                 elif result.shape[0] == n_sys:
                     splits = [result[i : i + 1] for i in range(n_sys)]
                 else:

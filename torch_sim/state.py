@@ -1700,7 +1700,7 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
 
     # Ensure all states are of the same class
     state_class = type(first_state)
-    if not all(isinstance(state, state_class) for state in states):
+    if not all(type(state) is state_class for state in states):
         raise TypeError("All states must be of the same type")
 
     # Use the target device or default to the first state's device

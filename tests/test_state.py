@@ -442,6 +442,16 @@ def test_concatenate_two_si_states(
             si_double_sim_state.positions[mask_double],
         )
 
+    # subclasses may count DOF differently, so they don't merge into the base class
+    zeros = torch.zeros_like(si_sim_state.positions)
+    md_state = ts.integrators.MDState.from_state(
+        si_sim_state, momenta=zeros, forces=zeros, energy=zeros[:1, 0]
+    )
+    nve_state = ts.NVEState.from_state(md_state)
+    for states in ([md_state, nve_state], [nve_state, md_state]):
+        with pytest.raises(TypeError, match="All states must be of the same type"):
+            ts.concatenate_states(states)
+
 
 def test_concatenate_si_and_fe_states(
     si_sim_state: SimState, fe_supercell_sim_state: SimState

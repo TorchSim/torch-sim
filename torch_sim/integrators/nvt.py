@@ -123,8 +123,7 @@ def nvt_langevin_init(
 
     kT_tensor = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
 
-    # Langevin noise thermalizes the center-of-mass motion too, so keep it
-    momenta = sample_momenta(state, kT_tensor, remove_com=False)
+    momenta = sample_momenta(state, kT_tensor, MDState)
     md_state = MDState.from_state(
         state,
         momenta=momenta,
@@ -270,14 +269,7 @@ class NVTNoseHooverState(MDState):
     _system_attributes: ClassVar[set[str]] = {"chain"}
     _global_attributes: ClassVar[set[str]] = {"_chain_fns"}
 
-    @property
-    def velocities(self) -> torch.Tensor:
-        """Velocities from momenta and masses with shape [n_particles, n_dimensions]."""
-        return self.momenta / self.masses.unsqueeze(-1)
-
-    def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
-        """Degrees of freedom per system, without the center-of-mass motion."""
-        return momentum_conserving_dof(self)
+    momentum_conserving: ClassVar[bool] = True
 
 
 def nvt_nose_hoover_init(
@@ -336,9 +328,7 @@ def nvt_nose_hoover_init(
     atomic_numbers = kwargs.get("atomic_numbers", state.atomic_numbers)
 
     model_output = model(state)
-    momenta = kwargs.get("momenta")
-    if momenta is None:
-        momenta = sample_momenta(state, kT_tensor)
+    momenta = sample_momenta(state, kT_tensor, NVTNoseHooverState, kwargs.get("momenta"))
 
     # Calculate initial kinetic energy per system
     KE = ts.calc_kinetic_energy(
@@ -579,9 +569,7 @@ class NVTVRescaleState(MDState):
         - Time-reversible when integrated with appropriate algorithms
     """
 
-    def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
-        """Degrees of freedom per system, without the center-of-mass motion."""
-        return momentum_conserving_dof(self)
+    momentum_conserving: ClassVar[bool] = True
 
 
 def _vrescale_update[T: MDState](
@@ -684,7 +672,7 @@ def nvt_vrescale_init(
 
     kT_tensor = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
 
-    momenta = sample_momenta(state, kT_tensor)
+    momenta = sample_momenta(state, kT_tensor, NVTVRescaleState)
 
     vr_state = NVTVRescaleState.from_state(
         state,

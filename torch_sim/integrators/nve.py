@@ -1,6 +1,6 @@
 """Implementations of NVE integrators."""
 
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -8,7 +8,6 @@ from torch_sim.integrators.md import (
     EnergyArg,
     MDState,
     TimeArg,
-    momentum_conserving_dof,
     momentum_step,
     position_step,
     sample_momenta,
@@ -25,9 +24,7 @@ class NVEState(MDState):
     thermostats rather than 3N.
     """
 
-    def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
-        """Degrees of freedom per system, without the center-of-mass motion."""
-        return momentum_conserving_dof(self)
+    momentum_conserving: ClassVar[bool] = True
 
 
 def nve_init(
@@ -65,7 +62,7 @@ def nve_init(
 
     kT_tensor = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
 
-    momenta = sample_momenta(state, kT_tensor)
+    momenta = sample_momenta(state, kT_tensor, NVEState)
 
     md_state = NVEState.from_state(
         state,
@@ -77,9 +74,9 @@ def nve_init(
     return md_state
 
 
-def nve_step(
-    state: MDState, model: ModelInterface, *, dt: TimeArg, **_kwargs: Any
-) -> MDState:
+def nve_step[T: MDState](
+    state: T, model: ModelInterface, *, dt: TimeArg, **_kwargs: Any
+) -> T:
     r"""Perform one complete NVE (microcanonical) integration step.
 
     Implements the velocity Verlet algorithm for NVE dynamics, which provides

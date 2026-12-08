@@ -101,28 +101,36 @@ def test_initialize_momenta_single_atoms() -> None:
     [
         (ts.nve_init, True),
         (ts.nvt_vrescale_init, True),
+        (ts.nvt_nose_hoover_init, True),
+        (ts.npt_nose_hoover_isotropic_init, True),
+        (ts.npt_crescale_init, True),
         (ts.nvt_langevin_init, False),
         (ts.npt_langevin_isotropic_init, False),
         (ts.npt_langevin_anisotropic_init, False),
     ],
 )
+@pytest.mark.parametrize("from_langevin", [False, True])
 def test_initial_temperature_matches_target(
     lj_model: LennardJonesModel,
     init_fn: Callable[..., MDState],
     *,
     conserves_momentum: bool,
+    from_langevin: bool,
 ) -> None:
-    """Sampled momenta read the target temperature on average.
+    """Sampled or continued momenta read the target temperature on average.
 
-    Momentum-conserving dynamics drop the COM motion and its 3 DOF; Langevin noise
-    thermalizes it, so Langevin keeps it and counts all 3N DOF. Getting either
-    wrong is off by (N - 1) / N = 0.875 for 8 atoms, ~7 standard errors here.
+    Momentum-conserving dynamics drop the COM motion and its 3 DOF, also when
+    continuing from Langevin, whose noise thermalizes it, so Langevin keeps it and
+    counts all 3N DOF. Getting either wrong is off by (N - 1) / N = 0.875 for 8
+    atoms, ~7 standard errors here.
     """
     n_sys, temperature = 256, 40.0
     atoms = bulk("Ar", "fcc", a=5.26, cubic=True).repeat((2, 1, 1))
     state = ts.io.atoms_to_state([atoms] * n_sys, device=DEVICE, dtype=DTYPE)
     state.rng = 0
     kT = temperature * MetalUnits.temperature
+    if from_langevin:  # momenta with COM motion
+        state = ts.nvt_langevin_init(state, lj_model, kT=kT)
     md_state = init_fn(state, lj_model, kT=kT, dt=0.004 * MetalUnits.time)
 
     n_dof = 3 * len(atoms) - (3 if conserves_momentum else 0)

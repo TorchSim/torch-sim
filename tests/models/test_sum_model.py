@@ -195,6 +195,8 @@ def test_sum_model_partial_additive_outputs(
     assert "stress" not in out
     assert "stresses" not in out
     assert lj_stresses.compute_stress  # children keep their own settings
+    lj_no_forces = LennardJonesModel(**kwargs, compute_forces=False)
+    assert "forces" not in sum_cls(lj_no_forces, lj_stresses)(si_sim_state)
 
     lj_per_atom = LennardJonesModel(**kwargs, per_atom_energies=True)
     with pytest.raises(ValueError, match="Only some child models output 'energies'"):
