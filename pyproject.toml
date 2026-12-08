@@ -132,7 +132,6 @@ pep8-naming.ignore-names = ["get_kT", "kT"]
 "**/tests/*" = ["ANN001", "ANN201", "D", "INP001", "S101", "T201"]
 "examples/**/*" = ["ANN001", "ANN201", "B018", "T201"]
 "examples/tutorials/**/*" = ["ALL"]
-"docs/tutorials/*.ipynb" = ["ANN001", "ANN201", "B905", "BLE001", "E501", "F841", "N816", "RUF001", "T201"]
 
 [tool.ruff.format]
 docstring-code-format = true
@@ -225,12 +224,11 @@ missing-union-attribute = "ignore"
 no-matching-overload = "ignore"
 
 [[tool.ty.overrides]]
-include = ["docs/**/*.ipynb", "examples/**/*.py"]
+include = ["examples/**/*.py"]
 [tool.ty.overrides.rules]
 import-not-found = "ignore"
 invalid-argument-type = "ignore"
 invalid-assignment = "ignore"
-not-iterable = "ignore"
 
 [tool.prek]
 default_stages = ["pre-commit"]
