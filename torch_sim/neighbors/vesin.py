@@ -25,7 +25,7 @@ except ImportError:
     try:
         from vesin.torch import NeighborList as VesinNeighborListTorch
     except ImportError:
-        VesinNeighborListTorch = None  # ty: ignore[conflicting-declarations]
+        VesinNeighborListTorch = None
 
 VESIN_AVAILABLE = VesinNeighborList is not None
 VESIN_TORCHSCRIPT_AVAILABLE = VesinNeighborListTorch is not None

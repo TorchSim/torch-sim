@@ -539,8 +539,8 @@ class HeatFluxAutoCorrelation:
         """
         # TODO (AG): Figure out how to do it in a more efficient way
         self.model = model
-        self.model.per_atom_stresses = True  # ty: ignore[unresolved-attribute]
-        self.model.per_atom_energies = True  # ty: ignore[unresolved-attribute]
+        self.model.per_atom_stresses = True  # ty: ignore[invalid-assignment]
+        self.model.per_atom_energies = True  # ty: ignore[invalid-assignment]
 
         def heat_flux(state: MDState) -> torch.Tensor:
             output = self.model(state)  # single forward pass for energies and stresses

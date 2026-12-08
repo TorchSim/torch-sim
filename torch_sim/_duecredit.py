@@ -46,8 +46,8 @@ except Exception as e:
         logging.getLogger("duecredit").exception(
             "Failed to import duecredit despite being installed"
         )
-    due = InactiveDueCreditCollector()  # ty: ignore[invalid-assignment]
-    BibTeX = Doi = Url = Text = _donothing_func  # ty: ignore[invalid-assignment]
+    due = InactiveDueCreditCollector()
+    BibTeX = Doi = Url = Text = _donothing_func
 
 
 def dcite(
@@ -59,4 +59,4 @@ def dcite(
     )
     if path is not None:
         kwargs["path"] = path
-    return due.dcite(Doi(doi), **kwargs)  # ty: ignore[unresolved-attribute]
+    return due.dcite(Doi(doi), **kwargs)  # ty: ignore[missing-union-attribute]
