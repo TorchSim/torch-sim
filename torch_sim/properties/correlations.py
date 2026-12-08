@@ -464,9 +464,9 @@ class VelocityAutoCorrelation:
             # dims: (window_size, n_atoms, 3) -> per-atom ACF (n_atoms, window_size)
             acf = correlations["velocity"].mean(dim=2).T
             system_idx = state.system_idx.to(acf.device)
-            denominator = torch.bincount(
-                system_idx, minlength=state.n_systems
-            ).to(acf.dtype)
+            denominator = torch.bincount(system_idx, minlength=state.n_systems).to(
+                acf.dtype
+            )
             if self.mass_weighted:
                 masses = state.masses.to(device=acf.device, dtype=acf.dtype)
                 acf = acf * masses.unsqueeze(1)

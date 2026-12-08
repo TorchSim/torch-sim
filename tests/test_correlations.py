@@ -524,9 +524,9 @@ def test_mass_weighted_velocity_autocorrelation(normalize) -> None:
             expected_acf / zero_lag,
             expected_acf,
         )
-    expected = torch.sum(
-        expected_acf.mean(dim=2) * masses.unsqueeze(0), dim=1
-    ) / masses.sum()
+    expected = (
+        torch.sum(expected_acf.mean(dim=2) * masses.unsqueeze(0), dim=1) / masses.sum()
+    )
 
     assert vacf_calc.vacf is not None
     assert torch.allclose(vacf_calc.vacf, expected, atol=1e-5)
