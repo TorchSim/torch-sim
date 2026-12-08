@@ -6,6 +6,7 @@ This module provides neighbor lists via nvalchemiops
 nvalchemiops is available at: https://github.com/NVIDIA/nvalchemiops
 """
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -13,26 +14,82 @@ import torch
 from torch_sim.neighbors.utils import normalize_inputs
 
 
-_batch_naive_neighbor_list: object | None = None
-_batch_cell_list: object | None = None
-
-
-def _import_nvalchemiops_batch_neighbors() -> tuple[object, object] | None:
-    """Return ``(batch_cell_list, batch_naive_neighbor_list)`` if importable."""
-    try:
-        from nvalchemiops.torch.neighbors import batch_cell_list as bcl
-        from nvalchemiops.torch.neighbors import batch_naive_neighbor_list as bnl
-    except (ImportError, RuntimeError):
-        return None
-    return bcl, bnl
-
-
-_bound_batch_neighbors = _import_nvalchemiops_batch_neighbors()
-ALCHEMIOPS_AVAILABLE = _bound_batch_neighbors is not None
+try:
+    from nvalchemiops.neighbors import NeighborOverflowError, estimate_max_neighbors
+    from nvalchemiops.torch.neighbors import batch_cell_list, batch_naive_neighbor_list
+except (ImportError, RuntimeError):
+    ALCHEMIOPS_AVAILABLE = False
+else:
+    ALCHEMIOPS_AVAILABLE = True
 
 if ALCHEMIOPS_AVAILABLE:
-    assert _bound_batch_neighbors is not None  # noqa: S101
-    _batch_cell_list, _batch_naive_neighbor_list = _bound_batch_neighbors
+
+    def _alchemiops_nl(
+        nl_fn: Callable[..., tuple[torch.Tensor, ...]],
+        positions: torch.Tensor,
+        cell: torch.Tensor,
+        pbc: torch.Tensor,
+        cutoff: float,
+        system_idx: torch.Tensor,
+        *,
+        self_interaction: bool,
+        max_neighbors: int | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run an nvalchemiops batched neighbor list and convert its output."""
+        n_systems = int(system_idx.max().item()) + 1
+        cell, pbc = normalize_inputs(cell, pbc, n_systems)
+
+        def run(width: int | None) -> tuple[torch.Tensor, ...]:
+            return nl_fn(
+                positions=positions,
+                cutoff=cutoff,
+                batch_idx=system_idx.to(torch.int32),
+                cell=cell,
+                pbc=pbc.to(torch.bool),
+                max_neighbors=width,
+                return_neighbor_list=True,
+            )
+
+        if max_neighbors is not None:
+            res = run(max_neighbors)
+        else:
+            # Size the neighbor matrix for the densest fully periodic system, at
+            # least nvalchemiops' default of 0.2 atoms/A^3. Locally denser systems
+            # (clusters, slabs, skewed cells) overflow it, and the error reports
+            # the exact per-atom maximum to retry with.
+            periodic = pbc.all(dim=1)
+            n_per_system = torch.bincount(system_idx, minlength=n_systems)
+            density = n_per_system / torch.linalg.det(cell).abs()
+            max_density = density[periodic].max().item() if periodic.any() else 0.0
+            width = estimate_max_neighbors(cutoff, atomic_density=max(max_density, 0.2))
+            try:
+                res = run(width)
+            except NeighborOverflowError as err:
+                res = run(err.num_neighbors)
+
+        # Parse results: (neighbor_list, neighbor_ptr[, neighbor_list_shifts])
+        mapping = res[0].to(dtype=torch.long)
+        if len(res) == 3:
+            # Convert shifts_idx to floating point to match cell dtype (for einsum)
+            shifts_idx = res[2].to(dtype=cell.dtype)
+        else:
+            shifts_idx = torch.zeros(
+                (mapping.shape[1], 3), dtype=cell.dtype, device=positions.device
+            )
+        system_mapping = system_idx[mapping[0]]
+
+        # Alchemiops does NOT include self-interactions, so add them if requested
+        if self_interaction:
+            n_atoms = positions.shape[0]
+            self_pairs = torch.arange(n_atoms, device=positions.device, dtype=torch.long)
+            self_shifts = torch.zeros(
+                (n_atoms, 3), dtype=cell.dtype, device=positions.device
+            )
+            mapping = torch.cat([mapping, torch.stack([self_pairs, self_pairs])], dim=1)
+            shifts_idx = torch.cat([shifts_idx, self_shifts], dim=0)
+            system_mapping = torch.cat([system_mapping, system_idx], dim=0)
+
+        return mapping, system_mapping, shifts_idx
 
     def alchemiops_nl_n2(
         positions: torch.Tensor,
@@ -55,61 +112,22 @@ if ALCHEMIOPS_AVAILABLE:
             self_interaction: If True, include self-pairs
             max_neighbors: Width of the per-atom neighbor matrix. Must be an upper
                 bound; an undersized width raises NeighborOverflowError. Defaults
-                to nvalchemiops' bulk-density estimate for ``cutoff``.
+                to an estimate from the densest periodic system (at least 0.2
+                atoms/A^3), rerun with the exact maximum if that overflows.
 
         Returns:
             (mapping, system_mapping, shifts_idx)
         """
-        n_systems = int(system_idx.max().item()) + 1
-        cell, pbc = normalize_inputs(cell, pbc, n_systems)
-
-        if _batch_naive_neighbor_list is None:
-            raise RuntimeError("nvalchemiops neighbor list is unavailable")
-
-        res = _batch_naive_neighbor_list(  # ty: ignore[not-callable]
-            positions=positions,
-            cutoff=cutoff,
-            batch_idx=system_idx.to(torch.int32),
-            cell=cell,
-            pbc=pbc.to(torch.bool),
+        return _alchemiops_nl(
+            batch_naive_neighbor_list,
+            positions,
+            cell,
+            pbc,
+            cutoff,
+            system_idx,
+            self_interaction=self_interaction,
             max_neighbors=max_neighbors,
-            return_neighbor_list=True,
         )
-
-        # Parse results: (neighbor_list, neighbor_ptr[, neighbor_list_shifts])
-        if len(res) == 3:
-            mapping = res[0]
-            shifts_idx = res[2]
-        else:
-            mapping = res[0]
-            shifts_idx = torch.zeros(
-                (mapping.shape[1], 3), dtype=positions.dtype, device=positions.device
-            )
-
-        # Convert dtypes
-        mapping = mapping.to(dtype=torch.long)
-        # Convert shifts_idx to floating point to match cell dtype (for einsum)
-        shifts_idx = shifts_idx.to(dtype=cell.dtype)
-
-        # Create system_mapping
-        system_mapping = system_idx[mapping[0]]
-
-        # Alchemiops does NOT include self-interactions by default
-        # Add them only if requested
-        if self_interaction:
-            n_atoms = positions.shape[0]
-            self_pairs = torch.arange(n_atoms, device=positions.device, dtype=torch.long)
-            self_mapping = torch.stack([self_pairs, self_pairs], dim=0)
-            # Self-shifts should match shifts_idx dtype
-            self_shifts = torch.zeros(
-                (n_atoms, 3), dtype=cell.dtype, device=positions.device
-            )
-
-            mapping = torch.cat([mapping, self_mapping], dim=1)
-            shifts_idx = torch.cat([shifts_idx, self_shifts], dim=0)
-            system_mapping = torch.cat([system_mapping, system_idx], dim=0)
-
-        return mapping, system_mapping, shifts_idx
 
     def alchemiops_nl_cell_list(
         positions: torch.Tensor,
@@ -118,6 +136,8 @@ if ALCHEMIOPS_AVAILABLE:
         cutoff: float,
         system_idx: torch.Tensor,
         self_interaction: bool = False,  # noqa: FBT001, FBT002
+        *,
+        max_neighbors: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute neighbor lists using Alchemiops cell list algorithm.
 
@@ -128,59 +148,21 @@ if ALCHEMIOPS_AVAILABLE:
             cutoff: Maximum distance
             system_idx: Tensor [n_atoms] indicating system assignment
             self_interaction: If True, include self-pairs
+            max_neighbors: Same as for :func:`alchemiops_nl_n2`.
 
         Returns:
             (mapping, system_mapping, shifts_idx)
         """
-        n_systems = int(system_idx.max().item()) + 1
-        cell, pbc = normalize_inputs(cell, pbc, n_systems)
-
-        # Call alchemiops cell list
-        if _batch_cell_list is None:
-            raise RuntimeError("nvalchemiops cell list is unavailable")
-        res = _batch_cell_list(  # ty: ignore[not-callable]
-            positions=positions,
-            cutoff=cutoff,
-            batch_idx=system_idx.to(torch.int32),
-            cell=cell,
-            pbc=pbc.to(torch.bool),
-            return_neighbor_list=True,
+        return _alchemiops_nl(
+            batch_cell_list,
+            positions,
+            cell,
+            pbc,
+            cutoff,
+            system_idx,
+            self_interaction=self_interaction,
+            max_neighbors=max_neighbors,
         )
-
-        # Parse results: (neighbor_list, neighbor_ptr[, neighbor_list_shifts])
-        if len(res) == 3:
-            mapping = res[0]
-            shifts_idx = res[2]
-        else:
-            mapping = res[0]
-            shifts_idx = torch.zeros(
-                (mapping.shape[1], 3), dtype=positions.dtype, device=positions.device
-            )
-
-        # Convert dtypes
-        mapping = mapping.to(dtype=torch.long)
-        # Convert shifts_idx to floating point to match cell dtype (for einsum)
-        shifts_idx = shifts_idx.to(dtype=cell.dtype)
-
-        # Create system_mapping
-        system_mapping = system_idx[mapping[0]]
-
-        # Alchemiops does NOT include self-interactions by default
-        # Add them only if requested
-        if self_interaction:
-            n_atoms = positions.shape[0]
-            self_pairs = torch.arange(n_atoms, device=positions.device, dtype=torch.long)
-            self_mapping = torch.stack([self_pairs, self_pairs], dim=0)
-            # Self-shifts should match shifts_idx dtype
-            self_shifts = torch.zeros(
-                (n_atoms, 3), dtype=cell.dtype, device=positions.device
-            )
-
-            mapping = torch.cat([mapping, self_mapping], dim=1)
-            shifts_idx = torch.cat([shifts_idx, self_shifts], dim=0)
-            system_mapping = torch.cat([system_mapping, system_idx], dim=0)
-
-        return mapping, system_mapping, shifts_idx
 
 else:
     # Provide stub functions that raise informative errors

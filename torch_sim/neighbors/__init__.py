@@ -71,7 +71,11 @@ def torchsim_nl(
         max_neighbors: Upper bound on neighbors per atom, used to size the
             Alchemiops neighbor matrix; an undersized bound raises
             NeighborOverflowError. Other backends return exact lists and
-            ignore it. Default: None (Alchemiops' bulk-density estimate)
+            ignore it. Default: None, an estimate from the densest periodic
+            system that is rerun with the exact maximum if it overflows. To skip
+            that rerun for locally dense systems, pass
+            ``functools.partial(torchsim_nl, max_neighbors=...)`` as a model's
+            ``neighbor_list_fn``.
 
     Returns:
         tuple containing:

@@ -87,7 +87,6 @@ def build_triplets(
           ``[n_triplets]``.
     """
     targets = edge_index[1]  # target atoms
-    n_edges = targets.size(0)
     device = targets.device
 
     # Sort edges by target atom to get contiguous groups
@@ -143,8 +142,9 @@ def build_triplets(
     # Center atom for each triplet
     center = torch.repeat_interleave(active_atoms, active_n_trip)
 
-    # Aggregation index: local enumeration by trip_out
-    trip_out_agg = _inner_idx(trip_out, n_edges) if total_triplets > 0 else trip_out
+    # Aggregation index: rank of each triplet among those sharing its trip_out edge.
+    # trip_out is not sorted, but for a fixed col the rows run over 0..d-1 except col.
+    trip_out_agg = row - (row > col).long()
 
     return {
         "trip_in": trip_in,

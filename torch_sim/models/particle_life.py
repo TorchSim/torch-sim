@@ -32,26 +32,27 @@ def particle_life_pair_force(
     """Asymmetric particle-life scalar force magnitude.
 
     This is a *force* function (not an energy), intended for use with
-    :class:`PairForcesModel`.
+    :class:`PairForcesModel`, where positive values repel. With ``x = dr / sigma``,
+    the force is ``1 - x / beta`` (repulsive core) for ``x < beta`` and the
+    attractive hump ``-A * (1 - |2x - 1 - beta| / (1 - beta))`` for
+    ``beta <= x < 1``.
 
     Args:
         dr: Pairwise distances, shape [n_pairs].
         zi: Atomic numbers of first atoms (unused).
         zj: Atomic numbers of second atoms (unused).
-        A: Interaction amplitude. Defaults to 1.0.
-        beta: Inner radius. Defaults to 0.3.
+        A: Interaction amplitude, attractive if positive. Defaults to 1.0.
+        beta: Inner radius as a fraction of sigma. Defaults to 0.3.
         sigma: Outer radius / cutoff. Defaults to 1.0.
 
     Returns:
         Scalar force magnitudes, shape [n_pairs].
     """
-    inner_mask = dr < beta
-    outer_mask = (dr >= beta) & (dr < sigma)
-    inner_force = dr / beta - 1.0
-    outer_force = A * (1.0 - torch.abs(2.0 * dr - 1.0 - beta) / (1.0 - beta))
-    return torch.where(inner_mask, inner_force, torch.zeros_like(dr)) + torch.where(
-        outer_mask, outer_force, torch.zeros_like(dr)
-    )
+    x = dr / sigma
+    core = 1.0 - x / beta
+    hump = -A * (1.0 - torch.abs(2.0 * x - 1.0 - beta) / (1.0 - beta))
+    zero = torch.zeros_like(dr)
+    return torch.where(x < beta, core, torch.where(x < 1.0, hump, zero))
 
 
 class ParticleLifeModel(PairForcesModel):
@@ -84,25 +85,20 @@ class ParticleLifeModel(PairForcesModel):
         per_atom_stresses: bool = False,
         neighbor_list_fn: Callable = torchsim_nl,
         cutoff: float | None = None,
-        **kwargs: object,  # noqa: ARG002
     ) -> None:
         """Initialize the particle life model.
 
         Args:
             sigma: Outer radius of the interaction. Defaults to 1.0.
             epsilon: Interaction amplitude (``A`` parameter). Defaults to 1.0.
-            beta: Inner radius of the interaction. Defaults to 0.3.
+            beta: Inner radius as a fraction of sigma. Defaults to 0.3.
             device: Device for computations. Defaults to CPU.
-            dtype: Floating-point dtype. Defaults to torch.float32.
-            compute_forces: Accepted for backward compatibility (always True).
+            dtype: Floating-point dtype. Defaults to torch.float64.
             compute_stress: Whether to compute stress tensor. Defaults to False.
-            per_atom_energies: Accepted for backward compatibility (ignored — this
-                is a force-only model, energy is always zero).
             per_atom_stresses: Whether to return per-atom stresses. Defaults to False.
-            use_neighbor_list: Accepted for backward compatibility (ignored).
             neighbor_list_fn: Neighbor-list constructor. Defaults to torchsim_nl.
-            cutoff: Interaction cutoff. Defaults to 2.5 * sigma.
-            **kwargs: Additional keyword arguments.
+            cutoff: Interaction cutoff. Defaults to sigma, beyond which the force
+                is zero.
         """
         self.sigma_param = sigma
         self.epsilon = epsilon
@@ -112,7 +108,7 @@ class ParticleLifeModel(PairForcesModel):
         )
         super().__init__(
             force_fn=force_fn,
-            cutoff=cutoff if cutoff is not None else 2.5 * sigma,
+            cutoff=sigma if cutoff is None else cutoff,
             device=device,
             dtype=dtype,
             compute_stress=compute_stress,

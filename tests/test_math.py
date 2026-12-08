@@ -392,6 +392,44 @@ class TestLogM33:
             M_logm, torch.tensor(scipy_logm, dtype=DTYPE, device=device)
         )
 
+    @pytest.mark.parametrize("scale", [1e-3, 1.0, 1e3])
+    @pytest.mark.parametrize("rel_gap", [0.0, 1e-12, 1e-8, 1e-5])
+    def test_repeated_eigenvalues_symmetric(self, rel_gap: float, scale: float):
+        """Symmetric matrices with a (near-)repeated eigenvalue match scipy logm."""
+        gen = torch.Generator().manual_seed(0)
+        rotations, _ = torch.linalg.qr(
+            torch.randn(50, 3, 3, dtype=torch.float64, generator=gen)
+        )
+        a_val, b_val = scale * (
+            0.5 + 1.5 * torch.rand(2, 50, dtype=torch.float64, generator=gen)
+        )
+        eigvals = torch.stack([a_val, a_val * (1 + rel_gap), b_val], dim=1)
+        mats = rotations @ torch.diag_embed(eigvals) @ rotations.mT
+        log_mats = fm.matrix_log_33(mats).numpy()
+        ref = np.stack([scipy.linalg.logm(mat).real for mat in mats.numpy()])
+        # measured max relative error 9e-12, at gaps just past the eps**(1/3) threshold
+        max_abs = np.abs(ref).max(axis=(1, 2), keepdims=True)
+        assert_allclose(log_mats / max_abs, ref / max_abs, rtol=0, atol=2e-11)
+        assert_allclose(log_mats / max_abs, log_mats.mT / max_abs, rtol=0, atol=2e-11)
+
+    @pytest.mark.parametrize(
+        "eigvals", [(1e-6, 3e-6, 1.0), (1e-6, 1e-6 * (1 + 1e-9), 1.0), (1e-3, 1.0, 1.0)]
+    )
+    def test_mixed_magnitude_eigenvalues(self, eigvals: tuple[float, float, float]):
+        """Eigenvalue clustering is relative to each eigenvalue, not the matrix norm."""
+        gen = torch.Generator().manual_seed(1)
+        rotation, _ = torch.linalg.qr(
+            torch.randn(3, 3, dtype=torch.float64, generator=gen)
+        )
+        mat = (
+            rotation @ torch.diag(torch.tensor(eigvals, dtype=torch.float64)) @ rotation.T
+        )
+        ref = scipy.linalg.logm(mat.numpy()).real
+        # measured 4e-11 relative for (1e-6, 3e-6, 1), the closest distinct pair
+        assert_allclose(
+            fm.matrix_log_33(mat).numpy(), ref, rtol=0, atol=1e-10 * np.abs(ref).max()
+        )
+
     def test_batched_positive_definite(self):
         """Test batched matrix logarithm with positive definite matrices."""
         batch_size = 3

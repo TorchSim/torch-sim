@@ -456,3 +456,37 @@ def test_full_list_direct_forces_preserve_asymmetric_interactions() -> None:
     )
     expected = torch.tensor([[-1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=DTYPE)
     torch.testing.assert_close(model(state)["forces"], expected)
+
+
+def test_full_list_asymmetric_pair_fn_forces_are_conservative() -> None:
+    """Full-list forces of an asymmetric pair_fn equal -grad(E) and sum to zero."""
+    positions = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [0.3, 1.1, 0.0]], dtype=torch.float64
+    )
+
+    def make_state(pos: torch.Tensor) -> ts.SimState:
+        return ts.SimState(
+            positions=pos,
+            masses=torch.ones(3, dtype=torch.float64),
+            cell=30 * torch.eye(3, dtype=torch.float64),
+            pbc=False,
+            atomic_numbers=torch.tensor([1, 2, 2]),
+        )
+
+    def asymmetric(dr: torch.Tensor, zi: torch.Tensor, zj: torch.Tensor) -> torch.Tensor:
+        del zj
+        return torch.where(zi == 1, 1.0, 3.0).to(dr) * torch.exp(-dr)
+
+    model = PairPotentialModel(pair_fn=asymmetric, cutoff=5.0, dtype=torch.float64)
+    forces = model(make_state(positions))["forces"]
+    step = 1e-5
+    grad = torch.zeros_like(positions)
+    for atom, dim in torch.cartesian_prod(torch.arange(3), torch.arange(3)).tolist():
+        shift = torch.zeros_like(positions)
+        shift[atom, dim] = step
+        e_plus = model(make_state(positions + shift))["energy"]
+        e_minus = model(make_state(positions - shift))["energy"]
+        grad[atom, dim] = (e_plus - e_minus).item() / (2 * step)
+    # central differences with step 1e-5 are accurate to ~1e-10 here
+    torch.testing.assert_close(forces, -grad, rtol=0, atol=1e-9)
+    torch.testing.assert_close(forces.sum(dim=0), torch.zeros(3, dtype=torch.float64))

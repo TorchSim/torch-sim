@@ -160,6 +160,45 @@ def test_sum_model_additivity(
     torch.testing.assert_close(sum_out["stress"], lj_out["stress"] + morse_out["stress"])
 
 
+@pytest.mark.parametrize("sum_cls", [SumModel, SerialSumModel])
+def test_sum_model_sums_per_atom_outputs(
+    sum_cls: type[SumModel], si_sim_state: ts.SimState
+) -> None:
+    """Per-atom energies and stresses are summed, not replaced by the last model."""
+    per_atom = {"device": DEVICE, "dtype": DTYPE, "compute_stress": True}
+    per_atom |= {"per_atom_energies": True, "per_atom_stresses": True}
+    lj = LennardJonesModel(sigma=3.405, epsilon=0.0104, cutoff=8.5, **per_atom)
+    morse = MorseModel(sigma=2.55, epsilon=0.436, alpha=1.359, cutoff=6.0, **per_atom)
+    lj_out, morse_out = lj(si_sim_state), morse(si_sim_state)
+    sum_out = sum_cls(lj, morse)(si_sim_state)
+    for key in ("energies", "stresses"):
+        torch.testing.assert_close(sum_out[key], lj_out[key] + morse_out[key])
+
+
+@pytest.mark.parametrize("sum_cls", [SumModel, SerialSumModel])
+def test_sum_model_partial_additive_outputs(
+    sum_cls: type[SumModel], si_sim_state: ts.SimState
+) -> None:
+    """An additive output only some children produce is dropped if off, else raises."""
+    kwargs = {
+        "sigma": 3.4,
+        "epsilon": 0.01,
+        "cutoff": 8.5,
+        "device": DEVICE,
+        "dtype": DTYPE,
+    }
+    lj_no_stress = LennardJonesModel(**kwargs, compute_stress=False)
+    lj_stresses = LennardJonesModel(**kwargs, compute_stress=True, per_atom_stresses=True)
+    out = sum_cls(lj_no_stress, lj_stresses)(si_sim_state)
+    assert "stress" not in out
+    assert "stresses" not in out
+    assert lj_stresses.compute_stress  # children keep their own settings
+
+    lj_per_atom = LennardJonesModel(**kwargs, per_atom_energies=True)
+    with pytest.raises(ValueError, match="Only some child models output 'energies'"):
+        sum_cls(lj_per_atom, lj_stresses)(si_sim_state)
+
+
 def test_sum_model_setters(
     lj_model_a: LennardJonesModel, morse_model: MorseModel
 ) -> None:

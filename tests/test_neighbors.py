@@ -101,10 +101,8 @@ def _make_triclinic_atoms() -> Atoms:
 
 
 def _make_very_skewed_atoms() -> Atoms:
-    """Bi rhombohedral α=10° — extremely skewed, triggers nvalchemiops overflow."""
-    atoms = bulk("Bi", "rhombohedral", a=6, alpha=10)
-    atoms.info["very_skewed"] = True
-    return atoms
+    """Bi rhombohedral α=10° — extremely skewed, overflows nvalchemiops' default width."""
+    return bulk("Bi", "rhombohedral", a=6, alpha=10)
 
 
 @pytest.fixture
@@ -325,9 +323,6 @@ def test_neighbor_list_implementations(
     reference values.
     """
     atoms_list = molecule_atoms_set + periodic_atoms_set + partial_pbc_atoms_set
-    is_alchemiops = "alchemiops" in nl_implementation.__name__
-    if is_alchemiops and cutoff >= 3:
-        atoms_list = [a for a in atoms_list if not a.info.get("very_skewed")]
 
     pos, row_vector_cell, pbc, batch, _ = ase_to_torch_batch(
         atoms_list, device=DEVICE, dtype=DTYPE
@@ -517,6 +512,36 @@ def test_neighbor_list_stub_import_errors_match_documentation(
     for fn_name in fn_names:
         with pytest.raises(ImportError, match=re.escape(message)):
             getattr(neighbors, fn_name)(*args)
+
+
+@pytest.mark.skipif(
+    not neighbors.ALCHEMIOPS_AVAILABLE, reason="nvalchemiops is not installed"
+)
+@pytest.mark.parametrize(
+    "nl_fn", [neighbors.alchemiops_nl_n2, neighbors.alchemiops_nl_cell_list]
+)
+@pytest.mark.parametrize("periodic", [True, False])
+def test_alchemiops_dense_systems_get_exact_neighbor_lists(
+    nl_fn: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    *,
+    periodic: bool,
+) -> None:
+    """Systems denser than 0.2 atoms/A^3 don't overflow the default width."""
+    # fcc at reduced density 1 with a 2.5 sigma cutoff has 54 neighbors per atom.
+    # Periodic: sized from the cell's density. Cluster: rerun with the exact count.
+    atoms = bulk("Ar", "fcc", a=2 ** (2 / 3), cubic=True).repeat(3)
+    atoms.pbc = periodic
+    pos, cell, pbc, batch, _ = ase_to_torch_batch([atoms], device=DEVICE, dtype=DTYPE)
+    args = (pos, cell, pbc, 2.5, batch)
+    mapping, _, _ = nl_fn(*args)
+    ref_mapping, _, _ = neighbors.torch_nl_n2(*args)
+    assert mapping.shape[1] == ref_mapping.shape[1]
+    max_per_atom = torch.bincount(ref_mapping[0]).max().item()
+    assert max_per_atom == 54 if periodic else max_per_atom > 16  # > default width
+    from nvalchemiops.neighbors import NeighborOverflowError
+
+    with pytest.raises(NeighborOverflowError, match="> 16"):
+        nl_fn(*args, max_neighbors=16)  # an explicit width is a hard bound
 
 
 def test_fallback_when_alchemiops_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:

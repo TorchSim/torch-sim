@@ -262,48 +262,6 @@ def _identity_for_t(
     return torch.eye(3, dtype=dtype, device=device)
 
 
-def _matrix_log_case1a(T: torch.Tensor, lambda_val: torch.Tensor) -> torch.Tensor:
-    """Compute log(T) when q(T) = (T - λI).
-
-    This is the case where T is a scalar multiple of the identity matrix.
-    T may be (3, 3) or (n, 3, 3); lambda_val scalar or (n, 1, 1).
-
-    Args:
-        T: The matrix whose logarithm is to be computed
-        lambda_val: The eigenvalue of T as a tensor
-
-    Returns:
-        The logarithm of T, which is log(λ)·I
-    """
-    dtype, device = lambda_val.dtype, lambda_val.device
-    identity = _identity_for_t(T, dtype, device)
-    return torch.log(lambda_val) * identity
-
-
-def _matrix_log_case1b(
-    T: torch.Tensor, lambda_val: torch.Tensor, num_tol: float = 1e-16
-) -> torch.Tensor:
-    """Compute log(T) when q(T) = (T - λI)².
-
-    This is the case where T has a Jordan block of size 2.
-    T may be (3, 3) or (n, 3, 3); lambda_val scalar or (n, 1, 1).
-
-    Args:
-        T: The matrix whose logarithm is to be computed
-        lambda_val: The eigenvalue of T
-        num_tol: Numerical tolerance for stability checks, default=1e-16
-
-    Returns:
-        The logarithm of T
-    """
-    dtype, device = lambda_val.dtype, lambda_val.device
-    identity = _identity_for_t(T, dtype, device)
-    T_minus_lambdaI = T - lambda_val * identity
-    denom = torch.clamp(lambda_val.abs(), min=num_tol)
-    scale = torch.where(lambda_val.abs() > 1, lambda_val, denom)
-    return torch.log(lambda_val) * identity + T_minus_lambdaI / scale
-
-
 def _ensure_batched(
     T: torch.Tensor, *eigenvalues: torch.Tensor
 ) -> tuple[bool, torch.Tensor, tuple[torch.Tensor, ...]]:
@@ -350,41 +308,6 @@ def _matrix_log_case1c(
     term2 = T_minus_lambdaI / torch.clamp(lambda_val.abs(), min=num_tol)
     term3 = T_minus_lambdaI_squared / torch.clamp(2 * lambda_squared, min=num_tol)
     result = term1 + term2 - term3
-    return result.squeeze(0) if unbatched else result
-
-
-def _matrix_log_case2a(
-    T: torch.Tensor, lambda_val: torch.Tensor, mu: torch.Tensor, num_tol: float = 1e-16
-) -> torch.Tensor:
-    """Compute log(T) when q(T) = (T - λI)(T - μI) with λ≠μ.
-
-    This is the case with two distinct eigenvalues.
-    T may be (3, 3) or (n, 3, 3); lambda_val, mu scalar or (n, 1, 1).
-
-    Formula: log T = log μ((T - λI)/(μ - λ)) + log λ((T - μI)/(λ - μ))
-
-    Args:
-        T: The matrix whose logarithm is to be computed
-        lambda_val: The repeated eigenvalue of T
-        mu: The non-repeated eigenvalue of T
-        num_tol: Numerical tolerance for stability checks, default=1e-16
-
-    Returns:
-        The logarithm of T
-
-    Raises:
-        ValueError: If λ and μ are too close
-    """
-    unbatched, T, (lambda_val, mu) = _ensure_batched(T, lambda_val, mu)
-    dtype, device = lambda_val.dtype, lambda_val.device
-    identity = _identity_for_t(T, dtype, device)
-    if (torch.abs(lambda_val - mu) < num_tol).any():
-        raise ValueError("λ and μ are too close, computation may be unstable")
-    T_minus_lambdaI = T - lambda_val * identity
-    T_minus_muI = T - mu * identity
-    term1 = torch.log(mu) * (T_minus_lambdaI / (mu - lambda_val))
-    term2 = torch.log(lambda_val) * (T_minus_muI / (lambda_val - mu))
-    result = term1 + term2
     return result.squeeze(0) if unbatched else result
 
 
@@ -490,124 +413,39 @@ def _matrix_log_case3(
     return result.squeeze(0) if unbatched else result
 
 
-def _determine_matrix_log_cases(
-    T: torch.Tensor,
-    sorted_eig: torch.Tensor,
-    diff: torch.Tensor,
-    n_unique: torch.Tensor,
-    valid: torch.Tensor,
-    num_tol: float,
-) -> torch.Tensor:
-    """Determine which matrix log case applies to each system.
-
-    Args:
-        T: Input matrices of shape (n_systems, 3, 3)
-        sorted_eig: Sorted eigenvalues of shape (n_systems, 3)
-        diff: Differences between consecutive eigenvalues (n_systems, 2)
-        n_unique: Number of unique eigenvalues per system (n_systems,)
-        valid: Boolean mask of valid systems (n_systems,)
-        num_tol: Numerical tolerance
-
-    Returns:
-        Case indices: 0=case1a, 1=case1b, 2=case1c, 3=case2a, 4=case2b, 5=case3,
-        -1=fallback
-    """
-    n_systems = T.shape[0]
-    device, dtype_out = T.device, T.dtype
-    case_indices = torch.full((n_systems,), -1, dtype=torch.long, device=device)
-
-    if not valid.any():
-        return case_indices
-
-    eye3 = torch.eye(3, dtype=dtype_out, device=device).unsqueeze(0)
-
-    # Case 1: all eigenvalues equal
-    m1 = valid & (n_unique == 1)
-    if m1.any():
-        lam = sorted_eig[:, 0:1].unsqueeze(-1)
-        T_lam = T - lam * eye3
-        rank1 = torch.linalg.matrix_rank(T_lam)
-        rank2 = torch.linalg.matrix_rank(torch.bmm(T_lam, T_lam))
-        case_indices.masked_fill_(m1 & (rank1 == 0), 0)
-        case_indices.masked_fill_(m1 & (rank1 > 0) & (rank2 == 0), 1)
-        case_indices.masked_fill_(m1 & (rank1 > 0) & (rank2 > 0), 2)
-
-    # Case 2: two distinct eigenvalues
-    m2 = valid & (n_unique == 2)
-    if m2.any():
-        lam_rep = torch.where(
-            diff[:, 0:1] <= num_tol, sorted_eig[:, 0:1], sorted_eig[:, 2:3]
-        ).unsqueeze(-1)
-        mu_val = torch.where(
-            diff[:, 0:1] <= num_tol, sorted_eig[:, 2:3], sorted_eig[:, 0:1]
-        ).unsqueeze(-1)
-        M = torch.bmm(T - mu_val * eye3, torch.bmm(T - lam_rep * eye3, T))
-        case2a = m2 & (torch.linalg.norm(M, dim=(-2, -1)) < num_tol)
-        case_indices.masked_fill_(case2a, 3)
-        case_indices.masked_fill_(m2 & ~case2a, 4)
-
-    # Case 3: three distinct eigenvalues
-    case_indices.masked_fill_(valid & (n_unique == 3), 5)
-
-    return case_indices
-
-
 def _process_matrix_log_case(
-    case_int: int,
-    idx_t: torch.Tensor,
+    n_distinct: int,
     T_sub: torch.Tensor,
     sorted_sub: torch.Tensor,
-    dtype_out: torch.dtype,
-    device: torch.device,
     num_tol: float,
 ) -> torch.Tensor:
-    """Process a single matrix log case for the given indices.
+    """Compute the matrix logs of systems with the same number of distinct eigenvalues.
+
+    Repeated eigenvalues use the confluent formulas (1c, 2b), which also hold when
+    T is diagonalizable.
 
     Args:
-        case_int: Case identifier (-1 to 5)
-        idx_t: Indices of systems belonging to this case
-        T_sub: Subset of matrices for this case
-        sorted_sub: Sorted eigenvalues for this case
-        dtype_out: Output dtype
-        device: Device for computation
+        n_distinct: Number of distinct eigenvalues (1-3), or 0 for the scipy fallback
+        T_sub: Matrices of shape (n, 3, 3)
+        sorted_sub: Sorted eigenvalues of shape (n, 3), exactly equal within a cluster
         num_tol: Numerical tolerance
 
     Returns:
         Computed matrix logarithms for the subset
     """
-    if case_int == -1:  # Fallback to scipy for complex eigenvalues
-        n_sub = idx_t.numel()
-        result = torch.zeros_like(T_sub)
-        for i in range(n_sub):
-            result[i] = matrix_log_scipy(T_sub[i].cpu()).to(device)
-    elif case_int <= 2:  # Cases 1a, 1b, 1c
-        lam = sorted_sub[:, 0:1].unsqueeze(-1).to(dtype_out)
-        case1_funcs = {
-            0: lambda: _matrix_log_case1a(T_sub, lam),
-            1: lambda: _matrix_log_case1b(T_sub, lam, num_tol),
-            2: lambda: _matrix_log_case1c(T_sub, lam, num_tol),
-        }
-        result = case1_funcs[case_int]()
-    elif case_int <= 4:  # Cases 2a, 2b
-        d = sorted_sub[:, 1:2] - sorted_sub[:, 0:1]
-        lam_rep = (
-            torch.where(d <= num_tol, sorted_sub[:, 0:1], sorted_sub[:, 2:3])
-            .unsqueeze(-1)
-            .to(dtype_out)
+    eig = sorted_sub.unsqueeze(-1).to(T_sub.dtype)  # (n, 3, 1)
+    if n_distinct == 0:  # scipy fallback, e.g. for complex eigenvalues
+        return torch.stack(
+            [matrix_log_scipy(mat.cpu()).to(T_sub.device) for mat in T_sub]
         )
-        mu_val = (
-            torch.where(d <= num_tol, sorted_sub[:, 2:3], sorted_sub[:, 0:1])
-            .unsqueeze(-1)
-            .to(dtype_out)
-        )
-        case2_func = _matrix_log_case2a if case_int == 3 else _matrix_log_case2b
-        result = case2_func(T_sub, lam_rep, mu_val, num_tol)
-    else:  # Case 3: three distinct eigenvalues
-        lam = sorted_sub[:, 0:1].unsqueeze(-1).to(dtype_out)
-        mu_val = sorted_sub[:, 1:2].unsqueeze(-1).to(dtype_out)
-        nu_val = sorted_sub[:, 2:3].unsqueeze(-1).to(dtype_out)
-        result = _matrix_log_case3(T_sub, lam, mu_val, nu_val, num_tol)
-    return result
+    if n_distinct == 1:
+        return _matrix_log_case1c(T_sub, eig[:, 0:1], num_tol)
+    if n_distinct == 2:
+        low_repeated = eig[:, 1:2] == eig[:, 0:1]
+        lam_rep = torch.where(low_repeated, eig[:, 0:1], eig[:, 2:3])
+        mu_val = torch.where(low_repeated, eig[:, 2:3], eig[:, 0:1])
+        return _matrix_log_case2b(T_sub, lam_rep, mu_val, num_tol)
+    return _matrix_log_case3(T_sub, eig[:, 0:1], eig[:, 1:2], eig[:, 2:3], num_tol)
 
 
 @dcite("10.1007/s10659-008-9169-x")
@@ -638,7 +476,6 @@ def _matrix_log_33(T: torch.Tensor, dtype: torch.dtype = torch.float64) -> torch
     elif T.shape[1:] != (3, 3):
         raise ValueError("Batched input must have shape (n_systems, 3, 3)")
 
-    device, dtype_out = T.device, T.dtype
     eigenvalues = torch.linalg.eigvals(T)
 
     # Check for complex eigenvalues - require scipy fallback
@@ -648,24 +485,27 @@ def _matrix_log_33(T: torch.Tensor, dtype: torch.dtype = torch.float64) -> torch
 
     # Sort eigenvalues once for all systems
     sorted_eig, _ = torch.sort(eigenvalues_real, dim=1)
-    diff = sorted_eig[:, 1:] - sorted_eig[:, :-1]
-    n_unique = 1 + (diff > num_tol).sum(dim=1)
+    # Eigenvalues closer than a relative tolerance count as repeated and are replaced
+    # by their cluster mean, so the confluent formulas apply. The distinct-eigenvalue
+    # formulas divide by eigenvalue gaps, losing ~eps/gap, while treating a cluster
+    # as repeated costs ~gap**2. eps**(1/3) balances the two.
+    rel_tol = torch.finfo(T.dtype).eps ** (1 / 3)
+    pair_scale = torch.maximum(sorted_eig[:, 1:].abs(), sorted_eig[:, :-1].abs())
+    repeated = sorted_eig.diff(dim=1) <= rel_tol * pair_scale
+    cluster = torch.cat([torch.zeros_like(repeated[:, :1]), ~repeated], dim=1).cumsum(1)
+    same_cluster = (cluster.unsqueeze(-1) == cluster.unsqueeze(-2)).to(T.dtype)
+    sorted_eig = (same_cluster @ sorted_eig.unsqueeze(-1)).squeeze(-1)
+    sorted_eig = sorted_eig / same_cluster.sum(dim=-1)
+    n_unique = 1 + (~repeated).sum(dim=1)
     valid = ~has_complex_eig & torch.isfinite(eigenvalues_real).all(dim=1)
 
-    # Determine case for each system
-    case_indices = _determine_matrix_log_cases(
-        T, sorted_eig, diff, n_unique, valid, num_tol
-    )
-
-    # Process each case
+    # Number of distinct eigenvalues per system, 0 for the scipy fallback
+    case_indices = torch.where(valid, n_unique, 0)
     out = torch.zeros_like(T)
-    for case_int in range(-1, 6):
-        mask = case_indices == case_int
-        if not mask.any():
-            continue
-        idx_t = mask.nonzero(as_tuple=True)[0]
+    for n_distinct in case_indices.unique().tolist():
+        idx_t = (case_indices == n_distinct).nonzero(as_tuple=True)[0]
         out[idx_t] = _process_matrix_log_case(
-            case_int, idx_t, T[idx_t], sorted_eig[idx_t], dtype_out, device, num_tol
+            n_distinct, T[idx_t], sorted_eig[idx_t], num_tol
         )
 
     return out.squeeze(0) if unbatched else out
