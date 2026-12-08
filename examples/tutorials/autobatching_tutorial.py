@@ -267,10 +267,6 @@ final_states = batcher.restore_original_order(all_converged_states)
 # Verify all states were processed
 assert len(final_states) == total_states
 
-# Note that the fire_state has been modified in place (from last loop iteration)
-assert fire_state is not None
-assert fire_state.n_systems == 0
-
 
 # %%
 fire_state.n_systems

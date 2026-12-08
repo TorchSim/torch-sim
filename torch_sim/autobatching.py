@@ -21,8 +21,9 @@ Notes:
 """
 
 import logging
+from collections import deque
 from collections.abc import Callable, Iterator, Sequence
-from itertools import chain
+from itertools import accumulate, chain
 from typing import Any, get_args
 
 import torch
@@ -30,7 +31,12 @@ import torch
 import torch_sim as ts
 from torch_sim.models.interface import ModelInterface
 from torch_sim.neighbors import torchsim_nl
-from torch_sim.state import SimState, detach_state_graph
+from torch_sim.state import (
+    SimState,
+    _select_systems,
+    _slice_system_range,
+    detach_state_graph,
+)
 from torch_sim.typing import MemoryScaling
 
 
@@ -38,9 +44,15 @@ logger = logging.getLogger(__name__)
 
 # Substrings used to recognise out-of-memory errors raised during the memory
 # estimation forward passes. Different backends word this differently: PyTorch
-# raises "CUDA out of memory", while Warp-based neighbor lists (e.g. the
-# nvalchemiops kernels used by ORB v3) raise "Failed to allocate <n> bytes".
-DEFAULT_OOM_ERROR_MESSAGES = ("CUDA out of memory", "Failed to allocate")
+# raises "CUDA out of memory", cuequivariance raises "out of memory", and
+# Warp-based neighbor lists (e.g. the nvalchemiops kernels used by ORB v3) raise
+# "Failed to allocate <n> bytes".
+DEFAULT_OOM_ERROR_MESSAGES = ("out of memory", "Failed to allocate")
+
+# Atoms per neighbor-list pass when computing n_edges scalers. Alchemiops holds
+# fixed-width buffers of ~4.4 KiB per atom at a 6 A cutoff, so this caps the
+# pass at about 1 GiB however large the state is.
+N_EDGES_MAX_ATOMS_PER_CHUNK = 250_000
 
 
 def to_constant_volume_bins(  # noqa: C901
@@ -93,6 +105,8 @@ def to_constant_volume_bins(  # noqa: C901
 
     if not hasattr(items, "__len__"):
         raise TypeError("items must be iterable")
+    if lower_bound is not None and upper_bound is not None and lower_bound >= upper_bound:
+        raise ValueError("lower_bound is greater or equal to upper_bound")
     if len(items) == 0:
         return []
 
@@ -218,14 +232,17 @@ def determine_max_batch_size(
         oom_error_message (str | list[str]): String or list of strings to match in
             RuntimeError messages to identify out-of-memory errors. If any
             listed substring appears in the error, it is treated as OOM.
-            Defaults to ``("CUDA out of memory", "Failed to allocate")``.
+            torch.cuda.OutOfMemoryError is always treated as OOM.
+            Defaults to ``("out of memory", "Failed to allocate")``.
 
     Returns:
         int: Maximum number of batches that fit in GPU memory.
 
     Raises:
-        RuntimeError: If a RuntimeError occurs that doesn't match any of the
-            specified OOM error messages.
+        RuntimeError: If a RuntimeError occurs that is not a
+            torch.cuda.OutOfMemoryError and doesn't match any of the specified
+            OOM error messages, or if the first batch size already runs out of
+            memory.
 
     Example::
 
@@ -237,6 +254,11 @@ def determine_max_batch_size(
     Notes:
         The function returns a batch size slightly smaller than the actual maximum
         (with a safety margin) to avoid operating too close to memory limits.
+
+        On CUDA devices the caching allocator is released before returning, so that
+        separately-allocating backends - such as the Warp/cudaMallocAsync pool behind
+        the alchemiops neighbor lists - are not starved by memory the probe left
+        cached.
     """
     # Convert oom_error_message to list if it's a string
     if isinstance(oom_error_message, str):
@@ -249,41 +271,80 @@ def determine_max_batch_size(
     ) * state.n_atoms <= max_atoms:
         sizes.append(next_size)
 
-    for sys_idx in range(len(sizes)):
-        n_systems = sizes[sys_idx]
-        concat_state = ts.concatenate_states([state] * n_systems)
+    try:
+        for sys_idx in range(len(sizes)):
+            n_systems = sizes[sys_idx]
+            concat_state = ts.concatenate_states([state] * n_systems)
 
-        try:
-            measure_model_memory_forward(concat_state, model)
-        except Exception as exc:
-            exc_str = str(exc)
-            # Check if any of the OOM error messages match
-            if any(msg in exc_str for msg in oom_error_message):
-                safe_size = sizes[max(0, sys_idx - 2)]
-                logger.debug(
-                    "OOM at %d systems (%d atoms), returning safe batch size %d",
-                    n_systems,
-                    concat_state.n_atoms,
-                    safe_size,
-                )
-                return safe_size
+            try:
+                measure_model_memory_forward(concat_state, model)
+            except Exception as exc:
+                exc_str = str(exc)
+                # Check the OOM exception type or any of the OOM error messages
+                if isinstance(exc, torch.cuda.OutOfMemoryError) or any(
+                    msg in exc_str for msg in oom_error_message
+                ):
+                    if sys_idx == 0:
+                        raise RuntimeError(
+                            f"A batch of {n_systems} system(s) with "
+                            f"{concat_state.n_atoms} atoms does not fit on the device."
+                        ) from exc
+                    safe_size = sizes[max(0, sys_idx - 2)]
+                    logger.debug(
+                        "OOM at %d systems (%d atoms), returning safe batch size %d",
+                        n_systems,
+                        concat_state.n_atoms,
+                        safe_size,
+                    )
+                    return safe_size
 
-            # Not an OOM error - re-raise
-            raise
+                # Not an OOM error - re-raise
+                raise
 
-    return sizes[-1]
+        return sizes[-1]
+    finally:
+        # The probing above deliberately grows batches until an OOM, which
+        # leaves PyTorch's caching allocator holding most of the device memory.
+        # Release it on every exit path, including the OOM return above: a
+        # separate allocator - such as the Warp/cudaMallocAsync pool behind the
+        # alchemiops neighbor lists - draws from what PyTorch is not holding, so
+        # it can otherwise fail to allocate even a few bytes on the next call.
+        if torch.cuda.is_available():  # pragma: no cover
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
 
 
-def _n_edges_scalers(state: SimState, cutoff: float) -> list[float]:
-    """Return per-system edge counts from the neighbor list as memory scalers."""
-    _, system_mapping, _ = torchsim_nl(
-        positions=state.positions,
-        cell=state.cell,
-        pbc=state.pbc,
-        cutoff=cutoff,
-        system_idx=state.system_idx,
-    )
-    return system_mapping.bincount(minlength=state.n_systems).float().tolist()
+def _n_edges_scalers(
+    state: SimState,
+    cutoff: float,
+    max_atoms_per_chunk: int = N_EDGES_MAX_ATOMS_PER_CHUNK,
+) -> list[float]:
+    """Return per-system edge counts from the neighbor list as memory scalers.
+
+    The neighbor list runs over contiguous runs of systems holding at most
+    ``max_atoms_per_chunk`` atoms, so peak memory does not grow with the size of
+    the state. A system larger than the bound runs alone. Edge counts do not
+    depend on other systems, so the result equals a single pass over the state.
+    """
+    n_atoms_per_system = state.n_atoms_per_system.tolist()
+    n_systems = len(n_atoms_per_system)
+    scalers: list[float] = []
+    s0 = a0 = 0
+    while s0 < n_systems:
+        s1, a1 = s0 + 1, a0 + n_atoms_per_system[s0]
+        while s1 < n_systems and a1 - a0 + n_atoms_per_system[s1] <= max_atoms_per_chunk:
+            a1 += n_atoms_per_system[s1]
+            s1 += 1
+        _, system_mapping, _ = torchsim_nl(
+            positions=state.positions[a0:a1],
+            cell=state.cell[s0:s1],
+            pbc=state.pbc[s0:s1],
+            cutoff=cutoff,
+            system_idx=state.system_idx[a0:a1] - s0,
+        )
+        scalers.extend(system_mapping.bincount(minlength=s1 - s0).float().tolist())
+        s0, a0 = s1, a1
+    return scalers
 
 
 def calculate_memory_scalers(
@@ -351,7 +412,7 @@ def calculate_memory_scalers(
         for system_idx in range(state.n_systems):
             system_state = state[system_idx]
             if system_state.pbc.all().item():
-                volume = torch.abs(torch.linalg.det(system_state.cell[0])) / 1000
+                volume = system_state.volume[0] / 1000
             else:
                 bbox = (
                     system_state.positions.max(dim=0).values
@@ -371,6 +432,34 @@ def calculate_memory_scalers(
     )
 
 
+def _group_memory_scalers(
+    state: SimState, memory_scales_with: MemoryScaling, cutoff: float
+) -> list[float]:
+    """Sum the memory scalers of the systems in each optimizer group."""
+    system_scalers = calculate_memory_scalers(state, memory_scales_with, cutoff)
+    if state.n_groups == state.n_systems:
+        return system_scalers
+    group_scalers = [0.0] * state.n_groups
+    for group, scaler in zip(state.group_idx.tolist(), system_scalers, strict=True):
+        group_scalers[group] += scaler
+    return group_scalers
+
+
+def _group_system_offsets(state: SimState) -> list[int]:
+    """Index of the first system of every optimizer group, followed by n_systems."""
+    group_sizes = torch.bincount(state.group_idx, minlength=state.n_groups).tolist()
+    return [0, *accumulate(group_sizes)]
+
+
+def _systems_of_groups(group_ids: Sequence[int], offsets: Sequence[int]) -> list[int]:
+    """Systems of the given optimizer groups, group by group."""
+    return [
+        sys_idx
+        for group_id in group_ids
+        for sys_idx in range(offsets[group_id], offsets[group_id + 1])
+    ]
+
+
 def estimate_max_memory_scaler(
     states: SimState | Sequence[SimState],
     model: ModelInterface,
@@ -385,12 +474,13 @@ def estimate_max_memory_scaler(
 
     Args:
         states (SimState | Sequence[SimState]): Batched state or list of states.
-            Individual systems are accessed via ``states[idx]`` (integer
-            indexing), so only the two extreme states are materialized.
+            Only the two extreme optimizer groups of a batched state, or the two
+            extreme states of a list, are materialized.
         model (ModelInterface): Model to test with, implementing the ModelInterface
             protocol.
-        metric_values (list[float]): Corresponding metric values for each state,
-            as calculated by calculate_memory_scalers().
+        metric_values (list[float]): One metric value per optimizer group of a
+            batched state (one per system by default, as calculated by
+            calculate_memory_scalers()), or one per state of a list.
         **kwargs: Additional keyword arguments passed to determine_max_batch_size.
 
     Returns:
@@ -409,14 +499,21 @@ def estimate_max_memory_scaler(
         to find a conservative estimate that works across varying system sizes.
         The returned value will be the minimum of the two estimates.
     """
-    metric_values = torch.tensor(metric_values)
-
-    # select one state with the min n_atoms
-    min_metric = metric_values.min()
-    max_metric = metric_values.max()
-
-    min_state = states[int(metric_values.argmin())]
-    max_state = states[int(metric_values.argmax())]
+    # with the float32 default, a single system's limit could round below its own metric
+    metric_tensor = torch.as_tensor(metric_values, dtype=torch.float64)
+    min_metric, max_metric = metric_tensor.min(), metric_tensor.max()
+    min_idx, max_idx = int(metric_tensor.argmin()), int(metric_tensor.argmax())
+    if isinstance(states, SimState):
+        if len(metric_tensor) != states.n_groups:
+            raise ValueError(
+                f"Expected one metric value per optimizer group ({states.n_groups}), "
+                f"got {len(metric_tensor)}"
+            )
+        offsets = _group_system_offsets(states)
+        min_state = states[_systems_of_groups([min_idx], offsets)]
+        max_state = states[_systems_of_groups([max_idx], offsets)]
+    else:
+        min_state, max_state = states[min_idx], states[max_idx]
 
     print(  # noqa: T201
         "Model Memory Estimation: Estimating memory from worst case of "
@@ -424,17 +521,13 @@ def estimate_max_memory_scaler(
         f"and {max_state.n_systems} batches, and smallest system has "
         f"{min_state.n_atoms} atoms and {min_state.n_systems} batches.",
     )
-    min_state_max_batches = determine_max_batch_size(min_state, model, **kwargs)
-    max_state_max_batches = determine_max_batch_size(max_state, model, **kwargs)
 
-    # The probing above deliberately grows batches until an OOM, which leaves
-    # PyTorch's caching allocator holding most of the device memory. Release it
-    # so the real optimization run - and in particular any separate allocator
-    # such as the Warp/cudaMallocAsync pool used by ORB's neighbor lists - is
-    # not starved on the first real forward pass.
-    if torch.cuda.is_available():  # pragma: no cover
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
+    # determine_max_batch_size releases the caching allocator on its way out, so
+    # the device is already handed back before the real optimization run starts.
+    min_state_max_batches = determine_max_batch_size(min_state, model, **kwargs)
+    if max_idx == min_idx:
+        return min_state_max_batches * min_metric.item()
+    max_state_max_batches = determine_max_batch_size(max_state, model, **kwargs)
 
     return min(
         min_state_max_batches * min_metric.item(),
@@ -460,9 +553,8 @@ class BinningAutoBatcher[T: SimState]:
         max_atoms_to_try (int): Maximum number of atoms to try when estimating memory.
         memory_scalers (list[float]): Memory scaling metrics for each state.
         index_to_scaler (dict): Mapping from state index to its scaling metric.
-        index_bins (list[list[int]]): Groups of state indices that can be batched
-            together.
-        batched_states (list[list[SimState]]): Grouped states ready for batching.
+        index_bins (list[list[int]]): Optimizer groups (one per state by default)
+            that are batched together.
         current_state_bin (int): Index of the current batch being processed.
 
     Example::
@@ -524,7 +616,7 @@ class BinningAutoBatcher[T: SimState]:
             oom_error_message (str | list[str]): String or list of strings to match in
                 RuntimeError messages to identify out-of-memory errors. If any
                 listed substring appears in the error, it is treated as OOM.
-                Defaults to ``("CUDA out of memory", "Failed to allocate")``.
+                Defaults to ``("out of memory", "Failed to allocate")``.
         """
         self.max_memory_scaler = max_memory_scaler
         self.max_atoms_to_try = max_atoms_to_try
@@ -544,9 +636,9 @@ class BinningAutoBatcher[T: SimState]:
 
         Args:
             states (SimState | list[SimState]): Collection of states to batch. Either a
-                list of individual SimState objects or a single batched SimState that
-                will be split into individual states. Each SimState has shape
-                information specific to its instance.
+                list of individual SimState objects or a single batched SimState. The
+                batcher works in units of optimizer groups (one per system by default),
+                so multi-system groups are kept together in the same batch.
 
         Returns:
             float: Maximum memory scaling metric that fits in GPU memory.
@@ -568,9 +660,10 @@ class BinningAutoBatcher[T: SimState]:
             will be restarted when this method is called.
         """
         batched = (
-            states if isinstance(states, SimState) else ts.concatenate_states(states)
+            ts.concatenate_states(states) if isinstance(states, Sequence) else states
         )
-        self.memory_scalers = calculate_memory_scalers(
+        self._batched = batched
+        self.memory_scalers = _group_memory_scalers(
             batched, self.memory_scales_with, self.cutoff
         )
         if not self.max_memory_scaler:
@@ -582,7 +675,11 @@ class BinningAutoBatcher[T: SimState]:
                 scale_factor=self.memory_scaling_factor,
                 oom_error_message=self.oom_error_message,
             )
-            self.max_memory_scaler = self.max_memory_scaler * self.max_memory_padding
+            # The probe of the largest system fit at least one copy of it, so the
+            # padding must not bring the limit below that system
+            self.max_memory_scaler = max(
+                self.max_memory_scaler * self.max_memory_padding, *self.memory_scalers
+            )
             logger.debug("Estimated max memory scaler: %.3g", self.max_memory_scaler)
 
         # verify that no systems are too large
@@ -590,7 +687,7 @@ class BinningAutoBatcher[T: SimState]:
         max_metric_idx = self.memory_scalers.index(max_metric_value)
         if max_metric_value > self.max_memory_scaler:
             raise ValueError(
-                f"Max metric of system with index {max_metric_idx} in states: "
+                f"Max metric of optimizer group with index {max_metric_idx} in states: "
                 f"{max(self.memory_scalers)} is greater than max_metric "
                 f"{self.max_memory_scaler}, please set a larger max_metric "
                 f"or run smaller systems metric."
@@ -600,14 +697,33 @@ class BinningAutoBatcher[T: SimState]:
         index_bins = to_constant_volume_bins(
             self.index_to_scaler, max_volume=self.max_memory_scaler
         )  # list[dict[original_index: int, memory_scale:float]]
-        # Convert to list of lists of indices
         self.index_bins = [list(batch.keys()) for batch in index_bins]
-        self.batched_states = [[batched[index_bin]] for index_bin in self.index_bins]
+        # Batches are sliced from the loaded state when they are requested
+        offsets = _group_system_offsets(batched)
+        self._bin_system_idx = [
+            _systems_of_groups(index_bin, offsets) for index_bin in self.index_bins
+        ]
+        # Later batches get their own seeds, so replicas don't replay one stream
+        parent_rng = torch.Generator(device=batched.device)
+        parent_rng.set_state(batched.rng.get_state())
+        self._bin_seeds: list[int | None] = [
+            None,
+            *(
+                int(
+                    torch.randint(
+                        2**62, (1,), generator=parent_rng, device=batched.device
+                    )
+                )
+                for _ in self.index_bins[1:]
+            ),
+        ]
         self.current_state_bin = 0
 
         logger.info(
-            "BinningAutoBatcher: %d systems → %d batch(es), max_memory_scaler=%.3g",
-            len(self.memory_scalers),
+            "BinningAutoBatcher: %d group(s) across %d system(s) → %d batch(es), "
+            "max_memory_scaler=%.3g",
+            batched.n_groups,
+            batched.n_systems,
             len(self.index_bins),
             self.max_memory_scaler,
         )
@@ -624,7 +740,7 @@ class BinningAutoBatcher[T: SimState]:
             tuple[T | None, list[int]]: A tuple containing:
                 - A concatenated SimState containing the next batch of states,
                   or None if no more batches
-                - List of indices of states in the current batch
+                - Indices of the batch's systems in the loaded states
 
         Example::
 
@@ -635,27 +751,25 @@ class BinningAutoBatcher[T: SimState]:
         """
         # TODO: need to think about how this intersects with reporting too
         # TODO: definitely a clever treatment to be done with iterators here
-        if self.current_state_bin < len(self.batched_states):
-            state_bin = self.batched_states[self.current_state_bin]
-            state = ts.concatenate_states(state_bin)
-            indices = (
-                self.index_bins[self.current_state_bin]
-                if self.current_state_bin < len(self.index_bins)
-                else []
-            )
+        if self.current_state_bin < len(self._bin_system_idx):
+            system_indices = self._bin_system_idx[self.current_state_bin]
+            state = self._batched[system_indices]
+            bin_seed = self._bin_seeds[self.current_state_bin]
+            if bin_seed is not None:
+                state.rng = bin_seed
             self.current_state_bin += 1
-            remaining = len(self.batched_states) - self.current_state_bin
+            remaining = len(self._bin_system_idx) - self.current_state_bin
             logger.info(
                 (
                     "BinningAutoBatcher: returning batch %d/%d with %d system(s), "
                     "%d batch(es) remaining"
                 ),
                 self.current_state_bin,
-                len(self.batched_states),
+                len(self._bin_system_idx),
                 state.n_systems,
                 remaining,
             )
-            return state, indices
+            return state, system_indices
         return None, []
 
     def __iter__(self) -> Iterator[tuple[T, list[int]]]:
@@ -700,8 +814,8 @@ class BinningAutoBatcher[T: SimState]:
 
         Args:
             batched_states (Sequence[SimState]): State batches to reorder. These can be
-                either concatenated batch states that will be split, or already
-                split individual states.
+                either concatenated batch states that will be split, or states already
+                split by optimizer group (``split_groups``).
 
         Returns:
             list[SimState]: States in their original order, with shape information
@@ -720,14 +834,16 @@ class BinningAutoBatcher[T: SimState]:
             ordered_results = batcher.restore_original_order(results)
 
         """
-        all_states = [state.split() for state in batched_states]
-        all_states = list(chain.from_iterable(all_states))
+        all_states = list(
+            chain.from_iterable(state.split_groups() for state in batched_states)
+        )
         original_indices = list(chain.from_iterable(self.index_bins))
 
         if len(all_states) != len(original_indices):
             raise ValueError(
-                f"Number of states ({len(all_states)}) does not match "
-                f"number of original indices ({len(original_indices)})"
+                f"Number of states ({len(all_states)}) does not match number of "
+                f"original indices ({len(original_indices)}). Split results by optimizer "
+                "group, not by system."
             )
 
         # sort states by original indices
@@ -745,9 +861,6 @@ class InFlightAutoBatcher[T: SimState]:
 
     To avoid a slow memory estimation step, set the `max_memory_scaler` to a
     known value.
-
-    .. image:: https://github.com/janosh/diagrams/raw/main/assets/in-flight-auto-batcher/in-flight-auto-batcher.svg
-       :alt: In-flight auto-batcher diagram
 
     Attributes:
         model (ModelInterface): Model used for memory estimation and processing.
@@ -832,7 +945,7 @@ class InFlightAutoBatcher[T: SimState]:
             oom_error_message (str | list[str]): String or list of strings to match in
                 RuntimeError messages to identify out-of-memory errors. If any
                 listed substring appears in the error, it is treated as OOM.
-                Defaults to ``("CUDA out of memory", "Failed to allocate")``.
+                Defaults to ``("out of memory", "Failed to allocate")``.
         """
         self.model = model
         self.memory_scales_with = memory_scales_with
@@ -854,9 +967,10 @@ class InFlightAutoBatcher[T: SimState]:
         Args:
             states (list[SimState] | Iterator[SimState] | SimState): Collection of
                 states to batch. Can be a list of individual SimState objects, an
-                iterator yielding SimState objects, or a single batched SimState
-                that will be split into individual states. Each SimState has shape
-                information specific to its instance.
+                iterator yielding SimState objects, or a single batched SimState.
+                A list or batched state is concatenated into one state, sized up
+                front and sliced lazily by optimizer group. An iterator is consumed
+                lazily, one item at a time as batch room frees up.
 
         Raises:
             ValueError: If any individual state has a memory scaling metric greater
@@ -877,14 +991,52 @@ class InFlightAutoBatcher[T: SimState]:
             This method resets the current state indices and completed state tracking,
             so any ongoing processing will be restarted when this method is called.
         """
-        if isinstance(states, SimState):
-            states = states.split()
-        self.states_iterator = iter(states)
+        self._batched: T | None = None
+        self.states_iterator: Iterator[T] | None = None
+        # Groups waiting for a batch: (group id, memory scaler, state of a streamed
+        # group, None for groups that are sliced from the loaded state)
+        self._pending: deque[tuple[int, float, T | None]] = deque()
+        if isinstance(states, SimState | Sequence):
+            batched = (
+                states if isinstance(states, SimState) else ts.concatenate_states(states)
+            )
+            self._batched = batched
+            self.memory_scalers = _group_memory_scalers(
+                batched, self.memory_scales_with, self.cutoff
+            )
+            self._group_offsets = _group_system_offsets(batched)
+            self._system_atom_offsets = [
+                0,
+                *accumulate(batched.n_atoms_per_system.tolist()),
+            ]
+            self._pending.extend(
+                (group_id, scaler, None)
+                for group_id, scaler in enumerate(self.memory_scalers)
+            )
+            # When all the states are known, estimate the limit over them as
+            # BinningAutoBatcher does. Lazy iterators instead probe the first group.
+            if not self.max_memory_scaler:
+                max_memory_scaler = estimate_max_memory_scaler(
+                    batched,
+                    self.model,
+                    self.memory_scalers,
+                    max_atoms=self.max_atoms_to_try,
+                    scale_factor=self.memory_scaling_factor,
+                    oom_error_message=self.oom_error_message,
+                )
+                # The probe of the largest group fit at least one copy of it, so the
+                # padding must not bring the limit below that group
+                self.max_memory_scaler = max(
+                    max_memory_scaler * self.max_memory_padding, *self.memory_scalers
+                )
+        else:
+            self.states_iterator = iter(states)
+            self.memory_scalers = []
+            self._group_offsets = [0]
+        self.iteration_count = [0] * len(self.memory_scalers)
 
         self.current_scalers = []
         self.current_idx = []
-        self.iterator_idx = 0
-        self.iteration_count = []  # Track attempts for each state
 
         self.completed_idx_og_order = []
 
@@ -892,45 +1044,73 @@ class InFlightAutoBatcher[T: SimState]:
         self._first_batch = self._get_first_batch()
         return self.max_memory_scaler
 
-    def _get_next_states(self) -> list[T]:
-        """Add states from the iterator until max_memory_scaler is reached.
+    def system_indices(self, group_ids: Sequence[int]) -> list[int]:
+        """Map optimizer group indices to the indices of their systems.
 
-        Pulls states from the iterator and adds them to the current batch until
-        adding another would exceed the maximum memory scaling metric.
+        Args:
+            group_ids (Sequence[int]): Group indices as found in ``current_idx`` and
+                ``completed_idx_og_order``.
 
         Returns:
-            list[SimState]: new states added to the batch.
+            list[int]: Indices of the groups' systems in the loaded states, group by
+                group.
         """
-        new_metrics: list[float] = []
+        return _systems_of_groups(group_ids, self._group_offsets)
+
+    def _peek_group(self) -> tuple[int, float, T | None] | None:
+        """Return the next pending group, pulling one item from the iterator if needed."""
+        while not self._pending and self.states_iterator is not None:
+            state = next(self.states_iterator, None)
+            if state is None:
+                self.states_iterator = None
+                break
+            scalers = _group_memory_scalers(state, self.memory_scales_with, self.cutoff)
+            for scaler, group_state in zip(scalers, state.split_groups(), strict=True):
+                self._pending.append((len(self.memory_scalers), scaler, group_state))
+                self.memory_scalers.append(scaler)
+                self.iteration_count.append(0)
+                self._group_offsets.append(
+                    self._group_offsets[-1] + group_state.n_systems
+                )
+        return self._pending[0] if self._pending else None
+
+    def _admit_groups(self) -> list[T]:
+        """Add pending groups to the batch while they fit the memory budget.
+
+        Returns:
+            list[T]: The states of the added groups.
+        """
+        if self.max_memory_scaler is None:
+            raise ValueError("max_memory_scaler must be set before adding groups")
+        total_scaler = sum(self.current_scalers)
         new_idx: list[int] = []
         new_states: list[T] = []
-        for state in self.states_iterator:
-            metric = calculate_memory_scalers(
-                state, self.memory_scales_with, self.cutoff
-            )[0]
-            if metric > self.max_memory_scaler:
+        while (pending := self._peek_group()) is not None:
+            group_id, scaler, group_state = pending
+            if scaler > self.max_memory_scaler:
                 raise ValueError(
-                    f"State {metric=} is greater than max_metric {self.max_memory_scaler}"
+                    f"State {scaler=} is greater than max_metric {self.max_memory_scaler}"
                     ", please set a larger max_metric or run smaller systems metric."
                 )
-            if (
-                sum(self.current_scalers) + sum(new_metrics) + metric
-                > self.max_memory_scaler
-            ):
-                # put the state back in the iterator
-                self.states_iterator = chain([state], self.states_iterator)
+            if total_scaler + scaler > self.max_memory_scaler:
                 break
-
-            new_metrics.append(metric)
-            new_idx.append(self.iterator_idx)
-            new_states.append(state)
-            # Initialize attempt counter for new state
-            self.iteration_count.append(0)
-            self.iterator_idx += 1
-
-        self.current_scalers.extend(new_metrics)
-        self.current_idx.extend(new_idx)
-
+            self._pending.popleft()
+            total_scaler += scaler
+            self.current_scalers.append(scaler)
+            self.current_idx.append(group_id)
+            new_idx.append(group_id)
+            if group_state is not None:
+                new_states.append(group_state)
+        if self._batched is not None and new_idx:
+            # pending groups are admitted in order, so they are consecutive systems
+            return [
+                _slice_system_range(
+                    self._batched,
+                    self._group_offsets[new_idx[0]],
+                    self._group_offsets[new_idx[-1] + 1],
+                    self._system_atom_offsets,
+                )
+            ]
         return new_states
 
     def _delete_old_states(self, completed_idx: list[int]) -> None:
@@ -960,18 +1140,13 @@ class InFlightAutoBatcher[T: SimState]:
         Returns:
             T: first batch of states.
         """
-        # we need to sample a state and use it to estimate the max metric
-        # for the first batch
-        first_state = next(self.states_iterator)
-        first_metric = calculate_memory_scalers(first_state, self.memory_scales_with)[0]
-        self.current_scalers += [first_metric]
-        self.current_idx += [0]
-        self.iteration_count.append(0)  # Initialize attempt counter for first state
-        self.iterator_idx += 1
-
-        # if max_metric is not set, estimate it
-        has_max_metric = bool(self.max_memory_scaler)
-        if not has_max_metric:
+        pending = self._peek_group()
+        if pending is None:
+            raise ValueError("Cannot batch an empty collection of states")
+        _, first_scaler, first_state = pending
+        if not self.max_memory_scaler and first_state is not None:
+            # A lazy iterator can't be surveyed up front: probe the first group to
+            # size the first batch, then refine the limit over the admitted groups.
             n_systems = determine_max_batch_size(
                 first_state,
                 self.model,
@@ -979,33 +1154,35 @@ class InFlightAutoBatcher[T: SimState]:
                 scale_factor=self.memory_scaling_factor,
                 oom_error_message=self.oom_error_message,
             )
-            self.max_memory_scaler = n_systems * first_metric * 0.8
-
-        states = self._get_next_states()
-        all_states = [first_state, *states]
-
-        if not has_max_metric:
-            self.max_memory_scaler = estimate_max_memory_scaler(
-                all_states,
+            # At least one copy of the first state fit
+            self.max_memory_scaler = max(n_systems * first_scaler * 0.8, first_scaler)
+            states = self._admit_groups()
+            max_memory_scaler = estimate_max_memory_scaler(
+                states,
                 self.model,
                 self.current_scalers,
                 max_atoms=self.max_atoms_to_try,
                 scale_factor=self.memory_scaling_factor,
                 oom_error_message=self.oom_error_message,
             )
-            self.max_memory_scaler = self.max_memory_scaler * self.max_memory_padding
-            newer_states = self._get_next_states()
-            all_states.extend(newer_states)
+            # The probe of the largest group fit at least one copy of it, so the
+            # padding must not bring the limit below that group
+            self.max_memory_scaler = max(
+                max_memory_scaler * self.max_memory_padding, *self.current_scalers
+            )
+            states += self._admit_groups()
             logger.debug(
                 "InFlightAutoBatcher: estimated max_memory_scaler=%.3g",
                 self.max_memory_scaler,
             )
+        else:
+            states = self._admit_groups()
 
         logger.info(
-            "InFlightAutoBatcher: starting with %d system(s) in first batch",
-            len(all_states),
+            "InFlightAutoBatcher: starting with %d group(s) in first batch",
+            len(self.current_idx),
         )
-        return ts.concatenate_states(all_states)
+        return ts.concatenate_states(states)
 
     def next_batch(  # noqa: C901
         self, updated_state: T | None, convergence_tensor: torch.Tensor | None
@@ -1021,8 +1198,9 @@ class InFlightAutoBatcher[T: SimState]:
                 for the first call. Contains shape information specific to the SimState
                 instance.
             convergence_tensor (torch.Tensor | None): Boolean tensor with shape
-                [n_systems] indicating which states have converged (True) or not
-                (False). Should be None only for the first call.
+                [n_systems] on any device indicating which states have converged
+                (True) or not (False). Should be None only for the first call. It is
+                read, never modified.
 
         Returns:
             tuple[SimState | None, list[SimState]]: (next_batch, completed_states)
@@ -1030,8 +1208,8 @@ class InFlightAutoBatcher[T: SimState]:
                 and completed_states is a list of SimState objects.
 
         Raises:
-            AssertionError: If convergence_tensor doesn't match the expected shape or
-                if other validation checks fail.
+            ValueError: If the state or convergence_tensor is missing or misshapen.
+            TypeError: If convergence_tensor is not boolean.
 
         Example::
 
@@ -1075,22 +1253,42 @@ class InFlightAutoBatcher[T: SimState]:
             raise ValueError(f"{len(convergence_tensor.shape)=} != 1")
         if updated_state.n_systems <= 0:
             raise ValueError(f"{updated_state.n_systems=} <= 0")
-
-        # Increment attempt counters and check for max attempts in a single loop
-        for cur_idx, abs_idx in enumerate(self.current_idx):
+        if convergence_tensor.dtype != torch.bool:
+            raise TypeError(
+                f"convergence_tensor must be boolean, got {convergence_tensor.dtype}"
+            )
+        for abs_idx in self.current_idx:
             self.iteration_count[abs_idx] += 1
-            if self.max_iterations is not None and (
-                self.iteration_count[abs_idx] >= self.max_iterations
-            ):
-                # Force convergence for states that have reached max attempts
-                convergence_tensor[cur_idx] = torch.tensor(True)  # noqa: FBT003
 
-        completed_idx = torch.where(convergence_tensor)[0].tolist()
-
-        completed_states = updated_state.pop(completed_idx)
+        # A group completes once all of its systems have converged or once it has
+        # run max_iterations times (current_idx lists the groups in batch order)
+        group_idx, device = updated_state.group_idx, updated_state.device
+        n_unconverged = torch.zeros(
+            updated_state.n_groups, device=device, dtype=torch.int64
+        ).index_add(0, group_idx, (~convergence_tensor.to(device)).long())
+        group_done = n_unconverged == 0
+        if self.max_iterations is not None:
+            group_done |= torch.tensor(
+                [
+                    self.iteration_count[idx] >= self.max_iterations
+                    for idx in self.current_idx
+                ],
+                device=device,
+            )
+        completed_idx = torch.where(group_done)[0].tolist()
+        completed_states: list[T] = []
+        remaining: T | None = updated_state
+        if completed_idx:
+            system_done = group_done[group_idx]
+            completed_states = _select_systems(updated_state, system_done).split_groups()
+            remaining = (
+                _select_systems(updated_state, ~system_done)
+                if len(completed_idx) < updated_state.n_groups
+                else None
+            )
 
         # Drop any retained autograd graph before these states are accumulated
-        # for the rest of the run. A popped state preserves grad_fn, and models
+        # for the rest of the run. A sliced state preserves grad_fn, and models
         # such as UMA return a graph-carrying energy, so without this each
         # completed state would pin its swap's full forward graph - leaking GPU
         # memory (one graph per finished system) until the device fills.
@@ -1102,10 +1300,10 @@ class InFlightAutoBatcher[T: SimState]:
         completed_idx.sort(reverse=True)
 
         self._delete_old_states(completed_idx)
-        next_states = self._get_next_states()
+        new_states = self._admit_groups()
 
         logger.info(
-            "InFlightAutoBatcher: %d state(s) completed, %d state(s) remaining in batch",
+            "InFlightAutoBatcher: %d group(s) completed, %d group(s) remaining in batch",
             len(completed_states),
             len(self.current_idx),
         )
@@ -1113,13 +1311,10 @@ class InFlightAutoBatcher[T: SimState]:
         # there are no states left to run, return the completed states
         if not self.current_idx:
             return None, completed_states
-
-        # concatenate remaining state with next states
-        if updated_state.n_systems > 0:
-            next_states = [updated_state, *next_states]
-        next_batch = ts.concatenate_states(next_states)
-
-        return next_batch, completed_states
+        if remaining is not None and not new_states:
+            return remaining, completed_states
+        next_states = [remaining, *new_states] if remaining is not None else new_states
+        return ts.concatenate_states(next_states), completed_states
 
     def restore_original_order(self, completed_states: Sequence[T]) -> list[T]:
         """Reorder completed states back to their original sequence.

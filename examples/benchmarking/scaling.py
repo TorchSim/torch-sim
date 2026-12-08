@@ -27,8 +27,8 @@ from torch_sim.models.mace import MaceModel
 from torch_sim.telemetry import configure_logging, get_logger
 
 
-configure_logging(log_file="8_bechmarking.log")
-log = get_logger(name="8_bechmarking")
+configure_logging(log_file="8_benchmarking.log")
+log = get_logger(name="8_benchmarking")
 
 SMOKE_TEST = os.getenv("CI") is not None
 
@@ -57,7 +57,7 @@ MEMORY_SCALES_WITH = "n_atoms_x_density"
 def load_mace_model(device: torch.device) -> MaceModel:
     """Load MACE model for benchmarking."""
     loaded_model = mace_mp(
-        model="medium",
+        model="medium-mpa-0",
         return_raw_model=True,
         default_dtype="float64",
         device=str(device),

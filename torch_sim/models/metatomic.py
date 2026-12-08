@@ -9,9 +9,7 @@ from typing import Any
 
 
 try:
-    from metatomic_torchsim import (  # pyright: ignore[reportMissingImports]
-        MetatomicModel as _MetatomicTorchSimModel,
-    )
+    from metatomic_torchsim import MetatomicModel as _MetatomicTorchSimModel  # pyright: ignore[reportMissingImports]
 
     from torch_sim.state import SimState, _to_legacy_pbc_state
 

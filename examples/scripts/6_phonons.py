@@ -58,7 +58,7 @@ log.info("SECTION 1: Structure Relaxation")
 
 # Load the MACE model
 loaded_model = mace_mp(
-    model="medium",
+    model="medium-mpa-0",
     return_raw_model=True,
     default_dtype=str(dtype).removeprefix("torch."),
     device=str(device),
@@ -205,7 +205,7 @@ try:
     bands_dict = ph.get_band_structure_dict()
     log.info("Phonon band structure calculated:")
     log.info(f"  Number of paths: {len(bands_dict['frequencies'])}")
-    log.info(f"  Number of bands: {len(bands_dict['frequencies'][0][0])}")
+    log.info(f"  Number of bands: {len(bands_dict['frequencies'][0][0])}")  # ty: ignore[not-subscriptable]
 
     # Visualize if not in CI mode
     if not SMOKE_TEST:

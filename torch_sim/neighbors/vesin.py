@@ -23,9 +23,9 @@ try:
     from vesin_torch import NeighborList as VesinNeighborListTorch
 except ImportError:
     try:
-        from vesin.torch import NeighborList as VesinNeighborListTorch
+        from vesin.torch import NeighborList as VesinNeighborListTorch  # ty: ignore[import-not-found]
     except ImportError:
-        VesinNeighborListTorch = None  # ty: ignore[conflicting-declarations]
+        VesinNeighborListTorch = None
 
 VESIN_AVAILABLE = VesinNeighborList is not None
 VESIN_TORCHSCRIPT_AVAILABLE = VesinNeighborListTorch is not None
@@ -80,7 +80,7 @@ if VESIN_AVAILABLE:
         """
         if VesinNeighborList is None:
             raise RuntimeError(
-                "vesin is not installed. Install it with: [uv] pip install vesin"
+                "vesin is not installed. Install it with: uv pip install vesin"
             )
         device = positions.device
         dtype = positions.dtype
@@ -107,6 +107,7 @@ if VESIN_AVAILABLE:
             cell_sys = cell[sys_idx]
 
             # Calculate neighbor list for this system
+            # vesin>=0.6 makes cutoff keyword-only
             neighbor_list_fn = VesinNeighborList(
                 cutoff=float(cutoff), full_list=True, sorted=False
             )
@@ -176,7 +177,7 @@ else:
         **kwargs,  # noqa: ARG001
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when Vesin is not available."""
-        raise ImportError("Vesin is not installed. Install it with: pip install vesin")
+        raise ImportError("Vesin is not installed. Install it with: uv pip install vesin")
 
 
 if VESIN_TORCHSCRIPT_AVAILABLE:
@@ -250,7 +251,7 @@ if VESIN_TORCHSCRIPT_AVAILABLE:
                 continue
 
             # Calculate neighbor list for this system
-            neighbor_list_fn = VesinNeighborListTorch(cutoff, full_list=True)
+            neighbor_list_fn = VesinNeighborListTorch(cutoff=cutoff, full_list=True)
 
             # Get the cell for this system
             cell_sys = cell[sys_idx]
@@ -316,4 +317,4 @@ else:
         **kwargs,  # noqa: ARG001
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when Vesin is not available."""
-        raise ImportError("Vesin is not installed. Install it with: pip install vesin")
+        raise ImportError("Vesin is not installed. Install it with: uv pip install vesin")
