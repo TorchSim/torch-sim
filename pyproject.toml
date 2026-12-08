@@ -143,8 +143,11 @@ flavor = "myst"
 # MD033: no inline HTML
 # MD034: bare URL used
 # MD041: first line in a file should be a top-level heading
-# MD057: relative links to docs/tutorials/*.ipynb, which the docs build generates
-disable = ["MD013", "MD033", "MD034", "MD041", "MD057"]
+disable = ["MD013", "MD033", "MD034", "MD041"]
+
+[tool.rumdl.per-file-ignores]
+# MD057: links to docs/tutorials/*.ipynb, which the docs build generates
+"docs/user/overview.md" = ["MD057"]
 
 [tool.typos.default.extend-words]
 arange = "arange"  # numpy

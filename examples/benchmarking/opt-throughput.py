@@ -59,7 +59,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model-path",
         default=None,
-        help="Path to model checkpoint. Uses MACE-MP-0 small if omitted.",
+        help="Path to model checkpoint. Downloads MACE-MP-0b small if omitted.",
     )
     parser.add_argument(
         "--optimizer",
