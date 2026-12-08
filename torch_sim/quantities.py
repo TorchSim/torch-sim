@@ -236,7 +236,7 @@ def compute_instantaneous_pressure_tensor(
             Zero-volume systems get no kinetic contribution.
 
     Returns:
-        torch.Tensor: Instanteneous internal pressure tesnor [n_systems, 3, 3]
+        torch.Tensor: Instantaneous internal pressure tensor [n_systems, 3, 3]
     """
     # Reshape for broadcasting
     inv_volumes = inverse_volume(volumes).view(-1, 1, 1)  # shape: (n_systems, 1, 1)

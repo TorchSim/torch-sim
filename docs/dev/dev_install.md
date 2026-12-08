@@ -17,32 +17,25 @@ To install TorchSim from source, clone the repository from [github](https://gith
 ```bash
 git clone https://github.com/torchsim/torch-sim
 cd torch-sim
-pip install . -e
+pip install -e .
 ```
 
 ### Installing prek
 
-If you're planning on contributing to the torch-sim source, you should also install
-the developer requirements with:
+If you're planning on contributing to the torch-sim source, install the developer
+dependency groups and the git hooks with [uv](https://docs.astral.sh/uv):
 
 ```bash
-pip install -e .
-prek install
-prek run --all-files
+uv sync
+uv run prek install
+uv run prek run --all-files
 ```
 
-The `prek` command will ensure that changes to the source code match the
-TorchSim style guidelines by running the `ruff` code linters and the `ty` type checker automatically with each commit. If you observe differences between running this locally
-and in CI then the most likely cause is that you have a `uv.lock` file causing differences
-for some dependencies that are unpinned.
-To resolve this, you can run:
-
-```bash
-uv sync -U
-```
-
-to ensure that all dependencies are latest for the unpinned dependencies which is the
-behavior that we see in CI.
+The hooks (configured under `[tool.prek]` in `pyproject.toml`) check that changes match
+the TorchSim style guidelines by running the `ruff` linter and formatter and the `ty`
+type checker with each commit. If they report differences from CI, a stale local
+`uv.lock` is the most likely cause: `uv sync -U` upgrades the unpinned dependencies to
+their latest versions, as CI uses.
 
 ## Running unit tests
 

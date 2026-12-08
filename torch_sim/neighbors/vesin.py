@@ -23,7 +23,7 @@ try:
     from vesin_torch import NeighborList as VesinNeighborListTorch
 except ImportError:
     try:
-        from vesin.torch import NeighborList as VesinNeighborListTorch
+        from vesin.torch import NeighborList as VesinNeighborListTorch  # ty: ignore[import-not-found]
     except ImportError:
         VesinNeighborListTorch = None
 

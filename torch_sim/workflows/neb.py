@@ -72,8 +72,12 @@ def _validate_endpoints(initial: SimState, final: SimState) -> None:
     ]:
         raise ValueError("Initial and final states must have matching constraints.")
     for con_init, con_final in zip(initial.constraints, final.constraints, strict=True):
-        if isinstance(con_init, AtomConstraint) and not torch.equal(
-            con_init.atom_idx.sort().values, con_final.atom_idx.sort().values
+        if (
+            isinstance(con_init, AtomConstraint)
+            and isinstance(con_final, AtomConstraint)
+            and not torch.equal(
+                con_init.atom_idx.sort().values, con_final.atom_idx.sort().values
+            )
         ):
             raise ValueError("Endpoint constraints must act on the same atoms.")
 

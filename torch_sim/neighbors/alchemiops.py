@@ -64,7 +64,7 @@ if ALCHEMIOPS_AVAILABLE:
         if _batch_naive_neighbor_list is None:
             raise RuntimeError("nvalchemiops neighbor list is unavailable")
 
-        res = _batch_naive_neighbor_list(
+        res = _batch_naive_neighbor_list(  # ty: ignore[not-callable]
             positions=positions,
             cutoff=cutoff,
             batch_idx=system_idx.to(torch.int32),
@@ -136,7 +136,7 @@ if ALCHEMIOPS_AVAILABLE:
         # Call alchemiops cell list
         if _batch_cell_list is None:
             raise RuntimeError("nvalchemiops cell list is unavailable")
-        res = _batch_cell_list(
+        res = _batch_cell_list(  # ty: ignore[not-callable]
             positions=positions,
             cutoff=cutoff,
             batch_idx=system_idx.to(torch.int32),

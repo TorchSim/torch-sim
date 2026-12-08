@@ -2367,7 +2367,7 @@ def compute_average_pressure_tensor(
         volumes (torch.Tensor): Volumes of the systems, shape (n_systems,)
 
     Returns:
-        torch.Tensor: Instanteneous internal pressure tesnor [n_systems, 3, 3]
+        torch.Tensor: Instantaneous internal pressure tensor [n_systems, 3, 3]
     """
     # Calculate virials: 2/V * (N_{atoms}k_B T / 2 - Virial_{tensor})
     n_systems = stress.shape[0]

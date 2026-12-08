@@ -185,7 +185,7 @@ class DSFCoulombModel(ModelInterface):
         energy = (out[0] * UnitConversion.e2_per_Ang_to_eV).to(self._dtype).detach()
         results: dict[str, torch.Tensor] = {"energy": energy}
         if self._compute_forces:
-            forces = out[1] * UnitConversion.e2_per_Ang_to_eV  # type: ignore[index]
+            forces = out[1] * UnitConversion.e2_per_Ang_to_eV  # ty: ignore[index-out-of-bounds]
             results["forces"] = forces.to(self._dtype).detach()
         if self._compute_stress:
             volumes = state.volume.unsqueeze(-1).unsqueeze(-1)
