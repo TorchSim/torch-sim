@@ -88,6 +88,7 @@ This release makes periodic boundary conditions per-system, adds batched climbin
 * Update the Steering Committee description in the governance docs by @CompRhys in [`9167a3a`](https://github.com/TorchSim/torch-sim/commit/9167a3a)
 
 ### 🧹 House-Keeping
+* Publish releases to PyPI from GitHub Actions with trusted publishing by @janosh in [#661](https://github.com/TorchSim/torch-sim/pull/661)
 * Treat test warnings as errors and type-check tests by @janosh in [#659](https://github.com/TorchSim/torch-sim/pull/659)
 * Enable ruff preview rules and drop cheap ignores by @janosh in [#658](https://github.com/TorchSim/torch-sim/pull/658)
 * Move hooks into `pyproject.toml`, bump them, add `ty` 1.3, typos and rumdl by @janosh in [#657](https://github.com/TorchSim/torch-sim/pull/657)
