@@ -56,6 +56,7 @@ class MockState:
         self.system_idx = torch.zeros(
             velocities.shape[0], device=device, dtype=torch.int64
         )
+        self.atomic_numbers = torch.ones_like(self.system_idx)
 
     def split(self) -> list["MockState"]:
         """Split state into multiple systems."""
@@ -636,6 +637,10 @@ def test_velocity_autocorrelation_batched(
     # autobatched runs swap systems in and out, which would mix their samples
     with pytest.raises(ValueError, match=r"atoms per system \[8\] after \[8, 32\]"):
         batched_calc(state.split()[0])
+    swapped = state.clone()  # equally sized systems, other elements
+    swapped.atomic_numbers = swapped.atomic_numbers.flip(0)
+    with pytest.raises(ValueError, match="or other atomic numbers"):
+        batched_calc(swapped)
 
 
 @pytest.fixture

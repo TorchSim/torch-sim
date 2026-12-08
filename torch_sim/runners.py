@@ -35,7 +35,7 @@ from torch_sim.optimizers import (
     Optimizer,
     OptimState,
 )
-from torch_sim.optimizers.cell_filters import get_cell_filter
+from torch_sim.optimizers.cell_filters import _setup_cell_factor, get_cell_filter
 from torch_sim.state import _CANONICAL_MODEL_KEYS, SimState, detach_state_graph
 from torch_sim.trajectory import TrajectoryReporter
 from torch_sim.typing import StateLike
@@ -137,7 +137,7 @@ def _resumes_optimizer_state(
     """Whether ``optimize`` continues from ``state`` instead of re-initializing.
 
     It continues only if ``state`` is what this optimizer's init would build with
-    ``init_kwargs`` (state type, cell filter and its pressure/strain settings), so
+    ``init_kwargs`` (state type, cell filter and the settings it stores), so
     chunked runs keep their velocities/Hessians, while e.g. adding a cell filter in a
     second relaxation stage, changing the pressure or switching optimizers
     re-initializes. Without ``init_kwargs`` any state of this optimizer continues.
@@ -152,13 +152,17 @@ def _resumes_optimizer_state(
         return type(state) is plain_type
     if type(state) is not cell_type or state.cell_filter != get_cell_filter(cell_filter):
         return False
-    # defaults of the cell filter inits
+    # the cell filter settings the state stores, with the filter inits' defaults
     eye = torch.eye(3, device=state.device, dtype=state.dtype)
     pressure = init_kwargs.get("scalar_pressure", 0.0) * eye
+    cell_factor = init_kwargs.get("cell_factor")
+    cell_factor = _setup_cell_factor(state, cell_factor, state.device, state.dtype)
     return (
         bool((state.pressure == pressure).all())
+        and bool((state.cell_factor == cell_factor).all())
         and state.hydrostatic_strain == init_kwargs.get("hydrostatic_strain", False)
         and state.constant_volume == init_kwargs.get("constant_volume", False)
+        and state.frechet_method == init_kwargs.get("frechet_method")
     )
 
 

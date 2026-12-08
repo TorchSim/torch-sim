@@ -1165,6 +1165,8 @@ def test_optimize_resumes_with_partial_batch(
 
 FRECHET = {"cell_filter": ts.CellFilter.frechet}
 FIRE, CELL_FIRE = ts.optimizers.FireState, ts.optimizers.CellFireState
+UNIT = {"cell_filter": ts.CellFilter.unit}
+FIRE_OPT = ts.Optimizer.fire
 
 
 @pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")
@@ -1177,48 +1179,33 @@ FIRE, CELL_FIRE = ts.optimizers.FireState, ts.optimizers.CellFireState
         "reinit",
     ),
     [
-        (None, ts.Optimizer.fire, None, FIRE, False),
-        (FRECHET, ts.Optimizer.fire, FRECHET, CELL_FIRE, False),
-        (FRECHET, ts.Optimizer.fire, None, CELL_FIRE, False),
-        (None, ts.Optimizer.fire, {"dt_start": 0.05}, FIRE, False),
-        (None, ts.Optimizer.fire, FRECHET, CELL_FIRE, True),
-        (
-            {"cell_filter": ts.CellFilter.unit},
-            ts.Optimizer.fire,
-            FRECHET,
-            CELL_FIRE,
-            True,
+        pytest.param(None, FIRE_OPT, None, FIRE, False, id="resume-fire"),
+        pytest.param(FRECHET, FIRE_OPT, FRECHET, CELL_FIRE, False, id="resume-cell"),
+        pytest.param(FRECHET, FIRE_OPT, None, CELL_FIRE, False, id="resume-no-kwargs"),
+        pytest.param(
+            None, FIRE_OPT, {"dt_start": 0.05}, FIRE, False, id="keep-initial-values"
         ),
-        (FRECHET, ts.Optimizer.fire, FRECHET | {"scalar_pressure": 0.1}, CELL_FIRE, True),
-        (
-            FRECHET,
-            ts.Optimizer.fire,
-            FRECHET | {"hydrostatic_strain": True},
-            CELL_FIRE,
-            True,
+        pytest.param(None, FIRE_OPT, FRECHET, CELL_FIRE, True, id="add-cell-filter"),
+        pytest.param(UNIT, FIRE_OPT, FRECHET, CELL_FIRE, True, id="switch-cell-filter"),
+        *(
+            pytest.param(
+                FRECHET, FIRE_OPT, FRECHET | change, CELL_FIRE, True, id=f"change-{key}"
+            )
+            for change in (
+                {"scalar_pressure": 0.1},
+                {"hydrostatic_strain": True},
+                {"constant_volume": True},
+                {"cell_factor": 5.0},
+                {"frechet_method": "BE"},
+            )
+            for key in change
         ),
-        (
-            FRECHET,
-            ts.Optimizer.fire,
-            FRECHET | {"constant_volume": True},
-            CELL_FIRE,
-            True,
+        pytest.param(
+            FRECHET, FIRE_OPT, {"cell_filter": None}, FIRE, True, id="drop-cell-filter"
         ),
-        (FRECHET, ts.Optimizer.fire, {"cell_filter": None}, FIRE, True),
-        (None, ts.Optimizer.bfgs, None, ts.optimizers.BFGSState, True),
-    ],
-    ids=[
-        "resume-fire",
-        "resume-same-cell-filter",
-        "resume-cell-filter-no-kwargs",
-        "resume-ignores-initial-values",
-        "add-cell-filter",
-        "switch-cell-filter",
-        "change-pressure",
-        "change-hydrostatic-strain",
-        "change-constant-volume",
-        "drop-cell-filter",
-        "switch-to-bfgs",
+        pytest.param(
+            None, ts.Optimizer.bfgs, None, ts.optimizers.BFGSState, True, id="to-bfgs"
+        ),
     ],
 )
 def test_optimize_from_optimizer_state(
@@ -1270,6 +1257,9 @@ def test_optimize_from_optimizer_state(
         pressure = kwargs.get("scalar_pressure", 0.0)
         eye = torch.eye(3, device=DEVICE, dtype=DTYPE)
         assert (second.pressure == pressure * eye).all()
+        cell_factor = kwargs.get("cell_factor", ar_supercell_sim_state.n_atoms)
+        assert second.cell_factor.flatten().tolist() == [cell_factor]
+        assert second.frechet_method == kwargs.get("frechet_method")
 
 
 def test_static_after_optimize(lj_model: LennardJonesModel) -> None:

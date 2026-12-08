@@ -326,7 +326,8 @@ class _WindowedAutoCorrelation:
         self.normalize = normalize
         self.window_count = 0  # completed correlation windows
         self._avg = torch.zeros(window_size, device=device)
-        self._atoms_per_system: torch.Tensor | None = None
+        # atoms per system and atomic numbers of the sampled systems
+        self._systems: tuple[torch.Tensor, ...] | None = None
 
     def _per_system(self, acf: torch.Tensor, state: MDState) -> torch.Tensor:
         """Reduce a raw window autocorrelation to shape (n_systems, window_size)."""
@@ -343,17 +344,18 @@ class _WindowedAutoCorrelation:
             Number of completed correlation windows, repeated for each system
 
         Raises:
-            ValueError: If the atoms per system differ from the first sample,
-                e.g. when an autobatched run swaps systems in and out
+            ValueError: If the atoms per system or atomic numbers differ from the
+                first sample, e.g. when an autobatched run swaps systems in and out
         """
-        if self._atoms_per_system is None:
-            self._atoms_per_system = state.n_atoms_per_system.clone()
-        elif not torch.equal(self._atoms_per_system, state.n_atoms_per_system):
+        systems = (state.n_atoms_per_system, state.atomic_numbers)
+        if self._systems is None:
+            self._systems = tuple(tensor.clone() for tensor in systems)
+        elif not all(map(torch.equal, self._systems, systems)):
             raise ValueError(
                 f"{type(self).__name__} must see the same systems at every step, got "
-                f"atoms per system {state.n_atoms_per_system.tolist()} after "
-                f"{self._atoms_per_system.tolist()}. Use one calculator per batch "
-                "rather than sharing it across autobatched runs."
+                f"atoms per system {systems[0].tolist()} after "
+                f"{self._systems[0].tolist()} (or other atomic numbers). Use one "
+                "calculator per batch rather than sharing it across autobatched runs."
             )
         self.corr_calc.update(state)
 
