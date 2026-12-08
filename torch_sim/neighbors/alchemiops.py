@@ -46,8 +46,8 @@ if ALCHEMIOPS_AVAILABLE:
 
         Args:
             positions: Atomic positions tensor [n_atoms, 3]
-            cell: Unit cell vectors [n_systems, 3, 3] or [3, 3]
-            pbc: Boolean tensor [n_systems, 3] or [3]
+            cell: Row-vector cells [n_systems, 3, 3]
+            pbc: Boolean tensor [n_systems, 3]
             cutoff: Maximum distance
             system_idx: Tensor [n_atoms] indicating system assignment
             self_interaction: If True, include self-pairs
@@ -121,8 +121,8 @@ if ALCHEMIOPS_AVAILABLE:
 
         Args:
             positions: Atomic positions tensor [n_atoms, 3]
-            cell: Unit cell vectors [n_systems, 3, 3] or [3, 3]
-            pbc: Boolean tensor [n_systems, 3] or [3]
+            cell: Row-vector cells [n_systems, 3, 3]
+            pbc: Boolean tensor [n_systems, 3]
             cutoff: Maximum distance
             system_idx: Tensor [n_atoms] indicating system assignment
             self_interaction: If True, include self-pairs

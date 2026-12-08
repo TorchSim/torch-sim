@@ -68,16 +68,17 @@ SimState attributes fall into three categories: atomwise, systemwise, and global
 
 * Atomwise attributes are tensors with shape (n_atoms, ...), these are `positions`,
   `masses`, `atomic_numbers`, and `system_idx`. Names are plural.
-* Systemwise attributes are tensors with shape (n_systems, ...), this is just `cell` for
-  the base SimState. Names are singular.
-* Global attributes have any other shape or type, just `pbc` here. Names are singular.
+* Systemwise attributes are tensors with shape (n_systems, ...): `cell`, `pbc` (one
+  (3,) row of periodic axes per system) and `group_idx` for the base SimState. Names are
+  singular.
+* Global attributes have any other shape or type, just the private `_rng` here.
 
 For TorchSim to know which attributes are atomwise, systemwise, and global, each attribute's
 name is explicitly defined in the `_atom_attributes`, `_system_attributes`, and `_global_attributes`:
 
 _atom_attributes = {"positions", "masses", "atomic_numbers", "system_idx"}
-_system_attributes = {"cell"}
-_global_attributes = {"pbc"}
+_system_attributes = {"cell", "pbc", "group_idx"}
+_global_attributes = {"_rng"}
 
 You can use the `get_attrs_for_scope` generator function to analyze a state's properties. This
 is mostly used internally but can be useful for debugging.

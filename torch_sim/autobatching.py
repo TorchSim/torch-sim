@@ -337,7 +337,7 @@ def _n_edges_scalers(
             s1 += 1
         _, system_mapping, _ = torchsim_nl(
             positions=state.positions[a0:a1],
-            cell=state.cell[s0:s1],
+            cell=state.row_vector_cell[s0:s1],
             pbc=state.pbc[s0:s1],
             cutoff=cutoff,
             system_idx=state.system_idx[a0:a1] - s0,

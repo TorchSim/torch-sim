@@ -50,7 +50,7 @@ atoms_list = [
 ]
 
 state = ts.io.atoms_to_state(atoms_list, device=torch.device("cpu"), dtype=torch.float32)
-pos, cell, pbc = state.positions, state.cell, state.pbc
+pos, cell, pbc = state.positions, state.row_vector_cell, state.pbc
 system_idx = state.system_idx
 n_atoms = state.n_atoms
 cutoff = 4.0

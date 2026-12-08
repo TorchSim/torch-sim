@@ -2,6 +2,8 @@ from typing import Any
 
 import pytest
 import torch
+from ase.build import bulk
+from ase.neighborlist import neighbor_list
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
@@ -203,6 +205,13 @@ def test_n_edges_scalers_periodic(si_sim_state: ts.SimState) -> None:
     assert len(result) == si_sim_state.n_systems
     assert all(isinstance(v, float) for v in result)
     assert all(v >= 0 for v in result)
+
+    # hcp has a non-symmetric cell, so mixing up row and column cells changes the count
+    hcp = bulk("Mg", "hcp", a=3.2, c=5.2).repeat((3, 3, 2))
+    hcp_state = ts.io.atoms_to_state(hcp, device=DEVICE, dtype=DTYPE)
+    assert _n_edges_scalers(hcp_state, cutoff=5.0) == [
+        float(len(neighbor_list("i", hcp, 5.0)))
+    ]
 
 
 def test_n_edges_scalers_non_periodic(benzene_sim_state: ts.SimState) -> None:

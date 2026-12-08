@@ -77,7 +77,7 @@ class NPTLangevinAnisotropicState(NPTState):
         forces (torch.Tensor): Forces on particles [n_particles, n_dim]
         masses (torch.Tensor): Particle masses [n_particles]
         cell (torch.Tensor): Simulation cell matrix [n_systems, n_dim, n_dim]
-        pbc (bool): Whether to use periodic boundary conditions
+        pbc (torch.Tensor): Periodic axes of each system, shape [n_systems, 3]
         system_idx (torch.Tensor): System indices [n_particles]
         atomic_numbers (torch.Tensor): Atomic numbers [n_particles]
         stress (torch.Tensor): Stress tensor [n_systems, n_dim, n_dim]
@@ -1375,7 +1375,7 @@ def _npt_nose_hoover_isotropic_exp_iL1(  # noqa: N802
         - Uses Taylor series for sinh(x)/x near x=0 for numerical stability
         - Properly handles cell scaling through cell_velocity
         - Maintains time-reversibility of the integration scheme
-        - Applies periodic boundary conditions if state.pbc is True
+        - Wraps positions along the periodic axes in state.pbc
         - Supports batched operations with proper atom-to-system mapping
     """
     # Map system-level cell velocities to atom level using system indices

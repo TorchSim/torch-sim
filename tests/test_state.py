@@ -1,8 +1,10 @@
 import typing
 from dataclasses import asdict
 
+import numpy as np
 import pytest
 import torch
+from ase.build import graphene
 
 import torch_sim as ts
 from tests.conftest import DEVICE, make_left_handed
@@ -22,7 +24,6 @@ from torch_sim.state import (
     _pop_states,
     _slice_state,
     _slice_system_range,
-    _to_legacy_pbc_state,
     coerce_prng,
     get_attrs_for_scope,
 )
@@ -80,6 +81,14 @@ def test_pbc_broadcast_and_assignment(si_double_sim_state: SimState) -> None:
     assert state.pbc.shape == (2, 3)
     assert not state.pbc.any()
 
+    # Assignments are validated: one bool row per system
+    for bad_pbc in (torch.ones(1, 3), torch.ones(5, 3), torch.ones(6)):
+        with pytest.raises(ValueError, match=r"pbc must have shape \(2, 3\)"):
+            state.pbc = bad_pbc.bool().to(DEVICE)
+    with pytest.raises(TypeError, match="pbc must be a boolean tensor"):
+        state.pbc = torch.ones(2, 3, dtype=torch.int64)
+    assert not state.pbc.any()  # failed assignments leave pbc unchanged
+
     # Only (3,) is broadcast; 2D pbc must match (n_systems, 3)
     with pytest.raises(ValueError, match="pbc must have shape"):
         SimState(
@@ -103,24 +112,6 @@ def test_require_full_pbc(
         ts.require_full_pbc(mixed, "test feature")
 
 
-def test_to_legacy_pbc_state(
-    si_double_sim_state: SimState, benzene_sim_state: SimState
-) -> None:
-    """_to_legacy_pbc_state shares tensors and exposes the shared (3,) pbc row."""
-    state = SimState.from_state(si_double_sim_state, pbc=[True, False, True])
-    assert state.pbc.shape == (2, 3)
-
-    view = _to_legacy_pbc_state(state)
-    assert view.pbc.shape == (3,)
-    assert torch.equal(view.pbc, torch.tensor([True, False, True], device=DEVICE))
-    assert view.positions is state.positions
-    assert state.pbc.shape == (2, 3)
-
-    mixed = ts.concatenate_states([state, benzene_sim_state])
-    with pytest.raises(ValueError, match="mixed pbc"):
-        _to_legacy_pbc_state(mixed)
-
-
 def test_wrap_positions_mixed_pbc_batch(
     ar_supercell_sim_state: SimState, benzene_sim_state: SimState
 ) -> None:
@@ -131,6 +122,17 @@ def test_wrap_positions_mixed_pbc_batch(
     n_periodic = ar_supercell_sim_state.n_atoms
     assert not torch.allclose(wrapped[:n_periodic], state.positions[:n_periodic])
     assert torch.equal(wrapped[n_periodic:], state.positions[n_periodic:])
+
+    # A slab whose non-periodic z vector is zero (as ASE builds it) still wraps in
+    # x and y and leaves z alone, matching ASE
+    slab = graphene(size=(2, 2, 1))
+    slab.positions += [50.0, 50.0, 3.0]
+    slab_state = ts.io.atoms_to_state(slab, device=DEVICE, dtype=torch.float64)
+    expected = slab.copy()
+    expected.wrap()
+    np.testing.assert_allclose(
+        slab_state.wrap_positions.cpu().numpy(), expected.positions, rtol=0, atol=1e-12
+    )
 
 
 def test_group_idx_defaults_to_one_group_per_system(

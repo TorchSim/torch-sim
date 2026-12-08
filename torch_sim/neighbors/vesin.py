@@ -48,8 +48,8 @@ if VESIN_AVAILABLE:
 
         Args:
             positions: Atomic positions tensor [n_atoms, 3]
-            cell: Unit cell vectors [n_systems, 3, 3] or [3, 3]
-            pbc: Boolean tensor [n_systems, 3] or [3]
+            cell: Row-vector cells [n_systems, 3, 3]
+            pbc: Boolean tensor [n_systems, 3]
             cutoff: Maximum distance for considering atoms as neighbors
             system_idx: Tensor [n_atoms] indicating which system each atom belongs to
             self_interaction: If True, include self-pairs. Default: False
@@ -197,8 +197,8 @@ if VESIN_TORCHSCRIPT_AVAILABLE:
 
         Args:
             positions: Atomic positions tensor [n_atoms, 3]
-            cell: Unit cell vectors [n_systems, 3, 3] or [3, 3]
-            pbc: Boolean tensor [n_systems, 3] or [3]
+            cell: Row-vector cells [n_systems, 3, 3]
+            pbc: Boolean tensor [n_systems, 3]
             cutoff: Maximum distance for considering atoms as neighbors
             system_idx: Tensor [n_atoms] indicating which system each atom belongs to
             self_interaction: If True, include self-pairs. Default: False

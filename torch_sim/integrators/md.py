@@ -41,7 +41,7 @@ class MDState(SimState):
         positions (torch.Tensor): Particle positions [n_particles, n_dim]
         masses (torch.Tensor): Particle masses [n_particles]
         cell (torch.Tensor): Simulation cell matrix [n_systems, n_dim, n_dim]
-        pbc (bool): Whether to use periodic boundary conditions
+        pbc (torch.Tensor): Periodic axes of each system, shape [n_systems, 3]
         system_idx (torch.Tensor): System indices [n_particles]
         atomic_numbers (torch.Tensor): Atomic numbers [n_particles]
         momenta (torch.Tensor): Particle momenta [n_particles, n_dim]

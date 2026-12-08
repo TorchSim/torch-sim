@@ -294,16 +294,19 @@ class SimState:
                         del extras[name]
                     return
         if name == "pbc":
-            if not isinstance(value, torch.Tensor):
-                if isinstance(value, bool):
-                    value = [value] * 3
-                value = torch.tensor(value, dtype=torch.bool, device=self.device)
+            value = torch.as_tensor(
+                [value] * 3 if isinstance(value, bool) else value, device=self.device
+            )
+            if value.dtype != torch.bool:
+                raise TypeError(f"pbc must be a boolean tensor, got {value.dtype}")
             # Broadcast a single (3,) row to all systems. pbc is declared after
             # system_idx, so n_systems is available already during __init__.
-            if value.ndim == 1 and getattr(self, "system_idx", None) is not None:
+            if value.shape == (3,) and getattr(self, "system_idx", None) is not None:
                 # cell may still be a single (3, 3) matrix until __post_init__
                 n_systems = self.cell.shape[0] if self.cell.ndim == 3 else 1
                 value = value.unsqueeze(0).expand(n_systems, -1).contiguous()
+            if "_n_groups" in self.__dict__:  # after __post_init__
+                ts.transforms.check_pbc_shape(value, self.n_systems)
         elif name == "system_idx":
             if value is None:
                 if hasattr(self, "positions"):
@@ -380,11 +383,7 @@ class SimState:
         if self.constraints:
             validate_constraints(self.constraints, state=self)
 
-        if self.pbc.shape != (n_systems, 3):
-            raise ValueError(
-                f"pbc must have shape (n_systems={n_systems}, 3), "
-                f"got {tuple(self.pbc.shape)}"
-            )
+        ts.transforms.check_pbc_shape(self.pbc, n_systems)
 
         # if devices aren't all the same, raise an error, in a clean way
         devices = {
@@ -1052,34 +1051,6 @@ class DeformGradMixin:
             The deformation gradient
         """
         return self._deform_grad(self.reference_row_vector_cell, self.row_vector_cell)
-
-
-def _to_legacy_pbc_state(state: SimState) -> SimState:
-    """Return a shallow copy of state with pbc in the legacy (3,) shape.
-
-    Converts pbc back to the single global row that predates per-system pbc,
-    for external model integrations that still read state.pbc that way.
-    Remove once those integrations migrate.
-
-    Args:
-        state (SimState): The state to convert.
-
-    Returns:
-        SimState: A copy sharing all tensors with state, with pbc of shape (3,).
-
-    Raises:
-        ValueError: If systems have different pbc, which the legacy shape
-            cannot represent.
-    """
-    pbc = state.pbc
-    if (pbc != pbc[0]).any():
-        raise ValueError(
-            "This model does not support mixed pbc across systems; "
-            f"got per-system pbc {pbc.tolist()}. Split the batch by pbc instead."
-        )
-    view = copy.copy(state)
-    object.__setattr__(view, "pbc", pbc[0])
-    return view
 
 
 def require_full_pbc(state: SimState, feature: str) -> None:
