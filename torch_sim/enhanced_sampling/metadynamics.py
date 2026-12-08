@@ -6,7 +6,7 @@ RMSD to earlier structures. Both are
 :class:`~torch_sim.models.interface.ModelInterface` subclasses, so they layer
 onto any model through :class:`~torch_sim.models.interface.SumModel`::
 
-    bias = RMSDBiasModel(k_push=0.5, alpha=1.5)
+    bias = RMSDBiasModel(k_push=0.5, alpha=1.5, update_interval=1000)
     biased_model = SumModel(mace_model, bias)
 
 Parameters use TorchSim's units (eV, Angstrom). To reuse xtb/CREST inputs given
@@ -105,7 +105,9 @@ class LogFermiWallModel(ModelInterface):
         dvec = state.positions - center
         dist = dvec.norm(dim=-1)
         arg = beta * (dist - radius)
-        atom_energy = k_wall * torch.nn.functional.softplus(arg)
+        # log(1 + exp(arg)) without softplus's linear switch at arg > 20, which
+        # makes the energy jump by k_wall * log1p(exp(-20)) ~ 2e-9 * k_wall
+        atom_energy = k_wall * torch.logaddexp(arg, torch.zeros_like(arg))
         energy = dist.new_zeros(n_systems).index_add(0, system_idx, atom_energy)
         # dV/dr = k_wall * beta * sigmoid(arg); an atom at the center feels no force
         d_energy_d_dist = k_wall * beta * torch.sigmoid(arg)
@@ -176,13 +178,14 @@ class RMSDBiasModel(ModelInterface):
     visited basins and pushes the dynamics toward new structures.
 
     The first call stores the current structure as the only reference and
-    returns zero bias. Every later call evaluates the bias and then deposits
-    the current structure on every ``update_interval``-th call, keeping the
-    newest ``n_refs`` references. TorchSim integrators call the model once per
-    step plus once at initialization, so calls count MD steps. The references
-    are shaped to the first batch: :meth:`reset` before reusing the model on
-    another batch, and do not use it with autobatching, which re-chunks systems
-    between calls.
+    returns zero bias. Every later call evaluates the bias and then, unless
+    ``update_interval`` is None, deposits the current structure on every
+    ``update_interval``-th call, keeping the newest ``n_refs`` references.
+    TorchSim integrators call the model once per step plus once at
+    initialization, so calls count MD steps. The references belong to the
+    first batch's biased atoms (their systems and atomic numbers): :meth:`reset`
+    before reusing the model on another batch, and do not use it with
+    autobatching, which re-chunks systems between calls.
 
     Forces come from autograd with the Kabsch rotation held fixed. Where the
     optimal rotation is unique, its derivative does not contribute (envelope
@@ -200,7 +203,11 @@ class RMSDBiasModel(ModelInterface):
             like ``k_push``.
         n_refs: Maximum number of stored references. Defaults to 10.
         update_interval: Deposit a reference every this many calls after the
-            seeding call. Defaults to 1.
+            seeding call, or None to keep only the seeding reference (a static
+            bias). References should be far apart in time: deposited every
+            step, they trail the trajectory by a few steps and the bias mostly
+            pushes the system along its current velocity. CREST deposits
+            roughly every picosecond.
         atom_mask: Boolean mask [n_atoms] over the batch's atoms selecting the
             biased atoms; every system needs at least two. Unselected atoms feel
             no bias. Defaults to all atoms.
@@ -222,7 +229,7 @@ class RMSDBiasModel(ModelInterface):
         alpha: float | Sequence[float] | torch.Tensor,
         *,
         n_refs: int = 10,
-        update_interval: int = 1,
+        update_interval: int | None,
         atom_mask: torch.Tensor | None = None,
         energy_label: str = "rmsd_bias_energy",
         device: torch.device | None = None,
@@ -230,7 +237,7 @@ class RMSDBiasModel(ModelInterface):
     ) -> None:
         """Initialize the RMSD bias."""
         super().__init__()
-        if n_refs < 1 or update_interval < 1:
+        if n_refs < 1 or (update_interval is not None and update_interval < 1):
             raise ValueError(f"{n_refs=} and {update_interval=} must be >= 1")
         self._device = device or torch.device("cpu")
         self._dtype = dtype
@@ -245,9 +252,9 @@ class RMSDBiasModel(ModelInterface):
         self.energy_label = energy_label
         self.refs: torch.Tensor | None = None
         self.n_calls = 0
-        # system of each biased atom, and biased atoms per system, in the batch
-        # the references belong to
-        self._layout: tuple[torch.Tensor, torch.Tensor] | None = None
+        # system and atomic number of each biased atom, and biased atoms per
+        # system, in the batch the references belong to
+        self._layout: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
     def reset(self) -> None:
         """Drop all references so the next call seeds the bias again."""
@@ -255,29 +262,32 @@ class RMSDBiasModel(ModelInterface):
 
     def get_extra_state(self) -> dict[str, Any]:
         """Save the references, their batch layout and the deposition phase."""
+        system_idx, atomic_numbers, _ = self._layout or (None, None, None)
         return {
             "refs": self.refs,
-            "system_idx": None if self._layout is None else self._layout[0],
+            "system_idx": system_idx,
+            "atomic_numbers": atomic_numbers,
             "n_calls": self.n_calls,
         }
 
     def set_extra_state(self, state: dict[str, Any]) -> None:
         """Restore what :meth:`get_extra_state` saved, keeping the newest n_refs."""
         refs, system_idx = state["refs"], state["system_idx"]
+        atomic_numbers = state["atomic_numbers"]
+        self._layout = None
         if refs is not None:  # load_state_dict may map them to another device
             refs = refs[-self.n_refs :].to(self._device, self._dtype)
             system_idx = system_idx.to(self._device)
+            atomic_numbers = atomic_numbers.to(self._device)
+            self._layout = (system_idx, atomic_numbers, torch.bincount(system_idx))
         self.refs, self.n_calls = refs, state["n_calls"]
-        self._layout = (
-            None if system_idx is None else (system_idx, torch.bincount(system_idx))
-        )
 
     def _biased(self, state: SimState) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return positions, system indices and per-system counts of biased atoms.
 
         The first call after construction or :meth:`reset` fixes the batch
-        layout (the system of each biased atom) and checks the counts; later
-        calls only compare the layout.
+        layout (the system and atomic number of each biased atom) and checks
+        the counts; later calls only compare the layout.
 
         Raises:
             ValueError: If ``k_push`` or ``alpha`` has neither one nor
@@ -285,8 +295,10 @@ class RMSDBiasModel(ModelInterface):
                 atoms, or the batch layout differs from the stored references'.
         """
         positions, system_idx = state.positions, state.system_idx
+        atomic_numbers = state.atomic_numbers
         if self.atom_mask is not None:
             positions, system_idx = positions[self.atom_mask], system_idx[self.atom_mask]
+            atomic_numbers = atomic_numbers[self.atom_mask]
         if self._layout is None:
             for param, name in ((self.k_push, "k_push"), (self.alpha, "alpha")):
                 _per_system(param, state.n_systems, name)
@@ -295,13 +307,16 @@ class RMSDBiasModel(ModelInterface):
             if (counts < 2).any():
                 sparse = torch.nonzero(counts < 2).flatten().tolist()
                 raise ValueError(f"fewer than 2 biased atoms in system(s) {sparse}")
-            self._layout = (system_idx.clone(), counts)
-        elif not torch.equal(system_idx, self._layout[0]):
+            self._layout = (system_idx.clone(), atomic_numbers.clone(), counts)
+        elif not (
+            torch.equal(system_idx, self._layout[0])
+            and torch.equal(atomic_numbers, self._layout[1])
+        ):
             raise ValueError(
-                "the batch's biased atoms per system differ from the stored "
-                "references' batch; call reset() first"
+                "the batch's biased atoms (their systems and elements) differ from "
+                "the stored references' batch; call reset() first"
             )
-        return positions, system_idx, self._layout[1]
+        return positions, system_idx, self._layout[2]
 
     @torch.no_grad()
     def push_reference(self, state: SimState) -> None:
@@ -347,7 +362,7 @@ class RMSDBiasModel(ModelInterface):
             forces = torch.zeros_like(state.positions)
             forces[self.atom_mask] = -grad
         self.n_calls += 1
-        if self.n_calls % self.update_interval == 0:
+        if self.update_interval is not None and self.n_calls % self.update_interval == 0:
             self.push_reference(state)
         energy = energy.detach()
         return {"energy": energy, "forces": forces, self.energy_label: energy}

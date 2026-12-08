@@ -4,16 +4,17 @@
   (:class:`RMSDBiasModel`) and log-Fermi confining wall
   (:class:`LogFermiWallModel`), added to a model through
   :class:`~torch_sim.models.interface.SumModel`.
-- :mod:`~torch_sim.enhanced_sampling.boxed_md`: boxed MD in energy space
-  (:func:`run_boxed_md`).
 - :mod:`~torch_sim.enhanced_sampling.loxodynamics`: skewness-guided sampling
   in a learned latent space (:func:`run_loxodynamics`), built on the
   :mod:`~torch_sim.enhanced_sampling.skewencoder`.
+
+Boxed MD in energy space (BXDE) is an integrator,
+:attr:`~torch_sim.integrators.Integrator.bxd_langevin`, implemented in
+:mod:`torch_sim.integrators.bxd`.
 """
 
 # ruff: noqa: F401
 
-from torch_sim.enhanced_sampling.boxed_md import BoxedMDResult, run_boxed_md
 from torch_sim.enhanced_sampling.loxodynamics import (
     LoxodynamicsWallModel,
     PairDistanceDescriptor,

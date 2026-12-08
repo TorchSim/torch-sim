@@ -13,28 +13,35 @@ multiple walkers are not included.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from torch_sim.enhanced_sampling._langevin import init_langevin
+import torch_sim as ts
 from torch_sim.enhanced_sampling.skewencoder import (
     Skewencoder,
     SkewencoderConfig,
     SkewencoderTrainingReport,
 )
-from torch_sim.integrators.nvt import nvt_langevin_step
+from torch_sim.integrators import INTEGRATOR_KWARG_UNITS, Integrator
+from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.interface import ModelInterface, SumModel
+from torch_sim.runners import _configure_reporter, _write_final_state
+from torch_sim.units import UnitSystem
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from torch_sim.integrators.md import MDState
-    from torch_sim.state import SimState
+    from torch_sim.state import SimState, StateLike
     from torch_sim.trajectory import TrajectoryReporter
+
+
+# fewest descriptor samples per segment: the skewness of two is always zero
+_MIN_SEGMENT_SAMPLES = 3
+_WALL_ENERGY_LABEL = "loxodynamics_wall_energy"
 
 
 class PairDistanceDescriptor(torch.nn.Module):
@@ -111,7 +118,7 @@ class LoxodynamicsWallModel(ModelInterface):
         offset: float,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
-        energy_label: str = "loxodynamics_wall_energy",
+        energy_label: str = _WALL_ENERGY_LABEL,
     ) -> None:
         """Build the wall from a trained encoder and latent statistics."""
         super().__init__()
@@ -157,8 +164,6 @@ class LoxodynamicsIteration:
     mu: float
     sigma: float
     skewness: float
-    n_local_samples: int
-    n_global_samples: int
     training: SkewencoderTrainingReport
 
 
@@ -200,22 +205,63 @@ def _check_budget(**counts: int) -> None:
     if bad := {key: val for key, val in counts.items() if val < 1}:
         raise ValueError(f"must be >= 1: {bad}")
     n_steps, n_initial = counts["n_steps"], counts["initial_unbiased_steps"]
-    min_local_samples = counts["min_local_samples"]
-    if min_local_samples < 3:
-        raise ValueError(f"{min_local_samples=} must be >= 3 to define a skewness")
-    if counts["global_buffer_capacity"] < min_local_samples:
+    if counts["global_buffer_capacity"] < _MIN_SEGMENT_SAMPLES:
         raise ValueError(
             f"global_buffer_capacity={counts['global_buffer_capacity']} must hold at "
-            f"least {min_local_samples=} samples"
+            f"least {_MIN_SEGMENT_SAMPLES} samples"
         )
     if n_steps < n_initial:
         raise ValueError(f"{n_steps=} is shorter than the unbiased segment ({n_initial})")
     n_samples = min(n_initial, counts["segment_steps"]) // counts["sample_stride"]
-    if n_samples < min_local_samples:
+    if n_samples < _MIN_SEGMENT_SAMPLES:
         raise ValueError(
-            f"a segment yields only {n_samples} samples (steps // sample_stride) "
-            f"but {min_local_samples=}"
+            f"a segment yields only {n_samples} samples (steps // sample_stride) but "
+            f"needs {_MIN_SEGMENT_SAMPLES} to define a skewness"
         )
+
+
+def _init_langevin(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    temperature: float,
+    timestep: float,
+    gamma: float | None,
+) -> tuple[MDState, dict[str, Any]]:
+    """Copy one system and prepare Langevin steps with ``ts.integrate``'s units.
+
+    Args:
+        system: A single system in any form ``ts.integrate`` accepts; a state
+            is copied, never modified.
+        model: Model whose device and dtype the copy adopts.
+        temperature: Temperature in K.
+        timestep: Timestep in ps.
+        gamma: Langevin friction in 1/ps, or None for the integrator default.
+
+    Returns:
+        The copy as an :class:`MDState` with fresh energy and forces from
+        ``model`` (an MDState input keeps its momenta, other inputs get
+        Maxwell-Boltzmann ones from ``state.rng``), and the ``nvt_langevin_step``
+        keyword arguments in internal units.
+    """
+    state = ts.initialize_state(system, model.device, model.dtype)
+    if state.n_systems != 1:
+        raise ValueError(f"needs a single system, got {state.n_systems}")
+    # converted in the same order as integrate, so float32 runs match it bitwise
+    step_kwargs: dict[str, Any] = {"gamma": gamma}
+    for key, meta in INTEGRATOR_KWARG_UNITS[Integrator.nvt_langevin].items():
+        for channel, factor in meta.factors:
+            if channel == "step" and step_kwargs.get(key) is not None:
+                step_kwargs[key] = step_kwargs[key] * factor
+    metal = UnitSystem.metal
+    step_kwargs["dt"] = torch.as_tensor(
+        timestep * metal.time, device=state.device, dtype=state.dtype
+    )
+    step_kwargs["kT"] = (
+        torch.as_tensor(temperature, device=state.device, dtype=state.dtype)
+        * metal.temperature
+    )
+    return nvt_langevin_init(state, model, kT=step_kwargs["kT"]), step_kwargs
 
 
 def _check_stiffness(
@@ -264,7 +310,7 @@ def _swap_wall(
 
 
 def run_loxodynamics(  # noqa: C901
-    state: SimState,
+    system: StateLike,
     model: ModelInterface,
     descriptor: Callable[[torch.Tensor], torch.Tensor],
     *,
@@ -277,12 +323,9 @@ def run_loxodynamics(  # noqa: C901
     initial_unbiased_steps: int | None = None,
     sample_stride: int = 1,
     global_buffer_capacity: int = 50_000,
-    min_local_samples: int = 10,
     gamma: float | None = None,
-    seed: int | None = None,
     skewencoder_config: SkewencoderConfig | None = None,
-    trajectory_reporter: TrajectoryReporter | None = None,
-    checkpoint_dir: str | Path | None = None,
+    trajectory_reporter: TrajectoryReporter | dict | None = None,
 ) -> LoxodynamicsResult:
     """Run Loxodynamics Langevin dynamics on a single system.
 
@@ -293,12 +336,13 @@ def run_loxodynamics(  # noqa: C901
     ``nvt_langevin``: ps, K and 1/ps, so the unbiased segment matches
     ``integrate`` with the same ``state.rng`` step for step. The encoder's
     initial weights and minibatch order come from a seed drawn from
-    ``state.rng`` after that segment, so ``seed`` makes a run reproducible.
+    ``state.rng`` after that segment, so setting ``state.rng`` (as for
+    ``integrate``) makes a run reproducible.
 
     Args:
-        state: Initial state of one system, which is copied, not modified. A
-            plain :class:`SimState` gets Maxwell-Boltzmann momenta at
-            ``temperature``.
+        system: Initial single system in any form ``ts.integrate`` accepts. A
+            state is copied, not modified; one without momenta gets
+            Maxwell-Boltzmann momenta at ``temperature``.
         model: Energy and force model. The Skewencoder follows its device and
             dtype.
         descriptor: Maps positions [n_atoms, 3] to descriptors [input_dim],
@@ -317,36 +361,30 @@ def run_loxodynamics(  # noqa: C901
             units of the latent scaled to [-1, 1]. The reference uses 1.
         initial_unbiased_steps: Steps of the first, unbiased segment. Defaults
             to ``segment_steps``.
-        sample_stride: Record descriptors every this many steps.
+        sample_stride: Record descriptors every this many steps. Every segment
+            must yield at least 3 samples (the skewness of two is always zero).
         global_buffer_capacity: Newest descriptor samples kept for training.
-        min_local_samples: Fewest samples a segment must yield for training,
-            at least 3 (the skewness of two samples is always zero).
         gamma: Langevin friction in 1/ps. Defaults to the integrator's
             ``1/(100 dt)``.
-        seed: Seed for ``state.rng``, which drives the initial momenta, the
-            thermostat noise and the encoder's initialization and shuffling.
         skewencoder_config: Skewencoder settings. Defaults to the reference
             architecture for the descriptor's size.
-        trajectory_reporter: Reporter called on the initial state (step 0) and
-            after every step with the unbiased ``model`` as its model argument.
-            Properties it computes from that model exclude the wall, but
-            ``state.energy`` and ``state.forces`` include it, and the state
-            carries the wall's ``loxodynamics_wall_energy`` and ``loxodynamics_cv`` extras
-            once the first wall is up.
-        checkpoint_dir: If set, save the encoder's ``state_dict``, its config
-            and the iteration record to ``skewencoder_iter<N>.pt`` after each
-            training. Must not already hold such files, which a shorter run
-            would leave mixed with its own.
+        trajectory_reporter: Reporter, or a dict of ``TrajectoryReporter``
+            arguments, handled as by ``ts.integrate``: it gets the initial state
+            (step 0), every step on its cadence and the final step, then
+            ``finish()``. Its model argument is the unbiased ``model``, so
+            properties computed from it exclude the wall, but ``state.energy``
+            and ``state.forces`` include it. The state carries the wall's
+            energy (``loxodynamics_wall_energy``) and latent
+            (``loxodynamics_cv``), both NaN until the first wall is up.
 
     Returns:
         The final state, per-wall records, retained descriptors and encoder.
 
     Raises:
         ValueError: Before any step, for a batch of several systems,
-            non-positive counts, ``min_local_samples < 3``, ``n_steps`` shorter
-            than the unbiased segment, segments too short to yield
-            ``min_local_samples`` samples, a config whose ``input_dim`` differs
-            from the descriptor size or a ``checkpoint_dir`` with checkpoints.
+            non-positive counts, ``n_steps`` shorter than the unbiased segment,
+            segments yielding fewer than 3 samples, a buffer holding fewer, or
+            a config whose ``input_dim`` differs from the descriptor size.
             During the run, if the global samples' latent collapses to a point
             or a new wall is too stiff for the timestep (see ``kappa``).
     """
@@ -359,22 +397,23 @@ def run_loxodynamics(  # noqa: C901
         initial_unbiased_steps=n_initial,
         sample_stride=sample_stride,
         global_buffer_capacity=global_buffer_capacity,
-        min_local_samples=min_local_samples,
     )
-    if checkpoint_dir is not None and any(
-        Path(checkpoint_dir).glob("skewencoder_iter*.pt")
-    ):
-        raise ValueError(f"{checkpoint_dir=} already holds skewencoder checkpoints")
-
-    n_desc = descriptor(state.positions.to(model.device, model.dtype)).numel()
+    state, step_kwargs = _init_langevin(
+        system, model, temperature=temperature, timestep=timestep, gamma=gamma
+    )
+    n_desc = descriptor(state.positions).numel()
     skewencoder_config = skewencoder_config or SkewencoderConfig(input_dim=n_desc)
     if skewencoder_config.input_dim != n_desc:
         raise ValueError(f"{skewencoder_config.input_dim=} != {n_desc} descriptors")
-    state, step_kwargs = init_langevin(
-        state, model, temperature=temperature, timestep=timestep, gamma=gamma, seed=seed
-    )
+    # reporters can read the wall's extras from step 0 on; NaN marks "no wall yet"
+    for key in (_WALL_ENERGY_LABEL, "loxodynamics_cv"):
+        state.system_extras[key] = torch.full_like(state.energy, torch.nan)
     if trajectory_reporter is not None:
-        trajectory_reporter.report(state, 0, model)
+        trajectory_reporter = _configure_reporter(
+            trajectory_reporter,
+            properties=["kinetic_energy", "potential_energy", "temperature"],
+        )
+        trajectory_reporter.report(state, 0, model, force=True)
 
     global_samples: list[torch.Tensor] = []
     iterations: list[LoxodynamicsIteration] = []
@@ -412,20 +451,8 @@ def run_loxodynamics(  # noqa: C901
             mu=latent.mean().item(),
             sigma=latent.std(unbiased=False).item(),
             skewness=training.local_skewness,
-            n_local_samples=len(local),
-            n_global_samples=len(global_samples),
             training=training,
         )
-        if checkpoint_dir is not None:
-            Path(checkpoint_dir).mkdir(parents=True, exist_ok=True)
-            torch.save(
-                {
-                    "state_dict": skewencoder.state_dict(),
-                    "config": asdict(skewencoder_config),
-                    "iteration": asdict(iteration),
-                },
-                Path(checkpoint_dir) / f"skewencoder_iter{len(iterations)}.pt",
-            )
         iterations.append(iteration)
         wall = LoxodynamicsWallModel(
             skewencoder,
@@ -443,6 +470,9 @@ def run_loxodynamics(  # noqa: C901
         _swap_wall(state, old_wall_output, wall(state))
         biased_model = SumModel(model, wall)
 
+    if trajectory_reporter is not None:
+        _write_final_state(trajectory_reporter, state, model, n_steps)
+        trajectory_reporter.finish()
     return LoxodynamicsResult(
         final_state=state,
         iterations=iterations,

@@ -33,7 +33,9 @@ class SkewencoderConfig:
         alpha: Weight of the skewness loss.
         weight_decay: Adam L2 weight decay.
         learning_rate: Adam learning rate.
-        batch_size: Minibatch size of the reconstruction term.
+        batch_size: Minibatch size of the reconstruction term; each training
+            step pairs it with a random minibatch of up to this many local
+            samples for the skewness term.
         max_epochs: Maximum epochs per :meth:`Skewencoder.fit` call.
         patience: Epochs without a loss decrease of more than ``min_delta``
             before training stops.
@@ -161,13 +163,19 @@ class Skewencoder(nn.Module):
     ) -> SkewencoderTrainingReport:
         """Train with Adam, warm-starting the weights, and refit both scalings.
 
+        Each epoch walks the shuffled global samples in minibatches of
+        ``batch_size`` and pairs every one with ``min(batch_size, n_local)``
+        local samples drawn without replacement, as in the reference. Early
+        stopping and the returned losses use the full global and local sets.
+
         Args:
             global_x: Raw global descriptors [n_global, input_dim] for the
                 reconstruction loss and the scalings.
             local_x: Raw local descriptors [n_local, input_dim] for the
                 skewness loss.
             generator: Generator on ``global_x``'s device for the minibatch
-                shuffling. Defaults to the global generator.
+                shuffling and the local minibatch draws. Defaults to the global
+                generator.
 
         Returns:
             Training summary.
@@ -186,14 +194,17 @@ class Skewencoder(nn.Module):
         optimizer = torch.optim.Adam(
             self.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay
         )
-        n_global = len(global_x)
+        n_global, n_local = len(global_x), len(local_x)
+        device = global_x.device
         best_loss, n_stale, n_epochs = math.inf, 0, 0
         while n_epochs < cfg.max_epochs and n_stale < cfg.patience:
             n_epochs += 1
-            perm = torch.randperm(n_global, device=global_x.device, generator=generator)
+            perm = torch.randperm(n_global, device=device, generator=generator)
             for start in range(0, n_global, cfg.batch_size):
+                local_idx = torch.randperm(n_local, device=device, generator=generator)
                 loss, _, _ = self.loss(
-                    global_x[perm[start : start + cfg.batch_size]], local_x
+                    global_x[perm[start : start + cfg.batch_size]],
+                    local_x[local_idx[: cfg.batch_size]],
                 )
                 optimizer.zero_grad()
                 loss.backward()

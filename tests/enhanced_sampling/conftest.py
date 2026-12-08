@@ -6,8 +6,8 @@ from ase.build import molecule
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
-from torch_sim.integrators.md import MDState
 from torch_sim.models.interface import ModelInterface
+from torch_sim.trajectory import TrajectoryReporter
 
 
 def _other_device() -> torch.device | None:
@@ -81,16 +81,48 @@ def harmonic_model(ethanol_state: ts.SimState) -> HarmonicModel:
     return HarmonicModel(ethanol_state.positions.clone(), k=2.0)
 
 
-class RecordingReporter:
-    """Duck-typed TrajectoryReporter that keeps a copy of every reported state."""
+def fd_forces(
+    model: ModelInterface, state: ts.SimState, delta: float = 1e-5
+) -> torch.Tensor:
+    """Central-difference forces -dE/dx over every coordinate."""
+    forces = torch.zeros_like(state.positions)
+    for atom in range(state.n_atoms):
+        for coord in range(3):
+            shifted = []
+            for sign in (1, -1):
+                moved = state.clone()
+                moved.positions[atom, coord] += sign * delta
+                shifted.append(model(moved)["energy"].sum())
+            forces[atom, coord] = -(shifted[0] - shifted[1]) / (2 * delta)
+    return forces
+
+
+class RecordingReporter(TrajectoryReporter):
+    """In-memory TrajectoryReporter that keeps every reported state and model."""
 
     def __init__(self) -> None:
-        self.steps: list[int] = []
-        self.states: list[MDState] = []
+        super().__init__(None)
+        self.steps: list[int | list[int]] = []
+        self.states: list[ts.SimState] = []
+        self.models: list[ModelInterface | None] = []
 
-    def report(self, state: MDState, step: int, _model: ModelInterface) -> None:
+    @property
+    def mode(self) -> str:
+        """Write mode, which integrate checks for resuming."""
+        return "w"
+
+    def report(
+        self,
+        state: ts.SimState,
+        step: int | list[int],
+        model: ModelInterface | None = None,
+        *,
+        force: bool = False,  # noqa: ARG002
+    ) -> list[dict[str, torch.Tensor]]:
         self.steps.append(step)
         self.states.append(state.clone())
+        self.models.append(model)
+        return []
 
 
 @pytest.fixture

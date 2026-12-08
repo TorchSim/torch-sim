@@ -96,8 +96,20 @@ def test_fit(
         return adam(params, **kwargs)
 
     monkeypatch.setattr(torch.optim, "Adam", spy_adam)
+    loss_sizes: list[tuple[int, int]] = []
+    real_loss = Skewencoder.loss
+
+    def spy_loss(self, global_x, local_x):
+        loss_sizes.append((len(global_x), len(local_x)))
+        return real_loss(self, global_x, local_x)
+
+    monkeypatch.setattr(Skewencoder, "loss", spy_loss)
     report = model.fit(global_x, local_x, generator=torch.Generator().manual_seed(1))
     assert adam_kwargs == [{"lr": 0.01, "weight_decay": 0.02}]
+    # each epoch: 4 steps on 16 global and 16 local samples, then the full sets
+    # for early stopping; the full sets once more for the report
+    epoch = [(16, 16)] * 4 + [(64, 20)]
+    assert loss_sizes == epoch * n_epochs + [(64, 20)]
 
     torch.testing.assert_close(model.mean, global_x.mean(dim=0), rtol=0, atol=0)
     torch.testing.assert_close(model.std, global_x.std(dim=0, unbiased=False))
