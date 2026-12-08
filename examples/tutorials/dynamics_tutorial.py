@@ -36,6 +36,7 @@ from ase.build import bulk
 import torch_sim as ts
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.units import MetalUnits as Units
+from torch_sim.units import UnitConversion
 
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -52,7 +53,11 @@ torch.manual_seed(42)
 
 NVE dynamics conserves the total energy, which makes it a good check of the integrator
 and timestep. `nve_init` draws initial momenta from a Maxwell-Boltzmann distribution at
-`kT`, seeded by `state.rng`. Here we run solid FCC Argon at 80 K with a 1 fs timestep.
+`kT`, seeded by `state.rng`. Here we start solid FCC Argon at 80 K with a 1 fs timestep.
+Since the atoms start on their lattice sites, half the kinetic energy flows into
+potential energy and the system settles near 40 K. The Lennard-Jones cutoff sits between
+the fourth and fifth neighbor shells (7.44 and 8.32 A), so no pair crosses it; a cutoff
+just past a shell makes the energy jump whenever a pair crosses it.
 """
 
 # %%
@@ -62,11 +67,11 @@ state = ts.io.atoms_to_state(ar_atoms, device=device, dtype=dtype)
 lj_model = LennardJonesModel(
     sigma=3.405,
     epsilon=0.0104,
-    cutoff=2.5 * 3.405,
+    cutoff=7.9,
     device=device,
     dtype=dtype,
     compute_forces=True,
-    compute_stress=True,
+    compute_stress=False,
 )
 
 kT = torch.tensor(80 * Units.temperature, device=device, dtype=dtype)
@@ -92,8 +97,8 @@ print(f"Final total energy: {final_total_energy.item():.4f} eV")
 """
 ## MACE NVE
 
-Swapping in a machine-learning potential only changes the model. We run a 64-atom
-diamond Silicon supercell at 1000 K with a 2 fs timestep, using MACE-MPA-0 without
+Swapping in a machine-learning potential only changes the model. We start a 64-atom
+diamond Silicon supercell with momenta drawn at 1000 K and a 2 fs timestep, using MACE-MPA-0 without
 stress, since constant-volume dynamics only needs forces.
 """
 
@@ -138,6 +143,10 @@ for step in range(N_steps):
     state = ts.nve_step(state=state, model=mace_model, dt=dt)
 elapsed = time.perf_counter() - start_time
 
+final_total_energy = state.energy + ts.calc_kinetic_energy(
+    masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
+)
+print(f"Final total energy: {final_total_energy.item():.4f} eV")
 print(f"Time taken: {elapsed:.2f} s, per step: {elapsed / N_steps:.4f} s")
 
 # %% [markdown]
@@ -213,8 +222,9 @@ mace_model_stress = MaceModel(
 
 state = ts.io.atoms_to_state(si_dc, device=device, dtype=dtype)
 
-N_steps_nvt = 100 if SMOKE_TEST else 1_000
+N_steps_equilibration = 100 if SMOKE_TEST else 1_000
 N_steps_npt = 100 if SMOKE_TEST else 1_000
+to_gpa = UnitConversion.eV_per_Ang3_to_GPa
 dt = torch.tensor(0.001 * Units.time, device=device, dtype=dtype)  # 1 fs
 kT = torch.tensor(300 * Units.temperature, device=device, dtype=dtype)  # 300 K
 target_pressure = torch.tensor(0.0 * Units.pressure, device=device, dtype=dtype)
@@ -223,7 +233,7 @@ state = ts.npt_nose_hoover_isotropic_init(
     state=state, model=mace_model_stress, kT=kT, dt=dt
 )
 
-for step in range(N_steps_nvt):
+for step in range(N_steps_equilibration):
     if step % 100 == 0:
         temp = state.calc_kT() / Units.temperature
         invariant = float(
@@ -255,15 +265,14 @@ for step in range(N_steps_npt):
                 state, kT=kT, external_pressure=target_pressure
             )
         )
-        stress = mace_model_stress(state)["stress"]
         e_kin = ts.calc_kinetic_energy(
             masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
         )
-        pressure = float(ts.get_pressure(stress, e_kin, state.volume))
+        pressure = float(ts.get_pressure(state.stress, e_kin, state.volume)) * to_gpa
         xx, yy, zz = torch.diag(state.current_cell[0])
         print(
             f"Step {step}: Temperature: {temp.item():.4f} K, Invariant: {invariant:.4f}, "
-            f"Pressure: {pressure:.4f} eV/A^3, "
+            f"Pressure: {pressure:.3f} GPa, "
             f"Cell: [{xx.item():.4f}, {yy.item():.4f}, {zz.item():.4f}]"
         )
     state = ts.npt_nose_hoover_isotropic_step(
@@ -275,15 +284,15 @@ for step in range(N_steps_npt):
     )
 
 final_temp = state.calc_kT() / Units.temperature
-final_pressure = ts.get_pressure(
-    mace_model_stress(state)["stress"],
+final_pressure = to_gpa * ts.get_pressure(
+    state.stress,
     ts.calc_kinetic_energy(
         masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
     ),
     state.volume,
 )
 print(f"Final temperature: {final_temp.item():.4f} K")
-print(f"Final pressure: {final_pressure.item():.4f} eV/A^3")
+print(f"Final pressure: {final_pressure.item():.3f} GPa")
 
 # %% [markdown]
 """
@@ -363,17 +372,14 @@ if vacf_calc.window_count:
     print(f"VACF at t=0: {vacf_data[0]:.4f}")
     print(f"VACF at t_max: {vacf_data[-1]:.4f}")
 
-    if not SMOKE_TEST:
-        plt.figure(figsize=(10, 6))
-        plt.plot(time_fs, vacf_data, "b-", linewidth=2)
-        plt.xlabel("Time (fs)", fontsize=12)
-        plt.ylabel("VACF (normalized)", fontsize=12)
-        plt.title(
-            f"Velocity Autocorrelation Function (Argon at {temperature}K)", fontsize=14
-        )
-        plt.axhline(y=0, color="k", linestyle="--", alpha=0.3)
-        plt.grid(visible=True, alpha=0.3)
-        plt.tight_layout()
-        plt.show()
+    plt.figure(figsize=(10, 6))
+    plt.plot(time_fs, vacf_data, "b-", linewidth=2)
+    plt.xlabel("Time (fs)", fontsize=12)
+    plt.ylabel("VACF (normalized)", fontsize=12)
+    plt.title(f"Velocity Autocorrelation Function (Argon at {temperature}K)", fontsize=14)
+    plt.axhline(y=0, color="k", linestyle="--", alpha=0.3)
+    plt.grid(visible=True, alpha=0.3)
+    plt.tight_layout()
+    plt.show()
 else:
     print("VACF data not available")

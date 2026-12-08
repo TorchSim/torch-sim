@@ -81,12 +81,12 @@ if not SMOKE_TEST:
         n_structures_to_relax = 10
         ase_atoms_list = []
         for _ in range(n_structures_to_relax):
-            atoms = bulk("Al", "hcp", a=4.05).repeat((2, 2, 2))
+            atoms = bulk("Al", "fcc", a=4.05).repeat((2, 2, 2))
             atoms.positions += 0.1 * prng.normal(size=atoms.positions.shape)
             ase_atoms_list.append(atoms)
 else:
     n_structures_to_relax = 2
-    al_atoms = bulk("Al", "hcp", a=4.05)
+    al_atoms = bulk("Al", "fcc", a=4.05)
     al_atoms.positions += 0.1 * prng.normal(size=al_atoms.positions.shape)
     fe_atoms = bulk("Fe", "bcc", a=2.86).repeat((2, 2, 2))
     fe_atoms.positions += 0.1 * prng.normal(size=fe_atoms.positions.shape)
@@ -129,12 +129,12 @@ batcher.load_states(fire_states)
 all_completed_states, convergence_tensor, state = [], None, None
 
 batch_count = 0
-while (result := batcher.next_batch(state, convergence_tensor))[0] is not None:
-    state, completed_states = result
-    if state is None:
-        raise RuntimeError("Expected in-flight batch state to be available")
-    batch_count += 1
+while True:
+    state, completed_states = batcher.next_batch(state, convergence_tensor)
     all_completed_states.extend(completed_states)
+    if state is None:  # every structure has converged
+        break
+    batch_count += 1
     print(
         f"Batch {batch_count}: optimizing {state.n_systems} structures, "
         f"{len(all_completed_states)} completed"
@@ -144,9 +144,6 @@ while (result := batcher.next_batch(state, convergence_tensor))[0] is not None:
         state = ts.fire_step(state=state, model=mace_model)
 
     convergence_tensor = converge_max_force(state, last_energy=None)
-
-# add the systems that converged in the final batch
-all_completed_states.extend(result[1])
 
 total_time = time.perf_counter() - start_time
 print(f"Relaxed {len(all_completed_states)} structures in {total_time:.2f} s")

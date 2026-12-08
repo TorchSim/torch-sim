@@ -384,11 +384,11 @@ This is how we'd manually define the default `convergence_fn`:
 
 # %% Define a convergence function based on energy differences
 def default_energy_convergence(state, last_energy):
-    # Consider converged when energy change is less than 1e-6 eV
+    # Consider converged when energy change is less than 1 meV
     if last_energy is None:
         return False
     energy_diff = torch.abs(last_energy - state.energy)
-    return energy_diff < 1e-6
+    return energy_diff < 1e-3
 
 
 # we arbitrarily add energy so nothing is converged
@@ -400,7 +400,7 @@ print(f"Any converged? {torch.any(convergence_tensor).item()}")
 """
 Any callable with this signature can be passed to `optimize` as `convergence_fn`.
 `max_steps` caps the number of optimizer steps per system: systems that haven't
-converged by then are returned as they are.
+converged by then are returned as they are, and `optimize` warns about them.
 """
 
 # %%

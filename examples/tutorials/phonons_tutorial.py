@@ -31,6 +31,7 @@ import torch
 from ase.build import bulk
 from mace.calculators.foundations_models import mace_mp
 from phonopy import Phonopy
+from phonopy.phonon.mesh import Mesh
 
 import torch_sim as ts
 from torch_sim.models.mace import MaceModel
@@ -45,10 +46,11 @@ dtype = torch.float32
 """
 ## Structure Relaxation
 
-Phonon frequencies are only meaningful at a (near) stationary point of the potential
-energy surface, so we first relax silicon with FIRE. The Frechet cell filter with
-`constant_volume` and `hydrostatic_strain` keeps the cell fixed while the atomic
-positions relax.
+Phonon frequencies are only meaningful at a stationary point of the model's potential
+energy surface. In ideal diamond silicon the forces vanish by symmetry, but the
+experimental lattice constant is not the model's equilibrium one, so we relax the cell
+with FIRE. The Frechet cell filter with `hydrostatic_strain` scales the cell uniformly,
+keeping its cubic shape.
 """
 
 # %%
@@ -80,11 +82,12 @@ final_state = ts.optimize(
     max_steps=max_steps,
     init_kwargs={
         "cell_filter": ts.CellFilter.frechet,
-        "constant_volume": True,
         "hydrostatic_strain": True,
     },
 )
-print(f"Relaxation complete. Final energy: {final_state.energy.item():.4f} eV")
+lattice_constant = final_state.row_vector_cell[0, 0, 0].item()
+print(f"Relaxed lattice constant: {lattice_constant:.4f} A (start: 5.4310 A)")
+print(f"Final energy: {final_state.energy.item():.4f} eV")
 
 
 # %% [markdown]
@@ -137,11 +140,17 @@ if dos is None or dos.frequency_points is None or dos.dos is None:
     raise RuntimeError("Phonopy total DOS not computed")
 freq_points, dos_values = dos.frequency_points, dos.dos
 
-print(f"Frequency range: {freq_points.min():.3f} to {freq_points.max():.3f} THz")
+print(f"DOS sampled from {freq_points.min():.3f} to {freq_points.max():.3f} THz")
 print(f"DOS values range: {dos_values.min():.6f} to {dos_values.max():.6f}")
 
-# negative frequencies signal imaginary modes, i.e. a dynamically unstable structure
-if freq_points.min() < -0.1:
+# negative mode frequencies signal imaginary modes, i.e. a dynamically unstable
+# structure. Check the modes on the mesh, not the DOS grid, which phonopy pads below
+# the lowest mode
+if not isinstance(ph.mesh, Mesh):
+    raise TypeError(f"expected a phonopy Mesh, got {type(ph.mesh).__name__}")
+mode_freqs = ph.mesh.frequencies
+print(f"Mode frequencies: {mode_freqs.min():.3f} to {mode_freqs.max():.3f} THz")
+if mode_freqs.min() < -0.1:
     print("WARNING: Imaginary modes detected (freq < -0.1 THz)")
 else:
     print("No imaginary modes detected (all frequencies > -0.1 THz)")
@@ -190,9 +199,9 @@ except ImportError as exc:
 """
 ## Visualization
 
-Outside of CI we plot the DOS and band structure with `pymatviz`. The band plot uses
-Phonopy's `auto_band_structure`, which picks its own high-symmetry path (also via
-`seekpath`).
+When run locally (the docs build skips this cell to keep CI fast), we plot the DOS and
+band structure with `pymatviz`. The band plot uses Phonopy's `auto_band_structure`,
+which picks its own high-symmetry path (also via `seekpath`).
 """
 
 # %%

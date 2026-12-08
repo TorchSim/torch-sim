@@ -130,11 +130,13 @@ model = MaceModel(
     enable_cueq=False,
 )
 
-rng = np.random.default_rng(seed=0)
-
 
 def perturbed_state(noise: float = 0.2) -> ts.SimState:
-    """Batch perturbed 2x2x2 supercells of diamond Si, FCC Cu and BCC Fe."""
+    """Batch perturbed 2x2x2 supercells of diamond Si, FCC Cu and BCC Fe.
+
+    The fixed seed gives every optimizer the same starting structures.
+    """
+    rng = np.random.default_rng(seed=0)
     atoms_list = [
         bulk("Si", "diamond", a=5.21, cubic=True).repeat((2, 2, 2)),
         bulk("Cu", "fcc", a=3.85).repeat((2, 2, 2)),
@@ -234,7 +236,7 @@ print(
 
 # %% [markdown]
 """
-The same unit cell filter works with FIRE, which typically converges faster:
+The same unit cell filter works with FIRE:
 """
 
 # %%
