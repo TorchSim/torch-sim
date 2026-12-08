@@ -105,8 +105,9 @@ print(f"Per-atom stresses shape: {results['stresses'].shape}")
 
 All TorchSim models evaluate many systems in one call. A batched `SimState` concatenates
 the atoms of every system and tags each atom with a `system_idx`, while the cell gains a
-leading batch dimension. Below we batch two identical 64-atom Silicon supercells and
-evaluate them with the MACE-MPA-0 foundation model.
+leading batch dimension. Below we batch two 64-atom Silicon supercells of the same
+crystal, the second rotated by 30 degrees about z, and evaluate them with the MACE-MPA-0
+foundation model.
 """
 
 # %%
@@ -132,7 +133,9 @@ batched_model = MaceModel(
 )
 
 si_dc = bulk("Si", "diamond", a=5.43, cubic=True).repeat((2, 2, 2))
-atoms_list = [si_dc, si_dc]
+si_rotated = si_dc.copy()
+si_rotated.rotate(30, "z", rotate_cell=True)  # cell matrix is no longer symmetric
+atoms_list = [si_dc, si_rotated]
 
 # positions and atomic numbers are concatenated: (128, 3) and (128,)
 positions = torch.tensor(
@@ -165,38 +168,47 @@ print(f"System indices: {system_idx.shape}")
 # %% [markdown]
 """
 Per-system properties come back with a leading `n_systems` dimension, per-atom ones with
-`n_atoms`. Since both systems are identical, their energies, forces and stresses should
-agree to within float32 precision.
+`n_atoms`. Energies don't change under rotation, and forces vanish by symmetry in a
+perfect crystal, so both systems should give the same energy and near-zero forces to
+within float32 precision.
 """
 
 # %%
-results = batched_model(
-    ts.SimState(
-        positions=positions,
-        masses=masses_si,
-        cell=cell,
-        atomic_numbers=atomic_numbers,
-        system_idx=system_idx,
-        pbc=True,
-    )
+state = ts.SimState(
+    positions=positions,
+    masses=masses_si,
+    cell=cell,
+    atomic_numbers=atomic_numbers,
+    system_idx=system_idx,
+    pbc=True,
 )
+results = batched_model(state)
 
 print(f"Energy shape: {results['energy'].shape}")  # (n_systems,)
 print(f"Forces shape: {results['forces'].shape}")  # (n_atoms, 3)
 print(f"Stress shape: {results['stress'].shape}")  # (n_systems, 3, 3)
 
-n_atoms_per_system = len(si_dc)
-energy_diff = torch.max(torch.abs(results["energy"][0] - results["energy"][1]))
-forces_diff = torch.max(
-    torch.abs(
-        results["forces"][:n_atoms_per_system] - results["forces"][n_atoms_per_system:]
-    )
-)
-stress_diff = torch.max(torch.abs(results["stress"][0] - results["stress"][1]))
+energy_diff = torch.abs(results["energy"][0] - results["energy"][1])
+max_force = torch.max(torch.abs(results["forces"]))
 
-print(f"Max energy difference: {energy_diff}")
-print(f"Max forces difference: {forces_diff}")
-print(f"Max stress difference: {stress_diff}")
+print(f"Energies: {[round(e, 4) for e in results['energy'].tolist()]} eV")
+print(f"Energy difference: {energy_diff.item():.2e} eV")
+print(f"Max force component: {max_force.item():.2e} eV/A")
+
+# %% [markdown]
+"""
+Forgetting to transpose ASE's row-vector cells only shows up for cells whose matrix is
+not symmetric: here the cubic system is unaffected, but the rotated one becomes a
+different, strained crystal with a different energy.
+"""
+
+# %%
+wrong_state = state.clone()
+wrong_state.cell = wrong_state.cell.mT  # row vectors where TorchSim expects columns
+wrong_energy = batched_model(wrong_state)["energy"]
+print(
+    f"Energies without the transpose: {[round(e, 4) for e in wrong_energy.tolist()]} eV"
+)
 
 # %% [markdown]
 """
