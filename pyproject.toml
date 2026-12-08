@@ -160,6 +160,7 @@ disable = ["MD013", "MD033", "MD034", "MD041"]
 [tool.rumdl.per-file-ignores]
 # MD057: links to docs/tutorials/*.ipynb, which the docs build generates
 "docs/user/overview.md" = ["MD057"]
+"docs/user/reproducibility.md" = ["MD057"]
 
 [tool.typos.default.extend-words]
 atomate = "atomate"  # package name

@@ -398,6 +398,26 @@ print(f"Any converged? {torch.any(convergence_tensor).item()}")
 
 # %% [markdown]
 """
+Any callable with this signature can be passed to `optimize` as `convergence_fn`.
+`max_steps` caps the number of optimizer steps per system: systems that haven't
+converged by then are returned as they are.
+"""
+
+# %%
+final_state = ts.optimize(
+    system=systems,
+    model=mace_model,
+    optimizer=ts.Optimizer.fire,
+    convergence_fn=default_energy_convergence,
+    max_steps=100,
+    init_kwargs=dict(cell_filter=ts.CellFilter.unit),
+)
+
+print(f"Final energies: {[round(e, 4) for e in final_state.energy.tolist()]} eV")
+
+
+# %% [markdown]
+"""
 For convenience TorchSim provides constructors for common convergence functions.
 """
 

@@ -1,11 +1,4 @@
-"""Advanced Workflows - Complex simulation workflows and utilities.
-
-This script demonstrates:
-- In-flight autobatching for efficient optimization
-- Elastic constant calculations
-- Force convergence utilities
-"""
-
+# %%
 # /// script
 # dependencies = [
 #     "torch_sim_atomistic[mace, io]",
@@ -13,6 +6,22 @@ This script demonstrates:
 # ]
 # ///
 
+
+# %% [markdown]
+"""
+# Batched Relaxation and Elastic Constants
+
+This tutorial combines TorchSim's low-level building blocks into two common workflows:
+
+1. Relaxing many structures at once with in-flight autobatching, where converged
+   systems leave the batch and new ones take their place.
+2. Computing the elastic tensor and derived moduli of a relaxed crystal.
+
+Both use a MACE foundation model. When the `CI` environment variable is set, the
+tutorial runs a reduced smoke test on CPU with tiny structures.
+"""
+
+# %%
 import os
 import time
 
@@ -24,57 +33,51 @@ from mace.calculators.foundations_models import mace_mp
 import torch_sim as ts
 from torch_sim.elastic import get_bravais_type
 from torch_sim.models.mace import MaceModel
-from torch_sim.telemetry import configure_logging, get_logger
 
 
-configure_logging(log_file="5_workflow.log")
-log = get_logger(name="5_workflow")
-
-
-# Set device
 SMOKE_TEST = os.getenv("CI") is not None
 device = torch.device(
     "cpu" if SMOKE_TEST else ("cuda" if torch.cuda.is_available() else "cpu")
 )
 dtype = torch.float32
-
-log.info(f"Running on device: {device}")
-
-
-# ============================================================================
-# SECTION 1: In-Flight Autobatching Workflow
-# ============================================================================
-
-log.info("SECTION 1: In-Flight Autobatching Workflow")
+print(f"Running on {device}")
 
 
-log.info("Loading MACE model...")
+# %% [markdown]
+"""
+## In-Flight Autobatching
+
+When relaxing a large set of structures, some converge in a handful of steps while
+others take hundreds. `InFlightAutoBatcher` keeps the GPU full by swapping converged
+systems out of the batch and pulling in new ones, with the batch size bounded by a
+memory estimate (here proportional to number of atoms times density).
+"""
+
+# %%
 mace = mace_mp(model="medium-mpa-0", return_raw_model=True)
-mace_model = MaceModel(
-    model=mace,
-    device=device,
-    dtype=dtype,
-    compute_forces=True,
-)
+mace_model = MaceModel(model=mace, device=device, dtype=dtype, compute_forces=True)
 
-# Optimization parameters
-fmax = 0.05  # Force convergence threshold
-max_atoms_in_batch = 50 if SMOKE_TEST else 8_000
-
+fmax = 0.05  # force convergence threshold in eV/Å
 prng = np.random.Generator(np.random.PCG64(seed=42))
 
-# Load or create structures
+# %% [markdown]
+"""
+Outside of CI we relax 100 initial structures from the WBM dataset (via
+`matbench-discovery`), falling back to rattled aluminum supercells if that package is
+missing. The smoke test uses one rattled Al cell and one rattled Fe supercell.
+"""
+
+# %%
 if not SMOKE_TEST:
     try:
         from matbench_discovery.data import DataFiles, ase_atoms_from_zip
 
         n_structures_to_relax = 100
-        log.info(f"Loading {n_structures_to_relax:,} structures from WBM dataset...")
         ase_atoms_list = ase_atoms_from_zip(
             DataFiles.wbm_initial_atoms.path, limit=n_structures_to_relax
         )
     except ImportError:
-        log.info("matbench_discovery not available, using synthetic structures...")
+        print("matbench_discovery not available, using synthetic structures")
         n_structures_to_relax = 10
         ase_atoms_list = []
         for _ in range(n_structures_to_relax):
@@ -83,78 +86,84 @@ if not SMOKE_TEST:
             ase_atoms_list.append(atoms)
 else:
     n_structures_to_relax = 2
-    log.info(f"Loading {n_structures_to_relax:,} test structures...")
     al_atoms = bulk("Al", "hcp", a=4.05)
     al_atoms.positions += 0.1 * prng.normal(size=al_atoms.positions.shape)
     fe_atoms = bulk("Fe", "bcc", a=2.86).repeat((2, 2, 2))
     fe_atoms.positions += 0.1 * prng.normal(size=fe_atoms.positions.shape)
     ase_atoms_list = [al_atoms, fe_atoms]
 
-# Initialize first batch
+print(f"Relaxing {len(ase_atoms_list):,} structures")
+
+# %% [markdown]
+"""
+We initialize FIRE with a Frechet cell filter for all structures, then hand the state
+to the autobatcher. `max_memory_scaler` caps the batch size; leaving it as `None`
+lets TorchSim estimate the limit from available GPU memory.
+"""
+
+# %%
 fire_states = ts.fire_init(
     state=ts.io.atoms_to_state(atoms=ase_atoms_list, device=device, dtype=dtype),
     model=mace_model,
     cell_filter=ts.CellFilter.frechet,
 )
 
-# Create autobatcher
 batcher = ts.autobatching.InFlightAutoBatcher(
     model=mace_model,
     memory_scales_with="n_atoms_x_density",
     max_memory_scaler=1000 if SMOKE_TEST else None,
 )
-
-# Create convergence function
 converge_max_force = ts.runners.generate_force_convergence_fn(force_tol=fmax)
 
-start_time = time.perf_counter()
+# %% [markdown]
+"""
+The loop below calls `next_batch` with the current state and a per-system convergence
+mask. The batcher returns the next state to optimize (converged systems replaced with
+fresh ones) plus the systems that just finished. We take 10 FIRE steps between
+convergence checks.
+"""
 
-# Main optimization loop with autobatching
+# %%
+start_time = time.perf_counter()
 batcher.load_states(fire_states)
 all_completed_states, convergence_tensor, state = [], None, None
 
-log.info("Starting optimization with autobatching...")
 batch_count = 0
 while (result := batcher.next_batch(state, convergence_tensor))[0] is not None:
     state, completed_states = result
     if state is None:
         raise RuntimeError("Expected in-flight batch state to be available")
     batch_count += 1
-    log.info(f"Batch {batch_count}: Optimizing {state.n_systems} structures")
-
     all_completed_states.extend(completed_states)
-    if all_completed_states:
-        log.info(f"Total completed structures: {len(all_completed_states)}")
+    print(
+        f"Batch {batch_count}: optimizing {state.n_systems} structures, "
+        f"{len(all_completed_states)} completed"
+    )
 
-    # Run optimization steps for this batch
     for _step in range(10):
         state = ts.fire_step(state=state, model=mace_model)
 
-    # Check convergence
     convergence_tensor = converge_max_force(state, last_energy=None)
 
-# Add final completed states
+# add the systems that converged in the final batch
 all_completed_states.extend(result[1])
 
-end_time = time.perf_counter()
-total_time = end_time - start_time
-
-log.info("Optimization complete!")
-log.info(f"Total completed structures: {len(all_completed_states)}")
-log.info(f"Total time: {total_time:.2f} seconds")
-log.info(
-    f"Average time per structure: {total_time / len(all_completed_states):.2f} seconds"
-)
+total_time = time.perf_counter() - start_time
+print(f"Relaxed {len(all_completed_states)} structures in {total_time:.2f} s")
+print(f"Average time per structure: {total_time / len(all_completed_states):.2f} s")
 
 
-# ============================================================================
-# SECTION 2: Elastic Constants Calculation
-# ============================================================================
+# %% [markdown]
+"""
+## Elastic Constants
 
-log.info("SECTION 2: Elastic Constants Calculation")
+Elastic constants are second derivatives of the energy with respect to strain, so they
+are sensitive to residual forces and stresses. We therefore switch to float64 and
+relax FCC copper tightly (forces below 1e-3 eV/Å and pressure below 0.01 GPa) before
+computing the elastic tensor.
+"""
 
-
-# Use higher precision for elastic constants
+# %%
 dtype_elastic = torch.float64
 
 loaded_model = mace_mp(
@@ -164,10 +173,6 @@ loaded_model = mace_mp(
     default_dtype=str(dtype_elastic).removeprefix("torch."),
     return_raw_model=True,
 )
-
-# Create FCC Copper structure
-struct = bulk("Cu", "fcc", a=3.58, cubic=True).repeat((2, 2, 2))
-
 model = MaceModel(
     model=loaded_model,
     device=device,
@@ -177,72 +182,67 @@ model = MaceModel(
     enable_cueq=False,
 )
 
-# Target force tolerance
-fmax = 1e-3
+struct = bulk("Cu", "fcc", a=3.58, cubic=True).repeat((2, 2, 2))
 
-# Relax positions and cell
+# %%
+fmax = 1e-3
 state = ts.io.atoms_to_state(atoms=struct, device=device, dtype=dtype_elastic)
 state = ts.fire_init(
     state=state, model=model, scalar_pressure=0.0, cell_filter=ts.CellFilter.frechet
 )
 
-log.info("Relaxing structure...")
 unit_conv = ts.units.UnitConversion
 for step in range(300):
     pressure = -torch.trace(state.stress.squeeze()) / 3 * unit_conv.eV_per_Ang3_to_GPa
     current_fmax = torch.max(torch.abs(state.forces.squeeze()))
 
     if step % 50 == 0:
-        log.info(
+        print(
             f"Step {step}, Energy: {state.energy.item():.4f} eV, "
             f"Pressure: {pressure.item():.4f} GPa, "
             f"Fmax: {current_fmax.item():.4f} eV/Å"
         )
 
     if current_fmax < fmax and abs(pressure) < 1e-2:
-        log.info(f"Converged at step {step}")
+        print(f"Converged at step {step}")
         break
 
     state = ts.fire_step(state=state, model=model)
 
-# Get bravais type
-bravais_type = get_bravais_type(state)
-log.info(f"Bravais lattice type: {bravais_type}")
+# %% [markdown]
+"""
+`get_bravais_type` detects the lattice symmetry, which determines how many independent
+strain patterns `calculate_elastic_tensor` has to apply. The resulting 6x6 tensor in
+Voigt notation is converted from eV/Å³ to GPa.
+"""
 
-# Calculate elastic tensor
-log.info("Calculating elastic tensor...")
+# %%
+bravais_type = get_bravais_type(state)
+print(f"Bravais lattice type: {bravais_type}")
+
 elastic_tensor = ts.elastic.calculate_elastic_tensor(
     state=state, model=model, bravais_type=bravais_type
 )
-
-# Convert to GPa
 elastic_tensor = elastic_tensor * unit_conv.eV_per_Ang3_to_GPa
 
-# Calculate elastic moduli
+elastic_tensor_np = elastic_tensor.detach().cpu().numpy()
+print("Elastic tensor (GPa):")
+print("\n".join("  ".join(f"{val:10.4f}" for val in row) for row in elastic_tensor_np))
+
+# %% [markdown]
+"""
+From the elastic tensor we derive the bulk modulus K, shear modulus G, Poisson's ratio
+and Pugh's ratio K/G. A Pugh's ratio above 1.75 indicates ductile behavior, as
+expected for copper.
+"""
+
+# %%
 bulk_modulus, shear_modulus, poisson_ratio, pugh_ratio = (
     ts.elastic.calculate_elastic_moduli(elastic_tensor)
 )
-
-# Print results
-elastic_tensor_np = elastic_tensor.detach().cpu().numpy()
-elastic_tensor_str = "\n".join(
-    "  ".join(f"{val:10.4f}" for val in row) for row in elastic_tensor_np
-)
-
-# Interpret Pugh's ratio
 material_type = "ductile" if pugh_ratio > 1.75 else "brittle"
 
-final_summary = (
-    "Elastic tensor (GPa):\n"
-    f"{elastic_tensor_str}\n"
-    "\nElastic moduli:\n"
-    f"  Bulk modulus (GPa): {bulk_modulus:.4f}\n"
-    f"  Shear modulus (GPa): {shear_modulus:.4f}\n"
-    f"  Poisson's ratio: {poisson_ratio:.4f}\n"
-    f"  Pugh's ratio (K/G): {pugh_ratio:.4f}\n"
-    f"  Material behavior: {material_type}\n"
-    f"\n{'=' * 70}\n"
-    "Workflow examples completed!\n"
-    f"{'=' * 70}"
-)
-log.info(final_summary)
+print(f"Bulk modulus: {bulk_modulus:.4f} GPa")
+print(f"Shear modulus: {shear_modulus:.4f} GPa")
+print(f"Poisson's ratio: {poisson_ratio:.4f}")
+print(f"Pugh's ratio (K/G): {pugh_ratio:.4f} ({material_type})")
