@@ -1,5 +1,7 @@
+import functools
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -9,10 +11,15 @@ from ase.build.bulk import bulk
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
 from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
-from torch_sim.integrators.md import MDState
+from torch_sim.integrators.md import MDState, TimeArg
 from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.runners import _unit_kwargs
 from torch_sim.state import SimState
 from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
+
+
+if TYPE_CHECKING:
+    from torch_sim.models.interface import ModelInterface
 
 
 def test_integrate_nve(
@@ -26,7 +33,9 @@ def test_integrate_nve(
         prop_calculators={
             1: {
                 "ke": lambda state: ts.calc_kinetic_energy(
-                    momenta=state.momenta, masses=state.masses
+                    momenta=state.momenta,
+                    masses=state.masses,
+                    system_idx=state.system_idx,
                 )
             }
         },
@@ -63,7 +72,9 @@ def test_integrate_single_nvt(
         prop_calculators={
             1: {
                 "ke": lambda state: ts.calc_kinetic_energy(
-                    momenta=state.momenta, masses=state.masses
+                    momenta=state.momenta,
+                    masses=state.masses,
+                    system_idx=state.system_idx,
                 )
             }
         },
@@ -108,21 +119,26 @@ def test_integrate_double_nvt(
     assert not torch.isnan(final_state.energy).any()
 
 
+@pytest.mark.parametrize("as_tuple", [False, True])
 def test_integrate_converts_init_kwarg(
-    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel
+    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel, *, as_tuple: bool
 ) -> None:
     """integrate scales Nose-Hoover `tau` to internal units like `timestep`.
 
     Otherwise `tau` is ~98x too small for metal units, giving an over-stiff
-    thermostat that diverges on force spikes
+    thermostat that diverges on force spikes. Passing the (init, step) functions
+    instead of the Integrator key converts the same way.
 
     See https://github.com/TorchSim/torch-sim/issues/579 for more info
     """
     tau = 0.1  # ps, same convention as `timestep`
+    integrator = ts.Integrator.nvt_nose_hoover
     final = ts.integrate(
         system=ar_supercell_sim_state,
         model=lj_model,
-        integrator=ts.Integrator.nvt_nose_hoover,
+        integrator=ts.integrators.INTEGRATOR_REGISTRY[integrator]
+        if as_tuple
+        else integrator,
         n_steps=1,
         temperature=100.0,
         timestep=0.002,
@@ -132,24 +148,36 @@ def test_integrate_converts_init_kwarg(
     assert torch.allclose(final.chain.tau, torch.full_like(final.chain.tau, expected))
 
 
-def test_integrator_unit_kwargs_support_shared_init_and_step_parameters() -> None:
-    """Shared and optional unit kwargs retain their conversion metadata."""
-    dt = ts.integrators.INTEGRATOR_KWARG_UNITS[ts.Integrator.nvt_nose_hoover]["dt"]
-    tau = ts.integrators.INTEGRATOR_KWARG_UNITS[ts.Integrator.nvt_nose_hoover]["tau"]
-    gamma = ts.integrators.INTEGRATOR_KWARG_UNITS[ts.Integrator.nvt_langevin]["gamma"]
+def test_unit_kwargs_read_from_annotations() -> None:
+    """Unit factors come from annotations, also through partials and string hints."""
+    time = ts.units.MetalUnits.time
+    nh_init, nh_step = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator.nvt_nose_hoover]
+    # kT carries a unit annotation with factor 1 (temperature is converted separately)
+    assert _unit_kwargs(nh_init) == {"kT": 1.0, "dt": time, "tau": time}
+    assert _unit_kwargs(nh_step) == {"kT": 1.0, "dt": time}
+    _, langevin_step = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator.nvt_langevin]
+    langevin_units = {"kT": 1.0, "dt": time, "gamma": 1 / time}
+    assert _unit_kwargs(langevin_step) == langevin_units
+    assert _unit_kwargs(functools.partial(langevin_step, gamma=1.0)) == langevin_units
 
-    assert dict(dt.factors) == {
-        "init": ts.units.MetalUnits.time,
-        "step": ts.units.MetalUnits.time,
-    }
-    assert dict(tau.factors) == {"init": ts.units.MetalUnits.time}
-    assert dict(gamma.factors) == {"step": 1 / ts.units.MetalUnits.time}
+    # string annotations, as with `from __future__ import annotations`, resolve in the
+    # function's globals (TimeArg is imported above); names imported only under
+    # TYPE_CHECKING can't be resolved and carry no unit
+    def user_step(
+        state: SimState,
+        model: "ModelInterface",
+        *,
+        dt: "TimeArg",
+        tau: "TimeArg | None" = None,
+    ) -> SimState:
+        del model, dt, tau
+        return state
+
+    assert _unit_kwargs(user_step) == {"dt": time, "tau": time}
 
 
 def test_integrate_converts_step_kwarg(
-    ar_supercell_sim_state: SimState,
-    lj_model: LennardJonesModel,
-    monkeypatch: pytest.MonkeyPatch,
+    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel
 ) -> None:
     """integrate divides inverse-time kwargs (e.g. Langevin `gamma`) by the unit factor.
 
@@ -159,22 +187,21 @@ def test_integrate_converts_step_kwarg(
     """
     gamma = 10.0  # 1/ps, same time convention as `timestep`
     # gamma is consumed inside the step function and never stored on the state, so
-    # unlike the tau test in test_integrate_converts_persistent_init_kwarg, we must
-    # spy on the step call to see the converted value.
+    # unlike the tau test in test_integrate_converts_init_kwarg, we must spy on the
+    # step call to see the converted value. The spy keeps the step's annotations,
+    # which integrate reads the units from.
     received: dict[str, object] = {}
     init, real_step = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator.nvt_langevin]
 
+    @functools.wraps(real_step)
     def spy_step(**kwargs: object) -> MDState:
         received["gamma"] = kwargs["gamma"]
         return real_step(**kwargs)
 
-    monkeypatch.setitem(
-        ts.integrators.INTEGRATOR_REGISTRY, ts.Integrator.nvt_langevin, (init, spy_step)
-    )
     ts.integrate(
         system=ar_supercell_sim_state,
         model=lj_model,
-        integrator=ts.Integrator.nvt_langevin,
+        integrator=(init, spy_step),
         n_steps=1,
         temperature=100.0,
         timestep=0.002,
@@ -274,7 +301,9 @@ def test_integrate_double_nvt_with_reporter(
         prop_calculators={
             1: {
                 "ke": lambda state: ts.calc_kinetic_energy(
-                    momenta=state.momenta, masses=state.masses
+                    momenta=state.momenta,
+                    masses=state.masses,
+                    system_idx=state.system_idx,
                 )
             }
         },
@@ -324,7 +353,9 @@ def test_integrate_many_nvt(
         prop_calculators={
             1: {
                 "ke": lambda state: ts.calc_kinetic_energy(
-                    momenta=state.momenta, masses=state.masses
+                    momenta=state.momenta,
+                    masses=state.masses,
+                    system_idx=state.system_idx,
                 )
             }
         },
@@ -572,7 +603,9 @@ def test_batched_optimize_fire(
         prop_calculators={
             1: {
                 "ke": lambda state: ts.calc_kinetic_energy(
-                    velocities=state.velocities, masses=state.masses
+                    velocities=state.velocities,
+                    masses=state.masses,
+                    system_idx=state.system_idx,
                 )
             }
         },
@@ -1025,14 +1058,16 @@ def test_static_with_autobatcher_and_reporting(
             )
 
 
-def test_static_no_filenames(
-    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel
+@pytest.mark.parametrize("mode", ["w", "a"])
+def test_runners_with_reporter_without_filenames(
+    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel, mode: str
 ) -> None:
-    """Test static calculation with no trajectory filenames."""
+    """static, integrate and optimize accept a reporter with property calculators only."""
     reporter = TrajectoryReporter(
         filenames=None,
         state_frequency=1,
         prop_calculators={1: {"potential_energy": lambda state: state.energy}},
+        trajectory_kwargs={"mode": mode},
     )
 
     props = ts.static(
@@ -1043,6 +1078,131 @@ def test_static_no_filenames(
     assert len(props) == 1
     assert "potential_energy" in props[0]
     assert isinstance(props[0]["potential_energy"], torch.Tensor)
+
+    md_state = ts.integrate(
+        system=ar_supercell_sim_state,
+        model=lj_model,
+        integrator=ts.Integrator.nvt_langevin,
+        n_steps=3,
+        temperature=300.0,
+        timestep=0.002,
+        trajectory_reporter=reporter,
+    )
+    assert isinstance(md_state, MDState)
+    opt_state = ts.optimize(
+        system=ar_supercell_sim_state,
+        model=lj_model,
+        optimizer=ts.Optimizer.fire,
+        max_steps=3,
+        steps_between_swaps=1,
+        trajectory_reporter=reporter,
+    )
+    assert isinstance(opt_state, ts.optimizers.FireState)
+
+
+def test_optimize_resumes_with_partial_batch(
+    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
+) -> None:
+    """Resuming with only some systems in flight reports to just their files."""
+    n_systems = 4
+    systems = ts.concatenate_states([ar_supercell_sim_state] * n_systems)
+    generator = torch.Generator(device=systems.device).manual_seed(0)
+    systems.positions += 0.05 * torch.randn(
+        systems.positions.shape,
+        generator=generator,
+        dtype=systems.dtype,
+        device=systems.device,
+    )
+    filenames = [tmp_path / f"resume_{idx}.h5" for idx in range(n_systems)]
+    never_converged = lambda state, _energy: torch.zeros(  # noqa: E731
+        state.n_systems, dtype=torch.bool, device=state.device
+    )
+    for max_steps, mode in ((10, "w"), (20, "a")):  # the second call resumes
+        autobatcher = InFlightAutoBatcher(  # 2 of 4 systems fit
+            lj_model,
+            memory_scales_with="n_atoms",
+            max_memory_scaler=2 * ar_supercell_sim_state.n_atoms,
+        )
+        ts.optimize(
+            systems,
+            lj_model,
+            optimizer=ts.Optimizer.fire,
+            convergence_fn=never_converged,
+            max_steps=max_steps,
+            steps_between_swaps=5,
+            autobatcher=autobatcher,
+            trajectory_reporter={
+                "filenames": filenames,
+                "state_frequency": 1,
+                "trajectory_kwargs": {"mode": mode},
+            },
+        )
+
+    for filename in filenames:
+        with TorchSimTrajectory(filename, mode="r") as traj:
+            assert traj.get_steps("positions").tolist() == list(range(21))
+
+
+FRECHET = {"cell_filter": ts.CellFilter.frechet}
+
+
+@pytest.mark.parametrize(
+    ("first_init_kwargs", "second_optimizer", "second_init_kwargs", "expected_type"),
+    [
+        (None, ts.Optimizer.fire, None, ts.optimizers.FireState),
+        (FRECHET, ts.Optimizer.fire, FRECHET, ts.optimizers.CellFireState),
+        (FRECHET, ts.Optimizer.fire, None, ts.optimizers.CellFireState),
+        (None, ts.Optimizer.fire, FRECHET, ts.optimizers.CellFireState),
+        (None, ts.Optimizer.bfgs, None, ts.optimizers.BFGSState),
+    ],
+    ids=[
+        "resume-fire",
+        "resume-same-cell-filter",
+        "resume-cell-filter-no-kwargs",
+        "add-cell-filter",
+        "switch-to-bfgs",
+    ],
+)
+def test_optimize_from_optimizer_state(
+    ar_supercell_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    monkeypatch: pytest.MonkeyPatch,
+    first_init_kwargs: dict | None,
+    second_optimizer: ts.Optimizer,
+    second_init_kwargs: dict | None,
+    expected_type: type,
+) -> None:
+    """optimize continues an optimizer state unless the requested init differs."""
+    expanded = ar_supercell_sim_state.clone()
+    expanded.set_cell(1.05 * expanded.cell, scale_atoms=True)
+    first = ts.optimize(
+        expanded,
+        lj_model,
+        optimizer=ts.Optimizer.fire,
+        max_steps=20,
+        init_kwargs=first_init_kwargs,
+    )
+    init_fn, step_fn = ts.optimizers.OPTIM_REGISTRY[second_optimizer]
+    n_init_calls = 0
+
+    def counting_init(**kwargs: object) -> ts.optimizers.OptimState:
+        nonlocal n_init_calls
+        n_init_calls += 1
+        return init_fn(**kwargs)
+
+    monkeypatch.setitem(
+        ts.optimizers.OPTIM_REGISTRY, second_optimizer, (counting_init, step_fn)
+    )
+    second = ts.optimize(
+        first,
+        lj_model,
+        optimizer=second_optimizer,
+        max_steps=20,
+        init_kwargs=second_init_kwargs,
+    )
+    assert type(second) is expected_type
+    reinitialized = type(first) is not expected_type
+    assert (n_init_calls > 0) == reinitialized
 
 
 def test_static_after_optimize(lj_model: LennardJonesModel):

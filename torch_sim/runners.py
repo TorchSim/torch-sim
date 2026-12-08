@@ -6,26 +6,38 @@ converting between different atomistic representations and handling simulation s
 """
 
 import copy
+import inspect
 import logging
 import operator
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeGuard
 
 import torch
 from tqdm import tqdm
 
 import torch_sim as ts
 from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
-from torch_sim.integrators import INTEGRATOR_KWARG_UNITS, INTEGRATOR_REGISTRY, Integrator
+from torch_sim.integrators import INTEGRATOR_REGISTRY, Integrator
 from torch_sim.integrators.md import MDState
 from torch_sim.models.interface import ModelInterface
-from torch_sim.optimizers import OPTIM_REGISTRY, FireState, Optimizer, OptimState
+from torch_sim.optimizers import (
+    OPTIM_REGISTRY,
+    BFGSState,
+    CellBFGSState,
+    CellFireState,
+    CellLBFGSState,
+    CellOptimState,
+    FireState,
+    LBFGSState,
+    Optimizer,
+    OptimState,
+)
 from torch_sim.state import _CANONICAL_MODEL_KEYS, SimState, detach_state_graph
 from torch_sim.trajectory import TrajectoryReporter
 from torch_sim.typing import StateLike
-from torch_sim.units import UnitSystem
+from torch_sim.units import UnitSystem, unit_factor_from_annotation
 
 
 logger = logging.getLogger(__name__)
@@ -45,7 +57,10 @@ def _configure_reporter(
         "forces": lambda state: state.forces,
         "stress": lambda state: state.stress,
         "kinetic_energy": lambda state: ts.calc_kinetic_energy(
-            velocities=state.velocities, masses=state.masses
+            velocities=state.velocities,
+            masses=state.masses,
+            system_idx=state.system_idx,
+            n_systems=state.n_systems,
         ),
         "temperature": lambda state: state.calc_temperature(),
         "max_force": ts.system_wise_max_force,
@@ -105,6 +120,49 @@ def _configure_batches_iterator(
     return batches
 
 
+# State types each registered optimizer's init returns, without and with a cell filter
+_OPTIM_STATE_TYPES: dict[Optimizer, tuple[type[OptimState], type[CellOptimState]]] = {
+    Optimizer.gradient_descent: (OptimState, CellOptimState),
+    Optimizer.fire: (FireState, CellFireState),
+    Optimizer.lbfgs: (LBFGSState, CellLBFGSState),
+    Optimizer.bfgs: (BFGSState, CellBFGSState),
+}
+
+
+def _unit_kwargs(func: Callable[..., Any]) -> dict[str, float]:
+    """Map the unit-annotated kwargs of an integrator function to their unit factors.
+
+    Reads ``TimeArg``/``InverseTimeArg``/``PressureArg``/``InversePressureArg``
+    annotations, including through ``functools.partial`` and decorators. String
+    annotations (``from __future__ import annotations``) are evaluated in the
+    function's globals; names imported only under ``TYPE_CHECKING`` can't carry a
+    unit and are skipped.
+    """
+    func_globals = getattr(inspect.unwrap(getattr(func, "func", func)), "__globals__", {})
+    factors: dict[str, float] = {}
+    for name, param in inspect.signature(func).parameters.items():
+        hint = param.annotation
+        if isinstance(hint, str):
+            try:
+                hint = eval(hint, func_globals)  # noqa: S307
+            except NameError:
+                continue
+        if (factor := unit_factor_from_annotation(hint)) is not None:
+            factors[name] = factor
+    return factors
+
+
+def _is_resuming(
+    trajectory_reporter: TrajectoryReporter | None,
+) -> TypeGuard[TrajectoryReporter]:
+    """Whether the reporter appends to existing trajectory files."""
+    return (
+        trajectory_reporter is not None
+        and trajectory_reporter.filenames is not None  # reporters may have no files
+        and trajectory_reporter.mode == "a"
+    )
+
+
 def _determine_initial_step_for_integrate(
     trajectory_reporter: TrajectoryReporter | None,
 ) -> int:
@@ -119,7 +177,7 @@ def _determine_initial_step_for_integrate(
             step recorded in any array of any trajectory + 1)
     """
     initial_step: int = 1
-    if trajectory_reporter is not None and trajectory_reporter.mode == "a":
+    if _is_resuming(trajectory_reporter):
         last_logged_steps = [
             step if step is not None else 0
             for step in trajectory_reporter.last_written_steps
@@ -162,7 +220,7 @@ def _determine_initial_step_for_optimize(
     initial_step: torch.Tensor = torch.full(
         size=(state.n_systems,), fill_value=1, dtype=torch.long, device=state.device
     )
-    if trajectory_reporter is not None and trajectory_reporter.mode == "a":
+    if _is_resuming(trajectory_reporter):
         last_steps = trajectory_reporter.last_written_steps
         last_steps = [step if step is not None else 0 for step in last_steps]
         last_logged_steps = torch.tensor(
@@ -334,7 +392,8 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         system (StateLike): Input system to simulate
         model (ModelInterface): Neural network model module
         integrator (Integrator | tuple): Either a key from Integrator or a tuple of
-            (init_func, step_func) functions.
+            (init_func, step_func) functions. In both cases, kwargs annotated with a
+            unit (e.g. ``TimeArg``, ``PressureArg``) are converted from metal units.
         n_steps (int): Number of integration steps. If resuming from a trajectory, this
             is the  number of additional steps to run.
         temperature (float | ArrayLike): Temperature or array of temperatures for each
@@ -384,15 +443,13 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             f"(init_func, step_func), got {type(integrator)}"
         )
 
-    # Convert unit-carrying kwargs to internal units per INTEGRATOR_KWARG_UNIT
+    # Convert unit-carrying kwargs to internal units per the init/step annotations
     init_kwargs = {} if init_kwargs is None else init_kwargs.copy()
 
     kTs = kTs * unit_system.temperature
     dt = torch.as_tensor(timestep * unit_system.time, dtype=dtype, device=device)
-    channels = {"init": init_kwargs, "step": integrator_kwargs}
-    for key, meta in INTEGRATOR_KWARG_UNITS.get(integrator, {}).items():
-        for channel, factor in meta.factors:
-            kwargs = channels[channel]
+    for kwargs, func in ((init_kwargs, init_func), (integrator_kwargs, step_func)):
+        for key, factor in _unit_kwargs(func).items():
             if kwargs.get(key) is not None:
                 kwargs[key] = kwargs[key] * factor
 
@@ -677,7 +734,11 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             Only works with an autobatcher in interactive shell. If a dict is given,
             it's passed to `tqdm` as kwargs.
         init_kwargs (dict[str, Any], optional): Additional keyword arguments for optimizer
-            init function.
+            init function. An optimizer state ``system`` is not re-initialized if
+            it's what this optimizer's init would build: its own state type, with a
+            cell filter only if init_kwargs set one (any cell filter state if no
+            init_kwargs are given). Custom (init, step) tuples continue from any
+            optimizer state unless init_kwargs are given.
         **optimizer_kwargs: Additional keyword arguments for optimizer step function
 
     Returns:
@@ -723,9 +784,24 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         initial_state, model, autobatcher=autobatcher, max_iterations=max_iterations
     )
 
-    if isinstance(initial_state, OptimState):
+    # Continue from an optimizer state only if it's what this optimizer's init would
+    # build, so chunked runs keep their velocities/Hessians, while e.g. adding a cell
+    # filter in a second relaxation stage or switching optimizers re-initializes
+    if isinstance(optimizer, Optimizer):
+        plain_type, cell_type = _OPTIM_STATE_TYPES[optimizer]
+        has_cell_filter = (init_kwargs or {}).get("cell_filter") is not None
+        resume = type(initial_state) in (
+            (cell_type if has_cell_filter else plain_type,)
+            if init_kwargs
+            else (plain_type, cell_type)
+        )
+    else:
+        resume = isinstance(initial_state, OptimState) and not init_kwargs
+    if resume:
         state = initial_state
     else:
+        if isinstance(initial_state, OptimState):  # drop the old optimizer's fields
+            initial_state = SimState.from_state(initial_state)
         logger.info(
             "optimize: initializing optimizer state via chunked apply "
             "(BinningAutoBatcher); InFlightAutoBatcher will be used for optimization"
@@ -797,15 +873,11 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         state = next_state
         active_og_sys_idx = autobatcher.system_indices(autobatcher.current_idx)
 
-        # need to update the trajectory reporter if any states have converged
-        if (
-            trajectory_reporter is not None
-            and og_filenames is not None
-            and ((step[active_og_sys_idx] == 1).any() or len(converged_states) > 0)
-        ):
-            trajectory_reporter.reopen_trajectories(
-                filenames=[og_filenames[i] for i in active_og_sys_idx]
-            )
+        # point the reporter at the files of the systems now in the batch
+        if trajectory_reporter is not None and og_filenames is not None:
+            active_filenames = [og_filenames[i] for i in active_og_sys_idx]
+            if trajectory_reporter.filenames != active_filenames:
+                trajectory_reporter.reopen_trajectories(filenames=active_filenames)
 
         for _step in range(steps_between_swaps):
             if hasattr(state, "energy"):
@@ -828,9 +900,9 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         # Retire systems that exceeded max steps from the batch, counting the
         # groups that retire unconverged
         exceeded = exceeded_max_steps[active_og_sys_idx]
-        unconverged = torch.zeros(state.n_groups, device=state.device).index_add(
-            0, state.group_idx, (exceeded & ~convergence_tensor).to(torch.float32)
-        )
+        unconverged = torch.zeros(
+            state.n_groups, dtype=torch.long, device=state.device
+        ).index_add(0, state.group_idx, (exceeded & ~convergence_tensor).long())
         n_unconverged = n_unconverged + (unconverged > 0).sum()  # stays on device
         convergence_tensor = convergence_tensor | exceeded
 

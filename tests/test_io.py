@@ -1,5 +1,6 @@
 import itertools
 import sys
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -70,21 +71,40 @@ def test_structures_to_state_mixed_pbc(si_structure: Any) -> None:
 
 
 @pytest.mark.parametrize("batched", [False, True])
-def test_state_to_atoms_preserves_custom_masses(*, batched: bool) -> None:
-    """Explicit isotope masses survive ASE export for single and batched states."""
-    atoms_list = [Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]], masses=[2.014, 3.016])]
+@pytest.mark.parametrize(
+    ("to_backend", "from_backend", "get_masses"),
+    [
+        (ts.io.state_to_atoms, ts.io.atoms_to_state, Atoms.get_masses),
+        (ts.io.state_to_phonopy, ts.io.phonopy_to_state, lambda atoms: atoms.masses),
+    ],
+    ids=["ase", "phonopy"],
+)
+def test_state_export_preserves_custom_masses(
+    *,
+    batched: bool,
+    to_backend: Callable[[SimState], list[Any]],
+    from_backend: Callable[..., SimState],
+    get_masses: Callable[[Any], np.ndarray],
+) -> None:
+    """Explicit isotope masses survive ASE/phonopy export of single and batched states."""
+    box = {"cell": 5 * np.eye(3), "pbc": True}  # phonopy needs a cell
+    atoms_list = [
+        Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]], masses=[2.014, 3.016], **box)
+    ]
     expected_masses = [[2.014, 3.016]]
     if batched:
-        atoms_list.append(Atoms("He", positions=[[0, 0, 0]], masses=[4.5]))
+        atoms_list.append(Atoms("He", positions=[[0, 0, 0]], masses=[4.5], **box))
         expected_masses.append([4.5])
 
     state = ts.io.atoms_to_state(atoms_list if batched else atoms_list[0], DEVICE, DTYPE)
-    exported_atoms = ts.io.state_to_atoms(state)
+    if to_backend is ts.io.state_to_phonopy:
+        pytest.importorskip("phonopy")
+    exported_atoms = to_backend(state)
 
     assert len(exported_atoms) == len(expected_masses)
     for atoms, masses in zip(exported_atoms, expected_masses, strict=True):
-        np.testing.assert_allclose(atoms.get_masses(), masses)
-    round_trip_state = ts.io.atoms_to_state(exported_atoms, DEVICE, DTYPE)
+        np.testing.assert_allclose(get_masses(atoms), masses)
+    round_trip_state = from_backend(exported_atoms, DEVICE, DTYPE)
     torch.testing.assert_close(round_trip_state.masses, state.masses)
 
 

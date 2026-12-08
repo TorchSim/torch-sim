@@ -559,15 +559,23 @@ def test_write_ase_trajectory(
     ase_traj.close()
 
 
+def center_of_mass(state: SimState) -> torch.Tensor:
+    """Per-system center of mass with shape (n_systems, 3)."""
+    zeros = torch.zeros(state.n_systems, 3, dtype=state.dtype, device=state.device)
+    weighted = zeros.index_add(
+        0, state.system_idx, state.positions * state.masses[:, None]
+    )
+    total_mass = zeros[:, 0].index_add(0, state.system_idx, state.masses)
+    return weighted / total_mass[:, None]
+
+
 @pytest.fixture
 def prop_calculators() -> dict[int, dict[str, Callable]]:
-    """Create property calculators for testing."""
+    """Create per-system property calculators for testing."""
     return {
         1: {  # Report every step
-            "ones": lambda _: torch.ones(1),
-            "center_of_mass": lambda state: torch.mean(
-                state.positions * state.masses.unsqueeze(1)
-            ),
+            "ones": lambda state: torch.ones(state.n_systems),
+            "center_of_mass": center_of_mass,
         }
     }
 
@@ -683,11 +691,18 @@ def test_multi_batch_reporter(
     si_double_sim_state: SimState, tmp_path: Path, prop_calculators: dict
 ) -> None:
     """Test TrajectoryReporter with multiple batches."""
-    # Create a reporter with multiple files
+    # Stateful calculators like VelocityAutoCorrelation must see the whole batch
+    # once per report, not one call per file with the systems interleaved
+    calls: list[int] = []
+
+    def system_ids(state: SimState) -> torch.Tensor:
+        calls.append(state.n_systems)
+        return torch.arange(state.n_systems, dtype=state.dtype)
+
     reporter = TrajectoryReporter(
         [tmp_path / "batch0.hdf5", tmp_path / "batch1.hdf5"],
         state_frequency=1,
-        prop_calculators=prop_calculators,
+        prop_calculators={1: {**prop_calculators[1], "system_id": system_ids}},
     )
 
     # Run several steps
@@ -695,6 +710,7 @@ def test_multi_batch_reporter(
         reporter.report(si_double_sim_state, step)
 
     reporter.close()
+    assert calls == [2] * 5
 
     # Verify files were created
     assert os.path.isfile(tmp_path / "batch0.hdf5")
@@ -719,20 +735,27 @@ def test_multi_batch_reporter(
     assert "center_of_mass" in traj0.array_registry
     assert "ones" in traj1.array_registry
     assert "center_of_mass" in traj1.array_registry
+    # each file holds its own system's row of the batched result
+    assert traj0.get_array("system_id").ravel().tolist() == [0] * 5
+    assert traj1.get_array("system_id").ravel().tolist() == [1] * 5
 
     traj0.close()
     traj1.close()
 
 
 def test_property_model_consistency(
-    si_double_sim_state: SimState, tmp_path: Path, prop_calculators: dict
+    si_sim_state: SimState,
+    ar_supercell_sim_state: SimState,
+    tmp_path: Path,
+    prop_calculators: dict,
 ) -> None:
-    """Test property models are consistent for single and multi-batch cases."""
-    # Create reporters for single and multi-batch cases
+    """Per-system properties match between single and multi-system reporting."""
+    # two different systems, so a property leaking between files is caught
+    double_state = ts.concatenate_states([si_sim_state, ar_supercell_sim_state])
     single_reporters = []
     for system_idx in range(2):
         # Extract single batch states
-        single_state = si_double_sim_state[system_idx]
+        single_state = double_state[system_idx]
         reporter = TrajectoryReporter(
             tmp_path / f"single_{system_idx}.hdf5",
             state_frequency=1,
@@ -751,7 +774,7 @@ def test_property_model_consistency(
         state_frequency=1,
         prop_calculators=prop_calculators,
     )
-    multi_reporter.report(si_double_sim_state, 0)
+    multi_reporter.report(double_state, 0)
     multi_reporter.close()
 
     multi_trajectories = [
@@ -767,11 +790,22 @@ def test_property_model_consistency(
 
         single_com = single_reporters[system_idx].get_array("center_of_mass")[0]
         multi_com = multi_trajectories[system_idx].get_array("center_of_mass")[0]
-        assert torch.allclose(torch.tensor(single_com), torch.tensor(multi_com))
+        np.testing.assert_array_equal(single_com, multi_com)
+    coms = [traj.get_array("center_of_mass")[0] for traj in multi_trajectories]
+    assert not np.allclose(*coms)  # the two systems differ
 
     # Close all trajectories
     for traj in single_reporters + multi_trajectories:
         traj.close()
+
+    # a single value for the whole batch can't be split across the files
+    batch_reporter = TrajectoryReporter(
+        [tmp_path / "batch_0.hdf5", tmp_path / "batch_1.hdf5"],
+        prop_calculators={1: {"total_mass": lambda state: state.masses.sum()}},
+    )
+    with pytest.raises(ValueError, match=r"Property 'total_mass' has shape \(1,\)"):
+        batch_reporter.report(double_state, 0)
+    batch_reporter.close()
 
 
 def test_reporter_mixed_pbc_batch(

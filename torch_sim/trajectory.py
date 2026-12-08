@@ -121,6 +121,12 @@ class TrajectoryReporter:
             prop_calculators (dict[int, dict[str, Callable]], optional): Map of
                 frequencies to property calculators where each calculator is a
                 function that takes a state and optionally a model and returns a tensor.
+                Calculators receive the whole batched state once per report and must
+                return one row per system (leading dim ``n_systems``) or per atom
+                (leading dim ``n_atoms``), which are split across the systems. Any
+                shape is accepted for a single system. Per-system and per-atom results
+                can't be told apart when ``n_atoms == n_systems`` (only single-atom
+                systems); they are then split per atom, which gives the same rows.
                 Defaults to None.
             state_kwargs (dict, optional): Additional arguments for state writing.
                 Passed to the `TorchSimTrajectory.write_state` method. These can be
@@ -278,8 +284,9 @@ class TrajectoryReporter:
         Writes states and calculated properties to all trajectory files at the
         specified frequencies. Splits multi-system states across separate trajectory
         files. The number of systems must match the number of trajectory files.
-        Without filenames, each calculator runs once on the complete batch when
-        any system is due, and returned properties are selected by each system's step.
+        Each calculator runs once on the complete batch when any system is due, so
+        stateful calculators (e.g. VelocityAutoCorrelation) see every system once per
+        report, and returned properties are selected by each system's step.
 
         Args:
             state (SimState): Current system state with n_systems equal to
@@ -304,52 +311,43 @@ class TrajectoryReporter:
         Raises:
             ValueError: If number of systems doesn't match number of trajectory files
         """
-        # Fast path: no files to write, avoid N SimState constructions from split()
-        if self.filenames is None:
-            return self._extract_props_batched(state, step, model, bypass_cadence=force)
-
-        # Get unique system indices
-        system_indices = range(state.n_systems)
-
-        # Ensure we have the right number of trajectories
-        if len(system_indices) != len(self.trajectories):
+        if self.filenames is not None and state.n_systems != len(self.trajectories):
             raise ValueError(
-                f"Number of systems ({len(system_indices)}) doesn't match "
+                f"Number of systems ({state.n_systems}) doesn't match "
                 f"number of trajectory files ({len(self.trajectories)})"
             )
+        all_props = self._extract_props_batched(state, step, model, bypass_cadence=force)
+        # Fast path: no files to write, avoid N SimState constructions from split()
+        if self.filenames is None:
+            return all_props
 
-        split_states = state.split()
-        all_props: list[dict[str, torch.Tensor]] = []
-        # Process each system separately
-        for idx, substate in enumerate(split_states):
+        for idx, (substate, props) in enumerate(
+            zip(state.split(), all_props, strict=True)
+        ):
             sys_step = step[idx] if isinstance(step, list) else step
-            all_props.append(
-                self._report_system(idx, substate, sys_step, model, force=force)
-            )
+            self._write_system(idx, substate, sys_step, props, force=force)
 
         return all_props
 
-    def _report_system(  # noqa: C901
+    def _write_system(
         self,
         idx: int,
         substate: SimState,
         sys_step: int,
-        model: ModelInterface | None = None,
+        props: dict[str, torch.Tensor],
         *,
         force: bool = False,
-    ) -> dict[str, torch.Tensor]:
+    ) -> None:
         """Write a single system's state and properties to its trajectory file.
 
         Args:
             idx (int): Index of the trajectory file to write to
             substate (SimState): Single-system state to write
             sys_step (int): Step to label the written frames with
-            model (ModelInterface, optional): Model used for simulation
+            props (dict[str, torch.Tensor]): The system's properties due at
+                ``sys_step``, as returned by :meth:`_extract_props_batched`
             force (bool): Bypass the frequency gates, writing any array whose last
                 recorded step is below ``sys_step``.
-
-        Returns:
-            dict[str, torch.Tensor]: Map of property names to tensors.
         """
         trajectory = self.trajectories[idx]
 
@@ -362,36 +360,14 @@ class TrajectoryReporter:
             if not already_written:
                 trajectory.write_state(substate, sys_step, **self.state_kwargs)
 
-        all_state_props: dict[str, torch.Tensor] = {}
-        # Process property calculators for this system
-        for report_frequency, calculators in self.prop_calculators.items():
-            if report_frequency == 0:
-                continue
-            if not force and sys_step % report_frequency != 0:
-                continue
-
-            # Calculate properties for this substate
-            props = {}
-            for prop_name, prop_fn in calculators.items():
-                prop = prop_fn(substate, model)
-                if len(prop.shape) == 0:
-                    prop = prop.unsqueeze(0)
-                props[prop_name] = prop
-
-            # Write properties to this trajectory
-            if props:
-                all_state_props.update(props)
-                if force:
-                    props = {
-                        name: value
-                        for name, value in props.items()
-                        if (last := trajectory.last_step_of(name)) is None
-                        or last < sys_step
-                    }
-                if props:
-                    trajectory.write_arrays(props, sys_step)
-
-        return all_state_props
+        if force:
+            props = {
+                name: value
+                for name, value in props.items()
+                if (last := trajectory.last_step_of(name)) is None or last < sys_step
+            }
+        if props:
+            trajectory.write_arrays(props, sys_step)
 
     def report_final_frame(
         self,
@@ -414,7 +390,12 @@ class TrajectoryReporter:
             step (int): Final step of that system
             model (ModelInterface, optional): Model used for simulation
         """
-        self._report_system(index, state, step, model, force=True)
+        if state.n_systems != 1:
+            raise ValueError(
+                f"report_final_frame takes a single system, got {state.n_systems}"
+            )
+        props = self._extract_props_batched(state, step, model, bypass_cadence=True)
+        self._write_system(index, state, step, props[0], force=True)
 
     def _extract_props_batched(
         self,
@@ -435,19 +416,8 @@ class TrajectoryReporter:
         Returns:
             list[dict[str, torch.Tensor]]: Property dictionaries, one per system.
         """
-        if state.system_idx is None:
-            raise ValueError("_extract_props_batched requires state with system_idx")
-        n_sys = state.n_systems
-        n_atoms = getattr(
-            state,
-            "n_atoms",
-            state.system_idx.shape[0],
-        )
-        sizes = getattr(
-            state,
-            "n_atoms_per_system",
-            torch.bincount(state.system_idx, minlength=n_sys),
-        ).tolist()
+        n_sys, n_atoms = state.n_systems, state.n_atoms
+        sizes = state.n_atoms_per_system.tolist()
         all_props: list[dict[str, torch.Tensor]] = [{} for _ in range(n_sys)]
 
         steps = [step[idx] if isinstance(step, list) else step for idx in range(n_sys)]
@@ -464,12 +434,18 @@ class TrajectoryReporter:
                     result = result.unsqueeze(0)
 
                 # infer per-atom vs per-system from shape
-                if result.shape[0] == n_atoms:
+                if n_sys == 1:
+                    splits = [result]
+                elif result.shape[0] == n_atoms:
                     splits = torch.split(result, sizes)
                 elif result.shape[0] == n_sys:
                     splits = [result[i : i + 1] for i in range(n_sys)]
                 else:
-                    splits = [result.clone() for _ in range(n_sys)]
+                    raise ValueError(
+                        f"Property {prop_name!r} has shape {tuple(result.shape)} for a "
+                        f"batch of {n_sys} systems and {n_atoms} atoms. Property "
+                        "calculators must return one row per system or per atom."
+                    )
 
                 for idx in range(n_sys):
                     if due[idx]:

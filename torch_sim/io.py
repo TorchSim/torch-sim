@@ -243,6 +243,7 @@ def state_to_phonopy(state: ts.SimState) -> list[PhonopyAtoms]:
     positions = state.positions.detach().cpu().numpy()
     cell = state.cell.detach().cpu().numpy()  # Shape: (n_systems, 3, 3)
     atomic_numbers = state.atomic_numbers.detach().cpu().numpy()
+    masses = state.masses.detach().cpu().numpy()
     system_indices = (
         state.system_idx.detach().cpu().numpy()
         if state.system_idx is not None
@@ -262,7 +263,10 @@ def state_to_phonopy(state: ts.SimState) -> list[PhonopyAtoms]:
         # Note: pbc is not used in the init since it's always assumed to be true
         # https://github.com/phonopy/phonopy/blob/develop/phonopy/structure/atoms.py#L140
         phonopy_atoms = PhonopyAtoms(
-            symbols=symbols, positions=system_positions, cell=system_cell
+            symbols=symbols,
+            positions=system_positions,
+            cell=system_cell,
+            masses=masses[mask],
         )
         phonopy_atoms_list.append(phonopy_atoms)
 
