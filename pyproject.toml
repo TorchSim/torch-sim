@@ -137,6 +137,15 @@ pep8-naming.ignore-names = ["get_kT", "kT"]
 [tool.ruff.format]
 docstring-code-format = true
 
+[tool.rumdl]
+flavor = "myst"
+# MD013: line length
+# MD033: no inline HTML
+# MD034: bare URL used
+# MD041: first line in a file should be a top-level heading
+# MD057: relative links to docs/tutorials/*.ipynb, which the docs build generates
+disable = ["MD013", "MD033", "MD034", "MD041", "MD057"]
+
 [tool.typos.default.extend-words]
 arange = "arange"  # numpy
 atomate = "atomate"  # package name
@@ -235,11 +244,18 @@ hooks = [
 [[tool.prek.repos]]
 repo = "builtin"
 hooks = [
+    { id = "check-added-large-files" },
     { id = "check-case-conflict" },
+    { id = "check-executables-have-shebangs" },
+    { id = "check-json" },
+    { id = "check-merge-conflict" },
     { id = "check-symlinks" },
+    { id = "check-toml" },
     { id = "check-yaml" },
     { id = "destroyed-symlinks" },
+    { id = "detect-private-key" },
     { id = "end-of-file-fixer" },
+    { id = "fix-byte-order-marker" },
     { id = "forbid-new-submodules" },
     { id = "mixed-line-ending" },
     { id = "trailing-whitespace" },
@@ -253,15 +269,9 @@ hooks = [
 ]
 
 [[tool.prek.repos]]
-repo = "https://github.com/igorshubovych/markdownlint-cli"
-rev = "v0.50.1"
-hooks = [
-    # MD013: line length
-    # MD033: no inline HTML
-    # MD034: bare URL used
-    # MD041: first line in a file should be a top-level heading
-    { id = "markdownlint", args = ["--disable", "MD013", "MD033", "MD034", "MD041", "--"] },
-]
+repo = "https://github.com/rvben/rumdl-pre-commit"
+rev = "v0.3.11"
+hooks = [{ id = "rumdl-check", args = ["--fix"] }]
 
 # not astral-sh/ty-pre-commit: its uv check enables ty's uv integration, whose
 # `uv workspace metadata` call resolves all extras at once and fails on the mace/fairchem
