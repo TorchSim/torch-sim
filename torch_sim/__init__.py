@@ -26,6 +26,7 @@ from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
 from torch_sim.integrators import (
     INTEGRATOR_REGISTRY,
     Integrator,
+    NVEState,
     NVTNoseHooverState,
     nve_init,
     nve_step,
@@ -129,6 +130,7 @@ __all__ = [
     "NPTLangevinAnisotropicState",
     "NPTLangevinIsotropicState",
     "NPTNoseHooverIsotropicState",
+    "NVEState",
     "NVTNoseHooverState",
     "OptimState",
     "Optimizer",

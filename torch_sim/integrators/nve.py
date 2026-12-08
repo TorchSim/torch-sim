@@ -8,6 +8,7 @@ from torch_sim.integrators.md import (
     EnergyArg,
     MDState,
     TimeArg,
+    momentum_conserving_dof,
     momentum_step,
     position_step,
     sample_momenta,
@@ -16,13 +17,26 @@ from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState
 
 
+class NVEState(MDState):
+    """State for NVE dynamics, which conserve each system's total momentum.
+
+    Momenta are sampled without center-of-mass motion and velocity Verlet keeps it
+    at zero, so temperatures count 3N - 3 degrees of freedom like the deterministic
+    thermostats rather than 3N.
+    """
+
+    def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
+        """Degrees of freedom per system, without the center-of-mass motion."""
+        return momentum_conserving_dof(self)
+
+
 def nve_init(
     state: SimState,
     model: ModelInterface,
     *,
     kT: EnergyArg,
     **_kwargs: Any,
-) -> MDState:
+) -> NVEState:
     """Initialize an NVE state from input data.
 
     Creates an initial state for NVE molecular dynamics by computing initial
@@ -40,7 +54,7 @@ def nve_init(
             scalar or with shape [n_systems]
 
     Returns:
-        MDState: Initialized state for NVE integration containing positions,
+        NVEState: Initialized state for NVE integration containing positions,
             momenta, forces, energy, and other required attributes
 
     Notes:
@@ -53,7 +67,7 @@ def nve_init(
 
     momenta = sample_momenta(state, kT_tensor)
 
-    md_state = MDState.from_state(
+    md_state = NVEState.from_state(
         state,
         momenta=momenta,
         energy=model_output["energy"],

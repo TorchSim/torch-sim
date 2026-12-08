@@ -109,7 +109,7 @@ from .npt import (
     npt_nose_hoover_isotropic_invariant,
     npt_nose_hoover_isotropic_step,
 )
-from .nve import nve_init, nve_step
+from .nve import NVEState, nve_init, nve_step
 from .nvt import (
     NVTNoseHooverState,
     nvt_langevin_init,

@@ -170,13 +170,17 @@ def initialize_momenta(
     )
 
 
-def sample_momenta(state: SimState, kT: torch.Tensor) -> torch.Tensor:
+def sample_momenta(
+    state: SimState, kT: torch.Tensor, *, remove_com: bool = True
+) -> torch.Tensor:
     """Return ``state.momenta`` if set, else sample them at ``kT`` from ``state.rng``.
 
-    Center-of-mass momentum is removed only in systems that conserve it (see
-    ``conserves_momentum``), then the momenta go through the state's constraints like
-    any momentum update, so e.g. atoms fixed by ``FixAtoms`` start at rest while the
-    mobile atoms keep their full Maxwell-Boltzmann sample.
+    With ``remove_com``, center-of-mass momentum is removed in systems that conserve
+    it (see ``conserves_momentum``). Pass ``remove_com=False`` for dynamics that
+    thermalize the center-of-mass motion, like Langevin, so the sample matches their
+    stationary distribution over all 3N DOF. The momenta then go through the state's
+    constraints like any momentum update, so e.g. atoms fixed by ``FixAtoms`` start
+    at rest while the mobile atoms keep their full Maxwell-Boltzmann sample.
     """
     momenta = getattr(state, "momenta", None)
     if momenta is None:
@@ -186,7 +190,7 @@ def sample_momenta(state: SimState, kT: torch.Tensor) -> torch.Tensor:
             state.system_idx,
             kT,
             state.rng,
-            remove_com=conserves_momentum(state),
+            remove_com=conserves_momentum(state) & remove_com,
         )
         for constraint in state.constraints:
             constraint.adjust_momenta(state, momenta)

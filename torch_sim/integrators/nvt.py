@@ -123,7 +123,8 @@ def nvt_langevin_init(
 
     kT_tensor = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
 
-    momenta = sample_momenta(state, kT_tensor)
+    # Langevin noise thermalizes the center-of-mass motion too, so keep it
+    momenta = sample_momenta(state, kT_tensor, remove_com=False)
     md_state = MDState.from_state(
         state,
         momenta=momenta,

@@ -723,7 +723,7 @@ def test_momentum_conserving_thermostats_remove_com_dof_once(
     make_constraints: Callable[[int], list[Constraint]],
     removed_dof: int,
 ) -> None:
-    """Thermostats remove the COM DOF once per system, also when re-initialized."""
+    """NVE and thermostats remove the COM DOF once per system, also on re-init."""
     n_atoms = cu_sim_state.n_atoms
     state = ts.concatenate_states([cu_sim_state, cu_sim_state.clone()])
     state.constraints = make_constraints(n_atoms)  # system 0 stays unconstrained
@@ -732,6 +732,7 @@ def test_momentum_conserving_thermostats_remove_com_dof_once(
     npt_nh = ts.npt_nose_hoover_isotropic_init(nvt_nh, lj_model, kT=KT, dt=DT)
     vrescale = ts.nvt_vrescale_init(state, lj_model, kT=KT)
     crescale = ts.npt_crescale_init(state, lj_model, kT=KT, dt=DT)
+    nve = ts.nve_init(state, lj_model, kT=KT)
     dofs = {
         "nvt_nh_chain": nvt_nh.chain.degrees_of_freedom,
         "nvt_nh_reinit_chain": nvt_nh_again.chain.degrees_of_freedom,
@@ -740,6 +741,7 @@ def test_momentum_conserving_thermostats_remove_com_dof_once(
         "npt_nh": npt_nh.get_number_of_degrees_of_freedom(),
         "vrescale": vrescale.get_number_of_degrees_of_freedom(),
         "crescale": crescale.get_number_of_degrees_of_freedom(),
+        "nve": nve.get_number_of_degrees_of_freedom(),
     }
     expected = (3 * n_atoms - 3, 3 * n_atoms - removed_dof)
     assert {name: tuple(dof.tolist()) for name, dof in dofs.items()} == dict.fromkeys(

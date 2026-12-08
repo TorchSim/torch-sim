@@ -456,7 +456,8 @@ def npt_langevin_anisotropic_init(
 
     model_output = model(state)
 
-    momenta = sample_momenta(state, kT)
+    # Langevin noise thermalizes the center-of-mass motion too, so keep it
+    momenta = sample_momenta(state, kT, remove_com=False)
 
     reference_cell = state.cell.clone()
     dim = state.positions.shape[1]
@@ -932,7 +933,8 @@ def npt_langevin_isotropic_init(
 
     model_output = model(state)
 
-    momenta = sample_momenta(state, kT)
+    # Langevin noise thermalizes the center-of-mass motion too, so keep it
+    momenta = sample_momenta(state, kT, remove_com=False)
 
     reference_cell = state.cell.clone()
 
