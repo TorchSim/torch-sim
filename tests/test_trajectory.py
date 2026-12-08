@@ -9,6 +9,7 @@ import pytest
 import torch
 
 import torch_sim as ts
+from tests.conftest import DEVICE
 from torch_sim.autobatching import InFlightAutoBatcher
 from torch_sim.integrators import MDState
 from torch_sim.models.interface import ModelInterface
@@ -109,6 +110,26 @@ def test_write_state_multiple(
     assert trajectory.get_array("atomic_numbers").shape == (1, 10)
     assert trajectory.get_array("cell").shape == (2, 3, 3)
     assert trajectory.get_array("pbc").shape == (3,)
+
+
+def test_write_state_selects_system_from_batch(
+    trajectory: TorchSimTrajectory, si_double_sim_state: SimState
+) -> None:
+    """system_index writes only that system's arrays and pbc; batches need it."""
+    batch = si_double_sim_state.clone()
+    batch.pbc = torch.tensor([[True, True, True], [True, True, False]], device=DEVICE)
+    batch.positions[batch.system_idx == 1] += 0.5
+    with pytest.raises(ValueError, match="System index must be specified"):
+        trajectory.write_state(batch, steps=0)
+
+    trajectory.write_state(batch, steps=0, system_index=1)
+    written = trajectory.get_state(0)
+    expected = batch[1]
+    assert written.n_atoms == expected.n_atoms
+    assert written.pbc.tolist() == [[True, True, False]]
+    torch.testing.assert_close(
+        written.positions, expected.positions.to(written.positions)
+    )
 
 
 def test_optional_arrays(trajectory: TorchSimTrajectory, random_state: MDState) -> None:

@@ -1034,7 +1034,8 @@ class TorchSimTrajectory:
         Args:
             state (SimState | list[SimState]): SimState or list of SimStates to write
             steps (int | list[int]): Step number(s) for the frame(s)
-            system_index (int, optional): System index to save.
+            system_index (int, optional): Index of the system to save from batched
+                states. Required when the states hold more than one system.
             save_velocities (bool, optional): Whether to save velocities.
             save_forces (bool, optional): Whether to save forces.
             variable_cell (bool, optional): Whether the cell varies between frames.
@@ -1054,17 +1055,16 @@ class TorchSimTrajectory:
         if isinstance(steps, int):
             steps = [steps]
 
-        if isinstance(system_index, int):
-            sub_states = [state[system_index] for state in state]
-        elif system_index is None and torch.unique(state[0].system_idx) == 0:
-            sub_states = state
-        else:
+        # Trajectory files hold a single system, so select it from batched states
+        if system_index is not None:
+            state = [frame[system_index] for frame in state]
+        elif state[0].n_systems > 1:
             raise ValueError(
                 "System index must be specified if there are multiple systems"
             )
 
-        if len(sub_states) != len(steps):
-            raise ValueError(f"{len(sub_states)=} must match the {len(steps)=}")
+        if len(state) != len(steps):
+            raise ValueError(f"{len(state)=} must match the {len(steps)=}")
 
         # Initialize data dictionary with required arrays
         data = {
@@ -1106,8 +1106,7 @@ class TorchSimTrajectory:
             self.write_arrays({"atomic_numbers": state[0].atomic_numbers}, 0)
 
         if "pbc" not in self.array_registry:
-            # Trajectory files hold a single system, so store its (3,) pbc row
-            self.write_global_array("pbc", sub_states[0].pbc.reshape(-1))
+            self.write_global_array("pbc", state[0].pbc.reshape(-1))
 
         # Write all arrays to file
         self.write_arrays(data, steps)
