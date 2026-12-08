@@ -162,7 +162,7 @@ class TrajectoryReporter:
 
     @property
     def filenames(self) -> list[str] | None:
-        """Get the list of trajectory filenames.
+        """The list of trajectory filenames.
 
         Returns:
             list[str] | None: List of trajectory file paths,
@@ -195,8 +195,8 @@ class TrajectoryReporter:
             raise ValueError("All filenames must be unique.")
         # Avoid wiping existing trajectory files when reopening them, hence
         # we set to "a" mode temporarily (read mode is unaffected).
-        _mode = self.trajectory_kwargs.get("mode", "w")
-        self.trajectory_kwargs["mode"] = "a" if _mode in ["a", "w"] else "r"
+        original_mode = self.trajectory_kwargs.get("mode", "w")
+        self.trajectory_kwargs["mode"] = "a" if original_mode in {"a", "w"} else "r"
         self.trajectories = [
             TorchSimTrajectory(
                 filename=filename,
@@ -206,7 +206,7 @@ class TrajectoryReporter:
             for filename in filenames
         ]
         # Restore original mode
-        self.trajectory_kwargs["mode"] = _mode
+        self.trajectory_kwargs["mode"] = original_mode
 
     @property
     def array_registry(self) -> dict[str, tuple[tuple[int, ...], np.dtype]]:
@@ -218,6 +218,7 @@ class TrajectoryReporter:
 
     def truncate_to_step(self, step: int) -> None:
         """Truncate all trajectory files to the specified step.
+
         **WARNING**: This operation is irreversible and will remove data from
         the trajectory files.
 
@@ -309,7 +310,6 @@ class TrajectoryReporter:
 
         # Get unique system indices
         system_indices = range(state.n_systems)
-        # system_indices = torch.unique(state.system_idx).cpu().tolist()
 
         # Ensure we have the right number of trajectories
         if len(system_indices) != len(self.trajectories):
@@ -495,7 +495,7 @@ class TrajectoryReporter:
 
     @property
     def mode(self) -> Literal["r", "w", "a"]:
-        """Get the mode of the first trajectory file.
+        """The mode of the first trajectory file.
 
         Returns:
             "r" | "w" | "a": Mode from the trajectory_kwargs used during initialization.
@@ -507,7 +507,7 @@ class TrajectoryReporter:
 
     @property
     def last_steps(self) -> list[int | None]:
-        """Get the last logged step across all trajectory files.
+        """The last logged step across all trajectory files.
 
         This is useful for resuming optimizations from where they left off.
 
@@ -528,7 +528,7 @@ class TrajectoryReporter:
 
     @property
     def last_written_steps(self) -> list[int | None]:
-        """Get the largest step recorded across all arrays of each trajectory file.
+        """The largest step recorded across all arrays of each trajectory file.
 
         Unlike :attr:`last_steps`, which only tracks the ``positions`` cadence, this
         is the correct basis for resuming a run when different arrays are written at
@@ -558,7 +558,7 @@ class TrajectoryReporter:
         """
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(self, *exc_info: object) -> None:
         """Support the context manager protocol.
 
         Closes all trajectory files when exiting the context.
@@ -569,7 +569,7 @@ class TrajectoryReporter:
         self.close()
 
 
-class TorchSimTrajectory:
+class TorchSimTrajectory:  # noqa: PLR0904
     """Trajectory storage and retrieval for molecular dynamics simulations.
 
     This class provides a low-level interface for reading and writing trajectory data
@@ -736,13 +736,11 @@ class TorchSimTrajectory:
         else:
             pad_first_dim = False
 
-        for name, array in data.items():
-            # Normalize to numpy arrays
-            if isinstance(array, torch.Tensor):
-                array = array.cpu().detach().numpy()
-            elif not isinstance(array, np.ndarray):
-                # Convert numpy scalar (np.generic) or Python scalar to ndarray
-                array = np.array(array)
+        for name, value in data.items():
+            if isinstance(value, torch.Tensor):
+                array = value.cpu().detach().numpy()
+            else:  # numpy arrays pass through, scalars become 0-d arrays
+                array = np.asarray(value)
 
             if pad_first_dim:
                 # pad 1st dim of array with 1
@@ -849,7 +847,7 @@ class TorchSimTrajectory:
 
     @property
     def filename(self) -> str:
-        """Get the filename of the trajectory file.
+        """The filename of the trajectory file.
 
         Returns:
             str: Path to the HDF5 file
@@ -913,7 +911,7 @@ class TorchSimTrajectory:
         if name not in self.array_registry:
             raise ValueError(f"Array {name} not found in registry")
 
-        node = self._file.root.data.__getitem__(name)
+        node = self._file.root.data[name]
         if isinstance(node, tables.Array):
             return node.read(start=start, stop=stop, step=step)
         raise ValueError(f"Array node {name} has no read method")
@@ -939,7 +937,7 @@ class TorchSimTrajectory:
 
     @property
     def last_step(self) -> int | None:
-        """Get the last step number from the trajectory.
+        """The last step number from the trajectory.
 
         Retrieves the last time step recorded in the trajectory based
         on the "positions" array.
@@ -1264,7 +1262,7 @@ class TorchSimTrajectory:
         """
         return self
 
-    def __exit__(self, *exc_info) -> None:
+    def __exit__(self, *exc_info: object) -> None:
         """Support the context manager protocol.
 
         Closes the file when exiting the context.
@@ -1325,6 +1323,7 @@ class TorchSimTrajectory:
 
     def truncate_to_step(self, step: int) -> None:
         """Truncate the trajectory to a specified step.
+
         **WARNING**: This operation is irreversible and will permanently
         modify the trajectory file.
 

@@ -72,9 +72,7 @@ class MDState(SimState):
 
     @property
     def velocities(self) -> torch.Tensor:
-        """Velocities calculated from momenta and masses with shape
-        [n_particles, n_dimensions].
-        """
+        """Velocities from momenta and masses with shape [n_particles, n_dimensions]."""
         return self.momenta / self.masses.unsqueeze(-1)
 
     def set_constrained_momenta(self, new_momenta: torch.Tensor) -> None:
@@ -442,11 +440,10 @@ def construct_nose_hoover_chain(  # noqa: C901 PLR0915
         Returns:
             Tuple of (rescaled momenta, updated chain state, temperature)
         """
-        xi, p_xi, Q, _tau, KE, DOF = (
+        xi, p_xi, Q, KE, DOF = (
             state.positions,
             state.momenta,
             state.masses,
-            state.tau,
             state.kinetic_energy,
             state.degrees_of_freedom,
         )
@@ -496,7 +493,7 @@ def construct_nose_hoover_chain(  # noqa: C901 PLR0915
             G = torch.square(p_xi[:, m]) / Q[:, m] - kT_batched
         p_xi[:, M] += delta_4 * G
 
-        return P, NoseHooverChain(xi, p_xi, Q, _tau, KE, DOF), kT_batched
+        return P, NoseHooverChain(xi, p_xi, Q, state.tau, KE, DOF), kT_batched
 
     def half_step_chain_fn(
         P: torch.Tensor,

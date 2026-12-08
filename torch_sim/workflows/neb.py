@@ -12,6 +12,7 @@ extra model evaluations per band and step.
 """
 
 import math
+from itertools import starmap
 from typing import Any
 
 import torch
@@ -106,16 +107,14 @@ def interpolate_path(initial: SimState, final: SimState, n_images: int) -> SimSt
         raise ValueError(f"n_images must be a positive integer, got {n_images!r}")
 
     raw_displacement = final.positions - initial.positions
+    per_system_dr = raw_displacement.split(initial.n_atoms_per_system.tolist())
     displacement = torch.cat(
-        [
-            _minimum_image(dr, cell, pbc)
-            for dr, cell, pbc in zip(
-                raw_displacement.split(initial.n_atoms_per_system.tolist()),
-                initial.cell,
-                initial.pbc,
-                strict=True,
+        list(
+            starmap(
+                _minimum_image,
+                zip(per_system_dr, initial.cell, initial.pbc, strict=True),
             )
-        ]
+        )
     )
     for con in initial.constraints:
         fixed = con.atom_idx if isinstance(con, FixAtoms) else None
@@ -303,7 +302,7 @@ def run_neb(
             with one ``group_idx`` per band. Their ``energy`` is the true energy,
             while ``forces`` holds the NEB forces, which are zero on the endpoints.
     """
-    if optimizer not in (Optimizer.fire, Optimizer.gradient_descent):
+    if optimizer not in {Optimizer.fire, Optimizer.gradient_descent}:
         raise ValueError(f"NEB supports FIRE and gradient descent, got {optimizer!r}.")
     if "cell_filter" in (optimize_kwargs.get("init_kwargs") or {}):
         raise ValueError("NEB keeps the cell fixed, so cell filters are not supported.")

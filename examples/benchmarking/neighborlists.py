@@ -118,7 +118,7 @@ def _sample_mp_structures(n_structures: int, seed: int) -> list[dict[str, Any]]:
 
     with MPRester() as mpr:
         sampled_material_ids: list[str] = []
-        py_rng = random.Random(seed)
+        py_rng = random.Random(seed)  # noqa: S311
         id_docs = mpr.summary.search(
             fields=["material_id"],
             all_fields=False,

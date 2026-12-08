@@ -391,8 +391,8 @@ def compute_cell_forces[T: AnyCellState](
         )
         state.cell_forces = cell_forces / state.cell_factor
     else:  # Unit cell force computation
-        # Note (AG): ASE transforms virial as:
-        # virial = np.linalg.solve(cur_deform_grad, virial.T).T
+        # Note (AG): ASE transforms the virial via np.linalg.solve(cur_deform_grad,
+        # virial.T).T, which the torch.linalg.solve call below mirrors
         cur_deform_grad = state.deform_grad()
         virial_transformed = torch.linalg.solve(
             cur_deform_grad, virial.transpose(-2, -1)

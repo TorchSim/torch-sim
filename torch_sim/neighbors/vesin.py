@@ -6,6 +6,8 @@ Vesin library. It includes both TorchScript-compatible and standard implementati
 Vesin is available at: https://github.com/Luthaf/vesin
 """
 
+from typing import Any
+
 import torch
 
 from torch_sim import transforms
@@ -173,8 +175,8 @@ if VESIN_AVAILABLE:
 else:
 
     def vesin_nl(
-        *args,  # noqa: ARG001
-        **kwargs,  # noqa: ARG001
+        *args: Any,  # noqa: ARG001
+        **kwargs: Any,  # noqa: ARG001
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when Vesin is not available."""
         raise ImportError("Vesin is not installed. Install it with: uv pip install vesin")
@@ -313,8 +315,8 @@ if VESIN_TORCHSCRIPT_AVAILABLE:
 else:
     # Provide stub functions that raise informative errors
     def vesin_nl_ts(
-        *args,  # noqa: ARG001
-        **kwargs,  # noqa: ARG001
+        *args: Any,  # noqa: ARG001
+        **kwargs: Any,  # noqa: ARG001
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when Vesin is not available."""
         raise ImportError("Vesin is not installed. Install it with: uv pip install vesin")

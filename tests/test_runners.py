@@ -1083,7 +1083,7 @@ def test_readme_example(lj_model: LennardJonesModel, tmp_path: Path) -> None:
         timestep=0.002,
         temperature=1000,
         integrator=ts.Integrator.nvt_langevin,
-        trajectory_reporter=dict(filenames=trajectory_files, state_frequency=10),
+        trajectory_reporter={"filenames": trajectory_files, "state_frequency": 10},
     )
 
     # extract the final energy from the trajectory file
@@ -1099,7 +1099,7 @@ def test_readme_example(lj_model: LennardJonesModel, tmp_path: Path) -> None:
         system=final_state,
         model=lj_model,
         optimizer=ts.Optimizer.fire,
-        # autobatcher=True,  # disabled for CPU-based LJ model in test
+        # autobatcher left off for the CPU-based LJ model in this test
         init_kwargs={"cell_filter": ts.CellFilter.frechet},
     )
 

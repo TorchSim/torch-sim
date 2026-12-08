@@ -113,7 +113,7 @@ class NoisyModelWrapper(ModelInterface):
     def forward(self, state: ts.SimState, **kwargs: object) -> dict[str, torch.Tensor]:
         """Forward pass with added Weibull noise."""
         results = self.model(state, **kwargs)
-        for key in ("forces", "stress"):
+        for key in ("forces", "stress"):  # noqa: PLR1702
             if key in results:
                 shape = results[key].shape
                 # Random direction on the unit sphere (per element for stress)
@@ -563,14 +563,14 @@ def test_build_symmetry_map_chunked_matches_vectorized() -> None:
     dataset = _moyo_dataset(cell, frac, state.atomic_numbers)
     rotations, translations = _extract_symmetry_ops(dataset, DTYPE, DEVICE)
 
-    old_threshold = sym_mod._SYMM_MAP_CHUNK_THRESHOLD  # noqa: SLF001
+    old_threshold = sym_mod._SYMM_MAP_CHUNK_THRESHOLD
     try:
-        sym_mod._SYMM_MAP_CHUNK_THRESHOLD = len(state.positions) + 1  # noqa: SLF001
+        sym_mod._SYMM_MAP_CHUNK_THRESHOLD = len(state.positions) + 1
         vectorized = build_symmetry_map(rotations, translations, frac)
-        sym_mod._SYMM_MAP_CHUNK_THRESHOLD = 0  # noqa: SLF001
+        sym_mod._SYMM_MAP_CHUNK_THRESHOLD = 0
         chunked = build_symmetry_map(rotations, translations, frac)
     finally:
-        sym_mod._SYMM_MAP_CHUNK_THRESHOLD = old_threshold  # noqa: SLF001
+        sym_mod._SYMM_MAP_CHUNK_THRESHOLD = old_threshold
     assert torch.equal(vectorized, chunked)
 
 
@@ -738,7 +738,7 @@ class TestFixSymmetryCellPositionsResync:
         ) * opt_state.cell_factor.view(opt_state.n_systems, 1, 1)
         assert torch.allclose(opt_state.cell_positions, expected_cp, atol=1e-5), (
             f"cell_positions desynced from actual cell: "
-            f"max diff = {(opt_state.cell_positions - expected_cp).abs().max().item():.2e}"  # NOQA: E501
+            f"max diff = {(opt_state.cell_positions - expected_cp).abs().max().item():.2e}"  # noqa: E501
         )
 
     @pytest.mark.parametrize(

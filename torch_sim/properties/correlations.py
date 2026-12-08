@@ -311,7 +311,7 @@ class CorrelationCalculator[S: SimState]:
                 if self.normalize and torch.abs(ccf[0]) > 1e-10:
                     ccf = ccf / ccf[0]
 
-                self.cross_correlations[(name1, name2)] = ccf
+                self.cross_correlations[name1, name2] = ccf
 
     def get_auto_correlations(self) -> dict[str, torch.Tensor]:
         """Get autocorrelation results.
@@ -392,9 +392,10 @@ class VelocityAutoCorrelation:
     """Calculator for velocity autocorrelation function (VACF).
 
     Computes the VACF of each system by averaging over its atoms and dimensions,
-    with optional running average across correlation windows. Systems in a
-    batched state are kept separate: ``vacf`` has shape ``(n_systems, window_size)``,
-    or ``(window_size,)`` if the state holds a single system.
+    with optional mass weighting and running average across correlation windows.
+    Systems in a batched state are kept separate: ``vacf`` has shape
+    ``(n_systems, window_size)``, or ``(window_size,)`` if the state holds a
+    single system.
 
 
     Using ``VelocityAutoCorrelation`` with
@@ -423,6 +424,7 @@ class VelocityAutoCorrelation:
         device: torch.device,
         use_running_average: bool = True,
         normalize: bool = True,
+        mass_weighted: bool = False,
     ) -> None:
         """Initialize VACF calculator.
 
@@ -430,7 +432,8 @@ class VelocityAutoCorrelation:
             window_size: Number of steps in correlation window
             device: Computation device
             use_running_average: Whether to compute running average across windows
-            normalize: Whether to normalize correlation functions to [0,1]
+            normalize: Whether to normalize correlations at zero lag
+            mass_weighted: Whether to weight each atom's VACF by its mass
         """
         self.corr_calc = CorrelationCalculator[MDState](
             window_size=window_size,
@@ -439,6 +442,8 @@ class VelocityAutoCorrelation:
             normalize=normalize,
         )
         self.use_running_average = use_running_average
+        self.normalize = normalize
+        self.mass_weighted = mass_weighted
         self._window_count = 0
         self._avg = torch.zeros(window_size, device=device)
 
@@ -458,12 +463,22 @@ class VelocityAutoCorrelation:
             correlations = self.corr_calc.get_auto_correlations()
             # dims: (window_size, n_atoms, 3) -> per-atom ACF (n_atoms, window_size)
             acf = correlations["velocity"].mean(dim=2).T
-            # average over the atoms of each system -> (n_systems, window_size)
             system_idx = state.system_idx.to(acf.device)
-            n_atoms_per_system = torch.bincount(system_idx, minlength=state.n_systems)
+            denominator = torch.bincount(system_idx, minlength=state.n_systems).to(
+                acf.dtype
+            )
+            if self.mass_weighted:
+                masses = state.masses.to(device=acf.device, dtype=acf.dtype)
+                acf = acf * masses.unsqueeze(1)
+                denominator = torch.bincount(
+                    system_idx,
+                    weights=masses,
+                    minlength=state.n_systems,
+                )
+
             vacf = acf.new_zeros(state.n_systems, acf.shape[1]).index_add(
                 0, system_idx, acf
-            ) / n_atoms_per_system.unsqueeze(1)
+            ) / denominator.unsqueeze(1)
             if state.n_systems == 1:  # keep the single-system shape (window_size,)
                 vacf = vacf.squeeze(0)
 

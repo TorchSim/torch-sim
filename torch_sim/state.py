@@ -156,7 +156,7 @@ def _wrap_init_for_extras(cls: type) -> None:
     cls.__init__ = _wrapped_init  # type: ignore[assignment]
 
 
-@dataclass(kw_only=True)
+@dataclass(kw_only=True)  # noqa: PLR0904
 class SimState:
     """State representation for atomistic systems with batched operations support.
 
@@ -470,12 +470,12 @@ class SimState:
 
     @property
     def system_extras(self) -> dict[str, torch.Tensor]:
-        """Get the system extras."""
+        """The system extras."""
         return self._system_extras
 
     @property
     def atom_extras(self) -> dict[str, torch.Tensor]:
-        """Get the atom extras."""
+        """The atom extras."""
         return self._atom_extras
 
     def has_extras(self, key: str) -> bool:
@@ -514,8 +514,9 @@ class SimState:
 
     @property
     def wrap_positions(self) -> torch.Tensor:
-        """Atomic positions wrapped according to periodic boundary conditions if pbc=True,
-        otherwise returns unwrapped positions with shape (n_atoms, 3).
+        """Atomic positions with shape (n_atoms, 3), wrapped along periodic directions.
+
+        Positions are returned unwrapped if pbc is False in all directions.
         """
         if not self.pbc.any():
             return self.positions
@@ -564,7 +565,7 @@ class SimState:
 
     @property
     def attributes(self) -> dict[str, Any]:
-        """Get all public attributes of the state."""
+        """All public attributes of the state."""
         return {attr: getattr(self, attr) for attr in self._get_all_attributes()}
 
     @property
@@ -625,7 +626,7 @@ class SimState:
 
     @property
     def constraints(self) -> list[Constraint]:
-        """Get the constraints for the SimState.
+        """The constraints for the SimState.
 
         Returns:
             list["Constraint"]: List of constraints applied to the system.
@@ -658,6 +659,7 @@ class SimState:
         scale_atoms: bool = False,  # noqa: FBT001, FBT002
     ) -> None:
         """Set the unit cell of the system, optionally scaling atomic positions.
+
         Torch version of ASE Atoms.set_cell.
 
         Args:
@@ -904,9 +906,10 @@ class SimState:
 
         return _slice_state(self, system_indices)
 
-    def __init_subclass__(cls, **kwargs) -> None:
-        """Enforce that all derived states cannot have tensor attributes that can also be
-        None. This is because torch.concatenate cannot concat between a tensor and a None.
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Enforce that derived states have no tensor attributes that can also be None.
+
+        This is because torch.concatenate cannot concat between a tensor and a None.
 
         Also enforce all of child classes's attributes are specified in _atom_attributes,
         _system_attributes, or _global_attributes.
@@ -1023,7 +1026,7 @@ class DeformGradMixin:
 
     @property
     def reference_row_vector_cell(self) -> torch.Tensor:
-        """Get the original unit cell in terms of row vectors."""
+        """The original unit cell in terms of row vectors."""
         return self.reference_cell.mT
 
     @reference_row_vector_cell.setter
@@ -1206,8 +1209,10 @@ def detach_state_graph[T: SimState](state: T) -> T:
 
 
 def _map_tensor_fields(value: Any, fn: Callable[[torch.Tensor], torch.Tensor]) -> Any:
-    """Apply ``fn`` to each tensor field of a dataclass of per-system tensors, such as
-    a ``NoseHooverChain``, returning other values unchanged.
+    """Apply ``fn`` to each tensor field of a dataclass of per-system tensors.
+
+    Works on dataclasses such as a ``NoseHooverChain``; other values are returned
+    unchanged.
     """
     if not is_dataclass(value) or isinstance(value, type):
         return value
@@ -1231,8 +1236,8 @@ def get_attrs_for_scope(
         scope (Literal["per-atom", "per-system", "per-group", "global"]): Scope to get
             attributes for
 
-    Returns:
-        Generator[tuple[str, Any], None, None]: A generator of attribute names and values
+    Yields:
+        tuple[str, Any]: Attribute names and values
     """
     match scope:
         case "per-atom":
@@ -1645,9 +1650,7 @@ def _slice_state[T: SimState](state: T, system_indices: list[int] | torch.Tensor
 def _pad_before_tail(
     tensor: torch.Tensor, dim: int, size: int, n_tail: int
 ) -> torch.Tensor:
-    """Zero-pad ``tensor`` to ``size`` along ``dim``, keeping its last ``n_tail``
-    entries at the end.
-    """
+    """Zero-pad ``dim`` of ``tensor`` to ``size`` before its last ``n_tail`` entries."""
     pad_shape = list(tensor.shape)
     pad_shape[dim] = size - tensor.shape[dim]
     head, tail = tensor.split([tensor.shape[dim] - n_tail, n_tail], dim=dim)
@@ -1705,10 +1708,13 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
     num_atoms_per_state = []
 
     # Process all states in a single pass
-    for state in states:
+    for source_state in states:
         # Move state to target device if needed
-        if state.device != target_device:
-            state = state.to(target_device)
+        state = (
+            source_state
+            if source_state.device == target_device
+            else source_state.to(target_device)
+        )
 
         # Collect per-atom properties
         for prop, val in get_attrs_for_scope(state, "per-atom"):
@@ -1752,7 +1758,7 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
     # Cell optimizer states keep their cell DOFs after the atom DOFs
     has_cell_dofs = "cell_positions" in first_state._system_attributes  # noqa: SLF001
 
-    for prop, tensors in per_system_tensors.items():
+    for prop, tensors in per_system_tensors.items():  # noqa: PLR1702
         # if tensors:
         if isinstance(tensors[0], torch.Tensor):
             # TODO(AG): Is there a clean way to handle this?
@@ -1768,11 +1774,12 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
                     max_size = max(t.shape[-1] for t in tensors)
                     n_tail = 9 if has_cell_dofs else 0
                     padded_tensors = []
-                    for t in tensors:
-                        if t.shape[-1] < max_size:
-                            t = _pad_before_tail(t, 1, max_size, n_tail)
-                            t = _pad_before_tail(t, 2, max_size, n_tail)
-                        padded_tensors.append(t)
+                    for tensor in tensors:
+                        padded = tensor
+                        if padded.shape[-1] < max_size:
+                            padded = _pad_before_tail(padded, 1, max_size, n_tail)
+                            padded = _pad_before_tail(padded, 2, max_size, n_tail)
+                        padded_tensors.append(padded)
                     concatenated[prop] = torch.cat(padded_tensors, dim=0)
                 elif ndim == 4:
                     # Shape [S, H, M, 3] required for L-BFGS history
@@ -1780,22 +1787,26 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
                     max_m = max(t.shape[2] for t in tensors)  # max atoms dim
                     max_h = max(t.shape[1] for t in tensors)  # max history dim
                     padded_tensors = []
-                    for t in tensors:
-                        s_dim, h_dim, m_dim, last_dim = t.shape
+                    for tensor in tensors:
+                        s_dim, h_dim, m_dim, last_dim = tensor.shape
+                        padded = tensor
                         if h_dim == 0:
                             # Special case: empty history, just create new shape
-                            t = torch.zeros(
+                            padded = torch.zeros(
                                 (s_dim, max_h, max_m, last_dim),
-                                device=t.device,
-                                dtype=t.dtype,
+                                device=tensor.device,
+                                dtype=tensor.dtype,
                             )
                         elif m_dim < max_m or h_dim < max_h:
                             pad_h = max_h - h_dim
                             # For [S, H, M, 3]: pad M (dim 2) and H (dim 1)
                             # H is padded at the front, so the newest pair stays last
-                            t = _pad_before_tail(t, 2, max_m, 3 if has_cell_dofs else 0)
-                            t = torch.nn.functional.pad(t, (0, 0, 0, 0, pad_h, 0))
-                        padded_tensors.append(t)
+                            n_tail = 3 if has_cell_dofs else 0
+                            padded = _pad_before_tail(tensor, 2, max_m, n_tail)
+                            padded = torch.nn.functional.pad(
+                                padded, (0, 0, 0, 0, pad_h, 0)
+                            )
+                        padded_tensors.append(padded)
                     concatenated[prop] = torch.cat(padded_tensors, dim=0)
                 else:
                     # Unknown shape, just concatenate without padding

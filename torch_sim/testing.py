@@ -339,8 +339,7 @@ def make_pentacene_sim_state(
     hydrogens: list[np.ndarray] = []
     for k in range(nrings):
         xc = k * a * np.sqrt(3)
-        hydrogens.append(np.array([xc, a + ch, 0.0]))
-        hydrogens.append(np.array([xc, -a - ch, 0.0]))
+        hydrogens.extend((np.array([xc, a + ch, 0.0]), np.array([xc, -a - ch, 0.0])))
     for theta_deg, k in [(150, 0), (210, 0), (30, nrings - 1), (330, nrings - 1)]:
         theta = np.deg2rad(theta_deg)
         xc = k * a * np.sqrt(3)

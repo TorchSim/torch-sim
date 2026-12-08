@@ -278,9 +278,7 @@ class NVTNoseHooverState(MDState):
 
     @property
     def velocities(self) -> torch.Tensor:
-        """Velocities calculated from momenta and masses with shape
-        [n_particles, n_dimensions].
-        """
+        """Velocities from momenta and masses with shape [n_particles, n_dimensions]."""
         return self.momenta / self.masses.unsqueeze(-1)
 
     def get_number_of_degrees_of_freedom(self) -> torch.Tensor:

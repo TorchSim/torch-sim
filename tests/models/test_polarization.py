@@ -200,7 +200,7 @@ def test_polarization_model_rejects_non_uniform_field_shape(
             si_double_sim_state.n_systems, 3, device=DEVICE, dtype=DTYPE
         ),
     )
-    state._system_extras["external_E_field"] = torch.zeros(  # noqa: SLF001
+    state._system_extras["external_E_field"] = torch.zeros(
         state.n_atoms, 3, device=DEVICE, dtype=DTYPE
     )
     model = UniformPolarizationModel(device=DEVICE, dtype=DTYPE)

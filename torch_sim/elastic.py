@@ -124,7 +124,7 @@ def get_bravais_type(  # noqa: PLR0911
 
     # Orthorhombic: a ≠ b ≠ c, alpha = beta = gamma = 90°
     if (
-        abs(alpha - 90) < angle_tol
+        abs(alpha - 90) < angle_tol  # noqa: PLR0916
         and abs(beta - 90) < angle_tol
         and abs(gamma - 90) < angle_tol
         and abs(a - b) > length_tol

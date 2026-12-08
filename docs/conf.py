@@ -72,8 +72,6 @@ autodoc_mock_imports = [
 
 # use type hints
 autodoc_typehints = "description"
-# autoclass_content = "both"
-# autodoc_member_order = "bysource"
 
 # napoleon support for NumPy and Google style docstrings
 napoleon_google_docstring = True
@@ -104,7 +102,6 @@ latex_elements = {
 """
 }
 language = "en"
-# html_extra_path = ["images/badge.svg"]
 html_static_path = ["_static"]
 html_css_files = ["custom.css", "github.css"]
 suppress_warnings = ["etoc.toctree"]

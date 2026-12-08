@@ -629,7 +629,7 @@ def test_run_neb_reports_every_image(tmp_path: Path) -> None:
 
 def forceless_model() -> DoubleWellModel:
     model = DoubleWellModel()
-    model._compute_forces = False  # noqa: SLF001
+    model._compute_forces = False
     return model
 
 

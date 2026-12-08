@@ -99,8 +99,7 @@ def torch_nl_n2(
     system_idx: torch.Tensor,
     self_interaction: bool = False,  # noqa: FBT001, FBT002
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute the neighbor list for a set of atomic structures using a
-    naive neighbor search before applying a strict `cutoff`.
+    """Compute neighbor lists via a naive neighbor search, then apply a strict `cutoff`.
 
     This implementation uses a naive O(N²) neighbor search which can be slow for
     large systems but is simple and works reliably for small to medium systems.
@@ -161,8 +160,7 @@ def torch_nl_linked_cell(
     system_idx: torch.Tensor,
     self_interaction: bool = False,  # noqa: FBT001, FBT002
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute the neighbor list for a set of atomic structures using the linked
-    cell algorithm before applying a strict `cutoff`.
+    """Compute neighbor lists via the linked cell algorithm, then apply a strict `cutoff`.
 
     Positions are wrapped into the primary cell internally for the search; the
     returned ``shifts_idx`` are corrected so they remain valid for the **original**

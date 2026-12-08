@@ -1515,7 +1515,7 @@ def _npt_nose_hoover_isotropic_compute_cell_force(
         internal_pressure = torch.trace(stress).unsqueeze(0).expand(n_systems)
 
     # Compute force on cell coordinate per system
-    # F = alpha * (2 * KE) - dU/dV - P*V*d
+    # The cell force is alpha * (2 * KE) - dU/dV - P*V*d
     return (
         (alpha * 2 * KE_per_system)
         - (internal_pressure * volume)
@@ -1563,7 +1563,7 @@ def _npt_nose_hoover_isotropic_inner_step(
     cell = volume_to_cell(volume)
 
     # First half step: Update momenta
-    # alpha = 1 + dim / degrees_of_freedom (3 * natoms - 3)
+    # alpha is 1 + dim / degrees_of_freedom, with 3 * natoms - 3 degrees of freedom
     alpha = 1 + 3 / state.get_number_of_degrees_of_freedom()  # [n_systems]
 
     # Reuse stress from previous step since positions and cell unchanged
@@ -2225,13 +2225,13 @@ def _crescale_triclinic_barostat_step(
     else:
         effective_p_ext = external_pressure
 
-    ## Step 1: propagate sqrt(volume) for dt/2
+    # Step 1: propagate sqrt(volume) for dt/2
     change_sqrt_vol = -prefactor * (
         effective_p_ext - trace_P_int / 3 - kT / (2 * volume)
     ) * dt / 2 + prefactor_random * _randn_for_state(state, sqrt_vol.shape)
     new_sqrt_volume = sqrt_vol + change_sqrt_vol
 
-    ## Step 2: compute deformation matrix
+    # Step 2: compute deformation matrix
     random_coeff = 2 * state.isothermal_compressibility * kT * dt / (3 * state.tau_p)
     prefactor_random_matrix = torch.sqrt(random_coeff) / new_sqrt_volume
     I = torch.eye(  # noqa: E741
@@ -2262,7 +2262,7 @@ def _crescale_triclinic_barostat_step(
     # rotate_gram_schmidt gives R^T of mu = QR; R keeps upper-triangular cells that way
     deformation_matrix = rotate_gram_schmidt(deformation_matrix).mT
 
-    ## Step 3: propagate sqrt(volume) for dt/2
+    # Step 3: propagate sqrt(volume) for dt/2
     new_sqrt_volume += -prefactor * (
         effective_p_ext - trace_P_int / 3 - kT / (2 * volume)
     ) * dt / 2 + prefactor_random * _randn_for_state(state, sqrt_vol.shape)
@@ -2307,7 +2307,7 @@ def _crescale_anisotropic_barostat_step(
         external_pressure - trace_P_int / 3 - kT / (2 * volume)
     ) * dt / 2 + prefactor_random * _randn_for_state(state, sqrt_vol.shape)
     new_sqrt_volume = sqrt_vol + change_sqrt_vol
-    ## Step 2: compute deformation matrix
+    # Step 2: compute deformation matrix
     prefactor_random_matrix = (
         torch.sqrt(2 * state.isothermal_compressibility * kT * dt / (3 * state.tau_p))
         / new_sqrt_volume
@@ -2330,7 +2330,7 @@ def _crescale_anisotropic_barostat_step(
         a_tilde * dt + prefactor_random_matrix[:, None] * random_matrix_tilde
     )
 
-    ## Step 3: propagate sqrt(volume) for dt/2
+    # Step 3: propagate sqrt(volume) for dt/2
     new_sqrt_volume += -prefactor * (
         external_pressure - trace_P_int / 3 - kT / (2 * volume)
     ) * dt / 2 + prefactor_random * _randn_for_state(state, sqrt_vol.shape)
@@ -2400,7 +2400,7 @@ def _crescale_triclinic_average_barostat_step(
         external_pressure - trace_P_int / 3 - kT / (2 * volume)
     ) * dt / 2 + prefactor_random * _randn_for_state(state, sqrt_vol.shape)
     new_sqrt_volume = sqrt_vol + change_sqrt_vol
-    ## Step 2: compute deformation matrix
+    # Step 2: compute deformation matrix
     prefactor_random_matrix = (
         torch.sqrt(2 * state.isothermal_compressibility * kT * dt / (3 * state.tau_p))
         / new_sqrt_volume
@@ -2432,7 +2432,7 @@ def _crescale_triclinic_average_barostat_step(
     # rotate_gram_schmidt gives R^T of mu = QR; R keeps upper-triangular cells that way
     deformation_matrix = rotate_gram_schmidt(deformation_matrix).mT
 
-    ## Step 3: propagate sqrt(volume) for dt/2
+    # Step 3: propagate sqrt(volume) for dt/2
     new_sqrt_volume += -prefactor * (
         external_pressure - trace_P_int / 3 - kT / (2 * volume)
     ) * dt / 2 + prefactor_random * _randn_for_state(state, sqrt_vol.shape)

@@ -7,6 +7,7 @@ general PBC wrapping.
 
 from collections.abc import Callable
 from functools import wraps
+from typing import Any
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
@@ -500,8 +501,7 @@ def strides_of(v: torch.Tensor) -> torch.Tensor:
 def get_number_of_cell_repeats(
     cutoff: float, cell: torch.Tensor, pbc: torch.Tensor
 ) -> torch.Tensor:
-    """Determine the number of cell repeats required for a given
-        cutoff distance.
+    """Determine the number of cell repeats required for a given cutoff distance.
 
     This function calculates how many times the unit cell needs to
     be repeated in each dimension to ensure that all interactions
@@ -567,8 +567,7 @@ def compute_distances_with_cell_shifts(
     mapping: torch.Tensor,
     cell_shifts: torch.Tensor,
 ) -> torch.Tensor:
-    """Compute distances between pairs of positions, optionally
-        including cell shifts.
+    """Compute distances between pairs of positions, optionally including cell shifts.
 
     This function calculates the Euclidean distances between pairs
     of positions specified by the mapping tensor. If cell shifts are
@@ -912,8 +911,7 @@ def linked_cell(  # noqa: PLR0915
     num_repeats: torch.Tensor,
     self_interaction: bool = False,  # noqa: FBT001, FBT002
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Determine the atomic neighborhood of the atoms of a given structure
-    for a particular cutoff using the linked cell algorithm.
+    """Determine atomic neighborhoods within a cutoff using the linked cell algorithm.
 
     This function identifies neighboring atoms within a specified cutoff
     distance by utilizing the linked cell method. It accounts for
@@ -1079,8 +1077,7 @@ def build_linked_cell_neighborhood_serial(
     n_atoms: torch.Tensor,
     self_interaction: bool = False,  # noqa: FBT001, FBT002
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build the neighbor list of a given set of atomic structures using
-    the linked cell algorithm.
+    """Build the neighbor list of atomic structures using the linked cell algorithm.
 
     This function constructs a neighbor list for multiple atomic structures
     by applying the linked cell method. It handles periodic boundary conditions
@@ -1521,7 +1518,7 @@ def multiplicative_isotropic_cutoff(
         return torch.where(dr < r_onset, torch.ones_like(dr), intermediate)
 
     @wraps(fn)
-    def cutoff_fn(dr: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    def cutoff_fn(dr: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
         """Apply the switching function to the original function."""
         return smooth_fn(dr) * fn(dr, *args, **kwargs)
 
