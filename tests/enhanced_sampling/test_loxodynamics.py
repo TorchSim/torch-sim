@@ -152,8 +152,16 @@ def test_stiffness_check_at_the_stability_limit(
     wall = LoxodynamicsWallModel(
         encoder, descriptor, mu=latent, sigma=0, skewness=1, kappa=kappa, offset=offset
     )
-    # the frame repeated: the check takes the largest frequency over the frames
-    frames = water_state.positions.expand(2, -1, -1)
+    # a frame the wall has crossed (latent above mu, so depth < 0) comes first: a
+    # check of the first frame only, or of the smallest frequency, would accept
+    # the stiff wall that acts on the second frame
+    with torch.enable_grad():
+        moved = water_state.positions.detach().requires_grad_()
+        (grad,) = torch.autograd.grad(encoder(descriptor(moved)[None]).sum(), moved)
+    crossed = water_state.positions + 0.05 * grad / grad.norm()
+    with torch.no_grad():
+        assert encoder(descriptor(crossed)[None]).item() > latent
+    frames = torch.stack([crossed, water_state.positions])
     if accepted:
         loxodynamics._check_stiffness(wall, frames, water_state.masses, dt)
     else:
