@@ -1,9 +1,14 @@
 <!-- markdownlint-disable -->
 # Changelog
 
-## Unreleased
+## v0.7.0
 
-### Breaking Changes
+This release makes periodic boundary conditions per-system, adds batched climbing-image NEB, and fixes a large set of correctness bugs across MD, optimizers, cell filters, correlations, electrostatics and neighbor lists. It contains breaking changes: `SimState.pbc` now has shape `(n_systems, 3)`, `nve_init` returns an `NVEState`, `optimize` re-initializes optimizer states whose settings changed, and several functions take keyword-only flags or raise on inputs they used to ignore. The FairChem, ORB, NequIP and metatomic integrations, which live in those packages, need releases that index `pbc` per system. See Breaking Changes below for migration notes.
+
+### 💥 Breaking Changes
+* Make `SimState.pbc` per-system with shape `(n_systems, 3)`, required by `torchsim_nl`, the other neighbor lists and `pbc_wrap_batched` (which also need `(n_systems, 3, 3)` cells); `SoftSphereMultiModel(pbc=...)` is removed. bool, `list[bool]` and `(3,)` inputs to `SimState` are still broadcast. The upstream FairChem, ORB, NequIP and metatomic integrations read `state.pbc` as one row and raise shape errors until their fixes are released ([facebookresearch/fairchem#2421](https://github.com/facebookresearch/fairchem/pull/2421), [orbital-materials/orb-models#183](https://github.com/orbital-materials/orb-models/pull/183), [mir-group/nequip#624](https://github.com/mir-group/nequip/pull/624), [metatensor/metatomic#417](https://github.com/metatensor/metatomic/pull/417)) by @lil-lon in [#594](https://github.com/TorchSim/torch-sim/pull/594)
+* Remove `InFlightAutoBatcher.iterator_idx`; `next_batch` no longer mutates the state passed in and requires boolean convergence flags; `optimize` warns when any optimizer group stops at `max_steps` unconverged by @CompRhys in [#473](https://github.com/TorchSim/torch-sim/pull/473)
+* Make boolean flags keyword-only (`self_interaction`, `scale_atoms`, a2c `verbose`, `expm_frechet(check_finite=)`, `matrix_log_33(fallback_warning=)`), drop the ignored `use_neighbor_list` from soft-sphere models, and raise on matrices without a real logarithm in `matrix_log_scipy` and `matrix_log_33` by @janosh in [#659](https://github.com/TorchSim/torch-sim/pull/659)
 * `CorrelationCalculator` no longer mean-centers each window, so properties must have zero mean, and divides lag k by its N - k overlapping samples (unbiased estimator). Correlations are computed when requested rather than on every `update`, and the `correlations` and `cross_correlations` attributes are gone: use `get_auto_correlations()` and `get_cross_correlations()`. Normalized cross-correlations divide by `sqrt(C_aa(0) * C_bb(0))`. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * `HeatFluxAutoCorrelation` raises unless its model outputs per-atom `energies` and `stresses` (e.g. built with `compute_stress=True`, `per_atom_energies=True` and `per_atom_stresses=True`, or a `SumModel` of such models) instead of switching them on in the user's model. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * `fire_init` no longer takes `fire_flavor`, which it validated but never used: pass the flavor to `fire_step` (or as an `optimize` step kwarg). (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
@@ -11,21 +16,32 @@
 * `integrate` converts the units of annotated kwargs for `(init, step)` tuples too, as it already did for `Integrator` members: callers who pre-converted `tau`, `gamma`, `external_pressure` etc. for the tuple form must pass them in user units. `INTEGRATOR_KWARG_UNITS` and `IntegratorKwargUnits` are removed. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * `optimize` re-initializes an optimizer state unless it is the state this optimizer's init would build from `init_kwargs` (state type, cell filter and its stored settings: `scalar_pressure`, `hydrostatic_strain`, `constant_volume`, `cell_factor`, `frechet_method`), so switching optimizers or adding or changing a cell filter or pressure between calls now takes effect. Other init kwargs (e.g. FIRE's `dt_start`, BFGS's `max_step`, L-BFGS's `step_size`) keep the state's values when continuing: pass `SimState.from_state(state)` to re-initialize with new ones. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * `SimState` indexing and `pop` treat boolean lists and tensors as system masks: `state[[True, False]]` now selects system 0 instead of systems 1 and 0. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
-* `nve_init` returns an `NVEState`, whose temperature counts 3N - 3 degrees of freedom like the Nosé-Hoover, V-rescale and C-rescale states, since NVE keeps the total momentum at zero. These momentum-conserving inits also remove the center-of-mass momentum from momenta they continue from, e.g. after Langevin, which thermalizes it. Freshly sampled NVE temperatures of N-atom systems read N / (N - 1) higher than before. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* `nve_init` returns an `NVEState`, whose temperature counts 3N - 3 degrees of freedom like the Nosé-Hoover, V-rescale and C-rescale states, since NVE keeps the total momentum at zero. These momentum-conserving inits also remove the center-of-mass momentum from momenta they continue from, e.g. after Langevin, which thermalizes it. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * `concatenate_states` requires states of exactly the same type, so e.g. an `NVEState` and an `MDState`, which count degrees of freedom differently, no longer merge into one of them. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * `VelocityAutoCorrelation` and `HeatFluxAutoCorrelation` raise `ValueError` when the atoms per system or atomic numbers change between samples, e.g. when one calculator is shared across autobatched runs, instead of mixing them. Swaps between systems of equal size and composition go undetected. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * Trajectory property calculators run once per report on the whole batch and must return one row per system or per atom (any shape for a single system); other shapes raise `ValueError`. `report_final_frame` requires a single-system state. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * `SumModel` and `SerialSumModel` sum per-atom `energies` and `stresses`, and raise when only some children produce an additive output instead of returning a partial sum. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * `particle_life_pair_force` repels at short range and scales the hump by `sigma`; `ParticleLifeModel` defaults `cutoff` to `sigma` and rejects unknown kwargs. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 
-### Bug Fixes
+### 🎉 New Features
+* Batched climbing-image NEB on optimizer groups by @CompRhys in [#473](https://github.com/TorchSim/torch-sim/pull/473)
+* Optional mass weighting in `VelocityAutoCorrelation` by @jwjeffr in [#598](https://github.com/TorchSim/torch-sim/pull/598)
+
+### 🚀 Performance
+* Remove host-device syncs from the MD integrators by @steffen-wedig in [#650](https://github.com/TorchSim/torch-sim/pull/650)
+* Remove GPU-CPU synchronization in FIRE by @curtischong in [#609](https://github.com/TorchSim/torch-sim/pull/609)
+* Derive `n_systems` from the cell shape to avoid a GPU-CPU sync by @lil-lon in [#621](https://github.com/TorchSim/torch-sim/pull/621)
+* Reduce the number of memory probes in the autobatcher by @akwarii in [#642](https://github.com/TorchSim/torch-sim/pull/642)
+* Compute `n_edges` memory scalers in atom-bounded chunks by @avnoordenne in [#612](https://github.com/TorchSim/torch-sim/pull/612)
+
+### 🐛 Bug Fixes
+* Remove the center-of-mass velocity when initializing momenta for momentum-conserving integrators (NVE, Nosé-Hoover, V-rescale, C-rescale) by @lil-lon in [#651](https://github.com/TorchSim/torch-sim/pull/651)
 * Fix the heat current in `HeatFluxAutoCorrelation`: include kinetic energy, use the Voigt order `calc_heat_flux` expects, and convert per-atom stresses to energy units. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * `VelocityAutoCorrelation` and `HeatFluxAutoCorrelation` average over atoms, components and windows before normalizing, removing a downward bias from per-component normalization. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * Fix the ambient-pressure sign in `get_elastic_coeffs`, which gave wrong elastic constants for one-sided strains of pre-stressed crystals. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * Fix the inverted energy check in `a2c.valid_subcell`. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * Nosé-Hoover, V-rescale and C-rescale count the center-of-mass degrees of freedom once: no longer twice when re-initialized from a thermostat state, and not on top of `FixCom` or `FixAtoms`. Single-atom systems keep all 3. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * Momenta sampled by MD inits go through the state's constraints, so atoms fixed by `FixAtoms` start at rest. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
-* NVT and NPT Langevin inits keep the sampled center-of-mass momentum, which Langevin noise thermalizes, instead of starting (N - 1) / N too cold. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * L-BFGS skips history pairs without positive curvature, which could make it step uphill. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * Cell filters with `hydrostatic_strain` or `constant_volume` work when torch's default dtype differs from the model's. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * `initialize_state` honors `device` and `dtype` for a list of states. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
@@ -38,6 +54,54 @@
 * The default alchemiops neighbor list sizes its buffer from the system density, with headroom for liquids, and retries with the reported count instead of overflowing at high density. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * `build_triplets` returns correct `trip_out_agg` indices. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
 * Pair potentials with an asymmetric `pair_fn` and a full neighbor list give conservative forces. (@janosh in [#660](https://github.com/TorchSim/torch-sim/pull/660))
+* Fix triclinic minimum image and the Ewald/PME real-space cutoff by @abhijeetgangan in [#622](https://github.com/TorchSim/torch-sim/pull/622)
+* Fix neighbor lists and DSF/D3 stress for zero-volume cells by @abhijeetgangan in [#623](https://github.com/TorchSim/torch-sim/pull/623)
+* Fix bugs in MD, cell optimizers, Ewald stress and elastic tensors by @abhijeetgangan in [#626](https://github.com/TorchSim/torch-sim/pull/626)
+* Fix `ase_fire` parity with ASE and temperature/pressure shape handling by @abhijeetgangan in [#624](https://github.com/TorchSim/torch-sim/pull/624)
+* Apply the slab correction in Ewald and PME by @lil-lon in [#614](https://github.com/TorchSim/torch-sim/pull/614)
+* Fix the volume and virial sign for left-handed cells by @akwarii in [#618](https://github.com/TorchSim/torch-sim/pull/618)
+* Handle zero-volume cells in pair potential and Ewald/PME models by @lil-lon in [#630](https://github.com/TorchSim/torch-sim/pull/630)
+* Zero the kinetic pressure for zero-volume cells by @ved1j in [#654](https://github.com/TorchSim/torch-sim/pull/654)
+* Fix `unwrap_positions` for triclinic cells by @lance-lii in [#632](https://github.com/TorchSim/torch-sim/pull/632)
+* Apply the pressure correction to the right elastic constants for non-cubic Bravais types by @lance-lii in [#653](https://github.com/TorchSim/torch-sim/pull/653)
+* Keep batched systems separate in `VelocityAutoCorrelation` by @lance-lii in [#628](https://github.com/TorchSim/torch-sim/pull/628)
+* Keep batched heat-flux systems separate by @yezhengli-Mr9 in [#656](https://github.com/TorchSim/torch-sim/pull/656)
+* Fix autocorrelation for singleton-shaped properties by @bingdongni in [#639](https://github.com/TorchSim/torch-sim/pull/639)
+* Count full-list direct forces once in `PairForcesModel` by @Brean0 in [#634](https://github.com/TorchSim/torch-sim/pull/634)
+* Split weighted pair energies equally between pair endpoints by @Brean0 in [#635](https://github.com/TorchSim/torch-sim/pull/635)
+* Keep fractional soft-sphere forces finite outside pair support by @Brean0 in [#636](https://github.com/TorchSim/torch-sim/pull/636)
+* Apply vector timesteps by system in MD updates by @Brean0 in [#637](https://github.com/TorchSim/torch-sim/pull/637)
+* Preserve explicit masses when exporting `SimState` to ASE by @Brean0 in [#638](https://github.com/TorchSim/torch-sim/pull/638)
+* Respect property cadence during in-memory trajectory reporting by @ZenAlexa in [#646](https://github.com/TorchSim/torch-sim/pull/646)
+* Merge `state_kwargs` and write forces once in `static` with a dict reporter by @lil-lon in [#648](https://github.com/TorchSim/torch-sim/pull/648)
+* Don't refuse systems that fit on the device in the autobatcher by @akwarii in [#643](https://github.com/TorchSim/torch-sim/pull/643)
+* Recognise torch and cuequivariance OOM errors in the batch-size probe by @lil-lon in [#631](https://github.com/TorchSim/torch-sim/pull/631)
+* Size the D3 neighbor matrix to the largest system for non-periodic states by @avnoordenne in [#610](https://github.com/TorchSim/torch-sim/pull/610)
+
+### 📦 Dependencies
+* Pin `openequivariance` to 0.8.0 on macOS for the `nequix` extra by @lil-lon in [#645](https://github.com/TorchSim/torch-sim/pull/645)
+* Bump the `upet` lower bound to 0.3.0 for the `metatomic` extra by @lil-lon in [#619](https://github.com/TorchSim/torch-sim/pull/619)
+
+### 📖 Documentation
+* Add `AGENTS.md` with testing and pull request guidelines by @lil-lon in [#647](https://github.com/TorchSim/torch-sim/pull/647)
+* Update the Steering Committee description in the governance docs by @CompRhys in [`9167a3a`](https://github.com/TorchSim/torch-sim/commit/9167a3a)
+
+### 🧹 House-Keeping
+* Treat test warnings as errors and type-check tests by @janosh in [#659](https://github.com/TorchSim/torch-sim/pull/659)
+* Enable ruff preview rules and drop cheap ignores by @janosh in [#658](https://github.com/TorchSim/torch-sim/pull/658)
+* Move hooks into `pyproject.toml`, bump them, add `ty` 1.3, typos and rumdl by @janosh in [#657](https://github.com/TorchSim/torch-sim/pull/657)
+* Bump CI actions and lint hooks, plus small correctness fixes by @abhijeetgangan in [#625](https://github.com/TorchSim/torch-sim/pull/625)
+* Move macOS test jobs from the retired macos-14 runner to macos-15 by @lil-lon in [#633](https://github.com/TorchSim/torch-sim/pull/633)
+
+### 🆕 New Contributors
+* @lance-lii made their first contribution in [#628](https://github.com/TorchSim/torch-sim/pull/628)
+* @Brean0 made their first contribution in [#638](https://github.com/TorchSim/torch-sim/pull/638)
+* @bingdongni made their first contribution in [#639](https://github.com/TorchSim/torch-sim/pull/639)
+* @steffen-wedig made their first contribution in [#650](https://github.com/TorchSim/torch-sim/pull/650)
+* @ved1j made their first contribution in [#654](https://github.com/TorchSim/torch-sim/pull/654)
+* @ZenAlexa made their first contribution in [#646](https://github.com/TorchSim/torch-sim/pull/646)
+* @yezhengli-Mr9 made their first contribution in [#656](https://github.com/TorchSim/torch-sim/pull/656)
+* @jwjeffr made their first contribution in [#598](https://github.com/TorchSim/torch-sim/pull/598)
 
 ## v0.6.2
 
