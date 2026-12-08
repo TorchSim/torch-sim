@@ -10,6 +10,7 @@ from tests.conftest import DEVICE, DTYPE
 from torch_sim.elastic import (
     calculate_elastic_moduli,
     calculate_elastic_tensor,
+    full_3x3_to_voigt_6_stress,
     get_bravais_type,
     get_cart_deformed_cell,
     get_elastic_coeffs,
@@ -288,6 +289,36 @@ def test_get_elastic_coeffs_pressure_correction(
     expected_correction.diagonal().fill_(pressure)
 
     torch.testing.assert_close(correction, expected_correction)
+
+
+@pytest.mark.parametrize("strains", [[0.005, 0.01], [-0.01, -0.005]])
+def test_get_elastic_coeffs_one_sided_strains_under_pressure(
+    lj_model: LennardJonesModel, strains: list[float]
+) -> None:
+    """One-sided strains of a pre-stressed crystal give the same Cij as symmetric ones."""
+    compressed = ts.io.atoms_to_state(
+        bulk("Ar", "fcc", a=0.96 * 5.2764, cubic=True), DEVICE, DTYPE
+    )
+    pressure = -torch.trace(lj_model(compressed)["stress"][0]) / 3
+    assert pressure * UnitConversion.eV_per_Ang3_to_GPa > 0.5  # strongly pre-stressed
+
+    def fit(sizes: list[float]) -> torch.Tensor:
+        cells = [
+            get_cart_deformed_cell(compressed, axis=axis, size=size)
+            for axis in (0, 3)
+            for size in sizes
+        ]
+        stresses = torch.stack(
+            [full_3x3_to_voigt_6_stress(lj_model(cell)["stress"][0]) for cell in cells]
+        )
+        return get_elastic_coeffs(
+            compressed, cells, stresses, pressure, BravaisType.CUBIC
+        )[0]
+
+    symmetric = fit([-0.01, -0.005, 0.005, 0.01])
+    # one-sided fits differ from the central one by O(strain) anharmonicity, ~5% here;
+    # the wrong ambient-pressure sign made C11 and C12 off by ~1400%
+    torch.testing.assert_close(fit(strains), symmetric, rtol=0.1, atol=0)
 
 
 @pytest.fixture

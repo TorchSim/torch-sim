@@ -177,24 +177,34 @@ def test_random_packed_structure_auto_diameter() -> None:
         "expected",
     ),
     [
-        (
+        (  # Valid - energy decreased
             torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE) * 5.0,
-            *(0.0, -1.0, 0.001, -5.0, 0.0, 1.5, False),
+            torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
+            *(0.0, -1.0, 0.001, -5.0, 0.0, 1.5, True),
         ),
-        (  # Invalid - no energy decrease
+        (  # Valid - already at a minimum, energy unchanged
             torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE) * 5.0,
-            *(-1.0, -1.0, 0.001, -5.0, 0.0, 1.5, False),
+            torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
+            *(-1.0, -1.0, 0.001, -5.0, 0.0, 1.5, True),
+        ),
+        (  # Valid - energy went up by less than e_tol
+            torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
+            torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
+            *(-1.0, -0.9995, 0.001, -5.0, 0.0, 1.5, True),
+        ),
+        (  # Invalid - energy went up beyond e_tol
+            torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
+            torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
+            *(-1.0, -0.5, 0.001, -5.0, 0.0, 1.5, False),
         ),
         (  # Invalid - energy too low
             torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE) * 5.0,
+            torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
             *(0.0, -10.0, 0.001, -5.0, 0.0, 1.5, False),
         ),
         (  # Invalid - atoms too close
             torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE) * 5.0,
+            torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
             *(0.0, -1.0, 0.001, -5.0, 0.0, 1.5, False),
         ),
     ],

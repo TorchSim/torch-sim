@@ -480,9 +480,8 @@ def valid_subcell(
     if final_energy < e_form_lower_limit:
         return False
 
-    # Check if optimization properly reduced the energy
-    # A small tolerance accounts for numerical noise
-    if not (final_energy >= initial_energy + e_tol):
+    # Relaxation must not raise the energy beyond numerical noise
+    if final_energy > initial_energy + e_tol:
         return False
 
     # Check if final energy is low enough to indicate good convergence
