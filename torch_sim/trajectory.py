@@ -968,7 +968,7 @@ class TorchSimTrajectory:
         steps_node = self._file.get_node("/steps/", name=name)
         if not isinstance(steps_node, tables.Array) or len(steps_node) == 0:
             return None
-        return int(steps_node[-1])
+        return int(steps_node[-1])  # ty: ignore[invalid-argument-type]
 
     @property
     def last_written_step(self) -> int | None:
@@ -1315,7 +1315,7 @@ class TorchSimTrajectory:
             from ase.io.trajectory import Trajectory
         except ImportError:
             raise ImportError(
-                "ASE is required to convert to ASE trajectory. Run `pip install ase`"
+                "ASE is required to convert to ASE trajectory. Run `uv pip install ase`"
             ) from None
 
         # Create ASE trajectory

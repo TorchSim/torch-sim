@@ -367,7 +367,7 @@ class TestCorrelationCalculator:
             normalize=True,
         )
 
-        # Generate data where sinal_a and signal_b are different but related
+        # Generate data where signal_a and signal_b are different but related
         torch.manual_seed(42)
 
         # Initialize prev_signal_a

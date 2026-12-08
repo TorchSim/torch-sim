@@ -12,4 +12,4 @@ Before a pull request can be merged, the following items must be checked:
 * [ ] Tests have been added or updated for any new functionality or bug fixes.
 * [ ] If you used a coding agent, either a separate agent reviewed the diff or the summary notes that the review was skipped.
 
-<!-- We highly recommended installing the `prek` hooks running in CI locally to speedup the development process. Simply run `pip install prek && prek install` to install the hooks which will check your code before each commit. -->
+<!-- We highly recommended installing the `prek` hooks running in CI locally to speedup the development process. Simply run `uv sync && uv run prek install` to install the hooks which will check your code before each commit. -->

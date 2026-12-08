@@ -465,11 +465,11 @@ def test_optional_neighbor_backends_expose_flags_and_entrypoints() -> None:
     [
         (
             ("vesin_nl", "vesin_nl_ts"),
-            "Vesin is not installed. Install it with: pip install vesin",
+            "Vesin is not installed. Install it with: uv pip install vesin",
         ),
         (
             ("alchemiops_nl_n2", "alchemiops_nl_cell_list"),
-            "nvalchemiops is not installed. Install it with: pip install nvalchemiops",
+            "nvalchemiops is not installed. Install it with: uv pip install nvalchemiops",
         ),
     ],
 )

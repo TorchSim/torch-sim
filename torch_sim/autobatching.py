@@ -432,7 +432,7 @@ def calculate_memory_scalers(
                     - system_state.positions.min(dim=0).values
                 )
                 pbc_iter: tuple[bool, ...] | list[bool] = (
-                    (system_state.pbc,) * 3
+                    (system_state.pbc,) * 3  # ty: ignore[unsupported-operator]
                     if isinstance(system_state.pbc, bool)
                     else (
                         system_state.pbc.tolist()

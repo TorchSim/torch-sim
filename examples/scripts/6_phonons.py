@@ -205,7 +205,7 @@ try:
     bands_dict = ph.get_band_structure_dict()
     log.info("Phonon band structure calculated:")
     log.info(f"  Number of paths: {len(bands_dict['frequencies'])}")
-    log.info(f"  Number of bands: {len(bands_dict['frequencies'][0][0])}")
+    log.info(f"  Number of bands: {len(bands_dict['frequencies'][0][0])}")  # ty: ignore[not-subscriptable]
 
     # Visualize if not in CI mode
     if not SMOKE_TEST:

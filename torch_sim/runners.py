@@ -474,7 +474,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         trajectory_reporter.finish()
 
     if isinstance(batch_iterator, BinningAutoBatcher):
-        reordered = batch_iterator.restore_original_order(final_states)  # ty: ignore[invalid-argument-type]
+        reordered = batch_iterator.restore_original_order(final_states)
         result = ts.concatenate_states(reordered)
         logger.info("integrate: complete, %d systems returned", result.n_systems)
         return result
