@@ -49,8 +49,8 @@ def torchsim_nl(
     pbc: torch.Tensor,
     cutoff: float,
     system_idx: torch.Tensor,
-    self_interaction: bool = False,  # noqa: FBT001, FBT002
     *,
+    self_interaction: bool = False,
     max_neighbors: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute neighbor lists with automatic selection of best available implementation.
@@ -94,18 +94,22 @@ def torchsim_nl(
             pbc,
             cutoff,
             system_idx,
-            self_interaction,
+            self_interaction=self_interaction,
             max_neighbors=max_neighbors,
         )
 
     if VESIN_TORCHSCRIPT_AVAILABLE:
-        return vesin_nl_ts(positions, cell, pbc, cutoff, system_idx, self_interaction)
+        return vesin_nl_ts(
+            positions, cell, pbc, cutoff, system_idx, self_interaction=self_interaction
+        )
 
     if VESIN_AVAILABLE:
-        return vesin_nl(positions, cell, pbc, cutoff, system_idx, self_interaction)
+        return vesin_nl(
+            positions, cell, pbc, cutoff, system_idx, self_interaction=self_interaction
+        )
 
     return torch_nl_linked_cell(
-        positions, cell, pbc, cutoff, system_idx, self_interaction
+        positions, cell, pbc, cutoff, system_idx, self_interaction=self_interaction
     )
 
 

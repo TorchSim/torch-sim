@@ -206,7 +206,6 @@ class SoftSphereModel(PairPotentialModel):
         per_atom_energies: bool = False,
         per_atom_stresses: bool = False,
         neighbor_list_fn: Callable = torchsim_nl,
-        use_neighbor_list: bool = True,  # noqa: ARG002
         cutoff: float | None = None,
         retain_graph: bool = False,
     ) -> None:
@@ -223,7 +222,6 @@ class SoftSphereModel(PairPotentialModel):
             per_atom_energies: Whether to return per-atom energies. Defaults to False.
             per_atom_stresses: Whether to return per-atom stresses. Defaults to False.
             neighbor_list_fn: Neighbor-list constructor. Defaults to torchsim_nl.
-            use_neighbor_list: Accepted for backward compatibility (ignored).
             cutoff: Interaction cutoff. Defaults to sigma.
             retain_graph: Keep computation graph for differentiable simulation.
         """
@@ -279,7 +277,6 @@ class SoftSphereMultiModel(PairPotentialModel):
         compute_stress: bool = False,
         per_atom_energies: bool = False,
         per_atom_stresses: bool = False,
-        use_neighbor_list: bool = True,
         neighbor_list_fn: Callable = torchsim_nl,
         cutoff: float | None = None,
         retain_graph: bool = False,
@@ -302,14 +299,10 @@ class SoftSphereMultiModel(PairPotentialModel):
             compute_stress: Whether to compute the stress tensor. Defaults to False.
             per_atom_energies: Whether to return per-atom energies. Defaults to False.
             per_atom_stresses: Whether to return per-atom stresses. Defaults to False.
-            use_neighbor_list: Accepted for backward compatibility (a neighbor list
-                is always used internally). Defaults to True.
             neighbor_list_fn: Neighbor-list constructor. Defaults to torchsim_nl.
             cutoff: Interaction cutoff. Defaults to max of sigma_matrix.
             retain_graph: Keep computation graph for differentiable simulation.
         """
-        self.use_neighbor_list = use_neighbor_list
-
         unique_z = torch.unique(atomic_numbers).sort().values.long()
         n_species = len(unique_z)
         self.n_species = n_species

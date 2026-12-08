@@ -1,7 +1,5 @@
 """Mathematical operations and utilities. Adapted from https://github.com/abhijeetgangan/torch_matfunc."""
 
-# ruff: noqa: FBT001, FBT002
-
 from typing import Final
 
 import torch
@@ -30,6 +28,7 @@ def expm_frechet(  # noqa: C901
     A: torch.Tensor,
     E: torch.Tensor,
     method: str | None = None,
+    *,
     check_finite: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Frechet derivative of the matrix exponential of A in the direction E.
@@ -650,7 +649,9 @@ def _matrix_log_33(T: torch.Tensor, dtype: torch.dtype = torch.float64) -> torch
     sorted_eig, _ = torch.sort(eigenvalues_real, dim=1)
     diff = sorted_eig[:, 1:] - sorted_eig[:, :-1]
     n_unique = 1 + (diff > num_tol).sum(dim=1)
-    valid = ~has_complex_eig & torch.isfinite(eigenvalues_real).all(dim=1)
+    # non-positive real eigenvalues have no real logarithm: let scipy raise on them
+    positive = (eigenvalues_real > 0).all(dim=1)
+    valid = ~has_complex_eig & torch.isfinite(eigenvalues_real).all(dim=1) & positive
 
     # Determine case for each system
     case_indices = _determine_matrix_log_cases(
@@ -681,6 +682,11 @@ def matrix_log_scipy(matrix: torch.Tensor) -> torch.Tensor:
 
     Returns:
         torch.Tensor: The matrix logarithm of the input matrix
+
+    Raises:
+        ValueError: If the principal logarithm is not real, e.g. for a negative real
+            eigenvalue. A real non-principal logarithm (as for ``diag(-1, -1, 2)``) is
+            not searched for.
     """
     import scipy.linalg
 
@@ -691,10 +697,18 @@ def matrix_log_scipy(matrix: torch.Tensor) -> torch.Tensor:
     matrix_cpu = matrix.detach().cpu().numpy()
 
     # Compute the logarithm using scipy
-    result_np = scipy.linalg.logm(matrix_cpu)
+    result = torch.from_numpy(scipy.linalg.logm(matrix_cpu))
+    if result.is_complex():
+        # round-off leaves imaginary parts near sqrt(eps), while a negative real
+        # eigenvalue puts O(pi) into them
+        imag_max = result.imag.abs().max().item()
+        tol = torch.finfo(dtype).eps ** 0.5
+        if imag_max > tol * max(1.0, result.real.abs().max().item()):
+            raise ValueError(f"principal matrix logarithm is not real ({imag_max=:.3g})")
+        result = result.real
 
-    # Convert back to tensor and move to original device
-    result = torch.tensor(result_np, dtype=dtype, device=device)
+    # Move back to the original device and dtype
+    result = result.to(device=device, dtype=dtype)
 
     # If input requires gradient, make the output require gradient too
     if requires_grad:
@@ -706,6 +720,7 @@ def matrix_log_scipy(matrix: torch.Tensor) -> torch.Tensor:
 def matrix_log_33(
     matrix: torch.Tensor,
     sim_dtype: torch.dtype = torch.float64,
+    *,
     fallback_warning: bool = False,
 ) -> torch.Tensor:
     """Compute the matrix logarithm of a square 3x3 matrix.
@@ -739,7 +754,10 @@ def matrix_log_33(
         if matrix.dim() == 3:
             out = torch.zeros_like(matrix, dtype=sim_dtype)
             for i in range(matrix.shape[0]):
-                out[i] = matrix_log_scipy(matrix[i].cpu()).to(matrix.device).to(sim_dtype)
+                try:
+                    out[i] = matrix_log_scipy(matrix[i].cpu()).to(matrix.device)
+                except ValueError as err:
+                    raise ValueError(f"system {i}: {err}") from err
             return out
         return matrix_log_scipy(matrix).to(sim_dtype)
 

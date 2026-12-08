@@ -17,16 +17,16 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ("n_systems", "expected"),
     [(None, [208, 212, 420]), (3, [208, 212, 420]), (5, [208, 212, 420, 0, 0])],
 )
-def test_batched_vdot_known_size(n_systems, expected):
+def test_batched_vdot_known_size(n_systems: int | None, expected: list[int]) -> None:
     x = torch.arange(18, dtype=DTYPE, device=device).reshape(6, 3)
     y = x.flip(0)
     indices = torch.tensor([0, 0, 1, 2, 2, 2], device=device)
     result = fm.batched_vdot(x, y, indices, n_systems=n_systems)
-    expected = torch.tensor(expected, dtype=DTYPE, device=device)
-    torch.testing.assert_close(result, expected)
+    expected_tensor = torch.tensor(expected, dtype=DTYPE, device=device)
+    torch.testing.assert_close(result, expected_tensor)
 
 
-def test_batched_vdot_known_size_empty():
+def test_batched_vdot_known_size_empty() -> None:
     x = torch.empty((0, 3), dtype=DTYPE, device=device)
     indices = torch.empty(0, dtype=torch.int64, device=device)
     expected = torch.zeros(2, dtype=DTYPE, device=device)
@@ -39,7 +39,7 @@ def test_batched_vdot_known_size_empty():
 class TestExpmFrechet:
     """Test suite for expm_frechet for 3x3 matrices."""
 
-    def test_expm_frechet(self):
+    def test_expm_frechet(self) -> None:
         """Test basic functionality of expm_frechet against scipy implementation."""
         A = np.array([[1, 2, 0], [5, 6, 0], [0, 0, 1]], dtype=np.float64)
         E = np.array([[3, 4, 0], [7, 8, 0], [0, 0, 0]], dtype=np.float64)
@@ -54,7 +54,7 @@ class TestExpmFrechet:
             expected_frechet, observed_frechet.detach().cpu().numpy(), atol=1e-14
         )
 
-    def test_small_norm_expm_frechet(self):
+    def test_small_norm_expm_frechet(self) -> None:
         """Test matrices with small norms."""
         A = np.array([[0.1, 0.2, 0], [0.5, 0.6, 0], [0, 0, 0.1]], dtype=np.float64)
         E = np.array([[0.3, 0.4, 0], [0.7, 0.8, 0], [0, 0, 0]], dtype=np.float64)
@@ -69,7 +69,7 @@ class TestExpmFrechet:
             expected_frechet, observed_frechet.detach().cpu().numpy(), atol=1e-14
         )
 
-    def test_fuzz(self):
+    def test_fuzz(self) -> None:
         """Test with a variety of random 3x3 inputs to ensure robustness."""
         rng = np.random.default_rng(1726500908359153)
         ntests = 20
@@ -93,7 +93,7 @@ class TestExpmFrechet:
                 expected_frechet, observed_frechet.detach().cpu().numpy(), atol=1e-7
             )
 
-    def test_problematic_matrix(self):
+    def test_problematic_matrix(self) -> None:
         """Test a specific matrix that previously uncovered a bug."""
         A = np.array(
             [[1.50591997, 1.93537998], [0.41203263, 0.23443516]], dtype=np.float64
@@ -111,15 +111,17 @@ class TestExpmFrechet:
         assert_allclose(sps_expm, blockEnlarge_expm[0].detach().cpu().numpy())
         assert_allclose(sps_frechet, blockEnlarge_frechet[0].detach().cpu().numpy())
 
-    def test_medium_matrix(self):
+    def test_medium_matrix(self) -> None:
         """Test with a medium-sized matrix to compare performance between methods."""
         n = 1000
-        rng = np.random.default_rng()
-        A = rng.exponential(size=(n, n))
+        rng = np.random.default_rng(seed=0)
+        # scaled to spectral radius ~1, else expm overflows and inf == inf passes
+        A = rng.exponential(size=(n, n)) / n
         E = rng.exponential(size=(n, n))
 
         sps_expm = scipy.linalg.expm(A)
         sps_frechet = scipy.linalg.expm_frechet(A, E)[1]
+        assert np.isfinite(sps_frechet).all()
         A = torch.from_numpy(A).to(device=device, dtype=DTYPE)
         E = torch.from_numpy(E).to(device=device, dtype=DTYPE)
         blockEnlarge_expm, blockEnlarge_frechet = fm.expm_frechet(
@@ -132,7 +134,7 @@ class TestExpmFrechet:
 class TestExpmFrechetTorch:
     """Test suite for expm_frechet using native torch tensors."""
 
-    def test_expm_frechet(self):
+    def test_expm_frechet(self) -> None:
         """Test basic functionality of expm_frechet against torch.linalg.matrix_exp."""
         A = torch.tensor([[1, 2, 0], [5, 6, 0], [0, 0, 1]], dtype=DTYPE, device=device)
         E = torch.tensor([[3, 4, 0], [7, 8, 0], [0, 0, 0]], dtype=DTYPE, device=device)
@@ -144,7 +146,7 @@ class TestExpmFrechetTorch:
         torch.testing.assert_close(expected_expm, observed_expm)
         torch.testing.assert_close(expected_frechet, observed_frechet)
 
-    def test_fuzz(self):
+    def test_fuzz(self) -> None:
         """Test with a variety of random 3x3 inputs using torch tensors."""
         rng = np.random.default_rng(1726500908359153)
         ntests = 20
@@ -167,7 +169,7 @@ class TestExpmFrechetTorch:
                 expected_frechet, observed_frechet, atol=1e-7, rtol=1e-5
             )
 
-    def test_problematic_matrix(self):
+    def test_problematic_matrix(self) -> None:
         """Test a specific matrix that previously uncovered a bug using torch tensors."""
         A = torch.tensor(
             [[1.50591997, 1.93537998], [0.41203263, 0.23443516]],
@@ -188,18 +190,20 @@ class TestExpmFrechetTorch:
         torch.testing.assert_close(sps_expm, blockEnlarge_expm[0])
         torch.testing.assert_close(sps_frechet, blockEnlarge_frechet[0])
 
-    def test_medium_matrix(self):
+    def test_medium_matrix(self) -> None:
         """Test with a medium-sized matrix to compare performance
         between methods using torch tensors.
         """
         n = 1000
-        rng = np.random.default_rng()
-        A = torch.tensor(rng.exponential(size=(n, n)))
+        rng = np.random.default_rng(seed=0)
+        # scaled to spectral radius ~1, else matrix_exp overflows and inf == inf passes
+        A = torch.tensor(rng.exponential(size=(n, n)) / n)
         E = torch.tensor(rng.exponential(size=(n, n)))
 
         sps_expm = torch.linalg.matrix_exp(A)
         M = torch.vstack([torch.hstack([A, E]), torch.hstack([torch.zeros_like(A), A])])
         sps_frechet = torch.linalg.matrix_exp(M)[:n, n:]
+        assert sps_frechet.isfinite().all()
         blockEnlarge_expm, blockEnlarge_frechet = fm.expm_frechet(
             A.unsqueeze(0), E.unsqueeze(0), method="blockEnlarge"
         )
@@ -215,7 +219,7 @@ class TestLogM33:
     and various edge cases.
     """
 
-    def test_logm_33_reference(self):
+    def test_logm_33_reference(self) -> None:
         """Test matrix logarithm implementation for 3x3 matrices
         against analytical solutions.
 
@@ -358,22 +362,42 @@ class TestLogM33:
         msg = f"log(diag) failed: \nExpected:\n{expected_log_D}\nGot:\n{log_D}"
         torch.testing.assert_close(log_D, expected_log_D, rtol=rtol, atol=atol, msg=msg)
 
-    def test_random_float(self):
+    def test_random_float(self) -> None:
         """Test matrix logarithm on random 3x3 matrices.
 
-        This test generates a random 3x3 matrix and compares the implementation
-        against scipy's implementation to ensure consistency.
+        This test generates a random 3x3 matrix with a real logarithm and compares
+        the implementation against scipy's implementation to ensure consistency.
         """
         torch.manual_seed(1234)
         n = 3
-        M = torch.randn(n, n, dtype=DTYPE, device=device)
+        M = torch.linalg.matrix_exp(torch.randn(n, n, dtype=DTYPE, device=device))
         M_logm = fm.matrix_log_33(M)
         scipy_logm = scipy.linalg.logm(M.detach().cpu().numpy())
         torch.testing.assert_close(
             M_logm, torch.tensor(scipy_logm, dtype=DTYPE, device=device)
         )
 
-    def test_nearly_degenerate(self):
+    @pytest.mark.parametrize(
+        "matrix",
+        [
+            [[-1.0, 0, 0], [0, 2, 0], [0, 0, 3]],  # real eigenvalues
+            [[0.0, -1, 0], [1, 0, 0], [0, 0, -2]],  # eigenvalues +-i and -2
+        ],
+    )
+    @pytest.mark.filterwarnings("ignore:logm result may be inaccurate:RuntimeWarning")
+    def test_no_real_logarithm_raises(self, matrix: list[list[float]]) -> None:
+        """Matrices with a negative real eigenvalue have no real principal logarithm."""
+        M = torch.tensor(matrix, dtype=DTYPE, device=device)
+        with pytest.raises(ValueError, match="system 1: principal matrix logarithm"):
+            fm.matrix_log_33(torch.stack([torch.eye(3, dtype=DTYPE, device=device), M]))
+        # scipy leaves ~1e-5 imaginary round-off for this float32 rotation by 3.1 rad
+        generator = torch.zeros(3, 3, dtype=torch.float64, device=device)
+        generator[0, 1], generator[1, 0] = -3.1, 3.1
+        rotation = torch.linalg.matrix_exp(generator).float()
+        log_rotation = fm.matrix_log_scipy(rotation)
+        torch.testing.assert_close(log_rotation, generator.float(), atol=1e-4, rtol=0)
+
+    def test_nearly_degenerate(self) -> None:
         """Test matrix logarithm on nearly degenerate matrices.
 
         This test verifies that the implementation handles matrices with
@@ -392,7 +416,7 @@ class TestLogM33:
             M_logm, torch.tensor(scipy_logm, dtype=DTYPE, device=device)
         )
 
-    def test_batched_positive_definite(self):
+    def test_batched_positive_definite(self) -> None:
         """Test batched matrix logarithm with positive definite matrices."""
         batch_size = 3
         rng = np.random.default_rng(42)
@@ -413,7 +437,7 @@ class TestLogM33:
 class TestFrechetCellFilterIntegration:
     """Integration tests for the Frechet cell filter pipeline."""
 
-    def test_frechet_derivatives_vs_scipy(self):
+    def test_frechet_derivatives_vs_scipy(self) -> None:
         """Test Frechet derivative computation matches scipy."""
         n_systems = 2
         torch.manual_seed(42)

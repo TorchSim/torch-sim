@@ -270,16 +270,18 @@ def test_multispecies_matrix_validation() -> None:
 def test_matrix_symmetry_validation(matrix_name: str, matrix: torch.Tensor) -> None:
     """Parameter matrices are validated for symmetry."""
     symmetric_matrix = torch.tensor([[1.0, 1.5], [1.5, 2.0]])
-    params = {
-        "atomic_numbers": torch.tensor([0, 1]),
-        "sigma_matrix": symmetric_matrix,
-        "epsilon_matrix": symmetric_matrix,
-        "alpha_matrix": symmetric_matrix,
-    }
-    params[matrix_name] = matrix
+    matrices = dict.fromkeys(
+        ("sigma_matrix", "epsilon_matrix", "alpha_matrix"), symmetric_matrix
+    )
+    matrices[matrix_name] = matrix
 
     with pytest.raises(ValueError, match="is not symmetric"):
-        SoftSphereMultiModel(**params)
+        SoftSphereMultiModel(
+            atomic_numbers=torch.tensor([0, 1]),
+            sigma_matrix=matrices["sigma_matrix"],
+            epsilon_matrix=matrices["epsilon_matrix"],
+            alpha_matrix=matrices["alpha_matrix"],
+        )
 
 
 def test_multispecies_cutoff_default() -> None:

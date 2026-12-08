@@ -40,8 +40,8 @@ if ALCHEMIOPS_AVAILABLE:
         pbc: torch.Tensor,
         cutoff: float,
         system_idx: torch.Tensor,
-        self_interaction: bool = False,  # noqa: FBT001, FBT002
         *,
+        self_interaction: bool = False,
         max_neighbors: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute neighbor lists using Alchemiops naive N^2 algorithm.
@@ -117,7 +117,8 @@ if ALCHEMIOPS_AVAILABLE:
         pbc: torch.Tensor,
         cutoff: float,
         system_idx: torch.Tensor,
-        self_interaction: bool = False,  # noqa: FBT001, FBT002
+        *,
+        self_interaction: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute neighbor lists using Alchemiops cell list algorithm.
 
@@ -185,8 +186,8 @@ if ALCHEMIOPS_AVAILABLE:
 else:
     # Provide stub functions that raise informative errors
     def alchemiops_nl_n2(
-        *args: Any,  # noqa: ARG001
-        **kwargs: Any,  # noqa: ARG001
+        *_args: Any,
+        **_kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when nvalchemiops is not available."""
         raise ImportError(
@@ -194,8 +195,8 @@ else:
         )
 
     def alchemiops_nl_cell_list(
-        *args: Any,  # noqa: ARG001
-        **kwargs: Any,  # noqa: ARG001
+        *_args: Any,
+        **_kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when nvalchemiops is not available."""
         raise ImportError(

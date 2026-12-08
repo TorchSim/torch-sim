@@ -15,7 +15,7 @@ from torch_sim.testing import SIMSTATE_BULK_GENERATORS, ModelTolerance
 
 
 try:
-    from nequip.ase import NequIPCalculator
+    from nequip.integrations.ase import NequIPCalculator
     from nequip.scripts.compile import main
 
     from torch_sim.models.nequip_framework import NequIPFrameworkModel
@@ -118,7 +118,9 @@ def nequip_model(compiled_batch_nequip_model_path: Path) -> NequIPFrameworkModel
 def nequip_calculator(compiled_ase_nequip_model_path: Path) -> NequIPCalculator:
     """Create an NequIPCalculator for the pretrained model."""
     return NequIPCalculator.from_compiled_model(
-        str(compiled_ase_nequip_model_path), device=DEVICE
+        str(compiled_ase_nequip_model_path),
+        device=DEVICE,
+        chemical_species_to_atom_type_map=True,  # Use identity mapping without warning
     )
 
 

@@ -6,7 +6,7 @@ from ase.build import bulk
 from ase.spacegroup import crystal
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, MACE_WARNINGS, ignore_import_warnings
 from torch_sim.elastic import (
     calculate_elastic_moduli,
     calculate_elastic_tensor,
@@ -22,12 +22,17 @@ from torch_sim.typing import BravaisType
 from torch_sim.units import UnitConversion
 
 
-try:
-    from mace.calculators.foundations_models import mace_mp
+with ignore_import_warnings(*MACE_WARNINGS) as warning_marks:
+    try:
+        from mace.calculators.foundations_models import mace_mp
 
-    from torch_sim.models.mace import MaceModel
-except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
-    pytest.skip(f"MACE not installed: {traceback.format_exc()}", allow_module_level=True)
+        from torch_sim.models.mace import MaceModel
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
+        pytest.skip(
+            f"MACE not installed: {traceback.format_exc()}", allow_module_level=True
+        )
+
+pytestmark = warning_marks
 
 
 def test_calculate_elastic_tensor_requires_full_pbc(
@@ -35,7 +40,8 @@ def test_calculate_elastic_tensor_requires_full_pbc(
 ) -> None:
     """Elastic tensor calculation rejects systems that are not fully periodic."""
     with pytest.raises(ValueError, match="fully periodic"):
-        calculate_elastic_tensor(benzene_sim_state, lj_model)
+        # plain SimState on purpose: the PBC check runs before stress is needed
+        calculate_elastic_tensor(benzene_sim_state, lj_model)  # ty: ignore[invalid-argument-type]
 
 
 def test_get_strain_zero_deformation(cu_sim_state: ts.SimState) -> None:

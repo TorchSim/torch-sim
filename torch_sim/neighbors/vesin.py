@@ -41,7 +41,8 @@ if VESIN_AVAILABLE:
         pbc: torch.Tensor,
         cutoff: float,
         system_idx: torch.Tensor,
-        self_interaction: bool = False,  # noqa: FBT001, FBT002
+        *,
+        self_interaction: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute neighbor lists using the standard Vesin implementation.
 
@@ -63,12 +64,14 @@ if VESIN_AVAILABLE:
                 - shifts_idx: Tensor [num_neighbors, 3] - periodic shift indices
 
         Example:
-            >>> # Single system
+            >>> # Single periodic system: two atoms 1 Å apart in a 3 Å cubic cell
             >>> positions = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+            >>> cell = 3.0 * torch.eye(3).unsqueeze(0)
+            >>> pbc = torch.ones(1, 3, dtype=torch.bool)
             >>> system_idx = torch.zeros(2, dtype=torch.long)
-            >>> mapping, sys_map, shifts = vesin_nl(
-            ...     positions, cell, pbc, cutoff, system_idx
-            ... )
+            >>> mapping, sys_map, shifts = vesin_nl(positions, cell, pbc, 1.5, system_idx)
+            >>> mapping.shape
+            torch.Size([2, 2])
 
         Notes:
             - Uses standard VesinNeighborList implementation
@@ -119,7 +122,7 @@ if VESIN_AVAILABLE:
             cell_cpu = cell_sys.detach().cpu().to(dtype=torch.float64)
             periodic_cpu = pbc[sys_idx].detach().to(dtype=torch.bool).cpu()
 
-            # Only works on CPU and returns numpy arrays
+            # Only works on CPU; returns tensors for tensor inputs (numpy before 0.6)
             i, j, S = neighbor_list_fn.compute(
                 points=positions_cpu,
                 box=cell_cpu,
@@ -127,11 +130,11 @@ if VESIN_AVAILABLE:
                 quantities="ijS",
             )
             i, j = (
-                torch.tensor(i, dtype=torch.long, device=device),
-                torch.tensor(j, dtype=torch.long, device=device),
+                torch.as_tensor(i, dtype=torch.long, device=device),
+                torch.as_tensor(j, dtype=torch.long, device=device),
             )
             edge_idx = torch.stack((i, j), dim=0)
-            shifts = torch.tensor(S, dtype=dtype, device=device)
+            shifts = torch.as_tensor(S, dtype=dtype, device=device)
 
             # Adjust indices for the global atom indexing
             edge_idx = edge_idx + offset
@@ -175,8 +178,8 @@ if VESIN_AVAILABLE:
 else:
 
     def vesin_nl(
-        *args: Any,  # noqa: ARG001
-        **kwargs: Any,  # noqa: ARG001
+        *_args: Any,
+        **_kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when Vesin is not available."""
         raise ImportError("Vesin is not installed. Install it with: uv pip install vesin")
@@ -190,7 +193,8 @@ if VESIN_TORCHSCRIPT_AVAILABLE:
         pbc: torch.Tensor,
         cutoff: float,
         system_idx: torch.Tensor,
-        self_interaction: bool = False,  # noqa: FBT001, FBT002
+        *,
+        self_interaction: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute neighbor lists using TorchScript-compatible Vesin.
 
@@ -212,12 +216,16 @@ if VESIN_TORCHSCRIPT_AVAILABLE:
                 - shifts_idx: Tensor [num_neighbors, 3] - periodic shift indices
 
         Example:
-            >>> # Single system
+            >>> # Single periodic system: two atoms 1 Å apart in a 3 Å cubic cell
             >>> positions = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+            >>> cell = 3.0 * torch.eye(3).unsqueeze(0)
+            >>> pbc = torch.ones(1, 3, dtype=torch.bool)
             >>> system_idx = torch.zeros(2, dtype=torch.long)
             >>> mapping, sys_map, shifts = vesin_nl_ts(
-            ...     positions, cell, pbc, cutoff, system_idx
+            ...     positions, cell, pbc, 1.5, system_idx
             ... )
+            >>> mapping.shape
+            torch.Size([2, 2])
 
         Notes:
             - Uses VesinNeighborListTorch for TorchScript compatibility
@@ -315,8 +323,8 @@ if VESIN_TORCHSCRIPT_AVAILABLE:
 else:
     # Provide stub functions that raise informative errors
     def vesin_nl_ts(
-        *args: Any,  # noqa: ARG001
-        **kwargs: Any,  # noqa: ARG001
+        *_args: Any,
+        **_kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stub function when Vesin is not available."""
         raise ImportError("Vesin is not installed. Install it with: uv pip install vesin")

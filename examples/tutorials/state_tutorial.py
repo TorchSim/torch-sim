@@ -80,6 +80,9 @@ _atom_attributes = {"positions", "masses", "atomic_numbers", "system_idx"}
 _system_attributes = {"cell", "pbc", "group_idx"}
 _global_attributes = {"_rng"}
 
+A subclass lists only the attributes it adds; `SimState.__init_subclass__` merges in the
+scope sets of all its parent classes.
+
 You can use the `get_attrs_for_scope` generator function to analyze a state's properties. This
 is mostly used internally but can be useful for debugging.
 """

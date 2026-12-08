@@ -14,7 +14,7 @@ import logging
 import math
 import warnings
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Self, override
 
 import torch
 
@@ -22,6 +22,8 @@ import torch
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from torch_sim.state import SimState
 
 
@@ -233,10 +235,11 @@ class AtomConstraint(Constraint):
         """
         return self.atom_idx.clone()
 
+    @override
     def select_constraint(
         self,
         atom_mask: torch.Tensor,
-        system_mask: torch.Tensor,  # noqa: ARG002
+        system_mask: torch.Tensor,
     ) -> Self | None:
         """Update the constraint to account for atom and system masks.
 
@@ -250,10 +253,11 @@ class AtomConstraint(Constraint):
             return None
         return type(self)(indices)
 
+    @override
     def select_sub_constraint(
         self,
         atom_idx: torch.Tensor,
-        sys_idx: int,  # noqa: ARG002
+        sys_idx: int,
     ) -> Self | None:
         """Select a constraint for a given atom and system index.
 
@@ -268,7 +272,8 @@ class AtomConstraint(Constraint):
             return None
         return type(self)(new_atom_idx)
 
-    def reindex(self, atom_offset: int, system_offset: int) -> Self:  # noqa: ARG002
+    @override
+    def reindex(self, atom_offset: int, system_offset: int) -> Self:
         """Return copy with atom indices shifted by atom_offset."""
         return type(self)(self.atom_idx + atom_offset)
 
@@ -284,10 +289,11 @@ class AtomConstraint(Constraint):
             )
         return cls(torch.cat([constraint.atom_idx for constraint in atom_constraints]))
 
+    @override
     def to(
         self,
         device: torch.device | None = None,
-        dtype: torch.dtype | None = None,  # noqa: ARG002
+        dtype: torch.dtype | None = None,
     ) -> Self:
         """Return a copy with atom indices moved to *device*."""
         return type(self)(self.atom_idx.to(device=device))
@@ -343,9 +349,10 @@ class SystemConstraint(Constraint):
 
         self.system_idx = system_idx.long()
 
+    @override
     def select_constraint(
         self,
-        atom_mask: torch.Tensor,  # noqa: ARG002
+        atom_mask: torch.Tensor,
         system_mask: torch.Tensor,
     ) -> Self | None:
         """Update the constraint to account for atom and system masks.
@@ -360,9 +367,10 @@ class SystemConstraint(Constraint):
             return None
         return type(self)(system_idx)
 
+    @override
     def select_sub_constraint(
         self,
-        atom_idx: torch.Tensor,  # noqa: ARG002
+        atom_idx: torch.Tensor,
         sys_idx: int,
     ) -> Self | None:
         """Select a constraint for a given atom and system index.
@@ -373,7 +381,8 @@ class SystemConstraint(Constraint):
         """
         return type(self)(torch.tensor([0])) if sys_idx in self.system_idx else None
 
-    def reindex(self, atom_offset: int, system_offset: int) -> Self:  # noqa: ARG002
+    @override
+    def reindex(self, atom_offset: int, system_offset: int) -> Self:
         """Return copy with system indices shifted by system_offset."""
         return type(self)(self.system_idx + system_offset)
 
@@ -391,17 +400,18 @@ class SystemConstraint(Constraint):
             torch.cat([constraint.system_idx for constraint in system_constraints])
         )
 
+    @override
     def to(
         self,
         device: torch.device | None = None,
-        dtype: torch.dtype | None = None,  # noqa: ARG002
+        dtype: torch.dtype | None = None,
     ) -> Self:
         """Return a copy with system indices moved to *device*."""
         return type(self)(self.system_idx.to(device=device))
 
 
 def merge_constraints(
-    constraint_lists: list[list[Constraint]],
+    constraint_lists: Sequence[Sequence[Constraint]],
     num_atoms_per_state: torch.Tensor,
     num_systems_per_state: torch.Tensor | None = None,
 ) -> list[Constraint]:
@@ -455,7 +465,7 @@ class FixAtoms(AtomConstraint):
 
         Fix atoms using a boolean mask:
         >>> mask = torch.tensor([True, True, True, False, False])
-        >>> constraint = FixAtoms(mask=mask)
+        >>> constraint = FixAtoms(atom_mask=mask)
     """
 
     def __init__(
@@ -497,9 +507,10 @@ class FixAtoms(AtomConstraint):
         """
         new_positions[self.atom_idx] = state.positions[self.atom_idx]
 
+    @override
     def adjust_forces(
         self,
-        state: SimState,  # noqa: ARG002
+        state: SimState,
         forces: torch.Tensor,
     ) -> None:
         """Set forces on fixed atoms to zero.
@@ -557,8 +568,6 @@ class FixCom(SystemConstraint):
             state: Current simulation state
             new_positions: Proposed positions to be adjusted in-place
         """
-        if state.system_idx is None:
-            raise ValueError("FixCom requires state with system_idx")
         system_idx = state.system_idx
         dtype = state.positions.dtype
         device = state.device
@@ -596,8 +605,6 @@ class FixCom(SystemConstraint):
             state: Current simulation state
             momenta: Momenta to be adjusted in-place
         """
-        if state.system_idx is None:
-            raise ValueError("FixCom requires state with system_idx")
         system_idx = state.system_idx
         # Compute center of mass momenta
         dtype = momenta.dtype
@@ -627,8 +634,6 @@ class FixCom(SystemConstraint):
             state: Current simulation state
             forces: Forces to be adjusted in-place
         """
-        if state.system_idx is None:
-            raise ValueError("FixCom requires state with system_idx")
         system_idx = state.system_idx
         dtype = state.positions.dtype
         device = state.device
@@ -717,7 +722,7 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
     This function checks for:
     1. Overlapping atom indices across multiple constraints
     2. AtomConstraints spanning multiple systems (requires state)
-    3. Mixing FixCom with other constraints (warning only)
+    3. FixCom sharing a system with atom constraints (warning only)
 
     Args:
         constraints: List of constraints to validate
@@ -733,7 +738,7 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
         return
 
     indexed_constraints = []
-    has_com_constraint = False
+    com_constraints = []
 
     for constraint in constraints:
         if isinstance(constraint, AtomConstraint):
@@ -749,7 +754,7 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
             )
 
         if isinstance(constraint, FixCom):
-            has_com_constraint = True
+            com_constraints.append(constraint)
 
     # Check for overlapping atom indices
     if len(indexed_constraints) > 1:
@@ -763,8 +768,13 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
             warnings.warn(msg, UserWarning, stacklevel=3)
             logger.warning(msg)
 
-    # Warn about COM constraint with fixed atoms
-    if has_com_constraint and indexed_constraints:
+    # Warn about COM constraint sharing a system with atom constraints
+    if com_constraints and indexed_constraints:
+        # constraints built from lists keep CPU indices on GPU states
+        com_systems = torch.cat([c.system_idx for c in com_constraints]).to(state.device)
+        atom_idx = torch.cat([c.atom_idx for c in indexed_constraints]).to(state.device)
+        if not torch.isin(com_systems, state.system_idx[atom_idx]).any():
+            return
         msg = (
             "Using FixCom together with other constraints may lead to "
             "unexpected behavior. The center of mass constraint is applied "
@@ -994,7 +1004,8 @@ class FixSymmetry(SystemConstraint):
         """Returns zero - constrains direction, not DOF count."""
         return torch.zeros(state.n_systems, dtype=torch.long, device=state.device)
 
-    def reindex(self, atom_offset: int, system_offset: int) -> Self:  # noqa: ARG002
+    @override
+    def reindex(self, atom_offset: int, system_offset: int) -> Self:
         """Return copy with system indices shifted by system_offset."""
         return type(self)(
             list(self.rotations),
@@ -1044,9 +1055,10 @@ class FixSymmetry(SystemConstraint):
             adjust_cell=fix_sym_constraints[0].do_adjust_cell,
         )
 
+    @override
     def select_constraint(
         self,
-        atom_mask: torch.Tensor,  # noqa: ARG002
+        atom_mask: torch.Tensor,
         system_mask: torch.Tensor,
     ) -> Self | None:
         """Select constraint for systems matching the mask."""
@@ -1063,9 +1075,10 @@ class FixSymmetry(SystemConstraint):
             adjust_cell=self.do_adjust_cell,
         )
 
+    @override
     def select_sub_constraint(
         self,
-        atom_idx: torch.Tensor,  # noqa: ARG002
+        atom_idx: torch.Tensor,
         sys_idx: int,
     ) -> Self | None:
         """Select constraint for a single system."""

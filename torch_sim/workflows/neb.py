@@ -331,10 +331,11 @@ def run_neb(
     final_state = initialize_state(final, model.device, model.dtype)
     bands = interpolate_path(initial_state, final_state, n_images)
     neb_model = _NEBModel(model, spring_constant=spring_constant, climb=climb)
+    optimize_kwargs.setdefault("steps_between_swaps", 1)
     return optimize(
         bands,
         neb_model,
         optimizer=optimizer,
         convergence_fn=generate_force_convergence_fn(fmax),
-        **{"steps_between_swaps": 1, **optimize_kwargs},
+        **optimize_kwargs,
     )

@@ -4,7 +4,7 @@ import traceback
 
 import pytest
 
-from tests.conftest import DEVICE
+from tests.conftest import DEVICE, ignore_import_warnings
 from tests.models.conftest import (
     make_model_calculator_consistency_test,
     make_validate_model_outputs_test,
@@ -12,19 +12,26 @@ from tests.models.conftest import (
 from torch_sim.testing import SIMSTATE_GENERATORS, ModelTolerance
 
 
-try:
-    from orb_models.forcefield import pretrained
-    from orb_models.forcefield.inference.calculator import ORBCalculator
+with ignore_import_warnings(
+    "The 'safety_factor' argument to estimate_max_neighbors",
+    "Setting global torch default dtype",  # pretrained loaders
+) as warning_marks:
+    try:
+        from orb_models.forcefield import pretrained
+        from orb_models.forcefield.inference.calculator import ORBCalculator
 
-    from torch_sim.models.orb import OrbModel
+        from torch_sim.models.orb import OrbModel
 
-    _IMPORT_ERROR: str | None = None
-except ImportError:
-    _IMPORT_ERROR = traceback.format_exc()
+        _IMPORT_ERROR: str | None = None
+    except ImportError:
+        _IMPORT_ERROR = traceback.format_exc()
 
-pytestmark = pytest.mark.skipif(
-    _IMPORT_ERROR is not None, reason=f"ORB not installed: {_IMPORT_ERROR}"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        _IMPORT_ERROR is not None, reason=f"ORB not installed: {_IMPORT_ERROR}"
+    ),
+    *warning_marks,
+]
 
 
 @pytest.fixture

@@ -585,13 +585,11 @@ def test_report_no_properties(si_sim_state: SimState, tmp_path: Path) -> None:
     assert os.path.isfile(tmp_path / "no_properties.hdf5")
 
     # Open trajectory and check contents
-    trajectory = TorchSimTrajectory(tmp_path / "no_properties.hdf5", mode="r")
-
-    # Check state data
-    assert len(trajectory) == 5  # 5 frames
-    assert "positions" in trajectory.array_registry
-    assert "cell" in trajectory.array_registry
-    assert "atomic_numbers" in trajectory.array_registry
+    with TorchSimTrajectory(tmp_path / "no_properties.hdf5", mode="r") as trajectory:
+        assert len(trajectory) == 5  # 5 frames
+        assert "positions" in trajectory.array_registry
+        assert "cell" in trajectory.array_registry
+        assert "atomic_numbers" in trajectory.array_registry
 
 
 def test_report_no_filenames(si_sim_state: SimState, prop_calculators: dict) -> None:
@@ -1085,9 +1083,8 @@ def test_truncate_trajectory_reporter(
             trajectory_reporter=trajectory_reporter,
         )
 
-        trajectory_reporter.truncate_to_step(
-            step=min(trajectory_reporter.last_written_steps)
-        )
+        assert trajectory_reporter.last_written_steps == [5, 5]
+        trajectory_reporter.truncate_to_step(step=5)
         assert trajectory_reporter.last_written_steps == [5, 5]
         with pytest.raises(
             ValueError,
@@ -1161,6 +1158,7 @@ def test_integrate_uneven_trajectory_append(
                 integrator=ts.Integrator.nvt_langevin,
                 trajectory_reporter=trajectory_reporter_2,
             )
+        trajectory_reporter_2.close()
 
 
 def test_integrate_save_initial_state(
@@ -1458,6 +1456,7 @@ def test_autobatcher_swap_does_not_warn(
     tmp_path: Path,
     recwarn: pytest.WarningsRecorder,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The InFlightAutoBatcher reopen path stays quiet under mismatched cadences."""
     torch.manual_seed(0)
@@ -1496,7 +1495,7 @@ def test_autobatcher_swap_does_not_warn(
             opened.add(name)
         original_reopen(filenames)
 
-    reporter.reopen_trajectories = spy
+    monkeypatch.setattr(reporter, "reopen_trajectories", spy)
 
     recwarn.clear()
     with caplog.at_level("WARNING", logger="torch_sim.trajectory"):

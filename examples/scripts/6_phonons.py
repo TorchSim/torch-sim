@@ -197,15 +197,20 @@ try:
 
     n_points = 51  # Points per segment
     q_pts, connections = get_band_qpoints_and_path_connections(path, npoints=n_points)
+    if q_pts is None:
+        raise ValueError("phonopy returned no band q-points for the seekpath path")
 
     log.info(f"Calculating phonon band structure ({len(q_pts)} q-points)...")
     ph.run_band_structure(q_pts, path_connections=connections)
 
     # Get band structure data
     bands_dict = ph.get_band_structure_dict()
+    frequencies = bands_dict["frequencies"]
+    if frequencies is None:
+        raise ValueError("phonopy returned no band frequencies")
     log.info("Phonon band structure calculated:")
-    log.info(f"  Number of paths: {len(bands_dict['frequencies'])}")
-    log.info(f"  Number of bands: {len(bands_dict['frequencies'][0][0])}")  # ty: ignore[not-subscriptable]
+    log.info(f"  Number of paths: {len(frequencies)}")
+    log.info(f"  Number of bands: {len(frequencies[0][0])}")
 
     # Visualize if not in CI mode
     if not SMOKE_TEST:

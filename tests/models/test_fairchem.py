@@ -4,22 +4,31 @@ import traceback
 
 import pytest
 
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, ignore_import_warnings
 from tests.models.conftest import make_validate_model_outputs_test
 
 
-try:
-    from huggingface_hub.utils._auth import get_token
+with ignore_import_warnings(
+    "The opentelemetry._logs module is deprecated",
+    "pkg_resources is deprecated as an API",  # torchtnt
+    # ray 2.61, resolved at the fairchem-core 2.20 floor
+    "Using extra keyword arguments on `Field` is deprecated",
+) as warning_marks:
+    try:
+        from huggingface_hub.utils._auth import get_token
 
-    from torch_sim.models.fairchem import FairChemModel
+        from torch_sim.models.fairchem import FairChemModel
 
-    _IMPORT_ERROR: str | None = None
-except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
-    _IMPORT_ERROR = traceback.format_exc()
+        _IMPORT_ERROR: str | None = None
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
+        _IMPORT_ERROR = traceback.format_exc()
 
-pytestmark = pytest.mark.skipif(
-    _IMPORT_ERROR is not None, reason=f"FairChem not installed: {_IMPORT_ERROR}"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        _IMPORT_ERROR is not None, reason=f"FairChem not installed: {_IMPORT_ERROR}"
+    ),
+    *warning_marks,
+]
 
 
 @pytest.fixture

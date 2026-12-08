@@ -8,16 +8,16 @@ during optimization.
 
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
 import torch_sim.math as tsm
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers.state import BFGSState, FireState, LBFGSState, OptimState
-from torch_sim.state import DeformGradMixin, SimState
+from torch_sim.state import DEFERRED, DeformGradMixin, SimState
 
 
 MAX_LOG_DEFORM = 2.0
@@ -429,25 +429,24 @@ class CellOptimState(OptimState, DeformGradMixin):
     """State class for cell optimization."""
 
     cell_filter: CellFilterFuncs
-    cell_factor: torch.Tensor = field(default_factory=lambda: None)
-    pressure: torch.Tensor = field(default_factory=lambda: None)
+    cell_factor: torch.Tensor = DEFERRED
+    pressure: torch.Tensor = DEFERRED
     hydrostatic_strain: bool = False
     constant_volume: bool = False
     frechet_method: str | None = None
-    cell_positions: torch.Tensor = field(default_factory=lambda: None)
-    cell_forces: torch.Tensor = field(default_factory=lambda: None)
-    cell_masses: torch.Tensor = field(default_factory=lambda: None)
+    cell_positions: torch.Tensor = DEFERRED
+    cell_forces: torch.Tensor = DEFERRED
+    cell_masses: torch.Tensor = DEFERRED
 
-    _system_attributes = OptimState._system_attributes | {  # noqa: SLF001
+    _system_attributes: ClassVar[set[str]] = {
         "cell_factor",
         "pressure",
         "cell_positions",
         "cell_forces",
         "cell_masses",
-        "reference_cell",
         "cell_filter",
     }
-    _global_attributes = OptimState._global_attributes | {  # noqa: SLF001
+    _global_attributes: ClassVar[set[str]] = {
         "hydrostatic_strain",
         "constant_volume",
         "frechet_method",
@@ -497,16 +496,9 @@ class CellOptimState(OptimState, DeformGradMixin):
 class CellFireState(CellOptimState, FireState):
     """State class for FIRE optimization with cell optimization."""
 
-    cell_velocities: torch.Tensor = field(default_factory=lambda: None)
+    cell_velocities: torch.Tensor = DEFERRED
 
-    _system_attributes = (
-        CellOptimState._system_attributes  # noqa: SLF001
-        | {"cell_velocities"}
-    )
-    _group_attributes = (
-        CellOptimState._group_attributes  # noqa: SLF001
-        | FireState._group_attributes  # noqa: SLF001
-    )
+    _system_attributes: ClassVar[set[str]] = {"cell_velocities"}
 
 
 @dataclass(kw_only=True)
@@ -519,22 +511,10 @@ class CellBFGSState(CellOptimState, BFGSState):
     """
 
     # Previous cell state for Hessian update
-    prev_cell_positions: torch.Tensor = field(default_factory=lambda: None)
-    prev_cell_forces: torch.Tensor = field(default_factory=lambda: None)
+    prev_cell_positions: torch.Tensor = DEFERRED
+    prev_cell_forces: torch.Tensor = DEFERRED
 
-    _atom_attributes = (
-        CellOptimState._atom_attributes  # noqa: SLF001
-        | BFGSState._atom_attributes  # noqa: SLF001
-    )
-    _system_attributes = (
-        CellOptimState._system_attributes  # noqa: SLF001
-        | BFGSState._system_attributes  # noqa: SLF001
-        | {"prev_cell_positions", "prev_cell_forces"}
-    )
-    _global_attributes = (
-        CellOptimState._global_attributes  # noqa: SLF001
-        | BFGSState._global_attributes  # noqa: SLF001
-    )
+    _system_attributes: ClassVar[set[str]] = {"prev_cell_positions", "prev_cell_forces"}
 
 
 @dataclass(kw_only=True)
@@ -547,22 +527,10 @@ class CellLBFGSState(CellOptimState, LBFGSState):
     """
 
     # Previous cell state for history update
-    prev_cell_positions: torch.Tensor = field(default_factory=lambda: None)
-    prev_cell_forces: torch.Tensor = field(default_factory=lambda: None)
+    prev_cell_positions: torch.Tensor = DEFERRED
+    prev_cell_forces: torch.Tensor = DEFERRED
 
-    _atom_attributes = (
-        CellOptimState._atom_attributes  # noqa: SLF001
-        | LBFGSState._atom_attributes  # noqa: SLF001
-    )
-    _system_attributes = (
-        CellOptimState._system_attributes  # noqa: SLF001
-        | LBFGSState._system_attributes  # noqa: SLF001
-        | {"prev_cell_positions", "prev_cell_forces"}
-    )
-    _global_attributes = (
-        CellOptimState._global_attributes  # noqa: SLF001
-        | LBFGSState._global_attributes  # noqa: SLF001
-    )
+    _system_attributes: ClassVar[set[str]] = {"prev_cell_positions", "prev_cell_forces"}
 
 
 AnyCellState = CellFireState | CellOptimState | CellBFGSState | CellLBFGSState

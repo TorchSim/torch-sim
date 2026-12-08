@@ -102,13 +102,6 @@ class HybridSwapMCState(SwapMCState, MDState):
     from MDState.
     """
 
-    _atom_attributes = (
-        ts.SwapMCState._atom_attributes | MDState._atom_attributes  # noqa: SLF001
-    )
-    _system_attributes = (
-        ts.SwapMCState._system_attributes | MDState._system_attributes  # noqa: SLF001
-    )
-
     def __post_init__(self) -> None:
         """Initialize HybridSwapMCState and ensure last_permutation is set."""
         super().__post_init__()

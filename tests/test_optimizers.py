@@ -776,7 +776,7 @@ def test_unit_cell_lbfgs_multi_batch(
 )
 def test_simple_optimizer_init_with_dict(
     optimizer_fn: ts.Optimizer,
-    expected_state_type: FireState | OptimState,
+    expected_state_type: type[OptimState],
     ar_supercell_sim_state: SimState,
     lj_model: ModelInterface,
 ) -> None:
@@ -1130,7 +1130,7 @@ def test_unit_cell_fire_optimization(
 )
 def test_cell_optimizer_init_with_dict_and_cell_factor(
     optimizer_fn: ts.Optimizer,
-    expected_state_type: OptimState,
+    expected_state_type: type[OptimState],
     cell_filter: ts.CellFilter,
     cell_factor_val: float,
     ar_supercell_sim_state: SimState,
@@ -1183,7 +1183,7 @@ def test_cell_optimizer_init_with_dict_and_cell_factor(
 def test_cell_optimizer_init_cell_factor_none(
     optimizer_fn: ts.Optimizer,
     cell_filter: ts.CellFilter,
-    expected_state_type: OptimState,
+    expected_state_type: type[OptimState],
     ar_supercell_sim_state: SimState,
     lj_model: ModelInterface,
 ) -> None:
@@ -1211,7 +1211,6 @@ def test_cell_optimizer_init_cell_factor_none(
     assert opt_state.stress is not None
 
 
-@pytest.mark.filterwarnings("ignore:WARNING: Non-positive volume detected")
 def test_unit_cell_fire_ase_non_positive_volume_warning(
     ar_supercell_sim_state: SimState,
     lj_model: ModelInterface,

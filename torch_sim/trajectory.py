@@ -80,17 +80,17 @@ class TrajectoryReporter:
         filenames (list): Trajectory file paths
         array_registry (dict): Map of array names to (shape, dtype) tuples
 
-    Examples:
-        >>> reporter = TrajectoryReporter(
-        ...     ["system1.h5", "system2.h5"],
-        ...     state_frequency=100,
-        ...     prop_calculators={10: {"energy": calculate_energy}},
-        ... )
-        >>> for step in range(1000):
-        ...     # Run simulation step
-        ...     state = step_fn(state)
-        ...     reporter.report(state, step, model)
-        >>> reporter.close()
+    Example::
+
+        reporter = TrajectoryReporter(
+            ["system1.h5", "system2.h5"],
+            state_frequency=100,
+            prop_calculators={10: {"energy": calculate_energy}},
+        )
+        for step in range(1000):
+            state = step_fn(state)  # run a simulation step
+            reporter.report(state, step, model)
+        reporter.close()
     """
 
     state_frequency: int
@@ -105,7 +105,7 @@ class TrajectoryReporter:
         filenames: str | pathlib.Path | Sequence[str | pathlib.Path] | None,
         state_frequency: int = 100,
         *,
-        prop_calculators: dict[int, dict[str, Callable]] | None = None,
+        prop_calculators: Mapping[int, Mapping[str, Callable]] | None = None,
         state_kwargs: dict[str, Any] | None = None,
         metadata: dict[str, str] | None = None,
         trajectory_kwargs: dict[str, Any] | None = None,
@@ -138,7 +138,10 @@ class TrajectoryReporter:
         # default is to force overwrite
         self.trajectory_kwargs["mode"] = self.trajectory_kwargs.get("mode", "w")
 
-        self.prop_calculators = prop_calculators or {}
+        self.prop_calculators = {
+            frequency: dict(calculators)
+            for frequency, calculators in (prop_calculators or {}).items()
+        }
         self.state_kwargs = state_kwargs or {}
         self.metadata = metadata
 
@@ -435,8 +438,6 @@ class TrajectoryReporter:
         Returns:
             list[dict[str, torch.Tensor]]: Property dictionaries, one per system.
         """
-        if state.system_idx is None:
-            raise ValueError("_extract_props_batched requires state with system_idx")
         n_sys = state.n_systems
         n_atoms = getattr(
             state,
@@ -581,16 +582,17 @@ class TorchSimTrajectory:  # noqa: PLR0904
         array_registry (dict): Registry mapping array names to (shape, dtype) tuples
         type_map (dict): Mapping of numpy/torch dtypes to PyTables atom types
 
-    Examples:
-        >>> # Writing a trajectory
-        >>> with TorchSimTrajectory('output.hdf5', mode='w') as traj:
-        >>>     for step, state in enumerate(simulation):
-        >>>         traj.write_state(state, step)
-        >>>
-        >>> # Reading a trajectory
-        >>> with TorchSimTrajectory('output.hdf5', mode='r') as traj:
-        >>>     state = traj.get_state(frame=10)
-        >>>     structure = traj.get_structure(frame=-1)  # Last frame
+    Example::
+
+        # Writing a trajectory
+        with TorchSimTrajectory("output.hdf5", mode="w") as traj:
+            for step, state in enumerate(simulation):
+                traj.write_state(state, step)
+
+        # Reading a trajectory
+        with TorchSimTrajectory("output.hdf5", mode="r") as traj:
+            state = traj.get_state(frame=10)
+            structure = traj.get_structure(frame=-1)  # Last frame
     """
 
     def __init__(

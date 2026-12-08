@@ -38,7 +38,7 @@ def test_amplitude_scaling() -> None:
 def test_particle_life_model_evaluation(si_double_sim_state: ts.SimState) -> None:
     """ParticleLifeModel (wrapped PairForcesModel) evaluates correctly."""
     model = ParticleLifeModel(
-        A=1.0,
+        epsilon=1.0,
         beta=0.3,
         sigma=5.26,
         cutoff=5.26,
@@ -64,7 +64,7 @@ def test_particle_life_model_force_conservation(
 ) -> None:
     """ParticleLifeModel forces sum to zero (Newton's third law)."""
     model = ParticleLifeModel(
-        A=1.0,
+        epsilon=1.0,
         beta=0.3,
         sigma=5.26,
         cutoff=5.26,

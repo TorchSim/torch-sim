@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 import pytest
 import torch
 
-from tests.conftest import DEVICE
+from tests.conftest import DEVICE, ignore_import_warnings
 from tests.models.conftest import (
     make_model_calculator_consistency_test,
     make_validate_model_outputs_test,
@@ -17,19 +17,25 @@ from torch_sim.testing import SIMSTATE_BULK_GENERATORS
 if TYPE_CHECKING:
     from sevenn.nn.sequential import AtomGraphSequential
 
-try:
-    import sevenn.util
-    from sevenn.calculator import SevenNetCalculator
+with ignore_import_warnings(
+    "No tensor product accelerator is enabled",  # SevenNetCalculator
+) as warning_marks:
+    try:
+        import sevenn.util
+        from sevenn.calculator import SevenNetCalculator
 
-    from torch_sim.models.sevennet import SevenNetModel
+        from torch_sim.models.sevennet import SevenNetModel
 
-    _IMPORT_ERROR: str | None = None
-except ImportError:
-    _IMPORT_ERROR = traceback.format_exc()
+        _IMPORT_ERROR: str | None = None
+    except ImportError:
+        _IMPORT_ERROR = traceback.format_exc()
 
-pytestmark = pytest.mark.skipif(
-    _IMPORT_ERROR is not None, reason=f"sevenn not installed: {_IMPORT_ERROR}"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        _IMPORT_ERROR is not None, reason=f"sevenn not installed: {_IMPORT_ERROR}"
+    ),
+    *warning_marks,
+]
 
 
 model_name = "sevennet-mf-ompa"
@@ -38,7 +44,7 @@ DTYPE = torch.float32
 
 
 @pytest.fixture
-def pretrained_sevenn_model():
+def pretrained_sevenn_model() -> AtomGraphSequential:
     """Load a pretrained SevenNet model for testing."""
     cp = sevenn.util.load_checkpoint(model_name)
 
