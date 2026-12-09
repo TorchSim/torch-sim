@@ -961,6 +961,12 @@ class TorchSimTrajectory:  # noqa: PLR0904
                 f"{data.shape[0]} for array {name}"
             )
 
+        int32_info = np.iinfo(np.int32)
+        if any(s < int32_info.min or s > int32_info.max for s in steps):
+            raise OverflowError(
+                f"Step values must fit in int32 [{int32_info.min}, {int32_info.max}]"
+            )
+
         data_node = self._dataset(f"/data/{name}")
         steps_node = self._dataset(f"/steps/{name}")
         steps_array = np.asarray(steps, dtype=np.int32)
