@@ -25,13 +25,17 @@ jobs:
 
       - name: Select jobs from changed files
         id: select
+        shell: bash # runs with -eo pipefail, so a failed git diff fails the job
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            git diff -z --name-only HEAD^1 HEAD | xargs -0 python3 .github/workflows/select_jobs.py >> "$GITHUB_OUTPUT"
+          # --no-renames lists both paths of a rename, so moving a file out of a
+          # tested directory still runs its tests
+          if [[ $EVENT == pull_request ]]; then
+            git diff -z --name-only --no-renames HEAD^1 HEAD | python3 .github/workflows/select_jobs.py
           else
-            python3 .github/workflows/select_jobs.py --all >> "$GITHUB_OUTPUT"
-          fi
-          cat "$GITHUB_OUTPUT"
+            python3 .github/workflows/select_jobs.py --all
+          fi | tee -a "$GITHUB_OUTPUT"
 
   test-core:
     needs: changes

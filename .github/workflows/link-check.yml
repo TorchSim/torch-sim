@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: [main]
 
-# superseded PR pushes cancel their runs; pushes to main always finish
+# superseded PR pushes cancel their runs; in-progress runs on main are never cancelled
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

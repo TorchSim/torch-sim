@@ -1,8 +1,9 @@
 """Pick which test jobs a pull request needs from the files it changes.
 
 Prints GitHub Actions outputs: ``core`` (``true``/``false``) and ``models`` (JSON list
-of model test entries for the test-model matrix). Pass changed paths as arguments, or
-``--all`` to run everything (pushes to main, manual and release runs).
+of model test entries for the test-model matrix). Reads changed paths NUL-separated
+from stdin (``git diff -z --name-only``), or pass ``--all`` to run everything (pushes
+to main, manual runs).
 """
 
 import json
@@ -10,7 +11,8 @@ import re
 import sys
 
 
-# test-model matrix entries: (extra name in pyproject, test file)
+# test-model matrix entries: (extra name in pyproject, test file); test.yml excludes
+# some by these exact values
 MODEL_TESTS = (
     ("fairchem", "tests/models/test_fairchem.py"),
     ("mace", "tests/models/test_mace.py"),
@@ -35,9 +37,9 @@ MODEL_SOURCES = {
     "sevenn": "torch_sim/models/sevennet.py",
 }
 # files no test job reads: prose, docs and tutorials (built and run by the docs
-# workflow), and CI workflows other than this one
+# workflow), repo metadata and CI workflows other than this one
 NO_TESTS = re.compile(
-    r"\.md$|^docs/|^examples/|^LICENSE$|^CITATION\.cff$|^\.gitignore$"
+    r"\.md$|^docs/|^examples/|^(LICENSE|citation\.cff|codecov\.yml|\.gitignore)$"
     r"|^\.github/(?!workflows/(test\.yml|select_jobs\.py)$)"
 )
 
@@ -62,7 +64,7 @@ def select_jobs(paths: list[str] | None) -> tuple[bool, list[dict[str, str]]]:
 
 
 if __name__ == "__main__":
-    args = sys.argv[1:]
-    core, models = select_jobs(None if args == ["--all"] else args)
+    run_all = sys.argv[1:] == ["--all"]
+    core, models = select_jobs(None if run_all else sys.stdin.read().split("\0")[:-1])
     print(f"core={str(core).lower()}")
     print(f"models={json.dumps(models)}")
