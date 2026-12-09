@@ -52,7 +52,7 @@ def test_initialization(test_file: Path) -> None:
     """Test trajectory file initialization."""
     traj = TorchSimTrajectory(test_file, mode="w")
     assert os.path.isfile(test_file)
-    assert traj._file.isopen
+    assert traj.is_open
     traj.close()
 
 
@@ -208,12 +208,43 @@ def test_invalid_writes(trajectory: TorchSimTrajectory) -> None:
 def test_context_manager(test_file: Path) -> None:
     """Test context manager protocol."""
     with TorchSimTrajectory(test_file, mode="w") as traj:
-        assert traj._file.isopen
+        assert traj.is_open
         rng = np.random.default_rng(seed=0)
         positions = rng.random((10, 3)).astype(np.float32)
         traj.write_arrays({"positions": positions}, steps=0)
 
-    assert not traj._file.isopen
+    assert not traj.is_open
+    assert traj.filename == str(test_file)
+
+
+def test_legacy_pytables_metadata_compat(test_file: Path) -> None:
+    """Verify reading HDF5 files with PyTables system attributes filters them out."""
+    import h5py
+
+    with h5py.File(test_file, mode="w") as h5:
+        h5.attrs["PYTABLES_FORMAT_VERSION"] = b"2.1"
+        header = h5.create_group("header")
+        header.attrs["CLASS"] = b"GROUP"
+        header.attrs["TITLE"] = b""
+        header.attrs["VERSION"] = b"1.0"
+        header.attrs["program"] = b"TorchSim"
+
+        meta = h5.create_group("metadata")
+        meta.attrs["CLASS"] = b"GROUP"
+        meta.attrs["TITLE"] = b""
+        meta.attrs["VERSION"] = b"1.0"
+        meta.attrs["author"] = b"alice"
+        meta.attrs["note"] = "utf8-value"
+
+        data = h5.create_group("data")
+        steps = h5.create_group("steps")
+        data.create_dataset("positions", data=np.zeros((1, 2, 3), dtype=np.float32))
+        steps.create_dataset("positions", data=np.array([0], dtype=np.int32))
+
+    with TorchSimTrajectory(test_file, mode="r") as traj:
+        assert traj.metadata == {"author": "alice", "note": "utf8-value"}
+        assert len(traj) == 1
+        assert traj.last_step == 0
 
 
 def test_get_steps(trajectory: TorchSimTrajectory) -> None:
