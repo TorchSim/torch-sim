@@ -31,7 +31,7 @@ jobs:
           uv pip install ".[test,docs]" --system
 
       - name: Install extras for tutorial generation
-        run: uv pip install ".[mace]" --system
+        run: uv pip install ".[mace]" seekpath --system
 
       - name: Copy tutorials
         run: |

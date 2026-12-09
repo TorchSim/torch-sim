@@ -384,16 +384,36 @@ This is how we'd manually define the default `convergence_fn`:
 
 # %% Define a convergence function based on energy differences
 def default_energy_convergence(state, last_energy):
-    # Consider converged when energy change is less than 1e-6 eV
+    # Consider converged when energy change is less than 1 meV
     if last_energy is None:
         return False
     energy_diff = torch.abs(last_energy - state.energy)
-    return energy_diff < 1e-6
+    return energy_diff < 1e-3
 
 
 # we arbitrarily add energy so nothing is converged
 convergence_tensor = default_energy_convergence(final_state, final_state.energy + 1)
 print(f"Any converged? {torch.any(convergence_tensor).item()}")
+
+
+# %% [markdown]
+"""
+Any callable with this signature can be passed to `optimize` as `convergence_fn`.
+`max_steps` caps the number of optimizer steps per system: systems that haven't
+converged by then are returned as they are, and `optimize` warns about them.
+"""
+
+# %%
+final_state = ts.optimize(
+    system=systems,
+    model=mace_model,
+    optimizer=ts.Optimizer.fire,
+    convergence_fn=default_energy_convergence,
+    max_steps=100,
+    init_kwargs=dict(cell_filter=ts.CellFilter.unit),
+)
+
+print(f"Final energies: {[round(e, 4) for e in final_state.energy.tolist()]} eV")
 
 
 # %% [markdown]
@@ -498,6 +518,33 @@ final_state = ts.integrate(
 
 # Convert the final state back to a PyMatGen structure
 final_structure = final_state.to_structures()
+
+
+# %% [markdown]
+"""
+## Logging
+
+The runners log their progress through Python's `logging` module. `configure_logging`
+prints INFO messages to the console and writes DEBUG and up to a JSON-lines file
+(`~/.torchsim/torch_sim.log` unless `log_file` is given). `get_logger` returns a logger
+for your own messages that goes to the same handlers.
+"""
+
+# %%
+from torch_sim.telemetry import configure_logging, get_logger
+
+configure_logging(log_level="INFO", log_file="tutorial.log")
+log = get_logger(name="tutorial")
+
+log.info("Running a short NVT simulation")
+final_state = ts.integrate(
+    system=cu_atoms,
+    model=lj_model,
+    integrator=ts.Integrator.nvt_langevin,
+    n_steps=10,
+    temperature=2000,
+    timestep=0.002,
+)
 
 
 # %% [markdown]

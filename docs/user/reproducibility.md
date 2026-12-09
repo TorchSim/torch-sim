@@ -113,4 +113,4 @@ gen.set_state(torch.load("rng_state.pt", weights_only=True))
 state.rng = gen
 ```
 
-See the [reproducible restart tutorial](../../examples/tutorials/reproducible_restart_tutorial.py) for a complete worked example.
+See the [reproducible restart tutorial](../tutorials/reproducible_restart_tutorial.ipynb) for a complete worked example.

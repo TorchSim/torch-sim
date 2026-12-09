@@ -18,30 +18,27 @@ they are correctly executed.
 4. Cells should return sensible values or None as they are executed
 when docs are built.
 
-Tutorials are converted to `.ipynb` files and executed when the docs are built. If you
-add a new tutorial, add it to the
-[/docs/tutorials/index.rst](/docs/tutorials/index.rst) file.
+Tutorials are converted to `.ipynb` files and executed when the docs are built. Every
+tutorial in this folder appears in the docs; list a new one in
+[/docs/tutorials/index.rst](/docs/tutorials/index.rst) to choose its position, otherwise
+it is appended at the end.
 
 ## Example Execution
 
-Both scripts and tutorials are tested in CI, this ensures that all documentation stays
-up to date and helps catch edge cases. To support this, all of the scripts and
-tutorials have any additional dependencies included at the top.
+Tutorials are tested in CI, which keeps the documentation up to date and helps catch
+edge cases. Each tutorial declares its dependencies at the top. With the `CI`
+environment variable set, longer tutorials run fewer steps.
 
-If you'd like to execute the scripts or examples locally, you can run them with:
+To run a tutorial locally:
 
 ```sh
 # if uv is not yet installed
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# pick any of the examples
-uv run --with-editable . examples/scripts/1_introduction.py
-uv run --with-editable . examples/scripts/2_structural_optimization.py
-uv run --with-editable . examples/scripts/3_dynamics.py
-uv run --with-editable . examples/scripts/4_high_level_api.py
-
-# or any of the tutorials
-uv run --with-editable . examples/tutorials/diff_sim.py
+# pick any of the tutorials
+uv run --with-editable . examples/tutorials/high_level_tutorial.py
+uv run --with-editable . examples/tutorials/optimization_tutorial.py
+CI=1 uv run --with-editable . examples/tutorials/dynamics_tutorial.py  # fewer steps
 ```
 
 ## Benchmarking Scripts
