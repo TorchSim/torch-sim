@@ -4,6 +4,7 @@ import tempfile
 from collections.abc import Callable, Generator
 from pathlib import Path
 
+import h5py
 import numpy as np
 import pytest
 import torch
@@ -217,65 +218,130 @@ def test_context_manager(test_file: Path) -> None:
     assert traj.filename == str(test_file)
 
 
-def test_legacy_pytables_compat(test_file: Path) -> None:
-    """Verify reading/appending legacy PyTables HDF5 metadata and BITFIELD booleans."""
-    import h5py
+def _create_bitfield_dataset(group: h5py.Group, name: bytes, values: list[int]) -> None:
+    space = h5py.h5s.create_simple((len(values),), (h5py.h5s.UNLIMITED,))
+    dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+    dcpl.set_chunk((16,))
+    ds_id = h5py.h5d.create(group.id, name, h5py.h5t.STD_B8LE, space, dcpl=dcpl)
+    ds_id.write(
+        h5py.h5s.ALL,
+        h5py.h5s.ALL,
+        np.array(values, dtype=np.uint8),
+        mtype=h5py.h5t.NATIVE_B8,
+    )
 
-    with h5py.File(test_file, mode="w") as h5:
+
+def _write_legacy_pytables_file(path: Path, pickled_payload: bytes) -> None:
+    with h5py.File(path, mode="w") as h5:
         h5.attrs["PYTABLES_FORMAT_VERSION"] = b"2.1"
         header = h5.create_group("header")
-        header.attrs["CLASS"] = b"GROUP"
-        header.attrs["TITLE"] = h5py.Empty("S1")
-        header.attrs["VERSION"] = b"1.0"
-        header.attrs["program"] = b"TorchSim"
-
+        header.attrs.update(
+            {
+                "CLASS": b"GROUP",
+                "TITLE": h5py.Empty("S1"),
+                "VERSION": b"1.0",
+                "program": b"TorchSim",
+            }
+        )
         meta = h5.create_group("metadata")
-        meta.attrs["CLASS"] = b"GROUP"
-        meta.attrs["FILTERS"] = np.int64(65793)
-        meta.attrs["TITLE"] = h5py.Empty("S1")
-        meta.attrs["VERSION"] = b"1.0"
-        meta.attrs["author"] = b"alice"
-        meta.attrs["empty_str"] = h5py.Empty("S1")
-        meta.attrs["note"] = "utf8-value"
-
+        meta.attrs.update(
+            {
+                "CLASS": b"GROUP",
+                "FILTERS": np.int64(65793),
+                "TITLE": h5py.Empty("S1"),
+                "VERSION": b"1.0",
+                "author": b"alice",
+                "empty_str": h5py.Empty("S1"),
+                "empty_vlen": h5py.Empty(h5py.string_dtype()),
+                "legacy_blob": np.bytes_(pickled_payload),
+                "note": "utf8-value",
+            }
+        )
         data = h5.create_group("data")
         steps = h5.create_group("steps")
-        data.create_dataset("positions", data=np.zeros((1, 2, 3), dtype=np.float32))
-        steps.create_dataset("positions", data=np.array([0], dtype=np.int32))
+        for key, arr in (
+            ("positions", np.zeros((1, 2, 3), dtype=np.float32)),
+            ("cell", np.eye(3, dtype=np.float32)[None]),
+            ("masses", np.ones((1, 2), dtype=np.float32)),
+            ("atomic_numbers", np.ones((1, 2), dtype=np.int32)),
+        ):
+            data.create_dataset(key, data=arr, maxshape=(None, *arr.shape[1:]))
+            steps.create_dataset(
+                key, data=np.array([0], dtype=np.int32), maxshape=(None,)
+            )
 
         # PyTables stores BoolAtom as 1-byte HDF5 BITFIELD (H5T_STD_B8LE)
-        space = h5py.h5s.create_simple((1,), (h5py.h5s.UNLIMITED,))
-        dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
-        dcpl.set_chunk((16,))
-        ds_id = h5py.h5d.create(
-            data.id, b"converged", h5py.h5t.STD_B8LE, space, dcpl=dcpl
-        )
-        ds_id.write(
-            h5py.h5s.ALL,
-            h5py.h5s.ALL,
-            np.array([1], dtype=np.uint8),
-            mtype=h5py.h5t.NATIVE_B8,
-        )
+        _create_bitfield_dataset(data, b"pbc", [1, 1, 0])
+        steps.create_dataset("pbc", data=np.array([0], dtype=np.int32), maxshape=(None,))
+        _create_bitfield_dataset(data, b"converged", [1])
         steps.create_dataset(
             "converged", data=np.array([0], dtype=np.int32), maxshape=(None,)
         )
+
+
+def test_legacy_pytables_compat(test_file: Path) -> None:
+    """Verify reading/appending legacy PyTables HDF5 metadata and BITFIELD booleans."""
+    pickled_payload = b"\x80\x04\x95\x05\x00\x00\x00\x00\x00\x00\x00}\x94."
+    _write_legacy_pytables_file(test_file, pickled_payload)
 
     with TorchSimTrajectory(test_file, mode="a") as traj:
         assert traj.metadata == {
             "author": "alice",
             "empty_str": "",
+            "empty_vlen": "",
+            "legacy_blob": pickled_payload,
             "note": "utf8-value",
         }
         assert len(traj) == 1
         assert traj.last_step == 0
+        assert "converged: steps=1 with shape=() and dtype=dtype('bool')" in str(traj)
+
+        state = traj.get_state(0, device=torch.device("cpu"))
+        assert state.pbc.tolist() == [[True, True, False]]
+
         converged = traj.get_array("converged")
         assert converged.dtype == np.bool_
         assert converged.tolist() == [True]
 
-        traj.write_arrays({"converged": np.array([False], dtype=np.bool_)}, steps=[1])
+        traj.write_arrays(
+            {"converged": np.array([False, True], dtype=np.bool_)}, steps=[1, 2]
+        )
         updated = traj.get_array("converged")
         assert updated.dtype == np.bool_
-        assert updated.tolist() == [True, False]
+        assert updated.tolist() == [True, False, True]
+
+
+def test_open_invalid_readonly_file_closes_handle(tmp_path: Path) -> None:
+    """Opening a non-TorchSim HDF5 file in read mode raises ValueError cleanly."""
+    bad_file = tmp_path / "not_a_traj.h5"
+    with h5py.File(bad_file, mode="w") as h5:
+        h5.create_group("other")
+
+    with pytest.raises(ValueError, match="missing required 'header' group"):
+        TorchSimTrajectory(bad_file, mode="r")
+
+    # Verify the file handle was closed on failure by reopening for writing
+    with h5py.File(bad_file, mode="a") as h5:
+        assert "other" in h5
+
+
+def test_closed_reporter_reopen_operations(
+    tmp_path: Path, si_sim_state: SimState
+) -> None:
+    """TrajectoryReporter methods reopen closed files cleanly."""
+    traj_path = tmp_path / "closed_reopen.h5"
+    reporter = TrajectoryReporter(traj_path, state_frequency=1)
+    reporter.report(si_sim_state, step=1)
+    reporter.report(si_sim_state, step=2)
+    reporter.close()
+
+    assert not reporter.trajectories[0].is_open
+    assert reporter.last_steps == [2]
+    assert reporter.last_written_steps == [2]
+
+    reporter.truncate_to_step(1)
+    assert reporter.last_steps == [1]
+    assert reporter.last_written_steps == [1]
 
 
 def test_get_steps(trajectory: TorchSimTrajectory) -> None:
@@ -307,19 +373,19 @@ def test_last_step_returns_none_for_empty(test_file: Path) -> None:
 
 
 def test_compression(test_file: Path) -> None:
-    """Test file compression."""
-    # Write same data with and without compression
-    rng = np.random.default_rng(seed=0)
-    data = rng.random((100, 3)).astype(np.float32)
-
-    import h5py
+    """Test file compression and frame-aligned chunking."""
+    # Write multi-frame structured data with and without compression
+    base = np.linspace(0.0, 10.0, 300, dtype=np.float32).reshape(100, 3)
+    frames = np.stack([base + 0.001 * idx for idx in range(60)], axis=0)
+    steps = list(range(60))
 
     traj_compressed = TorchSimTrajectory(test_file, compress_data=True, mode="w")
-    traj_compressed.write_arrays({"data": data}, steps=0)
+    traj_compressed.write_arrays({"data": frames}, steps=steps)
     dataset = traj_compressed._file["/data/data"]
     assert isinstance(dataset, h5py.Dataset)
     assert dataset.chunks is not None
-    assert dataset.chunks[1:] == data.shape
+    assert dataset.chunks[1:] == base.shape
+    assert dataset.chunks[0] <= 1024
     traj_compressed.close()
     size_compressed = os.path.getsize(test_file)
 
@@ -328,7 +394,7 @@ def test_compression(test_file: Path) -> None:
         compress_data=False,
         mode="w",
     )
-    traj_uncompressed.write_arrays({"data": data}, steps=0)
+    traj_uncompressed.write_arrays({"data": frames}, steps=steps)
     traj_uncompressed.close()
     size_uncompressed = os.path.getsize(test_file)
 
