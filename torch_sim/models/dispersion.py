@@ -150,7 +150,7 @@ class D3DispersionModel(ModelInterface):
             n_cap = max(int(state.n_atoms_per_system.max().item()) - 1, 1)
             if n_cap < estimate_max_neighbors(self.cutoff):
                 nl_kwargs["max_neighbors"] = n_cap
-        edge_index, system_mapping, unit_shifts = self.neighbor_list_fn(
+        edge_index, _system_mapping, unit_shifts = self.neighbor_list_fn(
             state.positions,
             state.row_vector_cell,
             state.pbc,
@@ -161,7 +161,6 @@ class D3DispersionModel(ModelInterface):
         edge_index_int, neighbor_ptr, unit_shifts_int = (
             transforms.build_csr_neighbor_list(
                 edge_index,
-                system_mapping,
                 unit_shifts,
                 state.positions.shape[0],
             )

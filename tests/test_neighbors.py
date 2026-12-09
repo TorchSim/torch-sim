@@ -1,3 +1,4 @@
+import importlib
 import math
 import re
 from collections.abc import Callable
@@ -17,47 +18,22 @@ from torch_sim import neighbors, transforms
 
 def ase_to_torch_batch(
     atoms_list: list[Atoms], device: torch.device, dtype: torch.dtype = torch.float32
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Convert a list of ASE Atoms objects into tensors suitable for PyTorch.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Positions, row-vector cells (n_systems, 3, 3), pbc (n_systems, 3) and system_idx.
 
-    Args:
-        atoms_list (list[Atoms]): A list of ASE Atoms objects
-            representing atomic structures.
-        device (torch.device, optional): The device to which
-            the tensors will be moved. Defaults to "cpu".
-        dtype (torch.dtype, optional): The data type of the tensors.
-            Defaults to torch.float32.
-
-    Returns:
-        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-            A tuple containing:
-            - pos: Tensor of atomic positions.
-            - cell: Row-vector cells, shape (n_systems, 3, 3).
-            - pbc: Periodic boundary conditions, shape (n_systems, 3).
-            - system_idx: Tensor indicating the system index for each atom.
-            - n_atoms: Tensor containing the number of atoms in each structure.
+    Cells stay row vectors (not SimState's column vectors) since the neighbor list
+    functions take row-vector cells.
     """
-    n_atoms = torch.tensor([len(atoms) for atoms in atoms_list], dtype=torch.long)
     pos = torch.cat([torch.from_numpy(atoms.get_positions()) for atoms in atoms_list])
-    # NOTE we leave the cell in the row vector convention rather than converting
-    # to the column vector convention because we want to test the row vector
-    # convention in the neighbor list functions.
     cell = torch.stack([torch.from_numpy(atoms.get_cell().array) for atoms in atoms_list])
     pbc = torch.stack([torch.from_numpy(atoms.get_pbc()) for atoms in atoms_list])
-
-    stride = torch.cat((torch.tensor([0]), n_atoms.cumsum(0)))
-    system_idx = torch.zeros(pos.shape[0], dtype=torch.long)
-    for ii, (st, end) in enumerate(
-        zip(stride[:-1], stride[1:], strict=True)  # noqa: RUF007
-    ):
-        system_idx[st:end] = ii
-    n_atoms = torch.Tensor(n_atoms[1:]).to(dtype=torch.long)
+    n_atoms = torch.tensor([len(atoms) for atoms in atoms_list])
+    system_idx = torch.repeat_interleave(torch.arange(len(atoms_list)), n_atoms)
     return (
         pos.to(dtype=dtype, device=device),
         cell.to(dtype=dtype, device=device),
         pbc.to(device=device),
         system_idx.to(device=device),
-        n_atoms.to(device=device),
     )
 
 
@@ -219,17 +195,6 @@ def _all_nl_backends() -> list[Any]:
     ]
 
 
-def _nl_backends_x_cutoffs(cutoffs: list[float] | None = None) -> list[Any]:
-    """Cross-product of all NL backends x cutoffs, preserving skip marks."""
-    if cutoffs is None:
-        cutoffs = [1, 3, 5, 7]
-    return [
-        pytest.param(p.values[0], c, id=f"{p.values[0].__name__}-{c}", marks=p.marks)
-        for p in _all_nl_backends()
-        for c in cutoffs
-    ]
-
-
 @pytest.mark.parametrize("cutoff", [2.0, 5.0, 7.0])
 @pytest.mark.parametrize("self_interaction", [True, False])
 @pytest.mark.parametrize("shift_mode", ["uniform", "per_atom"])
@@ -242,22 +207,14 @@ def test_neighbor_list_invariant_under_lattice_image_shifts(
     nl_implementation: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
     periodic_atoms_unwrap_subset: list[Atoms],
 ) -> None:
-    """NL backends: same sorted MIC distances and pair count after lattice-image shifts.
-
-    ``uniform``: one integer triplet per system applied to all its atoms (rigid image).
-    ``per_atom``: independent integer triplet per atom (same structure mod PBC).
-
-    Backends: ``torch_nl_n2``, ``torch_nl_linked_cell``, ``vesin_nl``, ``vesin_nl_ts``,
-    ``alchemiops_nl_n2``, ``alchemiops_nl_cell_list`` (latter four skip if optional
-    deps missing). See TorchSim/torch-sim#423, #437.
-    """
+    """Same sorted MIC distances and pair count after lattice-image shifts (#423)."""
     atoms_list = periodic_atoms_unwrap_subset
-    pos_wrapped, cell_b, pbc_b, batch, _ = ase_to_torch_batch(
+    pos_wrapped, cell_b, pbc_b, batch = ase_to_torch_batch(
         atoms_list, device=DEVICE, dtype=DTYPE
     )
     n_sys = len(atoms_list)
     pbc_on_atom = pbc_b[batch]
-    if shift_mode == "uniform":
+    if shift_mode == "uniform":  # one integer triplet per system, a rigid image
         triplets = torch.tensor(
             [[2, -1, 1], [-3, 0, 2], [1, 1, -2], [2, 2, -3]],
             dtype=torch.long,
@@ -265,35 +222,19 @@ def test_neighbor_list_invariant_under_lattice_image_shifts(
         )
         per_system = triplets[torch.arange(n_sys, device=DEVICE) % triplets.shape[0]]
         ints = per_system[batch] * pbc_on_atom.long()
-    elif shift_mode == "per_atom":
-        n_atoms = pos_wrapped.shape[0]
-        ar = torch.arange(n_atoms, device=DEVICE, dtype=torch.long)
-        ints = torch.stack(
-            [(ar % 3) - 1, (ar % 5) - 2, (ar % 4) - 2],
-            dim=1,
-        )
+    else:  # an independent triplet per atom, the same structure mod PBC
+        ar = torch.arange(pos_wrapped.shape[0], device=DEVICE, dtype=torch.long)
+        ints = torch.stack([(ar % 3) - 1, (ar % 5) - 2, (ar % 4) - 2], dim=1)
         ints = ints * pbc_on_atom.long()
-    else:
-        raise AssertionError(f"unknown shift_mode: {shift_mode}")
     pos_shifted = _integer_lattice_shift_positions(pos_wrapped, cell_b, batch, ints)
     assert not torch.allclose(pos_shifted, pos_wrapped, rtol=0.0, atol=1e-12), (
         "expected non-trivial lattice shifts along periodic axes"
     )
     map_w, sys_w, sh_w = nl_implementation(
-        cutoff=cutoff,
-        positions=pos_wrapped,
-        cell=cell_b,
-        pbc=pbc_b,
-        system_idx=batch,
-        self_interaction=self_interaction,
+        pos_wrapped, cell_b, pbc_b, cutoff, batch, self_interaction=self_interaction
     )
     map_s, sys_s, sh_s = nl_implementation(
-        cutoff=cutoff,
-        positions=pos_shifted,
-        cell=cell_b,
-        pbc=pbc_b,
-        system_idx=batch,
-        self_interaction=self_interaction,
+        pos_shifted, cell_b, pbc_b, cutoff, batch, self_interaction=self_interaction
     )
     d_w = _sorted_mic_distances(pos_wrapped, cell_b, map_w, sys_w, sh_w)
     d_s = _sorted_mic_distances(pos_shifted, cell_b, map_s, sys_s, sh_s)
@@ -303,10 +244,8 @@ def test_neighbor_list_invariant_under_lattice_image_shifts(
     assert torch.equal(batch[map_s[0]], batch[map_s[1]])
 
 
-@pytest.mark.parametrize(
-    ("nl_implementation", "cutoff"),
-    _nl_backends_x_cutoffs(),
-)
+@pytest.mark.parametrize("cutoff", [1, 3, 5, 7])
+@pytest.mark.parametrize("nl_implementation", _all_nl_backends())
 @pytest.mark.parametrize("self_interaction", [True, False])
 def test_neighbor_list_implementations(
     *,
@@ -317,89 +256,67 @@ def test_neighbor_list_implementations(
     periodic_atoms_set: list[Atoms],
     partial_pbc_atoms_set: list[Atoms],
 ) -> None:
-    """Check that neighbor list implementations give the same results as ASE.
-
-    Tests all implementations in batched mode with mixed periodic, partially
-    periodic, and non-periodic systems, comparing sorted distances against ASE
-    reference values.
-    """
+    """Batched mixed periodic, slab and molecule neighbor lists match ASE distances."""
     atoms_list = molecule_atoms_set + periodic_atoms_set + partial_pbc_atoms_set
-
-    pos, row_vector_cell, pbc, batch, _ = ase_to_torch_batch(
+    pos, row_vector_cell, pbc, batch = ase_to_torch_batch(
         atoms_list, device=DEVICE, dtype=DTYPE
     )
     mapping, mapping_system, shifts_idx = nl_implementation(
-        cutoff=cutoff,
-        positions=pos,
-        cell=row_vector_cell,
-        pbc=pbc,
-        system_idx=batch,
-        self_interaction=self_interaction,
+        pos, row_vector_cell, pbc, cutoff, batch, self_interaction=self_interaction
     )
-
-    cell_shifts = transforms.compute_cell_shifts(
-        row_vector_cell, shifts_idx, mapping_system
-    )
-    dds = np.sort(
-        transforms.compute_distances_with_cell_shifts(pos, mapping, cell_shifts).numpy()
-    )
-
-    # Build batched ASE reference with global atom indices
-    ref_i, ref_j, ref_shifts, ref_sys = [], [], [], []
-    offset = 0
-    for sys_idx, atoms in enumerate(atoms_list):
-        idx_i, idx_j, shifts_ref, _ = neighbor_list(
-            quantities="ijSd",
-            a=atoms,
-            cutoff=cutoff,
-            self_interaction=self_interaction,
-            max_nbins=1e6,
-        )
-        ref_i.append(torch.tensor(idx_i, dtype=torch.long) + offset)
-        ref_j.append(torch.tensor(idx_j, dtype=torch.long) + offset)
-        ref_shifts.append(torch.tensor(shifts_ref, dtype=DTYPE))
-        ref_sys.append(torch.full((len(idx_i),), sys_idx, dtype=torch.long))
-        offset += len(atoms)
-
-    mapping_ref = torch.stack([torch.cat(ref_i), torch.cat(ref_j)], dim=0).to(DEVICE)
-    shifts_ref_t = torch.cat(ref_shifts).to(DEVICE)
-    mapping_system_ref = torch.cat(ref_sys).to(DEVICE)
-
-    cell_shifts_ref = transforms.compute_cell_shifts(
-        row_vector_cell, shifts_ref_t, mapping_system_ref
-    )
+    dds = _sorted_mic_distances(pos, row_vector_cell, mapping, mapping_system, shifts_idx)
     dds_ref = np.sort(
-        transforms.compute_distances_with_cell_shifts(
-            pos, mapping_ref, cell_shifts_ref
-        ).numpy()
+        np.concatenate(
+            [
+                neighbor_list(
+                    "d", atoms, cutoff, self_interaction=self_interaction, max_nbins=1e6
+                )
+                for atoms in atoms_list
+            ]
+        )
     )
-
-    # Compare distances and mapping counts
     np.testing.assert_allclose(dds_ref, dds)
-    assert mapping.shape[1] == mapping_ref.shape[1], (
-        f"Pair count mismatch: got {mapping.shape[1]}, expected {mapping_ref.shape[1]}"
+    assert mapping.shape[1] == len(dds_ref), (
+        f"Pair count mismatch: got {mapping.shape[1]}, expected {len(dds_ref)}"
     )
-    # Ensure pair/system mapping stays consistent in batched mode.
+    # the same (i, j, shift) pairs as ASE, not just the same distances
+    offsets = np.cumsum([0, *map(len, atoms_list)])
+    ref_pairs = set()
+    for offset, atoms in zip(offsets, atoms_list, strict=False):
+        idx_i, idx_j, shifts = neighbor_list(
+            "ijS", atoms, cutoff, self_interaction=self_interaction, max_nbins=1e6
+        )
+        ref_pairs |= set(zip(idx_i + offset, idx_j + offset, *shifts.T, strict=True))
+    assert (
+        set(zip(*mapping.tolist(), *shifts_idx.T.long().tolist(), strict=True))
+        == ref_pairs
+    )
+    if nl_implementation is neighbors.torch_nl_linked_cell:
+        assert (mapping[0].diff() >= 0).all()  # documented: sorted by central atom
+    # pairs stay within one system, which system_mapping reports
     assert torch.equal(batch[mapping[0]], batch[mapping[1]])
     assert torch.equal(batch[mapping[0]], mapping_system)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("self_interaction", [True, False])
 @pytest.mark.parametrize("pbc_val", [True, False])
 @pytest.mark.parametrize("nl_implementation", _all_nl_backends())
 def test_nl_pbc_edge_cases(
-    *, pbc_val: bool, self_interaction: bool, nl_implementation: Callable[..., Any]
+    *,
+    pbc_val: bool,
+    self_interaction: bool,
+    nl_implementation: Callable[..., Any],
+    dtype: torch.dtype,
 ) -> None:
-    """Test all NL implementations find neighbors for periodic and non-periodic
-    systems with and without self-interaction.
-    """
-    pos = torch.tensor([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]], device=DEVICE, dtype=DTYPE)
-    cell = torch.eye(3, device=DEVICE, dtype=DTYPE).unsqueeze(0) * 2.0
+    """Backends find the one close pair with and without pbc and self pairs."""
+    pos = torch.tensor([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]], device=DEVICE, dtype=dtype)
+    cell = torch.eye(3, device=DEVICE, dtype=dtype).unsqueeze(0) * 2.0
     cutoff = 1.5
     pbc = torch.tensor([[pbc_val, pbc_val, pbc_val]], device=DEVICE)
     system_idx = torch.zeros(2, dtype=torch.long, device=DEVICE)
 
-    mapping, sys_map, _shifts = nl_implementation(
+    mapping, sys_map, shifts = nl_implementation(
         positions=pos,
         cell=cell,
         pbc=pbc,
@@ -407,8 +324,12 @@ def test_nl_pbc_edge_cases(
         system_idx=system_idx,
         self_interaction=self_interaction,
     )
-    assert mapping.shape[1] > 0
-    assert (sys_map == 0).all()
+    # the 0.87 A pair in both directions; periodic images are over 1.5 A away
+    expected = [(0, 1), (1, 0)] + [(0, 0), (1, 1)] * self_interaction
+    assert sorted(zip(*mapping.tolist(), strict=True)) == sorted(expected)
+    assert sys_map.tolist() == [0] * len(expected)
+    assert shifts.dtype == dtype
+    assert not shifts.any()
 
 
 @pytest.mark.parametrize(
@@ -442,77 +363,41 @@ def test_nl_rejects_unbatched_cell_and_pbc(
         )
 
 
-@pytest.mark.skipif(not neighbors.VESIN_AVAILABLE, reason="Vesin not available")
-def test_vesin_nl_float32() -> None:
-    """Test that vesin_nl (not vesin_nl_ts) accepts float32 inputs."""
-    pos = torch.tensor(
-        [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]], device=DEVICE, dtype=torch.float32
-    )
-    cell = torch.eye(3, device=DEVICE, dtype=torch.float32).unsqueeze(0) * 2.0
-    cutoff = 1.5
-    pbc = torch.tensor([[True, True, True]], device=DEVICE)
-    system_idx = torch.zeros(2, dtype=torch.long, device=DEVICE)
-
-    mapping, _sys_map, _shifts = neighbors.vesin_nl(
-        positions=pos, cell=cell, pbc=pbc, cutoff=cutoff, system_idx=system_idx
-    )
-    assert mapping.shape[1] > 0
-
-
-def _minimal_neighbor_list_inputs(
-    device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, torch.Tensor]:
-    """Create minimal valid tensor inputs for neighbor-list API smoke checks."""
-    positions = torch.zeros((1, 3), dtype=torch.float32, device=device)
-    cell = torch.eye(3, dtype=torch.float32, device=device).unsqueeze(0)
-    pbc = torch.tensor([[False, False, False]], dtype=torch.bool, device=device)
-    cutoff = 1.0
-    system_idx = torch.zeros(1, dtype=torch.long, device=device)
-    return positions, cell, pbc, cutoff, system_idx
-
-
-def test_optional_neighbor_backends_expose_flags_and_entrypoints() -> None:
-    """Public API: booleans and callables always present after import."""
-    assert isinstance(neighbors.VESIN_AVAILABLE, bool)
-    assert isinstance(neighbors.ALCHEMIOPS_AVAILABLE, bool)
-    for name in (
-        "vesin_nl",
-        "vesin_nl_ts",
-        "alchemiops_nl_n2",
-        "alchemiops_nl_cell_list",
-    ):
-        assert callable(getattr(neighbors, name))
-
-
 @pytest.mark.parametrize(
-    ("fn_names", "message"),
+    ("module_name", "unavailable", "fn_names", "message"),
     [
         (
+            "vesin",
+            ("VesinNeighborList", "VesinNeighborListTorch"),
             ("vesin_nl", "vesin_nl_ts"),
             "Vesin is not installed. Install it with: uv pip install vesin",
         ),
         (
+            "alchemiops",
+            ("batch_naive_neighbor_list", "batch_cell_list"),
             ("alchemiops_nl_n2", "alchemiops_nl_cell_list"),
             "nvalchemiops is not installed. Install it with: uv pip install nvalchemiops",
         ),
     ],
 )
-def test_neighbor_list_stub_import_errors_match_documentation(
+def test_neighbor_list_raises_import_error_without_backend(
     monkeypatch: pytest.MonkeyPatch,
+    module_name: str,
+    unavailable: tuple[str, ...],
     fn_names: tuple[str, ...],
     message: str,
 ) -> None:
-    """Stubs must raise the same ImportError as optional-backend fallbacks."""
-
-    def _stub(*args: object, **kwargs: object) -> None:  # noqa: ARG001
-        raise ImportError(message)
-
-    for fn_name in fn_names:
-        monkeypatch.setattr(neighbors, fn_name, _stub)
-    args = _minimal_neighbor_list_inputs(DEVICE)
+    """Optional backends raise a documented ImportError when their package is missing."""
+    module = importlib.import_module(f"torch_sim.neighbors.{module_name}")
+    for attr in unavailable:
+        monkeypatch.setattr(module, attr, None)
+    positions = torch.zeros((1, 3), dtype=torch.float32, device=DEVICE)
+    cell = torch.eye(3, dtype=torch.float32, device=DEVICE).unsqueeze(0)
+    pbc = torch.zeros((1, 3), dtype=torch.bool, device=DEVICE)
+    system_idx = torch.zeros(1, dtype=torch.long, device=DEVICE)
     for fn_name in fn_names:
         with pytest.raises(ImportError, match=re.escape(message)):
-            getattr(neighbors, fn_name)(*args)
+            getattr(module, fn_name)(positions, cell, pbc, 1.0, system_idx)
 
 
 @pytest.mark.skipif(
@@ -545,7 +430,7 @@ def test_alchemiops_dense_systems_get_exact_neighbor_lists(
     cluster = dense.copy()
     cluster.pbc = False
     batch_atoms = {"periodic": [dense], "cluster": [cluster], "mixed": [dilute, dense]}
-    pos, cell, pbc, batch, _ = ase_to_torch_batch(
+    pos, cell, pbc, batch = ase_to_torch_batch(
         batch_atoms[systems], device=DEVICE, dtype=DTYPE
     )
     args = (pos, cell, pbc, 2.5, batch)
@@ -567,135 +452,53 @@ def test_alchemiops_dense_systems_get_exact_neighbor_lists(
         nl_fn(*args, max_neighbors=16)  # an explicit width is a hard bound
 
 
-def test_fallback_when_alchemiops_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test that torch-sim works correctly without alchemiops (CI compatibility)."""
-    # This test ensures CI works even if alchemiops fails to import
-    # torchsim_nl should fall back to pure PyTorch implementations
-    device = torch.device("cpu")
-    dtype = torch.float32
-
+@pytest.mark.parametrize(
+    "disabled_flags",
+    [
+        ("ALCHEMIOPS_AVAILABLE",),
+        ("ALCHEMIOPS_AVAILABLE", "VESIN_TORCHSCRIPT_AVAILABLE", "VESIN_AVAILABLE"),
+    ],
+)
+def test_torchsim_nl_fallback(
+    monkeypatch: pytest.MonkeyPatch, disabled_flags: tuple[str, ...]
+) -> None:
+    """torchsim_nl falls back to vesin or torch_nl_linked_cell with the same pairs."""
     positions = torch.tensor(
-        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
-        device=device,
-        dtype=dtype,
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]
     )
-    cell = torch.eye(3, device=device, dtype=dtype).unsqueeze(0) * 3.0
-    pbc = torch.tensor([[False, False, False]], device=device)
-    cutoff = 1.5
-    system_idx = torch.zeros(4, dtype=torch.long, device=device)
+    cell = torch.eye(3).unsqueeze(0) * 3.0
+    pbc = torch.tensor([[False, False, False]])
+    system_idx = torch.zeros(4, dtype=torch.long)
+    for flag in disabled_flags:
+        monkeypatch.setattr(neighbors, flag, False)
 
-    # Use monkeypatch to temporarily disable alchemiops
-    monkeypatch.setattr(neighbors, "ALCHEMIOPS_AVAILABLE", False)
+    def sorted_pairs(nl_result: tuple[torch.Tensor, ...]) -> list[tuple]:
+        mapping, sys_map, shifts = nl_result
+        return sorted(
+            zip(*mapping.tolist(), sys_map.tolist(), shifts.tolist(), strict=True)
+        )
 
-    # torchsim_nl should always work (with fallback)
-    mapping, sys_map, _shifts = neighbors.torchsim_nl(
-        positions, cell, pbc, cutoff, system_idx
-    )
-
-    # Should find neighbors
-    assert mapping.shape[0] == 2
-    assert mapping.shape[1] > 0
-    assert sys_map.shape[0] == mapping.shape[1]
-
-    # default_batched_nl should always be available
-    assert neighbors.default_batched_nl is not None
-    mapping2, _sys_map2, _shifts2 = neighbors.default_batched_nl(
-        positions, cell, pbc, cutoff, system_idx
-    )
-    assert mapping2.shape[1] > 0
+    args = (positions, cell, pbc, 1.5, system_idx)
+    fallback_pairs = sorted_pairs(neighbors.torchsim_nl(*args))
+    assert len(fallback_pairs) == 12  # all ordered pairs, diagonal sqrt(2) < 1.5
+    assert fallback_pairs == sorted_pairs(neighbors.torch_nl_linked_cell(*args))
+    assert fallback_pairs == sorted_pairs(neighbors.default_batched_nl(*args))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU not available for testing")
 def test_torchsim_nl_gpu() -> None:
-    """Test that torchsim_nl works on GPU (CUDA/ROCm)."""
-    torch.cuda.empty_cache()
-    torch.cuda.synchronize()
-
+    """torchsim_nl returns CUDA tensors for CUDA inputs, whichever backend runs."""
     device = torch.device("cuda")
-    dtype = torch.float32
-
-    positions = torch.tensor(
-        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
-        device=device,
-        dtype=dtype,
-    )
-    cell = torch.eye(3, device=device, dtype=dtype).unsqueeze(0) * 3.0
-    pbc = torch.tensor([[True, True, True]], device=device)
-    cutoff = 1.5
+    positions = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], device=device)
+    cell = torch.eye(3, device=device).unsqueeze(0) * 3.0
+    pbc = torch.ones(1, 3, dtype=torch.bool, device=device)
     system_idx = torch.zeros(2, dtype=torch.long, device=device)
-
-    # Should work on GPU regardless of implementation availability
     mapping, sys_map, shifts = neighbors.torchsim_nl(
-        positions, cell, pbc, cutoff, system_idx
+        positions, cell, pbc, 1.5, system_idx
     )
-
-    assert mapping.device.type == "cuda"
-    assert shifts.device.type == "cuda"
-    assert sys_map.device.type == "cuda"
-    assert mapping.shape[0] == 2  # (2, num_neighbors)
-
-    # Cleanup
-    torch.cuda.empty_cache()
-
-
-def test_torchsim_nl_fallback_when_vesin_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Test that torchsim_nl falls back to torch_nl when alchemiops/vesin unavailable.
-
-    This test simulates the case where alchemiops and vesin are not available by
-    monkeypatching their availability flags to False. This ensures the fallback logic
-    is tested even in environments where they are actually installed.
-    """
-    device = torch.device("cpu")
-    dtype = torch.float32
-
-    # Simple 4-atom test system
-    positions = torch.tensor(
-        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
-        device=device,
-        dtype=dtype,
-    )
-    cell = torch.eye(3, device=device, dtype=dtype).unsqueeze(0) * 3.0
-    pbc = torch.tensor([[False, False, False]], device=device)
-    cutoff = 1.5
-    system_idx = torch.zeros(4, dtype=torch.long, device=device)
-
-    # Monkeypatch both availability flags to False
-    monkeypatch.setattr(neighbors, "VESIN_AVAILABLE", False)
-    monkeypatch.setattr(neighbors, "ALCHEMIOPS_AVAILABLE", False)
-
-    # Call torchsim_nl with mocked unavailable implementations
-    mapping_torchsim, sys_map_ts, shifts_torchsim = neighbors.torchsim_nl(
-        positions, cell, pbc, cutoff, system_idx
-    )
-
-    # Call torch_nl_linked_cell directly for comparison
-    mapping_expected, sys_map_exp, shifts_expected = neighbors.torch_nl_linked_cell(
-        positions, cell, pbc, cutoff, system_idx
-    )
-
-    # When both are unavailable, torchsim_nl should use torch_nl_linked_cell
-    # and produce identical results
-    torch.testing.assert_close(mapping_torchsim, mapping_expected)
-    torch.testing.assert_close(shifts_torchsim, shifts_expected)
-    torch.testing.assert_close(sys_map_ts, sys_map_exp)
-
-
-def _no_neighbor_inputs() -> tuple[
-    torch.Tensor, torch.Tensor, torch.Tensor, float, torch.Tensor
-]:
-    """Two atoms far apart in a large non-periodic box; cutoff too small for any pair."""
-    positions = torch.tensor(
-        [[0.0, 0.0, 0.0], [10.0, 10.0, 10.0]],
-        device=DEVICE,
-        dtype=DTYPE,
-    )
-    cell = torch.eye(3, device=DEVICE, dtype=DTYPE).unsqueeze(0) * 20.0
-    pbc = torch.tensor([[False, False, False]], device=DEVICE)
-    cutoff = 1.0
-    system_idx = torch.zeros(2, dtype=torch.long, device=DEVICE)
-    return positions, cell, pbc, cutoff, system_idx
+    assert mapping.shape[0] == 2
+    for tensor in (mapping, sys_map, shifts):
+        assert tensor.device.type == "cuda"
 
 
 @pytest.mark.parametrize("nl_implementation", _all_nl_backends())
@@ -703,45 +506,68 @@ def test_neighbor_list_empty_when_all_pairs_beyond_cutoff(
     nl_implementation: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
 ) -> None:
     """Every backend returns a valid empty neighbor list when no pair is within cutoff."""
-    positions, cell, pbc, cutoff, system_idx = _no_neighbor_inputs()
-    mapping, sys_map, shifts = nl_implementation(positions, cell, pbc, cutoff, system_idx)
+    # two atoms 17 Å apart in a non-periodic box
+    positions = torch.tensor([[0.0] * 3, [10.0] * 3], device=DEVICE, dtype=DTYPE)
+    cell = torch.eye(3, device=DEVICE, dtype=DTYPE).unsqueeze(0) * 20.0
+    pbc = torch.zeros(1, 3, dtype=torch.bool, device=DEVICE)
+    system_idx = torch.zeros(2, dtype=torch.long, device=DEVICE)
+    mapping, sys_map, shifts = nl_implementation(positions, cell, pbc, 1.0, system_idx)
     assert mapping.shape == (2, 0)
     assert sys_map.numel() == 0
     assert shifts.shape == (0, 3)
 
 
-def test_strict_nl_edge_cases() -> None:
-    """Test edge cases for strict_nl."""
+@pytest.mark.parametrize("self_interaction", [True, False])
+@pytest.mark.parametrize("nl_implementation", _all_nl_backends()[:2])
+def test_torch_nl_keeps_coincident_atoms(
+    *, nl_implementation: Callable[..., Any], self_interaction: bool
+) -> None:
+    """Two atoms at the same position are neighbors, only (i, i) pairs are self pairs."""
+    positions = torch.zeros(2, 3, device=DEVICE, dtype=DTYPE)
+    cell = torch.eye(3, device=DEVICE, dtype=DTYPE).unsqueeze(0) * 10.0
+    pbc = torch.ones(1, 3, dtype=torch.bool, device=DEVICE)
+    mapping, _, shifts = nl_implementation(
+        positions,
+        cell,
+        pbc,
+        1.0,
+        torch.zeros(2, dtype=torch.long, device=DEVICE),
+        self_interaction=self_interaction,
+    )
+    expected = [(0, 1), (1, 0)] + [(0, 0), (1, 1)] * self_interaction
+    assert sorted(zip(*mapping.tolist(), strict=True)) == sorted(expected)
+    assert not shifts.any()
+
+
+@pytest.mark.parametrize(
+    ("mapping", "system_mapping", "shifts", "kept"),
+    [
+        ([[0], [1]], [0], [[0, 0, 0]], [True]),
+        ([[0, 1], [1, 0]], [0, 1], [[0, 0, 0]] * 2, [True, True]),  # across systems
+        # |dr| = 0.87 A, or 2.60 A through the +x image and 1.66 A through the -x one
+        ([[0] * 3, [1] * 3], [0] * 3, [[0, 0, 0], [1, 0, 0], [-1, 0, 0]], [True, 0, 1]),
+    ],
+)
+def test_strict_nl_edge_cases(
+    mapping: list[list[int]],
+    system_mapping: list[int],
+    shifts: list[list[int]],
+    kept: list[bool],
+) -> None:
+    """strict_nl keeps exactly the pairs whose shifted distance is within cutoff."""
     pos = torch.tensor([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]], device=DEVICE, dtype=DTYPE)
-    # Create a cell tensor for each batch
-    cell = torch.eye(3, device=DEVICE, dtype=torch.long).repeat(2, 1, 1) * 2
-
-    # Test with no cell shifts
-    mapping = torch.tensor([[0], [1]], device=DEVICE, dtype=torch.long)
-    system_mapping = torch.tensor([0], device=DEVICE, dtype=torch.long)
-    shifts_idx = torch.zeros((1, 3), device=DEVICE, dtype=torch.long)
-
-    new_mapping, _new_batch, _new_shifts = neighbors.strict_nl(
-        cutoff=1.5,
+    cell = torch.eye(3, device=DEVICE, dtype=DTYPE).repeat(2, 1, 1) * 2
+    mapping_t = torch.tensor(mapping, device=DEVICE)
+    shifts_t = torch.tensor(shifts, device=DEVICE, dtype=DTYPE)
+    keep = torch.tensor(kept, device=DEVICE, dtype=torch.bool)
+    new_mapping, new_system_mapping, new_shifts = neighbors.strict_nl(
+        cutoff=1.7,
         positions=pos,
         cell=cell,
-        mapping=mapping,
-        system_mapping=system_mapping,
-        shifts_idx=shifts_idx,
+        mapping=mapping_t,
+        system_mapping=torch.tensor(system_mapping, device=DEVICE),
+        shifts_idx=shifts_t,
     )
-    assert len(new_mapping[0]) > 0  # Should find neighbors
-
-    # Test with different batch mappings
-    mapping = torch.tensor([[0, 1], [1, 0]], device=DEVICE, dtype=torch.long)
-    system_mapping = torch.tensor([0, 1], device=DEVICE, dtype=torch.long)
-    shifts_idx = torch.zeros((2, 3), device=DEVICE, dtype=torch.long)
-
-    new_mapping, _new_batch, _new_shifts = neighbors.strict_nl(
-        cutoff=1.5,
-        positions=pos,
-        cell=cell,
-        mapping=mapping,
-        system_mapping=system_mapping,
-        shifts_idx=shifts_idx,
-    )
-    assert len(new_mapping[0]) > 0  # Should find neighbors
+    assert torch.equal(new_mapping, mapping_t[:, keep])
+    assert torch.equal(new_system_mapping, torch.tensor(system_mapping)[keep])
+    assert torch.equal(new_shifts, shifts_t[keep])

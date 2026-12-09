@@ -7,24 +7,7 @@ import torch
 from torch_sim._duecredit import dcite
 
 
-def torch_divmod(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute division and modulo operations for tensors.
-
-    Args:
-        a: Dividend tensor
-        b: Divisor tensor
-
-    Returns:
-        tuple containing:
-            - Quotient tensor
-            - Remainder tensor
-    """
-    d = torch.div(a, b, rounding_mode="floor")
-    m = a % b
-    return d, m
-
-
-def expm_frechet(  # noqa: C901
+def expm_frechet(
     A: torch.Tensor,
     E: torch.Tensor,
     method: str | None = None,
@@ -67,12 +50,6 @@ def expm_frechet(  # noqa: C901
         if not torch.isfinite(E).all():
             raise ValueError("Matrix E contains non-finite values")
 
-    # Convert inputs to torch tensors if they aren't already
-    if not isinstance(A, torch.Tensor):
-        A = torch.tensor(A, dtype=torch.float64)
-    if not isinstance(E, torch.Tensor):
-        E = torch.tensor(E, dtype=torch.float64)
-
     if A.shape != E.shape:
         raise ValueError("expected A and E to be the same shape")
 
@@ -89,18 +66,6 @@ def expm_frechet(  # noqa: C901
     raise ValueError(f"Unknown {method=}")
 
 
-def matrix_exp(A: torch.Tensor) -> torch.Tensor:
-    """Compute the matrix exponential of A using PyTorch's matrix_exp.
-
-    Args:
-        A: Input matrix
-
-    Returns:
-        torch.Tensor: Matrix exponential of A
-    """
-    return torch.matrix_exp(A)
-
-
 @dcite("10.1137/080716426")
 def expm_frechet_sps(
     A: torch.Tensor, E: torch.Tensor
@@ -113,16 +78,11 @@ def expm_frechet_sps(
         Number Estimation", SIAM J. Matrix Anal. Appl. 30(4):1639-1657.
         https://doi.org/10.1137/080716426
     """
-    # Handle unbatched 3x3 input by adding batch dimension
     unbatched = A.dim() == 2
     if unbatched:
-        if A.shape != (3, 3):
-            raise ValueError("expected A to be (3, 3) or (B, 3, 3)")
-        A = A.unsqueeze(0)
-        E = E.unsqueeze(0)
-
+        A, E = A.unsqueeze(0), E.unsqueeze(0)
     if A.dim() != 3 or A.shape[1:] != (3, 3):
-        raise ValueError("expected A, E to be (B, 3, 3) with same shape")
+        raise ValueError("expected A, E to be (3, 3) or (B, 3, 3) with same shape")
 
     batch_size = A.shape[0]
     device, dtype = A.device, A.dtype
@@ -218,7 +178,7 @@ def expm_frechet_block_enlarge(
     M[:, n:, n:] = A
 
     # Use matrix exponential (supports batched input)
-    expm_M = matrix_exp(M)
+    expm_M = torch.linalg.matrix_exp(M)
     return expm_M[:, :n, :n], expm_M[:, :n, n:]
 
 
@@ -426,14 +386,11 @@ def _matrix_log_33(T: torch.Tensor) -> torch.Tensor:
     """
     num_tol = 1e-16 if T.dtype == torch.float64 else 1e-8
 
-    # Handle unbatched input by adding batch dimension
     unbatched = T.dim() == 2
     if unbatched:
-        if T.shape != (3, 3):
-            raise ValueError("Input must be a 3x3 matrix")
         T = T.unsqueeze(0)
-    elif T.shape[1:] != (3, 3):
-        raise ValueError("Batched input must have shape (n_systems, 3, 3)")
+    if T.dim() != 3 or T.shape[1:] != (3, 3):
+        raise ValueError("Input must have shape (3, 3) or (n_systems, 3, 3)")
 
     eigenvalues = torch.linalg.eigvals(T)
 
@@ -490,31 +447,17 @@ def matrix_log_scipy(matrix: torch.Tensor) -> torch.Tensor:
     """
     import scipy.linalg
 
-    # Save original device and dtype
-    device, dtype, requires_grad = matrix.device, matrix.dtype, matrix.requires_grad
-
-    # Detach and move to CPU for scipy
-    matrix_cpu = matrix.detach().cpu().numpy()
-
-    # Compute the logarithm using scipy
-    result = torch.from_numpy(scipy.linalg.logm(matrix_cpu))
+    result = torch.from_numpy(scipy.linalg.logm(matrix.detach().cpu().numpy()))
     if result.is_complex():
         # round-off leaves imaginary parts near sqrt(eps), while a negative real
         # eigenvalue puts O(pi) into them
         imag_max = result.imag.abs().max().item()
-        tol = torch.finfo(dtype).eps ** 0.5
+        tol = torch.finfo(matrix.dtype).eps ** 0.5
         if imag_max > tol * max(1.0, result.real.abs().max().item()):
             raise ValueError(f"principal matrix logarithm is not real ({imag_max=:.3g})")
         result = result.real
-
-    # Move back to the original device and dtype
-    result = result.to(device=device, dtype=dtype)
-
-    # If input requires gradient, make the output require gradient too
-    if requires_grad:
-        result = result.requires_grad_()
-
-    return result
+    # scipy cuts the autograd graph, but the output requires grad like the input
+    return result.to(matrix).requires_grad_(matrix.requires_grad)
 
 
 def matrix_log_33(
@@ -539,18 +482,12 @@ def matrix_log_33(
     This function attempts to use the exact formula for 3x3 matrices first,
     and falls back to scipy implementation if that fails.
     """
-    # Convert to double precision for stability
-    matrix = matrix.to(torch.float64)
+    matrix = matrix.to(torch.float64)  # double precision for stability
     try:
         return _matrix_log_33(matrix).to(sim_dtype)
     except (ValueError, RuntimeError) as exc:
-        msg = (
-            f"Error computing matrix logarithm with _matrix_log_33 {exc} \n"
-            "Falling back to scipy"
-        )
         if fallback_warning:
-            print(msg)  # noqa: T201
-        # Fall back to scipy implementation
+            print(f"_matrix_log_33 failed with {exc}, falling back to scipy")  # noqa: T201
         if matrix.dim() == 3:
             out = torch.zeros_like(matrix, dtype=sim_dtype)
             for i in range(matrix.shape[0]):
@@ -598,7 +535,16 @@ def batched_vdot(
             raise ValueError("batch_indices must be non-negative")
         n_systems = int(batch_indices.max()) + 1
 
-    output = torch.zeros(n_systems, dtype=x.dtype, device=x.device)
-    output.scatter_add_(dim=0, index=batch_indices, src=(x * y).sum(dim=1))
+    return _sum_per_system((x * y).sum(dim=1), batch_indices, n_systems)
 
-    return output
+
+def _sum_per_system(
+    values: torch.Tensor, system_idx: torch.Tensor, n_systems: int
+) -> torch.Tensor:
+    """Sum rows of ``values`` sharing a ``system_idx`` (or group index) entry.
+
+    Returns shape ``(n_systems, *values.shape[1:])``; empty systems sum to zero.
+    """
+    return values.new_zeros((n_systems, *values.shape[1:])).index_add(
+        0, system_idx, values
+    )
