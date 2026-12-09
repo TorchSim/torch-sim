@@ -217,23 +217,25 @@ def test_context_manager(test_file: Path) -> None:
     assert traj.filename == str(test_file)
 
 
-def test_legacy_pytables_metadata_compat(test_file: Path) -> None:
-    """Verify reading HDF5 files with PyTables system attributes filters them out."""
+def test_legacy_pytables_compat(test_file: Path) -> None:
+    """Verify reading/appending legacy PyTables HDF5 metadata and BITFIELD booleans."""
     import h5py
 
     with h5py.File(test_file, mode="w") as h5:
         h5.attrs["PYTABLES_FORMAT_VERSION"] = b"2.1"
         header = h5.create_group("header")
         header.attrs["CLASS"] = b"GROUP"
-        header.attrs["TITLE"] = b""
+        header.attrs["TITLE"] = h5py.Empty("S1")
         header.attrs["VERSION"] = b"1.0"
         header.attrs["program"] = b"TorchSim"
 
         meta = h5.create_group("metadata")
         meta.attrs["CLASS"] = b"GROUP"
-        meta.attrs["TITLE"] = b""
+        meta.attrs["FILTERS"] = np.int64(65793)
+        meta.attrs["TITLE"] = h5py.Empty("S1")
         meta.attrs["VERSION"] = b"1.0"
         meta.attrs["author"] = b"alice"
+        meta.attrs["empty_str"] = h5py.Empty("S1")
         meta.attrs["note"] = "utf8-value"
 
         data = h5.create_group("data")
@@ -241,10 +243,39 @@ def test_legacy_pytables_metadata_compat(test_file: Path) -> None:
         data.create_dataset("positions", data=np.zeros((1, 2, 3), dtype=np.float32))
         steps.create_dataset("positions", data=np.array([0], dtype=np.int32))
 
-    with TorchSimTrajectory(test_file, mode="r") as traj:
-        assert traj.metadata == {"author": "alice", "note": "utf8-value"}
+        # PyTables stores BoolAtom as 1-byte HDF5 BITFIELD (H5T_STD_B8LE)
+        space = h5py.h5s.create_simple((1,), (h5py.h5s.UNLIMITED,))
+        dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+        dcpl.set_chunk((16,))
+        ds_id = h5py.h5d.create(
+            data.id, b"converged", h5py.h5t.STD_B8LE, space, dcpl=dcpl
+        )
+        ds_id.write(
+            h5py.h5s.ALL,
+            h5py.h5s.ALL,
+            np.array([1], dtype=np.uint8),
+            mtype=h5py.h5t.NATIVE_B8,
+        )
+        steps.create_dataset(
+            "converged", data=np.array([0], dtype=np.int32), maxshape=(None,)
+        )
+
+    with TorchSimTrajectory(test_file, mode="a") as traj:
+        assert traj.metadata == {
+            "author": "alice",
+            "empty_str": "",
+            "note": "utf8-value",
+        }
         assert len(traj) == 1
         assert traj.last_step == 0
+        converged = traj.get_array("converged")
+        assert converged.dtype == np.bool_
+        assert converged.tolist() == [True]
+
+        traj.write_arrays({"converged": np.array([False], dtype=np.bool_)}, steps=[1])
+        updated = traj.get_array("converged")
+        assert updated.dtype == np.bool_
+        assert updated.tolist() == [True, False]
 
 
 def test_get_steps(trajectory: TorchSimTrajectory) -> None:
@@ -281,8 +312,14 @@ def test_compression(test_file: Path) -> None:
     rng = np.random.default_rng(seed=0)
     data = rng.random((100, 3)).astype(np.float32)
 
+    import h5py
+
     traj_compressed = TorchSimTrajectory(test_file, compress_data=True, mode="w")
     traj_compressed.write_arrays({"data": data}, steps=0)
+    dataset = traj_compressed._file["/data/data"]
+    assert isinstance(dataset, h5py.Dataset)
+    assert dataset.chunks is not None
+    assert dataset.chunks[1:] == data.shape
     traj_compressed.close()
     size_compressed = os.path.getsize(test_file)
 

@@ -30,6 +30,7 @@ Notes:
 import copy
 import inspect
 import logging
+import math
 import pathlib
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
@@ -62,7 +63,25 @@ _DATA_TYPE_MAP: dict[Any, np.dtype[Any]] = {
     torch.bool: np.dtype("bool"),
     bool: np.dtype("bool"),
 }
-_PYTABLES_SYSTEM_ATTRS = frozenset({"CLASS", "TITLE", "VERSION"})
+_PYTABLES_SYSTEM_ATTRS = frozenset({"CLASS", "FILTERS", "TITLE", "VERSION"})
+_TARGET_CHUNK_BYTES = 65_536
+
+
+def _is_pytables_bool_dataset(node: h5py.Dataset) -> bool:
+    """Whether an HDF5 dataset uses PyTables' 1-byte BITFIELD encoding for booleans."""
+    dtype_id = node.id.get_type()
+    return dtype_id.get_class() == h5py.h5t.BITFIELD and dtype_id.get_size() == 1
+
+
+def _chunk_shape(
+    frame_shape: tuple[int, ...], itemsize: int
+) -> tuple[int, ...] | Literal[True]:
+    """Choose a frame-aligned chunk shape targeting ~64 KiB per chunk."""
+    frame_bytes = math.prod(frame_shape) * itemsize
+    if frame_bytes <= 0:
+        return True
+    chunk_frames = max(1, _TARGET_CHUNK_BYTES // frame_bytes)
+    return (chunk_frames, *frame_shape)
 
 
 def _holds_step(trajectory: "TorchSimTrajectory", name: str, step: int) -> bool:
@@ -692,7 +711,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
         for name, node in data_group.items():
             if not isinstance(node, h5py.Dataset):
                 continue
-            dtype = node.dtype
+            dtype = np.dtype("bool") if _is_pytables_bool_dataset(node) else node.dtype
             shape = tuple(int(ix) for ix in node.shape)[1:]
             self.array_registry[name] = (shape, dtype)
 
@@ -805,12 +824,13 @@ class TorchSimTrajectory:  # noqa: PLR0904
         ):
             raise TypeError("Expected HDF5 groups for '/data' and '/steps'")
 
+        target_dtype = self.type_map[array.dtype]
         data_group.create_dataset(
             name,
             shape=(0, *array.shape[1:]),
             maxshape=(None, *array.shape[1:]),
-            dtype=self.type_map[array.dtype],
-            chunks=True,
+            dtype=target_dtype,
+            chunks=_chunk_shape(array.shape[1:], target_dtype.itemsize),
             **self._compression_kwargs,
         )
 
@@ -819,7 +839,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
             shape=(0,),
             maxshape=(None,),
             dtype=np.int32,
-            chunks=True,
+            chunks=_chunk_shape((), np.dtype(np.int32).itemsize),
             **self._compression_kwargs,
         )
 
@@ -959,7 +979,10 @@ class TorchSimTrajectory:  # noqa: PLR0904
 
         node = self._file[f"/data/{name}"]
         if isinstance(node, h5py.Dataset):
-            return np.asarray(node[slice(start, stop, step)])
+            arr = np.asarray(node[slice(start, stop, step)])
+            if _is_pytables_bool_dataset(node):
+                return arr.astype(np.bool_)
+            return arr
         raise ValueError(f"Array node {name} is not a dataset")
 
     def get_steps(
@@ -1052,7 +1075,9 @@ class TorchSimTrajectory:  # noqa: PLR0904
                 shape_ints = tuple(int(ix) for ix in node.shape)
                 steps = shape_ints[0]
                 shape = shape_ints[1:]
-                dtype = node.dtype
+                dtype = (
+                    np.dtype("bool") if _is_pytables_bool_dataset(node) else node.dtype
+                )
                 summary.append(f"  {name}: {steps=} with {shape=} and {dtype=}")
         return "\n".join(summary)
 
@@ -1303,9 +1328,15 @@ class TorchSimTrajectory:  # noqa: PLR0904
         for name, value in attrs.items():
             if is_pytables_file and name in _PYTABLES_SYSTEM_ATTRS:
                 continue
-            result[name] = (
-                value.decode() if isinstance(value, (bytes, np.bytes_)) else value
-            )
+            if isinstance(value, h5py.Empty):
+                if value.dtype is not None and value.dtype.kind in {"S", "U"}:
+                    result[name] = ""
+                else:
+                    result[name] = value
+            elif isinstance(value, (bytes, np.bytes_)):
+                result[name] = value.decode()
+            else:
+                result[name] = value
         return result
 
     def close(self) -> None:
