@@ -13,6 +13,7 @@ and perform meta-optimization to find the optimal diameter.
 """
 
 # %%
+import os
 import typing
 import torch
 import matplotlib.pyplot as plt
@@ -136,7 +137,8 @@ def species_sigma(diameter: torch.Tensor) -> torch.Tensor:
 N = 128
 N_2 = N // 2
 species = torch.tensor([0] * (N_2) + [1] * (N_2), dtype=torch.long)
-simulation_steps = 1000
+SMOKE_TEST = os.getenv("CI") is not None  # shortens all runs in CI
+simulation_steps = 100 if SMOKE_TEST else 1000
 packing_fraction = 0.98
 markersize = 260
 
@@ -194,8 +196,8 @@ finalize_plot((2, 1))
 ## Forward simulation for different diameters and seeds.
 """
 # %%
-diameters = torch.linspace(0.4, 1.0, 10)
-seeds = torch.arange(1, 6)
+diameters = torch.linspace(0.4, 1.0, 4 if SMOKE_TEST else 10)
+seeds = torch.arange(1, 3 if SMOKE_TEST else 6)
 box_size_tensor = torch.zeros(len(diameters), len(seeds))
 raft_energy_tensor = torch.zeros(len(diameters), len(seeds))
 bubble_positions_tensor = torch.zeros(len(diameters), len(seeds), N, 3)
