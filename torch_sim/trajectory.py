@@ -22,21 +22,22 @@ Example:
             state = traj.get_state(frame=0)
 
 Notes:
-    This module uses PyTables (HDF5) for efficient I/O operations and supports
+    This module uses h5py (HDF5) for efficient I/O operations and supports
     compression to reduce file sizes. It can interoperate with ASE and pymatgen
     for visualization and analysis.
 """
 
-import copy
 import inspect
+import json
 import logging
+import math
 import pathlib
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Self
 
+import h5py
 import numpy as np
-import tables
 import torch
 
 from torch_sim.models.interface import ModelInterface
@@ -49,20 +50,66 @@ if TYPE_CHECKING:
     from ase import Atoms
     from ase.io.trajectory import TrajectoryReader
 
-_DATA_TYPE_MAP = {
-    np.dtype("float32"): tables.Float32Atom(),
-    np.dtype("float64"): tables.Float64Atom(),
-    np.dtype("int32"): tables.Int32Atom(),
-    np.dtype("int64"): tables.Int64Atom(),
-    np.dtype("bool"): tables.BoolAtom(),
-    torch.float32: tables.Float32Atom(),
-    torch.float64: tables.Float64Atom(),
-    torch.int32: tables.Int32Atom(),
-    torch.int64: tables.Int64Atom(),
-    torch.bool: tables.BoolAtom(),
-    bool: tables.BoolAtom(),
+_DTYPE_NAMES = ("float32", "float64", "int32", "int64", "bool")
+# numpy and torch dtypes, and bool, mapped to the numpy dtype they are stored as
+_DATA_TYPE_MAP: dict[Any, np.dtype[Any]] = {
+    **{np.dtype(name): np.dtype(name) for name in _DTYPE_NAMES},
+    **{getattr(torch, name): np.dtype(name) for name in _DTYPE_NAMES},
+    bool: np.dtype("bool"),
 }
-# ruff: noqa: SLF001
+_PYTABLES_SYSTEM_ATTRS = frozenset({"CLASS", "FILTERS", "TITLE", "VERSION"})
+_TARGET_CHUNK_BYTES = 65_536
+_MAX_CHUNK_FRAMES = 1024
+
+
+def _dataset_dtype(node: h5py.Dataset) -> np.dtype[Any]:
+    """Logical numpy dtype of a dataset: PyTables stores bools as 1-byte BITFIELDs."""
+    if isinstance(node.id.get_type(), h5py.h5t.TypeBitfieldID):
+        return np.dtype("bool")
+    return np.dtype(node.dtype.name)  # native byte order, as written
+
+
+def _to_json(obj: Any) -> Any:
+    """Convert numpy and torch values for ``json.dumps``, rejecting anything else."""
+    if isinstance(obj, (np.ndarray, np.generic, torch.Tensor)):
+        return obj.tolist()
+    raise TypeError(f"Metadata value {obj!r} is not JSON serializable")
+
+
+def _encode_metadata(value: Any) -> str | np.bytes_:
+    """Store str as a UTF-8 string and anything else as JSON in an ASCII string."""
+    return (
+        value
+        if type(value) is str  # h5py rejects str subclasses like np.str_ and enums
+        else np.bytes_(json.dumps(value, default=_to_json))
+    )
+
+
+def _read_attr(attrs: h5py.AttributeManager, name: str, *, pytables: bool) -> Any:
+    """Read a metadata attribute, never unpickling legacy PyTables values.
+
+    ASCII strings hold JSON in files written by h5py. PyTables writes str as UTF-8
+    strings, bytes and pickled objects as ASCII strings (returned as raw bytes),
+    empty strings without a dataspace and bools as BITFIELDs.
+    """
+    value, attr_type = attrs[name], attrs.get_id(name).get_type()
+    if isinstance(attr_type, h5py.h5t.TypeStringID):
+        if isinstance(value, h5py.Empty):
+            return ""
+        if isinstance(value, bytes):
+            if attr_type.get_cset() == h5py.h5t.CSET_UTF8:
+                return value.decode()
+            return bytes(value) if pytables else json.loads(value)
+    if isinstance(attr_type, h5py.h5t.TypeBitfieldID):
+        return value.astype(bool)
+    return value
+
+
+def _chunk_shape(frame_shape: tuple[int, ...], itemsize: int) -> tuple[int, ...]:
+    """Choose a frame-aligned chunk shape targeting ~64 KiB, capped at 1024 frames."""
+    frame_bytes = math.prod(frame_shape) * itemsize
+    chunk_frames = min(_MAX_CHUNK_FRAMES, max(1, _TARGET_CHUNK_BYTES // frame_bytes))
+    return (chunk_frames, *frame_shape)
 
 
 def _holds_step(trajectory: "TorchSimTrajectory", name: str, step: int) -> bool:
@@ -102,7 +149,7 @@ class TrajectoryReporter:
     trajectory_kwargs: dict[str, Any]
     prop_calculators: dict[int, dict[str, Callable]]
     state_kwargs: dict[str, Any]
-    metadata: dict[str, str] | None
+    metadata: dict[str, Any] | None
     trajectories: list["TorchSimTrajectory"]
 
     def __init__(
@@ -112,7 +159,7 @@ class TrajectoryReporter:
         *,
         prop_calculators: Mapping[int, Mapping[str, Callable]] | None = None,
         state_kwargs: dict[str, Any] | None = None,
-        metadata: dict[str, str] | None = None,
+        metadata: dict[str, Any] | None = None,
         trajectory_kwargs: dict[str, Any] | None = None,
     ) -> None:
         """Initialize a TrajectoryReporter.
@@ -139,7 +186,8 @@ class TrajectoryReporter:
                 Passed to the `TorchSimTrajectory.write_state` method. These can be
                 set to save the velocities and forces or to allow variable masses,
                 and atomic numbers across the trajectory.
-            metadata (dict[str, str], optional): Metadata to save in trajectory file.
+            metadata (dict[str, Any], optional): Metadata to save in trajectory file,
+                see ``TorchSimTrajectory``.
             trajectory_kwargs (dict, optional): Additional arguments for trajectory
                 initialization. Passed to the `TorchSimTrajectory.__init__` method.
 
@@ -254,7 +302,7 @@ class TrajectoryReporter:
             )
         for trajectory in self.trajectories:
             # trajectory file could be closed
-            if trajectory._file.isopen:
+            if trajectory.is_open:
                 trajectory.truncate_to_step(step)
             else:
                 with TorchSimTrajectory(trajectory.filename, mode="a") as traj:
@@ -529,10 +577,10 @@ class TrajectoryReporter:
             return []
         last_steps = []
         for trajectory in self.trajectories:
-            if trajectory._file.isopen:
+            if trajectory.is_open:
                 last_steps.append(trajectory.last_step)
             else:
-                with TorchSimTrajectory(trajectory._file.filename, mode="r") as traj:
+                with TorchSimTrajectory(trajectory.filename, mode="r") as traj:
                     last_steps.append(traj.last_step)
         return last_steps
 
@@ -553,10 +601,10 @@ class TrajectoryReporter:
             return []
         last_steps = []
         for trajectory in self.trajectories:
-            if trajectory._file.isopen:
+            if trajectory.is_open:
                 last_steps.append(trajectory.last_written_step)
             else:
-                with TorchSimTrajectory(trajectory._file.filename, mode="r") as traj:
+                with TorchSimTrajectory(trajectory.filename, mode="r") as traj:
                     last_steps.append(traj.last_written_step)
         return last_steps
 
@@ -587,9 +635,9 @@ class TorchSimTrajectory:  # noqa: PLR0904
     conversion to common molecular modeling formats (ASE, pymatgen).
 
     Attributes:
-        _file (tables.File): The HDF5 file handle
+        _file (h5py.File): The HDF5 file handle
         array_registry (dict): Registry mapping array names to (shape, dtype) tuples
-        type_map (dict): Mapping of numpy/torch dtypes to PyTables atom types
+        type_map (dict): Mapping of numpy/torch dtypes to target numpy dtypes
 
     Example::
 
@@ -612,7 +660,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
         compress_data: bool = True,
         coerce_to_float32: bool = True,
         coerce_to_int32: bool = False,
-        metadata: dict[str, str] | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> None:
         """Initialize the trajectory file.
 
@@ -622,61 +670,79 @@ class TorchSimTrajectory:  # noqa: PLR0904
                 a new file and overwrite any existing file, "a" will append to the
                 existing file and "r" will open the file for reading only. Defaults to
                 "r".
-            compress_data (bool): Whether to compress the data using zlib compression.
+            compress_data (bool): Whether to compress the data using gzip compression.
                 Defaults to True.
             coerce_to_float32 (bool): Whether to coerce float64 data to float32.
                 Defaults to True.
             coerce_to_int32 (bool): Whether to coerce int64 data to int32.
                 Defaults to False.
-            metadata (dict[str, str], optional): Additional metadata to save in
-                trajectory.
+            metadata (dict[str, Any], optional): Additional metadata to save in
+                trajectory. Strings are stored as-is, other values as JSON (numpy
+                and torch values as lists or scalars), so tuples read back as
+                lists and dict keys as str; bytes, sets and other objects raise
+                TypeError.
 
         Raises:
-            ValueError: If the file cannot be opened or initialized
+            OSError: If the HDF5 file cannot be opened
+            ValueError: If a read-only file is not a valid TorchSim trajectory
         """
+        if mode not in {"r", "w", "a"}:
+            raise ValueError(f"{mode=} must be one of 'r', 'w' or 'a'")
         filename = pathlib.Path(filename)
+        # encode before opening so a rejected value can't clobber an existing file
+        metadata_attrs = {
+            key: _encode_metadata(value) for key, value in (metadata or {}).items()
+        }
 
-        if compress_data:
-            compression = tables.Filters(complib="zlib", shuffle=True, complevel=1)
-        else:
-            compression = None
+        self._compression_kwargs: dict[str, Any] = (
+            {"compression": "gzip", "compression_opts": 1, "shuffle": True}
+            if compress_data
+            else {}
+        )
 
-        # create parent directory if it doesn't exist
-        filename.parent.mkdir(parents=True, exist_ok=True)
-        self._file = tables.open_file(str(filename), mode=mode, filters=compression)
-
+        # create parent directory if opening for writing
+        if mode != "r":
+            filename.parent.mkdir(parents=True, exist_ok=True)
+        self._filename = str(filename)
+        self._file = h5py.File(self._filename, mode=mode)
+        # datasets are cached: reopening one per call drops its chunk cache
+        self._datasets: dict[str, h5py.Dataset] = {}
         self.array_registry: dict[str, tuple[tuple[int, ...], np.dtype]] = {}
-
-        # check if the header has already been written
-        if "header" not in (node._v_name for node in self._file.list_nodes("/")):
-            self._initialize_header(metadata)
-
-        self._initialize_registry()
-
+        try:
+            if "header" not in self._file:
+                self._initialize_header(metadata_attrs)
+            self._initialize_registry()
+        except BaseException:
+            self._file.close()
+            raise
         self.type_map = self._initialize_type_map(
             coerce_to_float32=coerce_to_float32, coerce_to_int32=coerce_to_int32
         )
 
-    def _initialize_header(self, metadata: dict[str, str] | None = None) -> None:
+    def _dataset(self, path: str) -> h5py.Dataset:
+        """Return the (cached) HDF5 dataset at ``path``."""
+        if path not in self._datasets:
+            self._datasets[path] = self._file[path]
+        return self._datasets[path]
+
+    def _initialize_header(self, metadata_attrs: dict[str, Any]) -> None:
         """Initialize the HDF5 file header with metadata.
 
         Creates the basic structure of the HDF5 file with header, metadata, data,
         and steps groups.
 
         Args:
-            metadata (dict[str, str], optional): Metadata to store in the header.
+            metadata_attrs (dict[str, Any]): Encoded metadata to store.
         """
-        self._file.create_group("/", "header")
-        self._file.root.header._v_attrs.program = "TorchSim"
-        self._file.root.header._v_attrs.title = "TorchSim Trajectory"
-
-        self._file.create_group("/", "metadata")
-        if metadata:
-            for key, value in metadata.items():
-                setattr(self._file.root.metadata._v_attrs, key, value)
-
-        self._file.create_group("/", "data")
-        self._file.create_group("/", "steps")
+        if self._file.mode == "r":
+            raise ValueError(f"Trajectory file {self.filename!r} has no 'header' group")
+        # create every group before writing attributes, which may reject values
+        for group in ("header", "metadata", "data", "steps"):
+            self._file.create_group(group)
+        self._file["header"].attrs.update(
+            {"program": "TorchSim", "title": "TorchSim Trajectory"}
+        )
+        self._file["metadata"].attrs.update(metadata_attrs)
 
     def _initialize_registry(self) -> None:
         """Initialize the array registry from an existing file.
@@ -684,20 +750,15 @@ class TorchSimTrajectory:  # noqa: PLR0904
         Scans the HDF5 file to build a registry of array names, shapes, and data types
         for validation of subsequent write operations.
         """
-        for node in self._file.list_nodes("/data/"):
-            if not isinstance(node, tables.Array):
-                continue
-            name = node.name
-            dtype = node.dtype
-            shape = tuple(int(ix) for ix in node.shape)[1:]
-            self.array_registry[name] = (shape, dtype)
+        for name, node in self._file["data"].items():
+            self.array_registry[name] = (node.shape[1:], _dataset_dtype(node))
 
     def _initialize_type_map(
         self, *, coerce_to_float32: bool, coerce_to_int32: bool
-    ) -> dict:
+    ) -> dict[Any, np.dtype[Any]]:
         """Initialize the type map for data type coercion.
 
-        Creates a mapping from numpy/torch data types to PyTables atom types,
+        Creates a mapping from numpy/torch data types to target numpy dtypes,
         with optional type coercion for reduced file size.
 
         Args:
@@ -705,15 +766,15 @@ class TorchSimTrajectory:  # noqa: PLR0904
             coerce_to_int32 (bool): Whether to coerce int64 data to int32
 
         Returns:
-            dict: Map of numpy/torch dtypes to PyTables atom types
+            dict: Map of numpy/torch dtypes to target numpy dtypes
         """
-        type_map = copy.copy(_DATA_TYPE_MAP)
+        type_map = _DATA_TYPE_MAP.copy()
         if coerce_to_int32:
-            type_map[torch.int64] = tables.Int32Atom()
-            type_map[np.dtype("int64")] = tables.Int32Atom()
+            type_map[torch.int64] = np.dtype("int32")
+            type_map[np.dtype("int64")] = np.dtype("int32")
         if coerce_to_float32:
-            type_map[torch.float64] = tables.Float32Atom()
-            type_map[np.dtype("float64")] = tables.Float32Atom()
+            type_map[torch.float64] = np.dtype("float32")
+            type_map[np.dtype("float64")] = np.dtype("float32")
         return type_map
 
     def write_arrays(
@@ -793,21 +854,29 @@ class TorchSimTrajectory:  # noqa: PLR0904
         """
         if array.dtype not in self.type_map:
             raise ValueError(f"Unsupported {array.dtype=}")
+        if "/" in name:
+            raise ValueError(f"Array {name=} must not contain '/'")
+        if 0 in array.shape[1:]:
+            raise ValueError(f"Array {name} has an empty frame shape {array.shape[1:]}")
 
-        self._file.create_earray(
-            where="/data/",
-            name=name,
-            atom=self.type_map[array.dtype],
-            shape=(0, *array.shape[1:]),
-        )
-
-        self._file.create_earray(
-            where="/steps/", name=name, atom=tables.Int32Atom(), shape=(0,)
-        )
+        target_dtype = self.type_map[array.dtype]
+        # frames grow along the first, unlimited axis of both datasets
+        for group, frame_shape, dtype in (
+            ("data", array.shape[1:], target_dtype),
+            ("steps", (), np.dtype(np.int32)),
+        ):
+            self._file[group].create_dataset(
+                name,
+                shape=(0, *frame_shape),
+                maxshape=(None, *frame_shape),
+                dtype=dtype,
+                chunks=_chunk_shape(frame_shape, dtype.itemsize),
+                **self._compression_kwargs,
+            )
 
         # in the registry we store the shape of the single-frame array
         # because the multi-frame array shape will change over time
-        self.array_registry[name] = (array.shape[1:], array.dtype)
+        self.array_registry[name] = (array.shape[1:], target_dtype)
 
     def _validate_array(self, name: str, data: np.ndarray, steps: list[int]) -> None:
         """Validate that the data is compatible with the existing array.
@@ -835,26 +904,34 @@ class TorchSimTrajectory:  # noqa: PLR0904
                 f"got {data.shape}"
             )
 
-        # Get the expected dtype from our type map
-        expected_atom = self.type_map[data.dtype]
-        stored_atom = self.type_map[registered_dtype]
+        if data.dtype not in self.type_map:
+            raise ValueError(f"Unsupported {data.dtype=}")
 
-        # Compare the PyTables atoms instead of numpy dtypes
-        if type(expected_atom) is not type(stored_atom):
+        # Compare mapped target dtypes so coerced writes (e.g. float64 -> float32) match
+        expected_dtype = self.type_map[data.dtype]
+        stored_dtype = self.type_map[registered_dtype]
+        if expected_dtype != stored_dtype:
             raise ValueError(
                 f"Array {name} dtype mismatch. Cannot convert {data.dtype} "
                 f"to match stored dtype {registered_dtype}"
             )
 
-        # Validate step is monotonically increasing by checking HDF5 file directly
-        steps_node = self.get_steps(name)
-        if len(steps_node) > 0:
-            last_step = steps_node[-1]  # Get the last recorded step
-            if steps[0] <= last_step:
-                raise ValueError(
-                    f"{steps[0]=} must be greater than the last recorded "
-                    f"step {last_step} for array {name}"
-                )
+        # Validate step monotonicity via O(1) tail lookup
+        last_step = self.last_step_of(name)
+        if last_step is not None and steps[0] <= last_step:
+            raise ValueError(
+                f"{steps[0]=} must be greater than the last recorded "
+                f"step {last_step} for array {name}"
+            )
+
+    @property
+    def is_open(self) -> bool:
+        """Whether the underlying HDF5 file handle is currently open.
+
+        Returns:
+            bool: True if the file handle is open, False otherwise
+        """
+        return bool(self._file)  # h5py handles are falsy once closed
 
     @property
     def filename(self) -> str:
@@ -863,7 +940,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
         Returns:
             str: Path to the HDF5 file
         """
-        return self._file.filename
+        return self._filename
 
     def _serialize_array(self, name: str, data: np.ndarray, steps: list[int]) -> None:
         """Add additional contents to an array already in the registry.
@@ -884,17 +961,26 @@ class TorchSimTrajectory:  # noqa: PLR0904
                 f"{data.shape[0]} for array {name}"
             )
 
-        data_node = self._file.get_node(where="/data/", name=name)
-        steps_node = self._file.get_node(where="/steps/", name=name)
-        if not isinstance(data_node, tables.EArray) or not isinstance(
-            steps_node, tables.EArray
-        ):
-            raise TypeError(
-                f"Expected EArray nodes for '{name}', got "
-                f"data={type(data_node).__name__}, steps={type(steps_node).__name__}"
+        int32_info = np.iinfo(np.int32)
+        if any(s < int32_info.min or s > int32_info.max for s in steps):
+            raise OverflowError(
+                f"Step values must fit in int32 [{int32_info.min}, {int32_info.max}]"
             )
-        data_node.append(data)
-        steps_node.append(steps)
+
+        data_node = self._dataset(f"/data/{name}")
+        steps_node = self._dataset(f"/steps/{name}")
+        steps_array = np.asarray(steps, dtype=np.int32)
+        old_data_len, old_steps_len = data_node.shape[0], steps_node.shape[0]
+        try:
+            data_node.resize(old_data_len + data.shape[0], axis=0)
+            data_node[old_data_len:] = data
+            steps_node.resize(old_steps_len + len(steps_array), axis=0)
+            steps_node[old_steps_len:] = steps_array
+        except BaseException:  # incl. KeyboardInterrupt
+            # roll back so /data and /steps keep equal lengths
+            data_node.resize(old_data_len, axis=0)
+            steps_node.resize(old_steps_len, axis=0)
+            raise
 
     def get_array(
         self,
@@ -922,10 +1008,8 @@ class TorchSimTrajectory:  # noqa: PLR0904
         if name not in self.array_registry:
             raise ValueError(f"Array {name} not found in registry")
 
-        node = self._file.root.data[name]
-        if isinstance(node, tables.Array):
-            return node.read(start=start, stop=stop, step=step)
-        raise ValueError(f"Array node {name} has no read method")
+        arr = self._dataset(f"/data/{name}")[start:stop:step]
+        return arr.astype(self.array_registry[name][1], copy=False)
 
     def get_steps(
         self,
@@ -941,10 +1025,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
         Returns:
             np.ndarray: Array of step numbers with shape [n_selected_frames]
         """
-        steps_node = self._file.get_node("/steps/", name=name)
-        if isinstance(steps_node, tables.Array):
-            return steps_node.read()
-        raise ValueError(f"Steps node {name} has no read method")
+        return self._dataset(f"/steps/{name}")[:]
 
     @property
     def last_step(self) -> int | None:
@@ -974,10 +1055,8 @@ class TorchSimTrajectory:  # noqa: PLR0904
         """
         if name not in self.array_registry:
             return None
-        steps_node = self._file.get_node("/steps/", name=name)
-        if not isinstance(steps_node, tables.Array) or len(steps_node) == 0:
-            return None
-        return int(steps_node[-1])  # ty: ignore[invalid-argument-type]
+        steps_node = self._dataset(f"/steps/{name}")
+        return int(steps_node[-1]) if len(steps_node) else None
 
     @property
     def last_written_step(self) -> int | None:
@@ -1009,14 +1088,9 @@ class TorchSimTrajectory:  # noqa: PLR0904
         """
         # summarize arrays and steps in the file
         summary = ["Arrays in file:"]
-        for node in self._file.list_nodes("/data/"):
-            if not isinstance(node, tables.Array):
-                continue
-            shape_ints = tuple(int(ix) for ix in node.shape)
-            steps = shape_ints[0]
-            shape = shape_ints[1:]
-            dtype = node.dtype
-            summary.append(f"  {node.name}: {steps=} with {shape=} and {dtype=}")
+        for name, (shape, dtype) in self.array_registry.items():
+            steps = len(self._dataset(f"/data/{name}"))
+            summary.append(f"  {name}: {steps=} with {shape=} and {dtype=}")
         return "\n".join(summary)
 
     def write_state(  # noqa: C901
@@ -1146,7 +1220,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
             )
 
         # check length of positions array
-        n_frames = self._file.root.data.positions.shape[0]
+        n_frames = len(self)
 
         if frame < 0:
             frame = n_frames + frame
@@ -1156,19 +1230,14 @@ class TorchSimTrajectory:  # noqa: PLR0904
 
         arrays["positions"] = self.get_array("positions", start=frame, stop=frame + 1)[0]
 
-        def return_prop(self: Self, prop: str, frame: int) -> np.ndarray:
-            if prop == "pbc":
-                return self.get_array(prop, start=0, stop=3)
-            if getattr(self._file.root.data, prop).shape[0] > 1:  # Variable prop
-                start, stop = frame, frame + 1
-            else:  # Static prop
-                start, stop = 0, 1
-            return self.get_array(prop, start=start, stop=stop)[0]
+        def get_frame_prop(prop: str) -> np.ndarray:
+            idx = frame if len(self._dataset(f"/data/{prop}")) > 1 else 0
+            return self.get_array(prop, start=idx, stop=idx + 1)[0]
 
-        arrays["cell"] = np.expand_dims(return_prop(self, "cell", frame), axis=0)
-        arrays["atomic_numbers"] = return_prop(self, "atomic_numbers", frame)
-        arrays["masses"] = return_prop(self, "masses", frame)
-        arrays["pbc"] = return_prop(self, "pbc", frame)
+        arrays["cell"] = np.expand_dims(get_frame_prop("cell"), axis=0)
+        arrays["atomic_numbers"] = get_frame_prop("atomic_numbers")
+        arrays["masses"] = get_frame_prop("masses")
+        arrays["pbc"] = self.get_array("pbc", start=0, stop=3)
 
         return arrays
 
@@ -1252,17 +1321,22 @@ class TorchSimTrajectory:  # noqa: PLR0904
         )
 
     @property
-    def metadata(self) -> dict:
+    def metadata(self) -> dict[str, Any]:
         """Metadata for the trajectory."""
-        attrs = self._file.root.metadata._v_attrs
-        return {name: getattr(attrs, name) for name in attrs._f_list()}
+        attrs = self._file["metadata"].attrs
+        pytables = "PYTABLES_FORMAT_VERSION" in self._file.attrs
+        return {
+            name: _read_attr(attrs, name, pytables=pytables)
+            for name in attrs
+            if not (pytables and name in _PYTABLES_SYSTEM_ATTRS)
+        }
 
     def close(self) -> None:
         """Close the HDF5 file handle.
 
         Ensures all data is written to disk and releases the file handle.
         """
-        if self._file.isopen:  # TODO: ???
+        if self.is_open:
             self._file.close()
 
     def __enter__(self) -> Self:
@@ -1288,7 +1362,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
 
         Forces any pending data to be written to the physical storage.
         """
-        if self._file.isopen:
+        if self.is_open:
             self._file.flush()
 
     def __len__(self) -> int:
@@ -1297,7 +1371,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
         Returns:
             int: Number of frames in the trajectory
         """
-        return self._file.root.data.positions.shape[0]
+        return int(self._dataset("/data/positions").shape[0])
 
     def write_ase_trajectory(self, filename: str | pathlib.Path) -> "TrajectoryReader":
         """Convert trajectory to ASE Trajectory format.
@@ -1359,10 +1433,8 @@ class TorchSimTrajectory:  # noqa: PLR0904
         if step <= 0:
             raise ValueError(f"Step must be larger than 0. Got {step=}")
         for name in self.array_registry:
-            steps_node = self._file.get_node("/steps/", name=name)
-            if not isinstance(steps_node, tables.EArray):
-                continue
-            steps_data = steps_node.read()
+            steps_node = self._dataset(f"/steps/{name}")
+            steps_data = steps_node[:]
             if set(steps_data) == {0}:
                 continue  # skip global arrays
             # Find the index where the step is less than or equal to the desired step
@@ -1370,10 +1442,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
             # +1 because we want to include this index; an array written entirely
             # after `step` is emptied.
             length = int(indices[-1]) + 1 if len(indices) else 0
-
-            data_node = self._file.get_node("/data/", name=name)
-            if isinstance(data_node, tables.EArray):
-                data_node.truncate(length)
-                steps_node.truncate(length)
+            self._dataset(f"/data/{name}").resize(length, axis=0)
+            steps_node.resize(length, axis=0)
 
         self.flush()

@@ -1,9 +1,12 @@
 import os
+import shutil
 import sys
 import tempfile
 from collections.abc import Callable, Generator
 from pathlib import Path
+from typing import Any
 
+import h5py
 import numpy as np
 import pytest
 import torch
@@ -49,11 +52,45 @@ def trajectory(test_file: Path) -> Generator[TorchSimTrajectory]:
 
 
 def test_initialization(test_file: Path) -> None:
-    """Test trajectory file initialization."""
-    traj = TorchSimTrajectory(test_file, mode="w")
+    """New files store header, metadata and bool arrays that read back exactly."""
+    metadata = {
+        "author": "bob",
+        "unicode": "Åström 日本",
+        "empty": "",
+        "json_like": "[1]",  # a str stays a str
+        "TITLE": "only PyTables' TITLE is a system attribute",
+        "str_subclass": np.str_("np.str_"),
+        "count": 3,
+        "temperature": 300.5,
+        "flag": True,
+        "none": None,
+        "opts": {"cutoff": 5.0, "species": ["Si", "Ö"]},
+        "array": np.arange(3),
+        "tensor": torch.tensor([0.5, 1.5]),
+        "scalar": np.float32(0.25),
+    }
+    traj = TorchSimTrajectory(test_file, mode="w", metadata=metadata)
     assert os.path.isfile(test_file)
-    assert traj._file.isopen
+    assert traj.is_open
+    traj.write_arrays({"converged": torch.tensor([True, False])}, steps=1)
     traj.close()
+
+    with TorchSimTrajectory(test_file) as traj:
+        assert traj.metadata == {
+            **metadata,
+            "array": [0, 1, 2],
+            "tensor": [0.5, 1.5],
+            "scalar": 0.25,
+        }
+        assert type(traj.metadata["count"]) is int
+        assert traj._file["metadata"].attrs["author"] == "bob"  # stored as native str
+        assert dict(traj._file["header"].attrs) == {
+            "program": "TorchSim",
+            "title": "TorchSim Trajectory",
+        }
+        assert traj._file["/data/converged"].dtype == np.bool_
+        converged = traj.get_array("converged")
+        assert (converged.dtype, converged.tolist()) == (np.bool_, [[True, False]])
 
 
 def test_write_arrays_basic(trajectory: TorchSimTrajectory) -> None:
@@ -204,16 +241,136 @@ def test_invalid_writes(trajectory: TorchSimTrajectory) -> None:
     with pytest.raises(ValueError, match="shape mismatch"):
         trajectory.write_arrays({"positions": wrong_shape}, steps=1)
 
+    with pytest.raises(ValueError, match="must not contain '/'"):
+        trajectory.write_arrays({"forces/x": positions}, steps=1)
+    with pytest.raises(ValueError, match="empty frame shape"):
+        trajectory.write_arrays({"empty": np.zeros((0, 3))}, steps=1)
+    with pytest.raises(ValueError, match="must match the number of frames"):
+        trajectory.write_arrays({"positions": np.zeros((2, 10, 3))}, steps=[1, 2, 3])
+    with pytest.raises(OverflowError):  # steps are int32 on disk
+        trajectory.write_arrays({"positions": positions}, steps=2**31)
+    assert trajectory.get_steps("positions").tolist() == [0]
+    assert list(trajectory.array_registry) == ["positions"]
+
 
 def test_context_manager(test_file: Path) -> None:
     """Test context manager protocol."""
     with TorchSimTrajectory(test_file, mode="w") as traj:
-        assert traj._file.isopen
+        assert traj.is_open
         rng = np.random.default_rng(seed=0)
         positions = rng.random((10, 3)).astype(np.float32)
         traj.write_arrays({"positions": positions}, steps=0)
 
-    assert not traj._file.isopen
+    assert not traj.is_open
+    assert traj.filename == str(test_file)
+
+
+def test_legacy_pytables_trajectory(tmp_path: Path) -> None:
+    """A file written by the PyTables backend reads, appends and truncates intact."""
+    legacy_file = tmp_path / "legacy.h5"
+    shutil.copy(f"{os.path.dirname(__file__)}/files/pytables_trajectory.h5", legacy_file)
+    with TorchSimTrajectory(legacy_file, mode="a") as traj:
+        metadata = traj.metadata
+        # pickled values stay raw protocol-0 bytes, never unpickled
+        assert metadata.pop("settings").startswith(b"(dp0\nVtemperature")
+        assert metadata == {
+            "author": "alice",
+            "count": 3,
+            "empty": "",
+            "flag": True,
+            "raw": b"raw\xff",
+            "unicode": "Åström 日本",
+        }
+        assert metadata["flag"] is np.True_  # BITFIELD attribute
+        assert [type(metadata[key]) for key in ("author", "raw")] == [str, bytes]
+        assert (len(traj), traj.last_step) == (2, 2)
+        assert "converged: steps=2 with shape=(1,) and dtype=dtype('bool')" in str(traj)
+        assert "positions: steps=2 with shape=(2, 3) and dtype=dtype('float32')" in str(
+            traj
+        )
+        state = traj.get_state(frame=-1)
+        assert state.positions.tolist() == [[1, 1, 1], [2, 2, 2]]
+        assert state.pbc.tolist() == [[True, True, False]]
+        assert state.atomic_numbers.tolist() == [14, 8]
+        assert traj.get_array("energy").tolist() == [[-1.5], [-3.0]]
+
+        traj.write_arrays(
+            {"converged": np.array([True]), "energy": np.array([-4.5])}, steps=3
+        )
+        converged = traj.get_array("converged")
+        assert converged.dtype == np.bool_
+        assert converged.tolist() == [[False], [True], [True]]
+        traj.truncate_to_step(1)
+        assert traj.get_steps("converged").tolist() == [1]
+        assert len(traj) == 1
+    with TorchSimTrajectory(legacy_file) as traj:
+        assert traj.get_array("energy").tolist() == [[-1.5]]
+
+
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+def test_failed_append_rolls_back(
+    trajectory: TorchSimTrajectory,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[BaseException],
+) -> None:
+    """A write failing after /data grew leaves /data and /steps unchanged."""
+    trajectory.write_arrays({"energy": np.array([1.0])}, steps=1)
+    set_item = h5py.Dataset.__setitem__
+
+    def fail_on_steps(dataset: h5py.Dataset, key: Any, value: Any) -> None:
+        if dataset.name.startswith("/steps/"):
+            raise error("disk full")
+        set_item(dataset, key, value)
+
+    monkeypatch.setattr(h5py.Dataset, "__setitem__", fail_on_steps)
+    with pytest.raises(error, match="disk full"):
+        trajectory.write_arrays({"energy": np.array([2.0])}, steps=2)
+    monkeypatch.undo()
+    assert trajectory.get_array("energy").tolist() == [[1.0]]
+    assert trajectory.get_steps("energy").tolist() == [1]
+    trajectory.write_arrays({"energy": np.array([3.0])}, steps=3)
+    assert trajectory.get_steps("energy").tolist() == [1, 3]
+
+
+def test_failed_init_closes_handle(tmp_path: Path) -> None:
+    """Failed opens close the file; a rejected metadata value leaves it reopenable."""
+    bad_file = tmp_path / "not_a_traj.h5"
+    with h5py.File(bad_file, mode="w") as h5:
+        h5.create_group("other")
+    # keep the exception (and its traceback frames) alive so a leaked handle stays open
+    with pytest.raises(ValueError, match="has no 'header' group") as exc_info:
+        TorchSimTrajectory(bad_file, mode="r")
+    with h5py.File(bad_file, mode="a") as h5:
+        assert "other" in h5
+    del exc_info
+
+    # a rejected metadata value raises before mode "w" truncates an existing file
+    existing = tmp_path / "existing.h5"
+    with TorchSimTrajectory(existing, mode="w", metadata={"author": "bob"}) as traj:
+        traj.write_arrays({"positions": np.zeros((2, 3))}, steps=1)
+    with pytest.raises(TypeError, match="Metadata value b'bytes' is not JSON"):
+        TorchSimTrajectory(existing, mode="w", metadata={"raw": b"bytes"})
+    with TorchSimTrajectory(existing) as traj:
+        assert (len(traj), traj.metadata) == (1, {"author": "bob"})
+
+    with pytest.raises(ValueError, match=r"mode='r\+' must be one of"):
+        TorchSimTrajectory(bad_file, mode="r+")  # ty: ignore[invalid-argument-type]
+
+
+def test_closed_reporter_reopen_operations(
+    tmp_path: Path, si_sim_state: SimState
+) -> None:
+    """TrajectoryReporter methods reopen closed files cleanly."""
+    reporter = TrajectoryReporter(tmp_path / "closed_reopen.h5", state_frequency=1)
+    reporter.report(si_sim_state, step=1)
+    reporter.report(si_sim_state, step=2)
+    reporter.close()
+    assert not reporter.trajectories[0].is_open
+    assert reporter.last_steps == [2]
+    assert reporter.last_written_steps == [2]
+    reporter.truncate_to_step(1)
+    assert reporter.last_steps == [1]
+    assert reporter.last_written_steps == [1]
 
 
 def test_get_steps(trajectory: TorchSimTrajectory) -> None:
@@ -245,13 +402,23 @@ def test_last_step_returns_none_for_empty(test_file: Path) -> None:
 
 
 def test_compression(test_file: Path) -> None:
-    """Test file compression."""
-    # Write same data with and without compression
-    rng = np.random.default_rng(seed=0)
-    data = rng.random((100, 3)).astype(np.float32)
+    """Test file compression and frame-aligned chunking."""
+    # Write multi-frame structured data with and without compression
+    base = np.linspace(0.0, 10.0, 300, dtype=np.float32).reshape(100, 3)
+    frames = np.stack([base + 0.001 * idx for idx in range(60)], axis=0)
+    steps = list(range(60))
 
     traj_compressed = TorchSimTrajectory(test_file, compress_data=True, mode="w")
-    traj_compressed.write_arrays({"data": data}, steps=0)
+    traj_compressed.write_arrays({"data": frames}, steps=steps)
+    data, steps_node = (
+        traj_compressed._file["/data/data"],
+        traj_compressed._file["/steps/data"],
+    )
+    # frame-aligned ~64 KiB chunks: 65536 // (100 * 3 * 4 bytes) = 54 frames, and
+    # int32 steps hit the 1024-frame cap
+    assert (data.chunks, steps_node.chunks) == ((54, 100, 3), (1024,))
+    assert (data.compression, data.compression_opts, data.shuffle) == ("gzip", 1, True)
+    assert (steps_node.dtype, steps_node.compression) == (np.int32, "gzip")
     traj_compressed.close()
     size_compressed = os.path.getsize(test_file)
 
@@ -260,7 +427,8 @@ def test_compression(test_file: Path) -> None:
         compress_data=False,
         mode="w",
     )
-    traj_uncompressed.write_arrays({"data": data}, steps=0)
+    traj_uncompressed.write_arrays({"data": frames}, steps=steps)
+    assert traj_uncompressed._file["/data/data"].compression is None
     traj_uncompressed.close()
     size_uncompressed = os.path.getsize(test_file)
 
