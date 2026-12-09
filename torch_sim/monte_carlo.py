@@ -29,15 +29,6 @@ from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState
 
 
-# Sentinel value for uninitialized last_permutation
-_UNINITIALIZED_PERMUTATION = torch.empty(0, dtype=torch.long)
-
-
-def _create_uninitialized_permutation() -> torch.Tensor:
-    """Create a sentinel tensor for uninitialized last_permutation."""
-    return _UNINITIALIZED_PERMUTATION.clone()
-
-
 @dataclass(kw_only=True)
 class SwapMCState(SimState):
     """State for Monte Carlo simulations with swap moves.
@@ -50,13 +41,13 @@ class SwapMCState(SimState):
         energy (torch.Tensor): Energy of the system with shape [batch_size]
         last_permutation (torch.Tensor): Last permutation applied to the system,
             with shape [n_atoms], tracking the moves made for analysis or reversal.
-            If not provided, will be initialized to identity permutation
-            (torch.arange(n_atoms)) in __post_init__.
+            Defaults to the identity permutation.
     """
 
     energy: torch.Tensor
+    # Empty sentinel, replaced by the identity permutation in __post_init__
     last_permutation: torch.Tensor = field(
-        default_factory=_create_uninitialized_permutation
+        default_factory=lambda: torch.empty(0, dtype=torch.long)
     )
 
     _atom_attributes: ClassVar[set[str]] = {"last_permutation"}
@@ -65,7 +56,6 @@ class SwapMCState(SimState):
     def __post_init__(self) -> None:
         """Initialize SwapMCState and set default last_permutation if needed."""
         super().__post_init__()
-        # Check if last_permutation is the sentinel (empty tensor)
         if self.last_permutation.numel() == 0:
             self.last_permutation = torch.arange(
                 self.n_atoms, device=self.device, dtype=torch.long
@@ -88,48 +78,22 @@ def generate_swaps(state: SimState, rng: torch.Generator | None = None) -> torch
         torch.Tensor: A tensor of proposed swaps with shape [n_systems, 2],
             where each row contains indices of atoms to be swapped
     """
-    atomic_numbers = state.atomic_numbers
-
     system_lengths = state.system_idx.bincount()
-
-    # Create ragged weights tensor without loops
-    max_length = torch.max(system_lengths).item()
-    n_systems = len(system_lengths)
-
-    # Create a range tensor for each system
-    range_tensor = torch.arange(int(max_length), device=state.device).expand(
-        n_systems, int(max_length)
-    )
-
-    # Create a mask where values are less than the max system length
-    system_lengths_expanded = system_lengths.unsqueeze(1).expand(
-        n_systems, int(max_length)
-    )
-    weights = (range_tensor < system_lengths_expanded).float()
-
-    first_index = torch.multinomial(weights, 1, replacement=False, generator=rng)
-
-    # Process each system - we need this loop because of ragged systems
     system_starts = system_lengths.cumsum(dim=0) - system_lengths
+    # Pad the ragged systems to [n_systems, max_length], masking the padding
+    local_idx = torch.arange(int(system_lengths.max()), device=state.device)
+    in_system = local_idx < system_lengths.unsqueeze(1)
+    global_idx = (system_starts.unsqueeze(1) + local_idx).clamp(max=state.n_atoms - 1)
+    padded_types = state.atomic_numbers[global_idx]
 
-    for sys_idx in range(n_systems):
-        # Get global index of selected atom
-        first_idx = int(first_index[sys_idx, 0].item() + system_starts[sys_idx].item())
-        first_type = atomic_numbers[first_idx]
-
-        # Get indices of atoms in this system
-        system_start = system_starts[sys_idx].item()
-        system_end = system_start + system_lengths[sys_idx].item()
-
-        # Create mask for same-type atoms
-        same_type = atomic_numbers[system_start:system_end] == first_type
-
-        # Zero out weights for same-type atoms (accounting for padding)
-        weights[sys_idx, : len(same_type)][same_type] = 0.0
-
+    first_index = torch.multinomial(
+        in_system.float(), 1, replacement=False, generator=rng
+    )
+    first_type = padded_types.gather(1, first_index)
+    # The second atom must be in the same system with a different type
+    weights = (in_system & (padded_types != first_type)).float()
     second_index = torch.multinomial(weights, 1, replacement=False, generator=rng)
     zeroed_swaps = torch.concatenate([first_index, second_index], dim=1)
-
     return zeroed_swaps + system_starts.unsqueeze(1)
 
 
@@ -151,11 +115,7 @@ def swaps_to_permutation(swaps: torch.Tensor, n_atoms: int) -> torch.Tensor:
     permutation = torch.arange(n_atoms, device=swaps.device)
 
     for swap in swaps:
-        idx1, idx2 = swap
-        temp = permutation[idx1].clone()
-        permutation[idx1] = permutation[idx2]
-        permutation[idx2] = temp
-
+        permutation[swap] = permutation[swap.flip(0)]
     return permutation
 
 
@@ -185,17 +145,10 @@ def metropolis_criterion(
         The acceptance probability follows min(1, exp(-ΔE/kT)) according to the
         standard Metropolis algorithm.
     """
-    delta_e = energy_new - energy_old
-
-    # Calculate acceptance probability: min(1, exp(-ΔE/kT))
-    p_acceptance = torch.clamp(torch.exp(-delta_e / kT), max=1.0)
-
-    # Generate random numbers between 0 and 1 using the generator
+    p_acceptance = torch.clamp(torch.exp(-(energy_new - energy_old) / kT), max=1.0)
     random_values = torch.rand(
         p_acceptance.shape, generator=rng, device=p_acceptance.device
     )
-
-    # Accept if random value < acceptance probability
     return random_values < p_acceptance
 
 
@@ -228,7 +181,6 @@ def swap_mc_init(
             mc_state = swap_mc_step(mc_state, energy_model, kT=0.1)
     """
     model_output = model(state)
-
     mc_state = SwapMCState(
         positions=state.positions,
         masses=state.masses,
@@ -248,7 +200,6 @@ def swap_mc_step[T: SwapMCState](
     model: ModelInterface,
     *,
     kT: float,
-    seed: int | None = None,
     rng: torch.Generator | None = None,
 ) -> T:
     """Perform a single swap Monte Carlo step.
@@ -261,9 +212,6 @@ def swap_mc_step[T: SwapMCState](
             'energy' as a key
         state: The current Monte Carlo state
         kT: Temperature parameter in energy units
-        seed: (Deprecated) Seed for the random number generator. If provided and
-            `generator` is None, a temporary generator seeded with this value will
-            be used.
         rng: Optional torch.Generator to drive all randomness for this step.
             Prefer passing a persistent generator across steps for reproducibility.
 
@@ -274,26 +222,17 @@ def swap_mc_step[T: SwapMCState](
         The function handles batched systems and ensures that swaps only occur
         within the same system.
     """
-    # Prefer explicit generator if provided; otherwise build one from seed
-    step_rng = rng
-    if step_rng is None and seed is not None:
-        step_rng = torch.Generator(device=model.device)
-        step_rng.manual_seed(seed)
-
-    swaps = generate_swaps(state, rng=step_rng)
-
+    swaps = generate_swaps(state, rng=rng)
     permutation = swaps_to_permutation(swaps, state.n_atoms)
-
     if not torch.all(state.system_idx == state.system_idx[permutation]):
         raise ValueError("Swaps must be between atoms in the same system")
 
     energies_old = state.energy.clone()
     state.positions = state.positions[permutation].clone()
-
     model_output = model(state)
     energies_new = model_output["energy"]
 
-    accepted = metropolis_criterion(energies_new, energies_old, kT, rng=step_rng)
+    accepted = metropolis_criterion(energies_new, energies_old, kT, rng=rng)
     rejected_swaps = swaps[~accepted]
     reverse_rejected_swaps = swaps_to_permutation(rejected_swaps, state.n_atoms)
     state.positions = state.positions[reverse_rejected_swaps]

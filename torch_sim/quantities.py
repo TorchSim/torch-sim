@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from torch_sim.math import _sum_per_system
 from torch_sim.units import MetalUnits
 
 
@@ -45,6 +46,17 @@ def inverse_volume(volume: torch.Tensor) -> torch.Tensor:
     return has_volume.to(volume.dtype) / torch.where(has_volume, volume, 1)
 
 
+def _mass_weighted_square(
+    masses: torch.Tensor, momenta: torch.Tensor | None, velocities: torch.Tensor | None
+) -> torch.Tensor:
+    """Per-component m·v² from either momenta (p²/m) or velocities."""
+    if momenta is not None and velocities is None:
+        return torch.square(momenta) / masses.unsqueeze(-1)
+    if velocities is not None and momenta is None:
+        return torch.square(velocities) * masses.unsqueeze(-1)
+    raise ValueError("Must pass either one of momenta or velocities")
+
+
 def calc_kT(  # noqa: N802
     *,
     masses: torch.Tensor,
@@ -72,39 +84,15 @@ def calc_kT(  # noqa: N802
     Returns:
         torch.Tensor: Scalar temperature value
     """
-    if not ((momenta is not None) ^ (velocities is not None)):
-        raise ValueError("Must pass either one of momenta or velocities")
-
-    if momenta is None and velocities is not None:
-        # If velocity provided, calculate mv^2
-        squared_term = torch.square(velocities) * masses.unsqueeze(-1)
-    elif momenta is not None and velocities is None:
-        # If momentum provided, calculate v^2 = p^2/m^2
-        squared_term = torch.square(momenta) / masses.unsqueeze(-1)
-    else:
-        raise ValueError("Must pass either one of momenta or velocities")
-
+    squared_term = _mass_weighted_square(masses, momenta, velocities)
     if system_idx is None:
-        # Count total degrees of freedom
-        dof = squared_term.numel()
-        return torch.sum(squared_term) / dof
-    # Sum squared terms for each system
-    flattened_squared = torch.sum(squared_term, dim=-1)
-
+        return torch.sum(squared_term) / squared_term.numel()
     if n_systems is None:
         n_systems = int(system_idx.max()) + 1
-
-    # Count degrees of freedom per system
+    system_sums = _sum_per_system(squared_term.sum(dim=-1), system_idx, n_systems)
     if dof_per_system is None:
-        system_sizes = system_idx.new_zeros(n_systems).index_add(
-            0, system_idx, torch.ones_like(system_idx)
-        )
-        dof_per_system = system_sizes * squared_term.shape[-1]  # multiply by n_dimensions
-
-    # Calculate temperature per system
-    system_sums = flattened_squared.new_zeros(n_systems).index_add(
-        0, system_idx, flattened_squared
-    )
+        system_sizes = torch.bincount(system_idx, minlength=n_systems)
+        dof_per_system = system_sizes * squared_term.shape[-1]
     return system_sums / dof_per_system
 
 
@@ -167,24 +155,12 @@ def calc_kinetic_energy(
         If system_idx is None: Scalar tensor containing the total kinetic energy
         If system_idx is provided: Tensor of kinetic energies per system
     """
-    if not ((momenta is not None) ^ (velocities is not None)):
-        raise ValueError("Must pass either one of momenta or velocities")
-
-    if momenta is None and velocities is not None:  # Using velocities
-        squared_term = torch.square(velocities) * masses.unsqueeze(-1)
-    elif momenta is not None and velocities is None:  # Using momenta
-        squared_term = torch.square(momenta) / masses.unsqueeze(-1)
-    else:
-        raise ValueError("Must pass either one of momenta or velocities")
-
+    squared_term = _mass_weighted_square(masses, momenta, velocities)
     if system_idx is None:
         return 0.5 * torch.sum(squared_term)
-    flattened_squared = torch.sum(squared_term, dim=-1)
     if n_systems is None:
         n_systems = int(system_idx.max()) + 1
-    return 0.5 * flattened_squared.new_zeros(n_systems).index_add(
-        0, system_idx, flattened_squared
-    )
+    return 0.5 * _sum_per_system(squared_term.sum(dim=-1), system_idx, n_systems)
 
 
 def get_pressure(
@@ -223,9 +199,7 @@ def compute_instantaneous_pressure_tensor(
     stress: torch.Tensor,
     volumes: torch.Tensor,
 ) -> torch.Tensor:
-    """Compute forces on the cell for NPT dynamics.
-
-    This function calculates the instantaneous internal pressure tensor.
+    """Instantaneous internal pressure tensor (2·K_ij - W_ij)/V of NPT dynamics.
 
     Args:
         momenta (torch.Tensor): Particle momenta, shape (n_particles, 3)
@@ -238,27 +212,9 @@ def compute_instantaneous_pressure_tensor(
     Returns:
         torch.Tensor: Instantaneous internal pressure tensor [n_systems, 3, 3]
     """
-    # Reshape for broadcasting
-    inv_volumes = inverse_volume(volumes).view(-1, 1, 1)  # shape: (n_systems, 1, 1)
-
-    # Calculate virials: 2/V * (K_{tensor} - Virial_{tensor})
-    twice_kinetic_energy_tensor = torch.einsum(
-        "bi,bj,b->bij", momenta, momenta, 1 / masses
-    )
-    n_systems = stress.shape[0]
-    twice_kinetic_energy_tensor = torch.scatter_add(
-        torch.zeros(
-            n_systems,
-            3,
-            3,
-            device=momenta.device,
-            dtype=momenta.dtype,
-        ),
-        0,
-        system_idx.unsqueeze(-1).unsqueeze(-1).expand_as(twice_kinetic_energy_tensor),
-        twice_kinetic_energy_tensor,
-    )
-    return twice_kinetic_energy_tensor * inv_volumes - stress
+    per_atom = torch.einsum("bi,bj,b->bij", momenta, momenta, 1 / masses)
+    twice_kinetic_energy = _sum_per_system(per_atom, system_idx, stress.shape[0])
+    return twice_kinetic_energy * inverse_volume(volumes).view(-1, 1, 1) - stress
 
 
 def calc_heat_flux(
@@ -313,7 +269,6 @@ def calc_heat_flux(
     Returns:
         Heat flux vector of shape (3,) or (n_systems, 3)
     """
-    # Deduce velocities
     if velocities is None:
         if momenta is None:
             raise ValueError("Must pass either momenta or velocities")
@@ -321,84 +276,27 @@ def calc_heat_flux(
     elif momenta is not None:
         raise ValueError("Must pass either momenta or velocities, not both")
 
-    convective_flux = energies.unsqueeze(-1) * velocities
-
-    # Calculate virial flux
+    # Rows of the per-atom stress matrix contracted with v: the symmetric Voigt
+    # components [xx, yy, zz, xy, xz, yz] or the 9 centroid components r_a·f_b
     if is_centroid_stress:
-        # Centroid formulation: r_i[x,y,z] . f_i[x,y,z]
-        virial_x = -(
-            stresses[:, 0] * velocities[:, 0]  # r_ix.f_ix.v_x
-            + stresses[:, 3] * velocities[:, 1]  # r_ix.f_iy.v_y
-            + stresses[:, 4] * velocities[:, 2]  # r_ix.f_iz.v_z
-        )
-        virial_y = -(
-            stresses[:, 6] * velocities[:, 0]  # r_iy.f_ix.v_x
-            + stresses[:, 1] * velocities[:, 1]  # r_iy.f_iy.v_y
-            + stresses[:, 5] * velocities[:, 2]  # r_iy.f_iz.v_z
-        )
-        virial_z = -(
-            stresses[:, 7] * velocities[:, 0]  # r_iz.f_ix.v_x
-            + stresses[:, 8] * velocities[:, 1]  # r_iz.f_iy.v_y
-            + stresses[:, 2] * velocities[:, 2]  # r_iz.f_iz.v_z
-        )
+        stress_idx = [[0, 3, 4], [6, 1, 5], [7, 8, 2]]
     else:
-        # Standard stress tensor components
-        virial_x = -(
-            stresses[:, 0] * velocities[:, 0]  # s_xx.v_x
-            + stresses[:, 3] * velocities[:, 1]  # s_xy.v_y
-            + stresses[:, 4] * velocities[:, 2]  # s_xz.v_z
-        )
-        virial_y = -(
-            stresses[:, 3] * velocities[:, 0]  # s_xy.v_x
-            + stresses[:, 1] * velocities[:, 1]  # s_yy.v_y
-            + stresses[:, 5] * velocities[:, 2]  # s_yz.v_z
-        )
-        virial_z = -(
-            stresses[:, 4] * velocities[:, 0]  # s_xz.v_x
-            + stresses[:, 5] * velocities[:, 1]  # s_yz.v_y
-            + stresses[:, 2] * velocities[:, 2]  # s_zz.v_z
-        )
+        stress_idx = [[0, 3, 4], [3, 1, 5], [4, 5, 2]]
+    virial_flux = -torch.einsum("nij,nj->ni", stresses[:, stress_idx], velocities)
 
-    virial_flux = torch.stack([virial_x, virial_y, virial_z], dim=-1)
+    def total(flux: torch.Tensor) -> torch.Tensor:
+        if batch is None:
+            return torch.sum(flux, dim=0)
+        return _sum_per_system(flux, batch, int(batch.max()) + 1)
 
-    if batch is None:
-        # All atoms
-        virial_sum = torch.sum(virial_flux, dim=0)
-        if is_virial_only:
-            return virial_sum
-        conv_sum = torch.sum(convective_flux, dim=0)
-        return conv_sum + virial_sum
-
-    # All atoms in each system
-    n_systems = int(torch.max(batch) + 1)
-    virial_sum = torch.zeros(
-        (n_systems, 3), device=velocities.device, dtype=velocities.dtype
-    )
-    virial_sum.scatter_add_(0, batch.unsqueeze(-1).expand(-1, 3), virial_flux)
-
+    virial_sum = total(virial_flux)
     if is_virial_only:
         return virial_sum
-
-    conv_sum = torch.zeros(
-        (n_systems, 3), device=velocities.device, dtype=velocities.dtype
-    )
-    conv_sum.scatter_add_(0, batch.unsqueeze(-1).expand(-1, 3), convective_flux)
-    return conv_sum + virial_sum
+    return total(energies.unsqueeze(-1) * velocities) + virial_sum
 
 
 def system_wise_max_force[T: MDState | OptimState](state: T) -> torch.Tensor:
-    """Compute the maximum force per system.
-
-    Args:
-        state (SimState): State to compute the maximum force per system for.
-
-    Returns:
-        torch.Tensor: Maximum forces per system
-    """
-    system_wise_max_force = torch.zeros(
-        state.n_systems, device=state.device, dtype=state.dtype
-    )
-    max_forces = state.forces.norm(dim=1)
-    return system_wise_max_force.scatter_reduce(
-        dim=0, index=state.system_idx, src=max_forces, reduce="amax"
+    """Compute the maximum force norm per system [n_systems]."""
+    return state.forces.new_zeros(state.n_systems).scatter_reduce(
+        dim=0, index=state.system_idx, src=state.forces.norm(dim=1), reduce="amax"
     )

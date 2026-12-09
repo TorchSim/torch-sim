@@ -25,6 +25,7 @@ import torch
 
 from torch_sim.elastic import full_3x3_to_voigt_6_stress
 from torch_sim.integrators.md import MDState
+from torch_sim.math import _sum_per_system
 from torch_sim.quantities import calc_heat_flux
 
 
@@ -43,12 +44,7 @@ class CircularBuffer:
     """
 
     def __init__(self, size: int, device: torch.device | None = None) -> None:
-        """Initialize a circular buffer.
-
-        Args:
-            size: Maximum number of elements to store
-            device: Device for tensor storage (CPU or GPU)
-        """
+        """Initialize an empty buffer of ``size`` elements on ``device``."""
         self.size = size
         self.buffer: torch.Tensor | None = None
         self.head = 0
@@ -56,39 +52,22 @@ class CircularBuffer:
         self.device = device
 
     def append(self, value: torch.Tensor) -> None:
-        """Append a new value to the buffer.
-
-        Args:
-            value (torch.Tensor): New tensor to store
-        """
-        if self.buffer is None:
-            # Initialize buffer shape as first value
+        """Append a value, overwriting the oldest one if the buffer is full."""
+        if self.buffer is None:  # the first value sets the buffer's shape and dtype
             shape = (self.size, *value.shape)
             self.buffer = torch.zeros(shape, device=self.device, dtype=value.dtype)
-
-        if self.buffer is not None:
-            self.buffer[self.head] = value
-            self.head = (self.head + 1) % self.size
-            self.count = min(self.count + 1, self.size)
+        self.buffer[self.head] = value
+        self.head = (self.head + 1) % self.size
+        self.count = min(self.count + 1, self.size)
 
     def get_array(self) -> torch.Tensor:
-        """Get the current buffer contents as a tensor.
-
-        Returns:
-            torch.Tensor: Containing the buffered data in chronological order.
-        """
-        if self.count == 0 or self.buffer is None:
+        """Return the buffered data in chronological order."""
+        if self.buffer is None:
             return torch.empty(0, device=self.device)
-
-        if self.count < self.size:
-            # Filled portion only!
+        if self.count < self.size:  # only the filled portion
             return self.buffer[: self.count]
-
-        # Chronological order
-        # Avoid unnecessary copy if unwrapped
-        if self.head == 0:
+        if self.head == 0:  # already in chronological order, avoid a copy
             return self.buffer
-
         return torch.cat([self.buffer[self.head :], self.buffer[: self.head]])
 
     @property
@@ -205,10 +184,7 @@ class CorrelationCalculator[S]:
         self.properties = dict(properties)
         self.device = device
         self.normalize = normalize
-
-        self.buffers = {
-            name: CircularBuffer(window_size, device=device) for name in self.properties
-        }
+        self.reset()
 
     def add_property(self, name: str, calculator: Callable[[S], torch.Tensor]) -> None:
         """Track a new simulation property.
@@ -281,14 +257,7 @@ class CorrelationCalculator[S]:
         }
 
     def to(self, device: torch.device) -> "CorrelationCalculator[S]":
-        """Move calculator to specified device.
-
-        Args:
-            device: Target device
-
-        Returns:
-            Self, for method chaining
-        """
+        """Move the calculator and its buffers to ``device`` and return it."""
         self.device = device
         for buf in self.buffers.values():
             buf.device = device
@@ -389,7 +358,6 @@ class VelocityAutoCorrelation(_WindowedAutoCorrelation):
     ``(n_systems, window_size)``, or ``(window_size,)`` if the state holds a
     single system.
 
-
     Using ``VelocityAutoCorrelation`` with
     :class:`~ts.trajectory.TrajectoryReporter`::
 
@@ -406,7 +374,6 @@ class VelocityAutoCorrelation(_WindowedAutoCorrelation):
             state_frequency=100,
             prop_calculators={10: {"vacf": vacf_calc}},
         )
-
     """
 
     def __init__(
@@ -447,8 +414,8 @@ class VelocityAutoCorrelation(_WindowedAutoCorrelation):
             if self.mass_weighted
             else torch.ones_like(system_idx, dtype=acf.dtype)
         )
-        weighted_sum = acf.new_zeros(state.n_systems, acf.shape[1]).index_add(
-            0, system_idx, acf * weights.unsqueeze(1)
+        weighted_sum = _sum_per_system(
+            acf * weights.unsqueeze(1), system_idx, state.n_systems
         )
         total_weight = torch.bincount(
             system_idx, weights=weights, minlength=state.n_systems
@@ -478,7 +445,6 @@ class HeatFluxAutoCorrelation(_WindowedAutoCorrelation):
     potential plus kinetic energy, in eV Å per internal time unit and not divided by
     the volume, so the unnormalized HFACF is in (eV Å / time)^2.
 
-
     Using ``HeatFluxAutoCorrelation`` with
     :class:`~ts.trajectory.TrajectoryReporter`::
 
@@ -496,7 +462,6 @@ class HeatFluxAutoCorrelation(_WindowedAutoCorrelation):
             state_frequency=100,
             prop_calculators={10: {"hfacf": hfacf_calc}},
         )
-
     """
 
     def __init__(

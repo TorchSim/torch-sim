@@ -9,7 +9,6 @@ import typing
 from dataclasses import dataclass
 from enum import Enum
 from math import pi, sqrt
-from typing import Self
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,10 +42,6 @@ class BaseConstant(float, Enum):
         https://docs.ase-lib.org/_modules/ase/units.html#create_units
     """
 
-    def __new__(cls, value: float) -> Self:
-        """Create new BaseConstant enum value."""
-        return float.__new__(cls, value)
-
     c = 299792458.0  # speed of light, m/s
     mu0 = 4.0e-7 * pi  # permeability of vacuum
     grav = 6.67408e-11  # gravitational constant
@@ -64,10 +59,6 @@ bc = BaseConstant
 
 class UnitConversion(float, Enum):
     """Unit conversion factors between common unit systems."""
-
-    def __new__(cls, value: float) -> Self:
-        """Create new UnitConversion enum value."""
-        return float.__new__(cls, value)
 
     Ang_to_met = 1e-10
     Ang2_to_met2 = 1e-10**2
@@ -94,10 +85,6 @@ uc = UnitConversion
 class MetalUnits(float, Enum):
     """Metal unit system using Angstroms, eV, amu, and proton charge."""
 
-    def __new__(cls, value: float) -> Self:
-        """Create new MetalUnits enum value."""
-        return float.__new__(cls, value)
-
     # Base units
     mass = 1.0  # Default mass in amu
     distance = 1.0  # Default distance in Angstrom
@@ -116,10 +103,6 @@ class MetalUnits(float, Enum):
 
 class RealUnits(float, Enum):
     """Real unit system using Angstroms, kcal/mol, and proton charge."""
-
-    def __new__(cls, value: float) -> Self:
-        """Create new RealUnits enum value."""
-        return float.__new__(cls, value)
 
     # Base units
     mass = 1.0  # Default mass in grams/mol
