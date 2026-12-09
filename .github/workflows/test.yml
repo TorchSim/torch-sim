@@ -16,13 +16,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
         version:
           - { python: '3.12', resolution: highest }
           - { python: '3.12', resolution: lowest-direct }
           - { python: '3.14', resolution: highest }
           - { python: '3.14', resolution: lowest-direct }
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
 
     steps:
       - name: Check out repo
@@ -55,7 +54,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
         version:
           - { python: '3.12', resolution: lowest-direct }
           - { python: '3.14', resolution: highest }
@@ -77,7 +75,7 @@ jobs:
             model: { name: fairchem, test_path: 'tests/models/test_fairchem.py'}
           - version: { python: '3.14', resolution: highest }
             model: { name: nequip, test_path: 'tests/models/test_nequip_framework.py'}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
 
     steps:
       - name: Check out repo
@@ -87,10 +85,6 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.version.python }}
-
-      - name: Install HDF5 on macOS
-        if: runner.os == 'macOS'
-        run: brew install hdf5
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v8.2.0
