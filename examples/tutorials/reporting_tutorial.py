@@ -157,14 +157,12 @@ Let's start with the simplest use case - saving states periodically:
 # %% Initialize a basic reporter
 reporter = ts.TrajectoryReporter(
     filenames="reported_traj.h5",
-    state_frequency=5,  # Save full state every 100 steps
+    state_frequency=5,  # Save full state every 5 steps
 )
 
-# Run a simple simulation
+# Run a simple "simulation" that reports the same state every step
 for step in range(50):
-    # Report the state
     reporter.report(state, step + 1)
-
 
 # under the hood, the reporter is using TorchSimTrajectory
 traj = reporter.trajectories[0]
@@ -222,17 +220,15 @@ def calculate_energy(state: ts.SimState, model: ModelInterface) -> torch.Tensor:
 # Create a reporter with property calculators
 reporter = ts.TrajectoryReporter(
     filenames="traj_with_props.h5",
-    state_frequency=50,  # Save full state every 100 steps
+    state_frequency=50,  # Save full state every 50 steps
     prop_calculators={
         10: {"center_of_mass": calculate_com},
         20: {"energy": calculate_energy},
     },
 )
 
-# Initialize a model for energy calculation
-lj_model = LennardJonesModel(device=state.device, dtype=state.positions.dtype)
+lj_model = LennardJonesModel(device=state.device, dtype=state.dtype)
 
-# Run simulation with property calculation
 for step in range(100):
     reporter.report(state, step + 1, model=lj_model)
 
@@ -244,7 +240,6 @@ reporter.close()
 
 # %% [markdown]
 """
-
 We can see that the center of mass is saved 10 times, the energy 5 times, and the state
 twice, as we expect from the reporting frequency.
 
@@ -286,7 +281,7 @@ When simulating multiple systems simultaneously, the reporter can split the data
 multiple trajectory files:
 """
 
-# %% Create a double-batch simulation state
+# %% Create a 5-system batched state
 multi_state = ts.concatenate_states([state.clone() for _ in range(5)])
 
 # Create a reporter with multiple files
@@ -306,7 +301,7 @@ reporter.close()
 
 # %% [markdown]
 """
-### Closing the Reporter
+### Calculating Properties Without Files
 
 This is a bit of a niche use case, but we should mention that the reporter
 can also run the prop calculators without writing to a trajectory file.
@@ -323,7 +318,6 @@ reporter = ts.TrajectoryReporter(
     },
 )
 
-# Report state and properties
 props = reporter.report(state, 0, lj_model)
 print(f"We calculated the following properties: {[list(prop)[0] for prop in props]}")
 
@@ -332,7 +326,6 @@ reporter.close()
 
 # %% [markdown]
 """
-
 ## Conclusion
 
 TorchSim's complementary interfaces `TorchSimTrajectory` and `TrajectoryReporter`

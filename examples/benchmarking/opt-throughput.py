@@ -5,14 +5,13 @@
 #   "matbench-discovery",
 #   "numpy",
 #   "pandas",
-#   "pymatgen",
 #   "torch",
 # ]
 # ///
 """Optimization throughput benchmark on WBM initial structures.
 
 Relaxes a random sample of WBM structures using torch-sim's LBFGS or FIRE
-optimizer with a batched MACE (or FairChem) model and reports throughput
+optimizer with a batched MACE model and reports throughput
 in structures per minute.
 
 Results are saved to benchmark_results/opt-<model>-<optimizer>-<timestamp>.csv.
@@ -32,13 +31,17 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-
-if TYPE_CHECKING:
-    from torch_sim.typing import MemoryScaling
-
 import numpy as np
 import pandas as pd
 import torch
+
+import torch_sim as ts
+
+
+if TYPE_CHECKING:
+    from ase import Atoms
+
+    from torch_sim.typing import MemoryScaling
 
 
 TEMPERATURE = 300.0
@@ -136,43 +139,34 @@ def clear_gpu_memory() -> None:
         torch.cuda.synchronize()
 
 
-def _sample_wbm_structures(n_structures: int, seed: int) -> list[dict[str, Any]]:
-    """Fetch random WBM structures as pymatgen dicts."""
+def _sample_wbm_structures(n_structures: int, seed: int) -> list[Atoms]:
+    """Fetch random WBM initial structures."""
     from matbench_discovery.data import DataFiles, ase_atoms_from_zip
-    from pymatgen.io.ase import AseAtomsAdaptor
 
-    wbm_zip_path = DataFiles.wbm_initial_atoms.path
-    all_atoms = ase_atoms_from_zip(wbm_zip_path)
+    all_atoms = ase_atoms_from_zip(DataFiles.wbm_initial_atoms.path)
     if n_structures > len(all_atoms):
         raise RuntimeError(
             f"Requested {n_structures} structures but WBM only has {len(all_atoms)}."
         )
     np_rng = np.random.default_rng(seed=seed)
     indices = np_rng.choice(len(all_atoms), size=n_structures, replace=False)
-    sampled = [all_atoms[int(i)] for i in indices.tolist()]
-    adaptor = AseAtomsAdaptor()
-    return [adaptor.get_structure(a).as_dict() for a in sampled]
+    return [all_atoms[int(idx)] for idx in indices.tolist()]
 
 
-def _structures_to_sim_state(
-    structures: list[dict[str, Any]],
-    dtype: torch.dtype,
-    device: torch.device,
-) -> Any:
-    """Convert pymatgen structure dicts to a batched SimState."""
-    from pymatgen.core import Structure
-
-    from torch_sim.io import structures_to_state
-
-    return structures_to_state(
-        [Structure.from_dict(s) for s in structures],
-        device=device,
-        dtype=dtype,
-    )
+def _throughput_metrics(n_relaxed: int, n_converged: int, elapsed: float) -> dict:
+    """Convergence and timing metrics shared by the ASE and torch-sim runs."""
+    return {
+        "n_relaxed": n_relaxed,
+        "n_converged": n_converged,
+        "converged_pct": round(100 * n_converged / n_relaxed, 1) if n_relaxed else 0,
+        "total_s": round(elapsed, 3),
+        "s_per_structure": round(elapsed / n_relaxed, 4) if n_relaxed else 0,
+        "structures_per_min": round(n_relaxed / elapsed * 60, 2) if elapsed > 0 else 0,
+    }
 
 
 def run_ase_optimization(
-    structures: list[dict[str, Any]],
+    structures: list[Atoms],
     calculator: Any,
     optimizer_name: str,
     cell_filter_name: str,
@@ -182,10 +176,7 @@ def run_ase_optimization(
     """Run sequential ASE relaxation. Returns timing + convergence metrics."""
     from ase.filters import ExpCellFilter, FrechetCellFilter
     from ase.optimize import FIRE, LBFGS
-    from pymatgen.core import Structure
-    from pymatgen.io.ase import AseAtomsAdaptor
 
-    adaptor = AseAtomsAdaptor()
     ase_optimizer_cls = LBFGS if optimizer_name == "lbfgs" else FIRE
     cell_filter_cls = {
         "frechet": FrechetCellFilter,
@@ -195,25 +186,15 @@ def run_ase_optimization(
 
     converged = 0
     t0 = time.perf_counter()
-    for struct_dict in structures:
-        atoms = adaptor.get_atoms(Structure.from_dict(struct_dict))
+    for initial_atoms in structures:
+        atoms = initial_atoms.copy()
         atoms.calc = calculator
         system: Any = cell_filter_cls(atoms) if cell_filter_cls is not None else atoms
         opt = ase_optimizer_cls(system, logfile=os.devnull)
         opt.run(fmax=f_max, steps=max_steps)
         if opt.get_number_of_steps() < max_steps:
             converged += 1
-    elapsed = time.perf_counter() - t0
-
-    n = len(structures)
-    return {
-        "n_relaxed": n,
-        "n_converged": converged,
-        "converged_pct": round(100 * converged / n, 1) if n else 0,
-        "total_s": round(elapsed, 3),
-        "s_per_structure": round(elapsed / n, 4) if n else 0,
-        "structures_per_min": round(n / elapsed * 60, 2) if elapsed > 0 else 0,
-    }
+    return _throughput_metrics(len(structures), converged, time.perf_counter() - t0)
 
 
 def load_model(
@@ -224,9 +205,8 @@ def load_model(
 ) -> tuple[Any, Any, MemoryScaling]:
     """Return (torchsim_model, ase_calculator, memory_scales_with).
 
-    memory_scales_with is model-dependent:
-    - MACE uses a radial cutoff, so n_atoms_x_density is the right proxy.
-    - FairChem builds its own graph, so n_atoms suffices.
+    memory_scales_with is model-dependent: MACE uses a radial cutoff, so
+    n_atoms_x_density is the right proxy.
     """
     dtype_str = str(dtype).split(".")[-1]
     if model_type == "mace":
@@ -262,14 +242,7 @@ def run_torchsim_optimization(
     max_atoms: int,
 ) -> dict[str, Any]:
     """Run batched optimization and return timing + convergence metrics."""
-    import torch_sim as ts
-    from torch_sim.autobatching import InFlightAutoBatcher
-    from torch_sim.optimizers import Optimizer
-
-    optimizer = Optimizer[optimizer_name]
-    convergence_fn = ts.generate_force_convergence_fn(force_tol=f_max)
-
-    autobatcher = InFlightAutoBatcher(
+    autobatcher = ts.InFlightAutoBatcher(
         model=model,
         memory_scales_with=memory_scales_with,
         max_memory_scaler=max_atoms,
@@ -283,34 +256,21 @@ def run_torchsim_optimization(
     final_state = ts.optimize(
         system=sim_state,
         model=model,
-        optimizer=optimizer,
+        optimizer=ts.Optimizer[optimizer_name],
         max_steps=max_steps,
-        convergence_fn=convergence_fn,
+        convergence_fn=ts.generate_force_convergence_fn(force_tol=f_max),
         steps_between_swaps=5,
         autobatcher=autobatcher,
         init_kwargs=init_kwargs or None,
     )
     elapsed = time.perf_counter() - t0
 
-    final_states = (
-        final_state.split() if isinstance(final_state, ts.SimState) else final_state
+    final_states = final_state.split()
+    converged = sum(
+        float(torch.linalg.norm(model(state)["forces"], dim=1).max()) <= f_max
+        for state in final_states
     )
-    n_relaxed = len(final_states)
-
-    converged = 0
-    for state in final_states:
-        forces = model(state)["forces"]
-        if float(torch.linalg.norm(forces, dim=1).max()) <= f_max:
-            converged += 1
-
-    return {
-        "n_relaxed": n_relaxed,
-        "n_converged": converged,
-        "converged_pct": round(100 * converged / n_relaxed, 1) if n_relaxed else 0,
-        "total_s": round(elapsed, 3),
-        "s_per_structure": round(elapsed / n_relaxed, 4) if n_relaxed else 0,
-        "structures_per_min": round(n_relaxed / elapsed * 60, 2) if elapsed > 0 else 0,
-    }
+    return _throughput_metrics(len(final_states), converged, elapsed)
 
 
 def _save_and_print(results: list[dict[str, Any]], tag: str) -> None:
@@ -343,18 +303,13 @@ def main() -> None:
     load_s = time.perf_counter() - t0
     print(f"  Loaded {len(structures)} structures in {load_s:.2f}s")
 
-    n_atoms_list = []
-    for s in structures:
-        from pymatgen.core import Structure
-
-        n_atoms_list.append(len(Structure.from_dict(s)))
-
+    n_atoms_list = [len(atoms) for atoms in structures]
     print(
         f"  Atom count: min={min(n_atoms_list)}, "
         f"max={max(n_atoms_list)}, mean={np.mean(n_atoms_list):.1f}"
     )
 
-    sim_state = _structures_to_sim_state(structures, dtype=dtype, device=device)
+    sim_state = ts.io.atoms_to_state(structures, device=device, dtype=dtype)
 
     ase_metrics: dict[str, Any] = {}
     clear_gpu_memory()

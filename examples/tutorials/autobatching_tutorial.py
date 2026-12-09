@@ -94,14 +94,11 @@ from mace.calculators.foundations_models import mace_mp
 from torch_sim.models.mace import MaceModel
 
 # Initialize your model
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 mace = mace_mp(model="small", return_raw_model=True)
 mace_model = MaceModel(model=mace, device=device)
 
-memory_metric_values = calculate_memory_scalers(state, memory_scales_with="n_atoms")
-
 max_memory_metric = estimate_max_memory_scaler(
-    state, mace_model, metric_values=memory_metric_values
+    state, mace_model, metric_values=atom_metric
 )
 print(f"Max memory metric: {max_memory_metric}")
 
@@ -136,17 +133,11 @@ print(f"Max memory scaler: {max_memory_scaler}")
 # we define a simple function to process the batch, this could be
 # any integrator or optimizer
 def process_batch(batch):
-    # Process the batch (e.g., run dynamics or optimization)
     batch.positions += torch.randn_like(batch.positions) * 0.01
     return batch
 
 
-# Process each batch
-processed_batches = []
-for batch, _indices in batcher:
-    # Process the batch (e.g., run dynamics or optimization)
-    batch = process_batch(batch)
-    processed_batches.append(batch)
+processed_batches = [process_batch(batch) for batch, _indices in batcher]
 
 # Restore original order of states
 final_states = batcher.restore_original_order(processed_batches)
@@ -173,7 +164,7 @@ batcher = ts.BinningAutoBatcher(
 """
 ### Example: NVT Langevin Dynamics
 
-Here's a real example using FIRE optimization from the test suite:
+Here's a real example running a few steps of NVT dynamics on each batch:
 """
 
 # %% Initialize nvt langevin integrator
@@ -190,13 +181,10 @@ print(f"Max memory scaler: {max_memory_scaler}")
 print(f"There are {len(batcher.index_bins)} bins")
 print(f"The indices of the states in each bin are: {batcher.index_bins}")
 
-# Run optimization on each batch
 finished_states = []
 for batch, _indices in batcher:
-    # Run 5 steps of NVT dynamics
     for _ in range(5):
         batch = ts.nvt_langevin_step(batch, mace_model, dt=0.001, kT=0.01)
-
     finished_states.append(batch)
 
 # Restore original order
@@ -257,8 +245,7 @@ while (result := batcher.next_batch(fire_state, convergence_tensor))[0] is not N
 
     # Check which states have converged
     convergence_tensor = convergence_fn(fire_state, None)
-    print(f"Convergence tensor: {batcher.current_idx}")
-
+    print(f"Systems in current batch: {batcher.current_idx}")
 else:
     all_converged_states.extend(result[1])
 
@@ -267,10 +254,6 @@ final_states = batcher.restore_original_order(all_converged_states)
 
 # Verify all states were processed
 assert len(final_states) == total_states
-
-
-# %%
-fire_state.n_systems
 
 
 # %% [markdown]
@@ -288,10 +271,8 @@ batcher = ts.BinningAutoBatcher(
 )
 batcher.load_states(state)
 
-# Iterate over batches
-for idx, (batch, indices) in enumerate(batcher):
+for _batch, indices in batcher:
     print(f"Processing states with original indices: {indices}")
-    # Process batch...
 
 
 # %% [markdown]

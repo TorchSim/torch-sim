@@ -43,6 +43,8 @@ potential. First, let's set up our model and create an atomic structure:
 
 # %%
 import os
+from typing import Any
+
 import torch_sim as ts
 import torch
 from ase.build import bulk
@@ -56,7 +58,7 @@ lj_model = LennardJonesModel(
     dtype=torch.float64,
 )
 
-# Create a silicon FCC structure using ASE
+# Create an FCC copper structure using ASE
 cu_atoms = bulk("Cu", "fcc", a=5.43, cubic=True)
 
 
@@ -93,16 +95,18 @@ argument in the `integrate` function. This will assume some reasonable default
 settings for the trajectory reporter and write to the specified files.
 """
 
-# %%
-n_steps = 20 if SMOKE_TEST else 50
-final_state = ts.integrate(
-    system=cu_atoms,
-    model=lj_model,
+# %% The remaining examples reuse the NVT settings from above
+nvt_kwargs: dict[str, Any] = dict(
     integrator=ts.Integrator.nvt_langevin,
     n_steps=n_steps,
     temperature=2000,
     timestep=0.002,
+)
+final_state = ts.integrate(
+    system=cu_atoms,
+    model=lj_model,
     trajectory_reporter={"filenames": "lj_trajectory.h5"},
+    **nvt_kwargs,
 )
 
 
@@ -151,11 +155,8 @@ Now we can run the simulation with trajectory reporting:
 final_state = ts.integrate(
     system=cu_atoms,
     model=lj_model,
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=n_steps,
-    temperature=2000,
-    timestep=0.002,
     trajectory_reporter=reporter,  # Add the reporter
+    **nvt_kwargs,
 )
 
 
@@ -193,7 +194,6 @@ using MACE:
 from mace.calculators.foundations_models import mace_mp
 from torch_sim.models.mace import MaceModel
 
-# Use CUDA if available
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # Load the MACE "small" foundation model
@@ -209,10 +209,7 @@ mace_model = MaceModel(
 final_state = ts.integrate(
     system=cu_atoms,
     model=mace_model,
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=n_steps,
-    temperature=2000,
-    timestep=0.002,
+    **nvt_kwargs,
 )
 
 final_atoms = final_state.to_atoms()
@@ -242,14 +239,11 @@ systems = [cu_atoms, fe_atoms, cu_atoms_supercell, fe_atoms_supercell]
 We can simulate all these systems in a single call to `integrate`:
 """
 
-# %% Run batch simulation with
+# %% Run batch simulation
 final_state = ts.integrate(
     system=systems,  # List of systems to simulate
     model=mace_model,  # Single model for all systems
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=n_steps,
-    temperature=2000,
-    timestep=0.002,
+    **nvt_kwargs,
 )
 
 final_atoms = final_state.to_atoms()
@@ -278,11 +272,8 @@ batch_reporter = ts.TrajectoryReporter(
 final_state = ts.integrate(
     system=systems,
     model=mace_model,
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=n_steps,
-    temperature=2000,
-    timestep=0.002,
     trajectory_reporter=batch_reporter,
+    **nvt_kwargs,
 )
 
 
@@ -292,12 +283,10 @@ We can analyze each trajectory individually:
 """
 
 # %% Calculate final energy per atom for each system
-final_energies_per_atom = []
 for sys_idx, filename in enumerate(filenames):
     with ts.TorchSimTrajectory(filename) as traj:
         final_energy = traj.get_array("potential_energy")[-1].item()
         n_atoms = len(traj.get_atoms(-1))
-        final_energies_per_atom.append(final_energy / n_atoms)
         print(
             f"System {sys_idx}: {final_energy:.6f} eV, {final_energy / n_atoms:.6f} eV/atom"
         )
@@ -329,11 +318,8 @@ We enable autobatching by simply setting the `autobatcher` argument to `True`.
 final_state = ts.integrate(
     system=systems,
     model=mace_model,
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=n_steps,
-    temperature=2000,
-    timestep=0.002,
     autobatcher=True,
+    **nvt_kwargs,
 )
 
 # %% [markdown]
@@ -368,8 +354,6 @@ final_state = ts.optimize(
 )
 
 final_atoms = final_state.to_atoms()
-# `optimize` may return `final_atoms` before convergence if `max_steps` is reached.
-# Evaluate `convergence_fn` on `final_state` to verify per-system convergence
 
 
 # %% [markdown]
@@ -439,8 +423,6 @@ final_state = ts.optimize(
     init_kwargs=dict(cell_filter=ts.CellFilter.unit),
 )
 
-final_atoms = final_state.to_atoms()
-
 # Check per-system convergence on the returned state
 convergence_tensor = force_convergence_fn(final_state)
 print(f"Converged systems: {convergence_tensor.tolist()}")
@@ -473,17 +455,11 @@ final_results = ts.static(
     trajectory_reporter={"filenames": None, "prop_calculators": prop_calculators},
 )
 
-print(f"Static returns {len(final_results)} results, one for each system")
-print(f"Matches the number of systems? {len(final_results) == len(systems)}")
-print(f"len(final_results): {len(final_results)}")
 assert len(final_results) == len(systems)
+print(f"Static returns {len(final_results)} results, one for each system")
 
-cu_results = final_results[0]
-print(
-    "The Cu system has a final energy of ",
-    cu_results["potential_energy"][-1].item(),
-    " eV",
-)
+cu_energy = final_results[0]["potential_energy"][-1].item()
+print(f"The Cu system has a final energy of {cu_energy:.4f} eV")
 
 
 # %% [markdown]
@@ -494,31 +470,16 @@ TorchSim supports PyMatGen Structure objects in addition to ASE Atoms objects:
 """
 
 # %%
-from pymatgen.core import Structure
+from pymatgen.core import Lattice, Structure
 
-# Define a silicon diamond structure using PyMatGen
-lattice = [[5.43, 0, 0], [0, 5.43, 0], [0, 0, 5.43]]
-species = ["Si"] * 8
-coords = [
-    [0.0, 0.0, 0.0],
-    [0.25, 0.25, 0.25],
-    [0.0, 0.5, 0.5],
-    [0.25, 0.75, 0.75],
-    [0.5, 0.0, 0.5],
-    [0.75, 0.25, 0.75],
-    [0.5, 0.5, 0.0],
-    [0.75, 0.75, 0.25],
-]
-structure = Structure(lattice, species, coords)
+# Define a conventional silicon diamond cell (8 atoms) using PyMatGen
+structure = Structure.from_spacegroup("Fd-3m", Lattice.cubic(5.43), ["Si"], [[0, 0, 0]])
 
 # Run a simulation starting from the PyMatGen structure
 final_state = ts.integrate(
     system=structure,
     model=lj_model,
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=n_steps,
-    temperature=2000,
-    timestep=0.002,
+    **nvt_kwargs,
 )
 
 # Convert the final state back to a PyMatGen structure

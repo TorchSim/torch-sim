@@ -95,7 +95,7 @@ for attr_name, attr_value in get_attrs_for_scope(si_state, "per-atom"):
     print(f"per-atom attribute: {attr_name} = {attr_value}")
 
 # or access the attributes via a dict:
-print(f"Per-system attributes: {dict(get_attrs_for_scope(si_state, 'per-system'))}")  # noqa: E501
+print(f"Per-system attributes: {dict(get_attrs_for_scope(si_state, 'per-system'))}")
 print(f"Global attributes: {dict(get_attrs_for_scope(si_state, 'global'))}")
 
 # %% [markdown]
@@ -171,14 +171,9 @@ multi_state_full = ts.concatenate_states([*popped_states, multi_state_copy])
 print(f"Again we have {multi_state_full.n_systems} systems in the full state")
 
 # or if we don't want to modify the original state, we can instead index into it
-# negative indexing
-last_state = multi_state[-1]
-
-# slicing
-first_two_states = multi_state[:2]
-
-# fancy indexing
-sliced_state = multi_state[[0, 2]]
+last_state = multi_state[-1]  # negative indexing
+first_two_states = multi_state[:2]  # slicing
+sliced_state = multi_state[[0, 2]]  # fancy indexing
 
 print(f"Unlike pop, slicing returns a {type(sliced_state)} instead of a list")
 
@@ -190,14 +185,8 @@ print(f"Which now is a list of {len(list_of_sliced_states)} states")
 
 # %% [markdown]
 """
-
-You can extract specific systems from a batched state using Python's slicing syntax.
-This is extremely useful for analyzing specific systems or for implementing complex
-workflows where different systems need separate processing:
-
-The slicing interface follows Python's standard indexing conventions, making it
-intuitive to use. Behind the scenes, TorchSim is creating a new SimState with only the
-selected systems, maintaining all the necessary properties and relationships.
+Slicing follows Python's standard indexing conventions. Behind the scenes, TorchSim
+creates a new SimState with only the selected systems, keeping all their properties.
 
 Note the difference between these operations:
 - `split()` returns all systems as separate states but doesn't modify the original
@@ -205,14 +194,6 @@ Note the difference between these operations:
 separate states
 - `__getitem__` (slicing) creates a new state with specified systems without modifying
 the original
-
-This flexibility allows you to structure your simulation workflows in the most
-efficient way for your specific needs.
-
-### Splitting and Popping Batches
-
-SimState provides methods to split a batched state into separate states or to remove
-specific systems:
 """
 
 # %% [markdown]
@@ -260,15 +241,14 @@ from dataclasses import asdict
 # Create an MDState from a SimState
 md_state = MDState(
     **asdict(si_state),  # Copy all SimState properties
-    momenta=torch.zeros_like(si_state.positions),  # Initial 0 momenta
-    forces=torch.zeros_like(si_state.positions),  # Initial 0 forces
-    energy=torch.zeros((si_state.n_systems,), device=si_state.device),  # Initial 0 energy
+    momenta=torch.zeros_like(si_state.positions),
+    forces=torch.zeros_like(si_state.positions),
+    energy=torch.zeros(si_state.n_systems, device=si_state.device),
 )
 
-print("MDState properties:")
-print(f"Per-atom attributes: {dict(get_attrs_for_scope(si_state, 'per-atom'))}")
-print(f"Per-system attributes: {dict(get_attrs_for_scope(si_state, 'per-system'))}")
-print(f"Global attributes: {dict(get_attrs_for_scope(si_state, 'global'))}")
+for scope in ("per-atom", "per-system", "global"):
+    attr_names = [name for name, _ in get_attrs_for_scope(md_state, scope)]
+    print(f"MDState {scope} attributes: {attr_names}")
 
 
 # %% [markdown]

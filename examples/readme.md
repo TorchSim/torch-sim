@@ -12,10 +12,7 @@ are annotated with `# %% [markdown]`.
 2. They must begin with a markdown block with a top level header
 (e.g. #) and that must be the only top level header in the file.
 This is to ensure documentation builds correctly.
-3. If they use a external model, they should be placed in a separate
-folder named after the model and CI should be updated to make sure
-they are correctly executed.
-4. Cells should return sensible values or None as they are executed
+3. Cells should return sensible values or None as they are executed
 when docs are built.
 
 Tutorials are converted to `.ipynb` files and executed when the docs are built. Every

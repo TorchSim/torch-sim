@@ -30,7 +30,6 @@ for this example, but any TorchSim compatible model would work.
 """
 
 # %%
-from typing import ClassVar, cast
 import torch
 import torch_sim as ts
 from mace.calculators.foundations_models import mace_mp
@@ -96,15 +95,11 @@ class HybridSwapMCState(SwapMCState, MDState):
     """State for hybrid MD-Monte Carlo simulations.
 
     This state class extends the standard MDState with:
-    - last_permutation: Tracks whether the last MC move was accepted
+    - last_permutation: The atom permutation applied by the last MC move
 
     All other MD attributes (positions, momenta, forces, etc.) are inherited
     from MDState.
     """
-
-    def __post_init__(self) -> None:
-        """Initialize HybridSwapMCState and ensure last_permutation is set."""
-        super().__post_init__()
 
 
 # %% [markdown]
@@ -148,9 +143,7 @@ This creates a simulation that can both:
 rng = torch.Generator(device=mace_model.device)
 rng.manual_seed(42)
 
-# Run the hybrid simulation
-n_steps = 100
-for step in range(n_steps):
+for step in range(100):
     if step % 10 == 0:  # Attempt swap Monte Carlo move
         hybrid_state = ts.swap_mc_step(
             state=hybrid_state, model=mace_model, kT=kT, rng=rng

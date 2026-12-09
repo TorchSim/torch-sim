@@ -29,6 +29,9 @@ Without it, the stochastic noise will differ on restart and the trajectory will 
 from dataclasses import asdict
 from pathlib import Path
 
+from typing import Any
+
+import numpy as np
 import torch
 import torch_sim as ts
 from ase.build import bulk
@@ -58,6 +61,21 @@ initial_state.rng = seed  # seed the SimState RNG for reproducibility
 
 print(f"Initial state: {initial_state.n_atoms} atoms")
 
+# Every run below uses the same NVT Langevin settings and saves frames with velocities
+nvt_kwargs: dict[str, Any] = dict(
+    model=lj_model, integrator=ts.Integrator.nvt_langevin, temperature=300, timestep=0.001
+)
+
+
+def make_reporter(filename: str, **kwargs) -> ts.TrajectoryReporter:
+    return ts.TrajectoryReporter(
+        filenames=filename,
+        state_frequency=10,
+        state_kwargs={"save_velocities": True},
+        **kwargs,
+    )
+
+
 # %% [markdown]
 """
 ## Part 1: Run 50 Steps, Save State, Resume for 50 More
@@ -73,20 +91,13 @@ checkpoints that contain `torch.Generator` objects.
 # %%
 # Run first 50 steps
 trajectory_file_restart = str(restart_dir / "restart_trajectory.h5")
-reporter_restart = ts.TrajectoryReporter(
-    filenames=trajectory_file_restart,
-    state_frequency=10,
-    state_kwargs={"save_velocities": True},
-)
+reporter_restart = make_reporter(trajectory_file_restart)
 
 state_after_50 = ts.integrate(
     system=initial_state.clone(),
-    model=lj_model,
-    integrator=ts.Integrator.nvt_langevin,
     n_steps=50,
-    temperature=300,
-    timestep=0.001,
     trajectory_reporter=reporter_restart,
+    **nvt_kwargs,
 )
 reporter_restart.close()
 
@@ -110,24 +121,18 @@ assert torch.equal(restored_state.rng.get_state(), state_after_50.rng.get_state(
 print(f"Restored state: {restored_state.n_atoms} atoms, RNG matches ✓")
 
 # Continue for another 50 steps (append to existing trajectory)
-reporter_restart_continued = ts.TrajectoryReporter(
-    filenames=trajectory_file_restart,
-    state_frequency=10,
-    state_kwargs={"save_velocities": True},
-    trajectory_kwargs={"mode": "a"},
+reporter_restart_continued = make_reporter(
+    trajectory_file_restart, trajectory_kwargs={"mode": "a"}
 )
 
 state_after_100_restart = ts.integrate(
     system=restored_state,
-    model=lj_model,
-    integrator=ts.Integrator.nvt_langevin,
     n_steps=50,
-    temperature=300,
-    timestep=0.001,
     trajectory_reporter=reporter_restart_continued,
+    **nvt_kwargs,
 )
 reporter_restart_continued.close()
-print(f"Completed restart simulation: 50 + 50 = 100 steps")
+print("Completed restart simulation: 50 + 50 = 100 steps")
 
 # %% [markdown]
 """
@@ -136,28 +141,16 @@ print(f"Completed restart simulation: 50 + 50 = 100 steps")
 
 # %%
 trajectory_file_continuous = str(restart_dir / "continuous_trajectory.h5")
-reporter_continuous = ts.TrajectoryReporter(
-    filenames=trajectory_file_continuous,
-    state_frequency=10,
-    state_kwargs={"save_velocities": True},
-)
-
-initial_state_continuous = ts.initialize_state(
-    si_atoms, device=torch.device("cpu"), dtype=torch.float64
-)
-initial_state_continuous.rng = seed
+reporter_continuous = make_reporter(trajectory_file_continuous)
 
 state_after_100_continuous = ts.integrate(
-    system=initial_state_continuous,
-    model=lj_model,
-    integrator=ts.Integrator.nvt_langevin,
+    system=initial_state.clone(),  # same atoms and RNG seed as the restarted run
     n_steps=100,
-    temperature=300,
-    timestep=0.001,
     trajectory_reporter=reporter_continuous,
+    **nvt_kwargs,
 )
 reporter_continuous.close()
-print(f"Completed continuous simulation: 100 steps")
+print("Completed continuous simulation: 100 steps")
 
 # %% [markdown]
 """
@@ -169,57 +162,32 @@ match exactly:
 """
 
 # %%
-# Compare final RNG states
-rng_match = torch.equal(
+assert torch.equal(
     state_after_100_restart.rng.get_state(),
     state_after_100_continuous.rng.get_state(),
 )
-print(f"Final RNG states match: {rng_match}")
+print("Final RNG states match")
 
-# Compare trajectories frame by frame
-with ts.TorchSimTrajectory(trajectory_file_restart, mode="r") as traj_restart:
-    positions_restart = traj_restart.get_array("positions")
-    steps_restart = traj_restart.get_steps("positions")
-    velocities_restart = traj_restart.get_array("velocities")
 
-with ts.TorchSimTrajectory(trajectory_file_continuous, mode="r") as traj_continuous:
-    positions_continuous = traj_continuous.get_array("positions")
-    steps_continuous = traj_continuous.get_steps("positions")
-    velocities_continuous = traj_continuous.get_array("velocities")
+def read_frames(filename: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    with ts.TorchSimTrajectory(filename, mode="r") as traj:
+        steps = traj.get_steps("positions")
+        return steps, traj.get_array("positions"), traj.get_array("velocities")
 
-matching_steps = sorted(set(steps_restart) & set(steps_continuous))
-print(f"Comparing {len(matching_steps)} frames at steps: {matching_steps}")
 
-max_pos_diff = 0.0
-max_vel_diff = 0.0
-all_match = True
-
-for step in matching_steps:
-    idx_restart = steps_restart.tolist().index(step)
-    idx_continuous = steps_continuous.tolist().index(step)
-
-    pos_restart = torch.tensor(positions_restart[idx_restart])
-    pos_continuous = torch.tensor(positions_continuous[idx_continuous])
-    vel_restart = torch.tensor(velocities_restart[idx_restart])
-    vel_continuous = torch.tensor(velocities_continuous[idx_continuous])
-
-    pos_diff = torch.max(torch.abs(pos_restart - pos_continuous)).item()
-    vel_diff = torch.max(torch.abs(vel_restart - vel_continuous)).item()
-    max_pos_diff = max(max_pos_diff, pos_diff)
-    max_vel_diff = max(max_vel_diff, vel_diff)
-
-    if not torch.allclose(pos_restart, pos_continuous, atol=1e-10, rtol=1e-10):
-        print(f"  Step {step}: Position mismatch! Max diff: {pos_diff:.2e}")
-        all_match = False
-    if not torch.allclose(vel_restart, vel_continuous, atol=1e-10, rtol=1e-10):
-        print(f"  Step {step}: Velocity mismatch! Max diff: {vel_diff:.2e}")
-        all_match = False
-
-assert all_match, (
-    f"Restarted and continuous trajectories differ! "
-    f"Max position difference: {max_pos_diff:.2e}, max velocity difference: {max_vel_diff:.2e}"
+steps_restart, positions_restart, velocities_restart = read_frames(
+    trajectory_file_restart
 )
-print("\n✓ Restarted and continuous trajectories match exactly.")
+steps_continuous, positions_continuous, velocities_continuous = read_frames(
+    trajectory_file_continuous
+)
+print(f"Comparing {len(steps_restart)} frames at steps: {steps_restart.tolist()}")
+
+# Frames must be bit-identical, not merely close
+np.testing.assert_array_equal(steps_restart, steps_continuous)
+np.testing.assert_array_equal(positions_restart, positions_continuous)
+np.testing.assert_array_equal(velocities_restart, velocities_continuous)
+print("Restarted and continuous trajectories match exactly.")
 
 # %% [markdown]
 """

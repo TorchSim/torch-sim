@@ -12,16 +12,18 @@ even if you haven't finished your implementation yet.
 1. Create a new model file in `torch_sim/models`. It should inherit
 from `torch_sim.models.interface.ModelInterface` and `torch.nn.module`.
 
-1. Add `torch_sim.models.tests.make_validate_model_outputs_test` and
-`torch_sim.models.tests.make_model_calculator_consistency_test` as
-models tests. See any of the other model tests for examples.
+1. Add `make_validate_model_outputs_test` and
+`make_model_calculator_consistency_test` from `tests/models/conftest.py` as
+model tests. See any of the other model tests for examples.
 
 1. Add the model's test files to `MODEL_TESTS` and its wrapper to `MODEL_SOURCES` in
 `.github/workflows/select_jobs.py` so CI runs them, and to the `exclude` list in
 `test.yml` for any Python version the model doesn't support.
 
-1. Pull the model import up to `torch_sim.models` by adding import to
-`torch_sim.models.__init__.py` in try except clause.
+1. If the model needs an optional package, import it in a `try`/`except ImportError`
+that calls `_warn_import_failure` and defines an `_ImportFailedModel` placeholder
+(see `torch_sim/models/mace.py`), and add the model to
+`tests/models/test_import_placeholders.py`.
 
 1. Update `docs/conf.py` to include model in `autodoc_mock_imports = [...]`
 

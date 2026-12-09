@@ -111,7 +111,7 @@ print(f"Max force: {initial_max_force:.4f} -> {state.forces.abs().max():.4f} eV/
 Next we switch to the MACE-MPA-0 foundation model and relax three perturbed crystals
 (silicon, copper and iron) at once. A small helper creates fresh perturbed copies of
 these structures so each optimizer below starts from a comparable point. We also define
-helpers to print per-system energies and pressures.
+helpers to print per-system energies and pressures before and after each relaxation.
 """
 
 # %%
@@ -161,6 +161,16 @@ def pressures(stress: torch.Tensor) -> list[float]:
     ]
 
 
+def print_relaxation(initial_results: dict, state: ts.SimState) -> None:
+    """Print per-system energies and pressures before and after a relaxation."""
+    print(
+        f"Energies: {energies(initial_results['energy'])} -> {energies(state.energy)} eV"
+    )
+    print(
+        f"Pressures: {pressures(initial_results['stress'])} -> {pressures(state.stress)} GPa"
+    )
+
+
 # %%
 state = perturbed_state()
 print(f"Atoms per system: {state.n_atoms_per_system.tolist()}")
@@ -172,8 +182,7 @@ for step in range(n_steps):
         print(f"Step {step}: energies {energies(state.energy)} eV")
     state = ts.fire_step(state=state, model=model, dt_max=0.01)
 
-print(f"Initial energies: {energies(initial_results['energy'])} eV")
-print(f"Final energies: {energies(state.energy)} eV")
+print_relaxation(initial_results, state)
 
 
 # %% [markdown]
@@ -194,8 +203,7 @@ for step in range(n_steps):
         print(f"Step {step}: energies {energies(state.energy)} eV")
     state = ts.gradient_descent_step(state=state, model=model, pos_lr=0.01)
 
-print(f"Initial energies: {energies(initial_results['energy'])} eV")
-print(f"Final energies: {energies(state.energy)} eV")
+print_relaxation(initial_results, state)
 
 
 # %% [markdown]
@@ -229,10 +237,7 @@ for step in range(n_steps):
         print(f"Step {step}: pressures {pressures(state.stress)} GPa")
     state = ts.gradient_descent_step(state=state, model=model, pos_lr=0.01, cell_lr=0.1)
 
-print(f"Energies: {energies(initial_results['energy'])} -> {energies(state.energy)} eV")
-print(
-    f"Pressures: {pressures(initial_results['stress'])} -> {pressures(state.stress)} GPa"
-)
+print_relaxation(initial_results, state)
 
 
 # %% [markdown]
@@ -252,10 +257,7 @@ for step in range(n_steps):
         print(f"Step {step}: pressures {pressures(state.stress)} GPa")
     state = ts.fire_step(state=state, model=model)
 
-print(f"Energies: {energies(initial_results['energy'])} -> {energies(state.energy)} eV")
-print(
-    f"Pressures: {pressures(initial_results['stress'])} -> {pressures(state.stress)} GPa"
-)
+print_relaxation(initial_results, state)
 
 
 # %% [markdown]
@@ -279,10 +281,7 @@ for step in range(n_steps):
         print(f"Step {step}: pressures {pressures(state.stress)} GPa")
     state = ts.fire_step(state=state, model=model)
 
-print(f"Energies: {energies(initial_results['energy'])} -> {energies(state.energy)} eV")
-print(
-    f"Pressures: {pressures(initial_results['stress'])} -> {pressures(state.stress)} GPa"
-)
+print_relaxation(initial_results, state)
 
 
 # %% [markdown]
@@ -304,8 +303,7 @@ for step in range(n_steps):
         print(f"Step {step}: energies {energies(state.energy)} eV")
     state = ts.lbfgs_step(state=state, model=model, max_history=100)
 
-print(f"Initial energies: {energies(initial_results['energy'])} eV")
-print(f"Final energies: {energies(state.energy)} eV")
+print_relaxation(initial_results, state)
 
 
 # %% [markdown]
@@ -327,5 +325,4 @@ for step in range(n_steps):
         print(f"Step {step}: energies {energies(state.energy)} eV")
     state = ts.bfgs_step(state=state, model=model)
 
-print(f"Initial energies: {energies(initial_results['energy'])} eV")
-print(f"Final energies: {energies(state.energy)} eV")
+print_relaxation(initial_results, state)

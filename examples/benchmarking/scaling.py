@@ -15,7 +15,8 @@ Example:
 
 import os
 import time
-import typing
+from collections.abc import Callable
+from typing import Any
 
 import torch
 from ase.build import bulk
@@ -72,141 +73,36 @@ def load_mace_model(device: torch.device) -> MaceModel:
     )
 
 
-def run_torchsim_static(
-    n_structures_list: list[int],
-    base_structure: typing.Any,
-    model: MaceModel,
-    device: torch.device,
+def time_runs(
+    label: str, n_structures_list: list[int], run: Callable[[list[Any]], object]
 ) -> list[float]:
-    """Run static calculations for each n using batched path, return timings."""
-    autobatcher = ts.BinningAutoBatcher(
+    """Time run() on n copies of the base structure for each n; return timings."""
+    times: list[float] = []
+    for n in n_structures_list:
+        structures = [base_structure] * n
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        run(structures)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        elapsed = time.perf_counter() - t0
+        times.append(elapsed)
+        log.info(f"  n={n} {label}_time={elapsed:.6f}s")
+    return times
+
+
+def md_run(integrator: ts.Integrator) -> Callable[[list[Any]], object]:
+    """MD_STEPS of MD with a fresh binning autobatcher per call."""
+    return lambda structures: ts.integrate(
+        system=structures,
         model=model,
-        max_memory_scaler=MAX_MEMORY_SCALER,
-        memory_scales_with=MEMORY_SCALES_WITH,
+        integrator=integrator,
+        n_steps=MD_STEPS,
+        temperature=300.0,
+        timestep=0.002,
+        autobatcher=ts.BinningAutoBatcher(**batcher_kwargs),
     )
-    times: list[float] = []
-    for n in n_structures_list:
-        structures = [base_structure] * n
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        ts.static(structures, model, autobatcher=autobatcher)
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        elapsed = time.perf_counter() - t0
-        times.append(elapsed)
-        log.info(f"  n={n} static_time={elapsed:.6f}s")
-    return times
-
-
-def run_torchsim_relax(
-    n_structures_list: list[int],
-    base_structure: typing.Any,
-    model: MaceModel,
-    device: torch.device,
-) -> list[float]:
-    """Run relaxation with ts.optimize for each n; return timings."""
-    autobatcher = ts.InFlightAutoBatcher(
-        model=model,
-        max_memory_scaler=MAX_MEMORY_SCALER,
-        memory_scales_with=MEMORY_SCALES_WITH,
-    )
-    times: list[float] = []
-    for n in n_structures_list:
-        structures = [base_structure] * n
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        ts.optimize(
-            system=structures,
-            model=model,
-            optimizer=ts.optimizers.Optimizer.fire,
-            init_kwargs={
-                "cell_filter": ts.optimizers.cell_filters.CellFilter.frechet,
-                "constant_volume": False,
-                "hydrostatic_strain": True,
-            },
-            max_steps=RELAX_STEPS,
-            convergence_fn=ts.runners.generate_force_convergence_fn(
-                force_tol=1e-3,
-                include_cell_forces=True,
-            ),
-            autobatcher=autobatcher,
-        )
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        elapsed = time.perf_counter() - t0
-        times.append(elapsed)
-        log.info(f"  n={n} relax_{RELAX_STEPS}_time={elapsed:.6f}s")
-    return times
-
-
-def run_torchsim_nve(
-    n_structures_list: list[int],
-    base_structure: typing.Any,
-    model: MaceModel,
-    device: torch.device,
-) -> list[float]:
-    """Run NVE MD for MD_STEPS per n; return times."""
-    times: list[float] = []
-    for n in n_structures_list:
-        structures = [base_structure] * n
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        ts.integrate(
-            system=structures,
-            model=model,
-            integrator=ts.Integrator.nve,
-            n_steps=MD_STEPS,
-            temperature=300.0,
-            timestep=0.002,
-            autobatcher=ts.BinningAutoBatcher(
-                model=model,
-                max_memory_scaler=MAX_MEMORY_SCALER,
-                memory_scales_with=MEMORY_SCALES_WITH,
-            ),
-        )
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        elapsed = time.perf_counter() - t0
-        times.append(elapsed)
-        log.info(f"  n={n} nve_time={elapsed:.6f}s")
-    return times
-
-
-def run_torchsim_nvt(
-    n_structures_list: list[int],
-    base_structure: typing.Any,
-    model: MaceModel,
-    device: torch.device,
-) -> list[float]:
-    """Run NVT (Nose-Hoover) MD for MD_STEPS per n; return times."""
-    times: list[float] = []
-    for n in n_structures_list:
-        structures = [base_structure] * n
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        ts.integrate(
-            system=structures,
-            model=model,
-            integrator=ts.Integrator.nvt_nose_hoover,
-            n_steps=MD_STEPS,
-            temperature=300.0,
-            timestep=0.002,
-            autobatcher=ts.BinningAutoBatcher(
-                model=model,
-                max_memory_scaler=MAX_MEMORY_SCALER,
-                memory_scales_with=MEMORY_SCALES_WITH,
-            ),
-        )
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        elapsed = time.perf_counter() - t0
-        times.append(elapsed)
-        log.info(f"  n={n} nvt_time={elapsed:.6f}s")
-    return times
 
 
 # Setup
@@ -215,16 +111,46 @@ base_structure = AseAtomsAdaptor.get_structure(atoms=mgo_ase)
 
 # Load model once
 model = load_mace_model(device)
+batcher_kwargs: dict[str, Any] = {
+    "model": model,
+    "max_memory_scaler": MAX_MEMORY_SCALER,
+    "memory_scales_with": MEMORY_SCALES_WITH,
+}
 
 # Run all benchmarks
 log.info("=== Static benchmark ===")
-static_times = run_torchsim_static(N_STRUCTURES_STATIC, base_structure, model, device)
+static_batcher = ts.BinningAutoBatcher(**batcher_kwargs)
+static_times = time_runs(
+    "static",
+    N_STRUCTURES_STATIC,
+    lambda structures: ts.static(structures, model, autobatcher=static_batcher),
+)
 
 log.info("=== Relax benchmark ===")
-relax_times = run_torchsim_relax(N_STRUCTURES_RELAX, base_structure, model, device)
+relax_batcher = ts.InFlightAutoBatcher(**batcher_kwargs)
+relax_times = time_runs(
+    f"relax_{RELAX_STEPS}",
+    N_STRUCTURES_RELAX,
+    lambda structures: ts.optimize(
+        system=structures,
+        model=model,
+        optimizer=ts.optimizers.Optimizer.fire,
+        init_kwargs={
+            "cell_filter": ts.optimizers.cell_filters.CellFilter.frechet,
+            "constant_volume": False,
+            "hydrostatic_strain": True,
+        },
+        max_steps=RELAX_STEPS,
+        convergence_fn=ts.runners.generate_force_convergence_fn(
+            force_tol=1e-3,
+            include_cell_forces=True,
+        ),
+        autobatcher=relax_batcher,
+    ),
+)
 
 log.info("=== NVE benchmark ===")
-nve_times = run_torchsim_nve(N_STRUCTURES_NVE, base_structure, model, device)
+nve_times = time_runs("nve", N_STRUCTURES_NVE, md_run(ts.Integrator.nve))
 
 log.info("=== NVT benchmark ===")
-nvt_times = run_torchsim_nvt(N_STRUCTURES_NVT, base_structure, model, device)
+nvt_times = time_runs("nvt", N_STRUCTURES_NVT, md_run(ts.Integrator.nvt_nose_hoover))

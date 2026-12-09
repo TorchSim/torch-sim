@@ -47,6 +47,13 @@ N_steps = 20 if SMOKE_TEST else 2_000
 
 torch.manual_seed(42)
 
+
+def kinetic_energy(state):
+    return ts.calc_kinetic_energy(
+        masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
+    )
+
+
 # %% [markdown]
 """
 ## Lennard-Jones NVE
@@ -82,15 +89,11 @@ state = ts.nve_init(state=state, model=lj_model, kT=kT)
 
 for step in range(N_steps):
     if step % 100 == 0:
-        total_energy = state.energy + ts.calc_kinetic_energy(
-            masses=state.masses, momenta=state.momenta
-        )
+        total_energy = state.energy + kinetic_energy(state)
         print(f"Step {step}: Total energy: {total_energy.item():.4f} eV")
     state = ts.nve_step(state=state, model=lj_model, dt=dt)
 
-final_total_energy = state.energy + ts.calc_kinetic_energy(
-    masses=state.masses, momenta=state.momenta
-)
+final_total_energy = state.energy + kinetic_energy(state)
 print(f"Final total energy: {final_total_energy.item():.4f} eV")
 
 # %% [markdown]
@@ -137,16 +140,12 @@ state = ts.nve_init(state=state, model=mace_model, kT=kT)
 start_time = time.perf_counter()
 for step in range(N_steps):
     if step % 100 == 0:
-        total_energy = state.energy + ts.calc_kinetic_energy(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
+        total_energy = state.energy + kinetic_energy(state)
         print(f"Step {step}: Total energy: {total_energy.item():.4f} eV")
     state = ts.nve_step(state=state, model=mace_model, dt=dt)
 elapsed = time.perf_counter() - start_time
 
-final_total_energy = state.energy + ts.calc_kinetic_energy(
-    masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-)
+final_total_energy = state.energy + kinetic_energy(state)
 print(f"Final total energy: {final_total_energy.item():.4f} eV")
 print(f"Time taken: {elapsed:.2f} s, per step: {elapsed / N_steps:.4f} s")
 
@@ -229,6 +228,7 @@ to_gpa = UnitConversion.eV_per_Ang3_to_GPa
 dt = torch.tensor(0.001 * Units.time, device=device, dtype=dtype)  # 1 fs
 kT = torch.tensor(300 * Units.temperature, device=device, dtype=dtype)  # 300 K
 target_pressure = torch.tensor(0.0 * Units.pressure, device=device, dtype=dtype)
+npt_kwargs = dict(kT=kT, external_pressure=target_pressure)
 
 state = ts.npt_nose_hoover_isotropic_init(
     state=state, model=mace_model_stress, kT=kT, dt=dt
@@ -237,20 +237,12 @@ state = ts.npt_nose_hoover_isotropic_init(
 for step in range(N_steps_equilibration):
     if step % 100 == 0:
         temp = state.calc_kT() / Units.temperature
-        invariant = float(
-            ts.npt_nose_hoover_isotropic_invariant(
-                state, kT=kT, external_pressure=target_pressure
-            )
-        )
+        invariant = float(ts.npt_nose_hoover_isotropic_invariant(state, **npt_kwargs))
         print(
             f"Step {step}: Temperature: {temp.item():.4f} K, Invariant: {invariant:.4f}"
         )
     state = ts.npt_nose_hoover_isotropic_step(
-        state=state,
-        model=mace_model_stress,
-        dt=dt,
-        kT=kT,
-        external_pressure=target_pressure,
+        state=state, model=mace_model_stress, dt=dt, **npt_kwargs
     )
 
 # %%
@@ -261,36 +253,23 @@ state = ts.npt_nose_hoover_isotropic_init(
 for step in range(N_steps_npt):
     if step % 100 == 0:
         temp = state.calc_kT() / Units.temperature
-        invariant = float(
-            ts.npt_nose_hoover_isotropic_invariant(
-                state, kT=kT, external_pressure=target_pressure
-            )
+        invariant = float(ts.npt_nose_hoover_isotropic_invariant(state, **npt_kwargs))
+        pressure = to_gpa * ts.get_pressure(
+            state.stress, kinetic_energy(state), state.volume
         )
-        e_kin = ts.calc_kinetic_energy(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        pressure = float(ts.get_pressure(state.stress, e_kin, state.volume)) * to_gpa
         xx, yy, zz = torch.diag(state.current_cell[0])
         print(
             f"Step {step}: Temperature: {temp.item():.4f} K, Invariant: {invariant:.4f}, "
-            f"Pressure: {pressure:.3f} GPa, "
+            f"Pressure: {pressure.item():.3f} GPa, "
             f"Cell: [{xx.item():.4f}, {yy.item():.4f}, {zz.item():.4f}]"
         )
     state = ts.npt_nose_hoover_isotropic_step(
-        state=state,
-        model=mace_model_stress,
-        dt=dt,
-        kT=kT,
-        external_pressure=target_pressure,
+        state=state, model=mace_model_stress, dt=dt, **npt_kwargs
     )
 
 final_temp = state.calc_kT() / Units.temperature
 final_pressure = to_gpa * ts.get_pressure(
-    state.stress,
-    ts.calc_kinetic_energy(
-        masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-    ),
-    state.volume,
+    state.stress, kinetic_energy(state), state.volume
 )
 print(f"Final temperature: {final_temp.item():.4f} K")
 print(f"Final pressure: {final_pressure.item():.3f} GPa")
@@ -352,9 +331,7 @@ for step in range(num_steps):
     state = ts.nve_step(state=state, model=vacf_lj_model, dt=dt)
     reporter.report(state, step)
     if step % 1000 == 0 and not SMOKE_TEST:
-        total_energy = state.energy + ts.calc_kinetic_energy(
-            masses=state.masses, momenta=state.momenta
-        )
+        total_energy = state.energy + kinetic_energy(state)
         print(f"Step {step}: Total energy: {total_energy.item():.4f} eV")
 reporter.close()
 

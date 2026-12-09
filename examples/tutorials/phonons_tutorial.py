@@ -122,14 +122,8 @@ integrate the DOS on a Gamma-centered 20x20x20 q-point mesh.
 """
 
 # %%
-force_sets = []
-start_idx = 0
-for cell in supercells:
-    end_idx = start_idx + len(cell)
-    force_sets.append(results["forces"][start_idx:end_idx].detach().cpu().numpy())
-    start_idx = end_idx
-
-ph.forces = force_sets
+forces_per_cell = results["forces"].split([len(cell) for cell in supercells])
+ph.forces = [forces.detach().cpu().numpy() for forces in forces_per_cell]
 ph.produce_force_constants()
 
 ph.run_mesh(mesh, is_gamma_center=True)
@@ -168,15 +162,9 @@ diagonalizes the dynamical matrix at each.
 # %%
 try:
     import seekpath
-    from ase import Atoms
     from phonopy.phonon.band_structure import get_band_qpoints_and_path_connections
 
-    ase_atoms = Atoms(
-        symbols=atoms.symbols, positions=atoms.positions, cell=atoms.cell, pbc=True
-    )
-    seekpath_data = seekpath.get_path(
-        (ase_atoms.cell, ase_atoms.get_scaled_positions(), ase_atoms.numbers)
-    )
+    seekpath_data = seekpath.get_path((atoms.cell, atoms.scaled_positions, atoms.numbers))
 
     points = seekpath_data["point_coords"]
     path = [[points[start], points[end]] for start, end in seekpath_data["path"]]
@@ -208,15 +196,10 @@ which picks its own high-symmetry path (also via `seekpath`).
 if not SMOKE_TEST:
     import pymatviz as pmv
 
+    layout = dict(font={"size": 18}, width=800, height=600)
     fig_dos = pmv.phonon_dos(dos)
     fig_dos.update_traces(line_width=3)
-    fig_dos.update_layout(
-        xaxis_title="Frequency (THz)",
-        yaxis_title="DOS",
-        font={"size": 18},
-        width=800,
-        height=600,
-    )
+    fig_dos.update_layout(xaxis_title="Frequency (THz)", yaxis_title="DOS", **layout)
     fig_dos.show()
 
     ph.auto_band_structure(plot=False)
@@ -224,11 +207,7 @@ if not SMOKE_TEST:
         raise RuntimeError("Phonopy band_structure not available for plotting")
     fig_bands = pmv.phonon_bands(ph.band_structure, line_kwargs={"width": 3})
     fig_bands.update_layout(
-        xaxis_title="Wave Vector",
-        yaxis_title="Frequency (THz)",
-        font={"size": 18},
-        width=800,
-        height=600,
+        xaxis_title="Wave Vector", yaxis_title="Frequency (THz)", **layout
     )
     fig_bands.show()
 

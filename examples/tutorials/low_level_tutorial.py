@@ -195,35 +195,27 @@ gamma = 10 / MetalUnits.time  # Langevin friction coefficient (ps^-1)
 """
 Like the `fire` optimizer with unit cell filter, the `nvt_langevin` integrator accepts
 a model, state and config kwargs.
-"""
 
-# %% we'll also reinitialize the state to clean up the previous state
-state = ts.initialize_state(atoms_list, device=device, dtype=dtype)
-
-
-# %% [markdown]
-"""
 Here we can vary the temperature of the system over time and report it as we go. The
 `quantities.py` module provides a utility to compute quantities like temperature,
 kinetic energy, etc. Note that the temperature will not be stable here because the
 simulation is so short.
 """
 
-# %%
+# %% reinitialize the state to clean up the previous state
+state = ts.initialize_state(atoms_list, device=device, dtype=dtype)
 state = ts.nvt_langevin_init(state=state, model=model, kT=kT)
 
-initial_kT = kT
 for step in range(5 if SMOKE_TEST else 30):
-    current_kT = initial_kT * (1 + step / 30)
+    current_kT = kT * (1 + step / 30)
     state = ts.nvt_langevin_step(
         state=state, model=model, dt=dt, kT=current_kT, gamma=gamma
     )
     if step % 5 == 0:
-        temp_E_units = ts.calc_kT(
+        kT_now = ts.calc_kT(
             masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
         )
-        temp = temp_E_units / MetalUnits.temperature
-        print(f"{step=}: Temperature: {temp}")
+        print(f"{step=}: Temperature: {kT_now / MetalUnits.temperature}")
 
 
 # %% [markdown]

@@ -80,6 +80,28 @@ def draw_system(
     plt.gca().set_facecolor((1, 1, 1))
 
 
+def draw_raft(
+    positions: torch.Tensor,
+    box_size: torch.Tensor,
+    diameter: float,
+    marker_size: float,
+    color: list[float] | None = None,
+) -> None:
+    """Draw the small (A) and large (B) bubbles of a raft at their relative sizes."""
+    draw_system(positions[:N_2], float(box_size), diameter * marker_size, color)
+    draw_system(positions[N_2:], float(box_size), marker_size, color)
+
+
+def plot_mean_std(values: torch.Tensor, ylabel: str) -> None:
+    """Plot the mean and standard deviation over seeds against the diameter."""
+    mean, std = values.mean(dim=1), values.std(dim=1)
+    plt.plot(diameters, mean, linewidth=3)
+    plt.fill_between(diameters, mean + std, mean - std, alpha=0.4)
+    plt.xlim((0.4, 1.0))
+    plt.xlabel(r"$D$", fontsize=20)
+    plt.ylabel(ylabel, fontsize=20)
+
+
 # %% [markdown]
 """
 ## Soft Sphere potential
@@ -144,34 +166,47 @@ markersize = 260
 
 
 # %%
-def simulation(
-    diameter: torch.Tensor, seed: int = 42
+def relax(
+    diameter: torch.Tensor,
+    positions: torch.Tensor,
+    n_steps: int,
+    *,
+    compile_model: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Relax a bubble raft with gradient descent, return box size, energy, positions."""
     box_size = box_size_at_packing_fraction(diameter, packing_fraction)
-    cell = (torch.eye(3) * box_size).unsqueeze(0)
-    sigma = species_sigma(diameter)
     model = SoftSphereMultiModel(
         atomic_numbers=species,
-        sigma_matrix=sigma,
+        sigma_matrix=species_sigma(diameter),
         dtype=torch.float32,
         neighbor_list_fn=torch_nl_n2,
         retain_graph=True,
     )
-    # Use aot_eager backend as Inductor has issues with scatter operations (index_add/scatter_add)
-    model = typing.cast(SoftSphereMultiModel, torch.compile(model, backend="aot_eager"))
-    torch.manual_seed(seed)
-    R = torch.rand(N, 3) * box_size
+    if compile_model:
+        # Use aot_eager backend as Inductor has issues with scatter operations (index_add/scatter_add)
+        model = typing.cast(
+            SoftSphereMultiModel, torch.compile(model, backend="aot_eager")
+        )
     state = SimState(
-        positions=R,
+        positions=positions,
         masses=torch.ones(N),
-        cell=cell,
+        cell=(torch.eye(3) * box_size).unsqueeze(0),
         pbc=True,
         atomic_numbers=species,
     )
     state = gradient_descent_init(state, model)
-    for _ in range(simulation_steps):
+    for _ in range(n_steps):
         state = gradient_descent_step(state, model, pos_lr=0.1)
     return box_size, model(state)["energy"], state.positions
+
+
+def simulation(
+    diameter: torch.Tensor, seed: int = 42
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    torch.manual_seed(seed)
+    box_size = box_size_at_packing_fraction(diameter, packing_fraction)
+    positions = torch.rand(N, 3) * box_size
+    return relax(diameter, positions, simulation_steps, compile_model=True)
 
 
 # %% [markdown]
@@ -182,14 +217,13 @@ def simulation(
 plt.subplot(1, 2, 1)
 
 box_size, raft_energy, bubble_positions = simulation(torch.tensor(1.0))
-draw_system(bubble_positions, float(box_size), float(markersize))
+draw_raft(bubble_positions, box_size, 1.0, markersize)
 finalize_plot((1, 1))
 
 plt.subplot(1, 2, 2)
 
 box_size, raft_energy, bubble_positions = simulation(torch.tensor(0.8))
-draw_system(bubble_positions[:N_2], float(box_size), 0.8 * markersize)
-draw_system(bubble_positions[N_2:], float(box_size), float(markersize))
+draw_raft(bubble_positions, box_size, 0.8, markersize)
 finalize_plot((2, 1))
 # %% [markdown]
 """
@@ -209,32 +243,15 @@ for i, d in enumerate(diameters):
         bubble_positions_tensor[i, j] = bubble_positions
     print(f"Finished simulation for diameter {d}, final energy: {raft_energy.detach()}")
 # %%
-U_mean = torch.mean(raft_energy_tensor, dim=1)
-U_std = torch.std(raft_energy_tensor, dim=1)
-plt.plot(diameters.detach().numpy(), U_mean, linewidth=3)
-plt.fill_between(diameters.detach().numpy(), U_mean + U_std, U_mean - U_std, alpha=0.4)
-
-plt.xlim((0.4, 1.0))
-plt.xlabel(r"$D$", fontsize=20)
-plt.ylabel(r"$U$", fontsize=20)
+plot_mean_std(raft_energy_tensor, r"$U$")
 plt.show()
 # %%
-ms = 185
+U_mean = raft_energy_tensor.mean(dim=1)
 for i, d in enumerate(diameters):
     plt.subplot(2, 5, i + 1)
-    c = min(1, max(0, (U_mean[i].detach().numpy() - 0.4) * 4))
-    color = [c, 0, 1 - c]
-    draw_system(
-        bubble_positions_tensor[i, 0, :N_2].detach().numpy(),
-        float(box_size_tensor[i, 0]),
-        float(d * ms),
-        color=color,
-    )
-    draw_system(
-        bubble_positions_tensor[i, 0, N_2:].detach().numpy(),
-        float(box_size_tensor[i, 0]),
-        float(ms),
-        color=color,
+    c = min(1, max(0, (U_mean[i].item() - 0.4) * 4))
+    draw_raft(
+        bubble_positions_tensor[i, 0], box_size_tensor[i, 0], d.item(), 185, [c, 0, 1 - c]
     )
 
 finalize_plot((2, 1))
@@ -244,7 +261,6 @@ finalize_plot((2, 1))
 ## Meta-optimization with differentiable simulation.
 """
 # %%
-
 short_simulation_steps = 10
 
 
@@ -252,27 +268,7 @@ def short_simulation(
     diameter: torch.Tensor, R: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     diameter = diameter.requires_grad_(True)
-    box_size = box_size_at_packing_fraction(diameter, packing_fraction)
-    cell = (torch.eye(3) * box_size).unsqueeze(0)
-    sigma = species_sigma(diameter)
-    model = SoftSphereMultiModel(
-        atomic_numbers=species,
-        sigma_matrix=sigma,
-        dtype=torch.float32,
-        neighbor_list_fn=torch_nl_n2,
-        retain_graph=True,
-    )
-    state = SimState(
-        positions=R,
-        masses=torch.ones(N),
-        cell=cell,
-        pbc=True,
-        atomic_numbers=species,
-    )
-    state = gradient_descent_init(state, model)
-    for _ in range(short_simulation_steps):
-        state = gradient_descent_step(state, model, pos_lr=0.1)
-    energy = model(state)["energy"]
+    _, energy, _ = relax(diameter, R, short_simulation_steps)
     (dU_dd,) = torch.autograd.grad(energy, diameter, create_graph=True)
     return energy, dU_dd
 
@@ -285,25 +281,8 @@ for i, d in enumerate(diameters):
 
 # %%
 plt.subplot(2, 1, 1)
-dU_dD = dU_dD.detach()
-dU_mean = torch.mean(dU_dD, dim=1)
-dU_std = torch.std(dU_dD, dim=1)
-plt.plot(diameters.detach().numpy(), dU_mean, linewidth=3)
-plt.fill_between(
-    diameters.detach().numpy(), dU_mean + dU_std, dU_mean - dU_std, alpha=0.4
-)
-
-
-plt.xlim((0.4, 1.0))
-plt.xlabel(r"$D$", fontsize=20)
-plt.ylabel(r"$\langle{dU}/{dD}\rangle$", fontsize=20)
-
+plot_mean_std(dU_dD.detach(), r"$\langle{dU}/{dD}\rangle$")
 plt.subplot(2, 1, 2)
-plt.plot(diameters.detach().numpy(), U_mean, linewidth=3)
-plt.fill_between(diameters.detach().numpy(), U_mean + U_std, U_mean - U_std, alpha=0.4)
-
-plt.xlim((0.4, 1.0))
-plt.xlabel(r"$D$", fontsize=20)
-plt.ylabel(r"$U$", fontsize=20)
+plot_mean_std(raft_energy_tensor, r"$U$")
 
 finalize_plot((1, 1))

@@ -43,12 +43,11 @@ from torch_sim.io import atoms_to_state
 
 
 SIZES = range(2, 8)
-DTYPES = [torch.float32, torch.float64]
 N_STEPS = 100
 TEMPERATURE = 300.0
 TIMESTEP = 0.001
 N_FORWARD_CALLS = 100
-MAX_ATOMS = {"mace": 7000, "fairchem": 3000}
+MAX_ATOMS = {"mace": 7000}
 
 
 def parse_args() -> argparse.Namespace:
@@ -56,7 +55,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Benchmark ASE vs torch-sim MD")
     parser.add_argument(
         "--model",
-        choices=["mace", "fairchem"],
+        choices=["mace"],
         default="mace",
         help="Model to benchmark.",
     )
@@ -143,29 +142,29 @@ def load_model(
     dtype: torch.dtype,
 ) -> tuple[Any, Any]:
     """Return (torchsim_model, ase_calculator)."""
-    if model_type == "mace":
-        from mace.calculators.foundations_models import (
-            download_mace_mp_checkpoint,
-            mace_mp,
-        )
-
-        from torch_sim.models.mace import MaceModel
-
-        path = model_path or "small-0b"  # MACE-MP-0b small
-        local_path = download_mace_mp_checkpoint(path)
-        dtype_str = str(dtype).split(".")[-1]
-        model = MaceModel(model=local_path, device=device, dtype=dtype, enable_cueq=False)
-        calculator = mace_mp(
-            model=local_path,
-            device=str(device),
-            default_dtype=dtype_str,
-            dispersion=False,
-        )
-
-    else:
+    if model_type != "mace":
         raise ValueError(f"Unknown model type: {model_type}")
+    from mace.calculators.foundations_models import download_mace_mp_checkpoint, mace_mp
 
+    from torch_sim.models.mace import MaceModel
+
+    local_path = download_mace_mp_checkpoint(model_path or "small-0b")  # MACE-MP-0b small
+    model = MaceModel(model=local_path, device=device, dtype=dtype, enable_cueq=False)
+    calculator = mace_mp(
+        model=local_path,
+        device=str(device),
+        default_dtype=str(dtype).removeprefix("torch."),
+        dispersion=False,
+    )
     return model, calculator
+
+
+def batch_size_for(atoms: Any, max_atoms: int) -> int:
+    """Number of copies of atoms that fit in max_atoms (at least 1)."""
+    n_atoms = len(atoms)
+    batch_size = max(1, max_atoms // n_atoms)
+    print(f"    batch_size={batch_size} ({batch_size * n_atoms} total atoms)")
+    return batch_size
 
 
 def run_ase_md(atoms: Any, calculator: Any, n_steps: int) -> float:
@@ -190,9 +189,7 @@ def run_torchsim_md(
     max_atoms: int,
 ) -> float:
     """Run torch-sim batched NVT-Langevin. Returns wall time per system in seconds."""
-    n_atoms = len(atoms)
-    batch_size = max(1, max_atoms // n_atoms)
-    print(f"    batch_size={batch_size} ({batch_size * n_atoms} total atoms)")
+    batch_size = batch_size_for(atoms, max_atoms)
 
     t0 = time.perf_counter()
     ts.integrate(
@@ -214,9 +211,7 @@ def run_forward_passes(
     max_atoms: int,
 ) -> float:
     """Time raw model forward passes. Returns wall time per (system * call)."""
-    n_atoms = len(atoms)
-    batch_size = max(1, max_atoms // n_atoms)
-    print(f"    batch_size={batch_size} ({batch_size * n_atoms} total atoms)")
+    batch_size = batch_size_for(atoms, max_atoms)
 
     state = atoms_to_state([atoms] * batch_size, device=model.device, dtype=model.dtype)
 
@@ -258,15 +253,14 @@ def _benchmark_size(
         "n_steps": args.n_steps,
     }
 
-    if not args.skip_ase:
+    if args.skip_ase:
+        row["ase_total_s"] = row["ase_s_per_step"] = None
+    else:
         print("  ASE Langevin...")
         ase_time = run_ase_md(atoms, calculator, args.n_steps)
         row["ase_total_s"] = round(ase_time, 4)
         row["ase_s_per_step"] = round(ase_time / args.n_steps, 6)
         print(f"    {ase_time:.3f}s total, {ase_time / args.n_steps:.5f}s/step")
-    else:
-        row["ase_total_s"] = None
-        row["ase_s_per_step"] = None
 
     clear_gpu_memory()
     report_gpu_memory("pre-torchsim")
@@ -285,7 +279,7 @@ def _benchmark_size(
     row["fwd_median_s_per_system"] = round(fwd_time, 8)
     print(f"    {fwd_time * 1000:.3f}ms/system (median)")
 
-    if not args.skip_ase and row["ase_total_s"] is not None:
+    if row["ase_total_s"] is not None:
         row["ts_speedup_vs_ase"] = round(row["ase_total_s"] / ts_time, 2)
 
     return row
@@ -320,7 +314,6 @@ def main() -> None:
     """Entry point."""
     args = parse_args()
     device = torch.device(args.device)
-    dtypes = [torch.float32 if d == "float32" else torch.float64 for d in args.dtypes]
     max_atoms = args.max_atoms or MAX_ATOMS.get(args.model, 3000)
 
     print(f"Benchmarking {args.model} on {device}")
@@ -331,8 +324,8 @@ def main() -> None:
 
     all_results: list[dict[str, Any]] = []
 
-    for dtype in dtypes:
-        dtype_str = str(dtype).split(".")[-1]
+    for dtype_str in args.dtypes:
+        dtype = getattr(torch, dtype_str)
         print(f"\n=== dtype={dtype_str} ===")
         clear_gpu_memory()
 

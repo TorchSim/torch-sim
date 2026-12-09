@@ -60,6 +60,12 @@ mace_model = MaceModel(model=mace, device=device, dtype=dtype, compute_forces=Tr
 fmax = 0.05  # force convergence threshold in eV/Å
 prng = np.random.Generator(np.random.PCG64(seed=42))
 
+
+def rattled(atoms):
+    atoms.positions += 0.1 * prng.normal(size=atoms.positions.shape)
+    return atoms
+
+
 # %% [markdown]
 """
 Outside of CI we relax 100 initial structures from the WBM dataset (via
@@ -72,25 +78,17 @@ if not SMOKE_TEST:
     try:
         from matbench_discovery.data import DataFiles, ase_atoms_from_zip
 
-        n_structures_to_relax = 100
-        ase_atoms_list = ase_atoms_from_zip(
-            DataFiles.wbm_initial_atoms.path, limit=n_structures_to_relax
-        )
+        ase_atoms_list = ase_atoms_from_zip(DataFiles.wbm_initial_atoms.path, limit=100)
     except ImportError:
         print("matbench_discovery not available, using synthetic structures")
-        n_structures_to_relax = 10
-        ase_atoms_list = []
-        for _ in range(n_structures_to_relax):
-            atoms = bulk("Al", "fcc", a=4.05).repeat((2, 2, 2))
-            atoms.positions += 0.1 * prng.normal(size=atoms.positions.shape)
-            ase_atoms_list.append(atoms)
+        ase_atoms_list = [
+            rattled(bulk("Al", "fcc", a=4.05).repeat((2, 2, 2))) for _ in range(10)
+        ]
 else:
-    n_structures_to_relax = 2
-    al_atoms = bulk("Al", "fcc", a=4.05)
-    al_atoms.positions += 0.1 * prng.normal(size=al_atoms.positions.shape)
-    fe_atoms = bulk("Fe", "bcc", a=2.86).repeat((2, 2, 2))
-    fe_atoms.positions += 0.1 * prng.normal(size=fe_atoms.positions.shape)
-    ase_atoms_list = [al_atoms, fe_atoms]
+    ase_atoms_list = [
+        rattled(bulk("Al", "fcc", a=4.05)),
+        rattled(bulk("Fe", "bcc", a=2.86).repeat((2, 2, 2))),
+    ]
 
 print(f"Relaxing {len(ase_atoms_list):,} structures")
 
@@ -222,9 +220,10 @@ elastic_tensor = ts.elastic.calculate_elastic_tensor(
 )
 elastic_tensor = elastic_tensor * unit_conv.eV_per_Ang3_to_GPa
 
-elastic_tensor_np = elastic_tensor.detach().cpu().numpy()
 print("Elastic tensor (GPa):")
-print("\n".join("  ".join(f"{val:10.4f}" for val in row) for row in elastic_tensor_np))
+print(
+    "\n".join("  ".join(f"{val:10.4f}" for val in row) for row in elastic_tensor.tolist())
+)
 
 # %% [markdown]
 """
