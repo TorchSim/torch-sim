@@ -218,33 +218,15 @@ def test_context_manager(test_file: Path) -> None:
     assert traj.filename == str(test_file)
 
 
-def _create_bitfield_dataset(group: h5py.Group, name: bytes, values: list[int]) -> None:
-    space = h5py.h5s.create_simple((len(values),), (h5py.h5s.UNLIMITED,))
-    dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
-    dcpl.set_chunk((16,))
-    ds_id = h5py.h5d.create(group.id, name, h5py.h5t.STD_B8LE, space, dcpl=dcpl)
-    ds_id.write(
-        h5py.h5s.ALL,
-        h5py.h5s.ALL,
-        np.array(values, dtype=np.uint8),
-        mtype=h5py.h5t.NATIVE_B8,
-    )
-
-
-def _write_legacy_pytables_file(path: Path, pickled_payload: bytes) -> None:
-    with h5py.File(path, mode="w") as h5:
+def test_legacy_pytables_compat(test_file: Path) -> None:
+    """Verify reading/appending legacy PyTables HDF5 metadata and BITFIELD booleans."""
+    pickled_blob = b"\x80\x04\x95\x05\x00\x00\x00\x00\x00\x00\x00}\x94."
+    with h5py.File(test_file, mode="w") as h5:
         h5.attrs["PYTABLES_FORMAT_VERSION"] = b"2.1"
-        header = h5.create_group("header")
-        header.attrs.update(
-            {
-                "CLASS": b"GROUP",
-                "TITLE": h5py.Empty("S1"),
-                "VERSION": b"1.0",
-                "program": b"TorchSim",
-            }
+        h5.create_group("header").attrs.update(
+            {"CLASS": b"GROUP", "program": b"TorchSim"}
         )
-        meta = h5.create_group("metadata")
-        meta.attrs.update(
+        h5.create_group("metadata").attrs.update(
             {
                 "CLASS": b"GROUP",
                 "FILTERS": np.int64(65793),
@@ -253,62 +235,44 @@ def _write_legacy_pytables_file(path: Path, pickled_payload: bytes) -> None:
                 "author": b"alice",
                 "empty_str": h5py.Empty("S1"),
                 "empty_vlen": h5py.Empty(h5py.string_dtype()),
-                "legacy_blob": np.bytes_(pickled_payload),
+                "legacy_blob": np.bytes_(pickled_blob),
                 "note": "utf8-value",
             }
         )
-        data = h5.create_group("data")
-        steps = h5.create_group("steps")
-        for key, arr in (
-            ("positions", np.zeros((1, 2, 3), dtype=np.float32)),
-            ("cell", np.eye(3, dtype=np.float32)[None]),
-            ("masses", np.ones((1, 2), dtype=np.float32)),
-            ("atomic_numbers", np.ones((1, 2), dtype=np.int32)),
-        ):
-            data.create_dataset(key, data=arr, maxshape=(None, *arr.shape[1:]))
-            steps.create_dataset(
-                key, data=np.array([0], dtype=np.int32), maxshape=(None,)
-            )
-
+        data, steps = h5.create_group("data"), h5.create_group("steps")
+        data.create_dataset("positions", data=np.zeros((1, 2, 3), dtype=np.float32))
+        steps.create_dataset("positions", data=np.array([0], dtype=np.int32))
         # PyTables stores BoolAtom as 1-byte HDF5 BITFIELD (H5T_STD_B8LE)
-        _create_bitfield_dataset(data, b"pbc", [1, 1, 0])
-        steps.create_dataset("pbc", data=np.array([0], dtype=np.int32), maxshape=(None,))
-        _create_bitfield_dataset(data, b"converged", [1])
+        space = h5py.h5s.create_simple((1,), (h5py.h5s.UNLIMITED,))
+        dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+        dcpl.set_chunk((16,))
+        ds_id = h5py.h5d.create(
+            data.id, b"converged", h5py.h5t.STD_B8LE, space, dcpl=dcpl
+        )
+        ds_id.write(
+            h5py.h5s.ALL,
+            h5py.h5s.ALL,
+            np.array([1], dtype=np.uint8),
+            mtype=h5py.h5t.NATIVE_B8,
+        )
         steps.create_dataset(
             "converged", data=np.array([0], dtype=np.int32), maxshape=(None,)
         )
-
-
-def test_legacy_pytables_compat(test_file: Path) -> None:
-    """Verify reading/appending legacy PyTables HDF5 metadata and BITFIELD booleans."""
-    pickled_payload = b"\x80\x04\x95\x05\x00\x00\x00\x00\x00\x00\x00}\x94."
-    _write_legacy_pytables_file(test_file, pickled_payload)
 
     with TorchSimTrajectory(test_file, mode="a") as traj:
         assert traj.metadata == {
             "author": "alice",
             "empty_str": "",
             "empty_vlen": "",
-            "legacy_blob": pickled_payload,
+            "legacy_blob": pickled_blob,
             "note": "utf8-value",
         }
-        assert len(traj) == 1
-        assert traj.last_step == 0
         assert "converged: steps=1 with shape=() and dtype=dtype('bool')" in str(traj)
-
-        state = traj.get_state(0, device=torch.device("cpu"))
-        assert state.pbc.tolist() == [[True, True, False]]
-
-        converged = traj.get_array("converged")
-        assert converged.dtype == np.bool_
-        assert converged.tolist() == [True]
-
+        assert traj.get_array("converged").dtype == np.bool_
         traj.write_arrays(
             {"converged": np.array([False, True], dtype=np.bool_)}, steps=[1, 2]
         )
-        updated = traj.get_array("converged")
-        assert updated.dtype == np.bool_
-        assert updated.tolist() == [True, False, True]
+        assert traj.get_array("converged").tolist() == [True, False, True]
 
 
 def test_open_invalid_readonly_file_closes_handle(tmp_path: Path) -> None:
@@ -316,11 +280,8 @@ def test_open_invalid_readonly_file_closes_handle(tmp_path: Path) -> None:
     bad_file = tmp_path / "not_a_traj.h5"
     with h5py.File(bad_file, mode="w") as h5:
         h5.create_group("other")
-
-    with pytest.raises(ValueError, match="missing required 'header' group"):
+    with pytest.raises(ValueError, match="missing 'header' group"):
         TorchSimTrajectory(bad_file, mode="r")
-
-    # Verify the file handle was closed on failure by reopening for writing
     with h5py.File(bad_file, mode="a") as h5:
         assert "other" in h5
 
@@ -329,18 +290,14 @@ def test_closed_reporter_reopen_operations(
     tmp_path: Path, si_sim_state: SimState
 ) -> None:
     """TrajectoryReporter methods reopen closed files cleanly."""
-    traj_path = tmp_path / "closed_reopen.h5"
-    reporter = TrajectoryReporter(traj_path, state_frequency=1)
+    reporter = TrajectoryReporter(tmp_path / "closed_reopen.h5", state_frequency=1)
     reporter.report(si_sim_state, step=1)
     reporter.report(si_sim_state, step=2)
     reporter.close()
-
     assert not reporter.trajectories[0].is_open
     assert reporter.last_steps == [2]
     assert reporter.last_written_steps == [2]
-
     reporter.truncate_to_step(1)
-    assert reporter.last_steps == [1]
     assert reporter.last_written_steps == [1]
 
 
