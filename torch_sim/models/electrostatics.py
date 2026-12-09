@@ -51,9 +51,7 @@ def _direct_coulomb_result(
     j = system_start[i] + torch.arange(i.shape[0], device=dev) - block_start[i]
     mapping = torch.stack([i, j])[:, i != j]
     edge_index, neighbor_ptr, unit_shifts = transforms.build_csr_neighbor_list(
-        mapping,
-        mapping.new_zeros(mapping.shape[1], 3),
-        state.n_atoms,
+        mapping, mapping.new_zeros(mapping.shape[1], 3), state.n_atoms
     )
     per_atom_energy, forces = coulomb_energy_forces(
         positions=state.positions,
@@ -103,18 +101,70 @@ def _masked_forward(
     return results
 
 
-def _check_nonperiodic_cell_vectors(state: SimState) -> None:
-    """Raise if a partially periodic state has a zero cell vector on a non-periodic axis.
+def _aperiodic_result(
+    model: ModelInterface, state: SimState
+) -> dict[str, torch.Tensor] | None:
+    """Ewald and PME results for states with non-periodic systems, else None.
 
-    Ewald and PME treat the non-periodic axis as a periodic one padded with vacuum,
-    so it needs a cell vector whose length sets that vacuum.
+    Systems without any periodic axis get the bare Coulomb sum. Ewald and PME treat
+    a non-periodic axis of a partially periodic system as a periodic one padded with
+    vacuum, so it needs a non-zero cell vector whose length sets that vacuum.
     """
+    if not state.pbc.any():
+        return _direct_coulomb_result(
+            state,
+            model.dtype,
+            compute_forces=model.compute_forces,
+            compute_stress=model.compute_stress,
+        )
+    if not (has_pbc := state.pbc.any(dim=1)).all():
+        return _masked_forward(model, state, has_pbc)
     zero_vectors = (state.row_vector_cell == 0).all(dim=-1) & ~state.pbc
     if zero_vectors.any():
         raise ValueError(
             "Ewald and PME cannot compute valid values for a partially periodic "
             "state with a zero cell vector on a non-periodic axis."
         )
+    return None
+
+
+def _csr_neighbor_list(
+    model: DSFCoulombModel | EwaldModel | PMEModel, state: SimState
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The model's neighbor list in the CSR form the nvalchemiops kernels take."""
+    edge_index, _, unit_shifts = model.neighbor_list_fn(
+        state.positions, state.row_vector_cell, state.pbc, model.cutoff, state.system_idx
+    )
+    return transforms.build_csr_neighbor_list(edge_index, unit_shifts, state.n_atoms)
+
+
+def _results(
+    model: DSFCoulombModel | EwaldModel | PMEModel,
+    state: SimState,
+    out: torch.Tensor | tuple[torch.Tensor, ...],
+    *,
+    per_atom_energy: bool,
+) -> dict[str, torch.Tensor]:
+    """Detached results in eV units and the model dtype from nvalchemiops outputs.
+
+    nvalchemiops returns the negative strain-gradient virial; TorchSim stress
+    follows dE / dstrain / volume, matching ASE and other TorchSim models.
+    """
+    if not isinstance(out, tuple):
+        out = (out,)
+    energy = out[0] * UnitConversion.e2_per_Ang_to_eV
+    if per_atom_energy:
+        system_energy = torch.zeros(
+            state.n_systems, dtype=torch.float64, device=state.device
+        )
+        energy = system_energy.scatter_add(0, state.system_idx.long(), energy)
+    results = {"energy": energy}
+    if model.compute_forces:
+        results["forces"] = out[1] * UnitConversion.e2_per_Ang_to_eV
+    if model.compute_stress:
+        volumes = state.volume[:, None, None]
+        results["stress"] = -(out[-1] * UnitConversion.e2_per_Ang_to_eV) / volumes
+    return {key: val.to(model.dtype).detach() for key, val in results.items()}
 
 
 class DSFCoulombModel(ModelInterface):
@@ -176,49 +226,25 @@ class DSFCoulombModel(ModelInterface):
         if not state.has_extras("partial_charges"):
             raise ValueError("Partial charges are required for DSF Coulomb summation.")
 
-        charges = state.partial_charges
-        edge_index, _system_mapping, unit_shifts = self.neighbor_list_fn(
-            state.positions,
-            state.row_vector_cell,
-            state.pbc,
-            self.cutoff,
-            state.system_idx,
+        edge_index, neighbor_ptr, unit_shifts = _csr_neighbor_list(self, state)
+        out = dsf_coulomb(
+            positions=state.positions,
+            charges=state.partial_charges,
+            cutoff=self.cutoff,
+            alpha=self.alpha,
+            neighbor_list=edge_index,
+            neighbor_ptr=neighbor_ptr,
+            unit_shifts=unit_shifts,
+            cell=state.row_vector_cell.contiguous(),
+            batch_idx=state.system_idx.to(torch.int32),
+            compute_forces=self._compute_forces,
+            compute_virial=self._compute_stress,
+            num_systems=state.n_systems,
         )
-        edge_index, neighbor_ptr, unit_shifts = transforms.build_csr_neighbor_list(
-            edge_index,
-            unit_shifts,
-            state.positions.shape[0],
-        )
-        cell = state.row_vector_cell.contiguous()
-        dsf_args: dict = {
-            "positions": state.positions,
-            "charges": charges,
-            "cutoff": self.cutoff,
-            "alpha": self.alpha,
-            "neighbor_list": edge_index,
-            "neighbor_ptr": neighbor_ptr,
-            "unit_shifts": unit_shifts,
-            "cell": cell,
-            "batch_idx": state.system_idx.to(torch.int32),
-            "compute_forces": self._compute_forces,
-            "compute_virial": self._compute_stress,
-            "num_systems": state.n_systems,
-        }
-        out = dsf_coulomb(**dsf_args)
-        if not isinstance(out, tuple):
-            out = (out,)
-        energy = (out[0] * UnitConversion.e2_per_Ang_to_eV).to(self._dtype).detach()
-        results: dict[str, torch.Tensor] = {"energy": energy}
-        if self._compute_forces:
-            forces = out[1] * UnitConversion.e2_per_Ang_to_eV  # ty: ignore[index-out-of-bounds]
-            results["forces"] = forces.to(self._dtype).detach()
-        if self._compute_stress:
-            volumes = state.volume.unsqueeze(-1).unsqueeze(-1)
-            # nvalchemiops returns the negative strain-gradient virial; TorchSim stress
-            # follows dE / dstrain / volume, matching ASE and other TorchSim models.
-            stress = -(out[-1] * UnitConversion.e2_per_Ang_to_eV) / volumes
-            stress = torch.where(volumes > 0, stress, torch.zeros_like(stress))
-            results["stress"] = stress.to(self._dtype).detach()
+        results = _results(self, state, out, per_atom_energy=False)
+        if self._compute_stress:  # zero-volume (molecule) cells get zero stress
+            has_volume = state.volume[:, None, None] > 0
+            results["stress"] = torch.where(has_volume, results["stress"], 0)
         return results
 
 
@@ -287,38 +313,15 @@ class EwaldModel(ModelInterface):
         """
         if not state.has_extras("partial_charges"):
             raise ValueError("Partial charges are required for Ewald summation.")
-
-        if not state.pbc.any():
-            return _direct_coulomb_result(
-                state,
-                self._dtype,
-                compute_forces=self._compute_forces,
-                compute_stress=self._compute_stress,
-            )
-        if not (has_pbc := state.pbc.any(dim=1)).all():
-            return _masked_forward(self, state, has_pbc)
-        if not state.pbc.all():
-            _check_nonperiodic_cell_vectors(state)
-        charges = state.partial_charges
-        edge_index, _system_mapping, unit_shifts = self.neighbor_list_fn(
-            state.positions,
-            state.row_vector_cell,
-            state.pbc,
-            self.cutoff,
-            state.system_idx,
-        )
-        edge_index, neighbor_ptr, unit_shifts = transforms.build_csr_neighbor_list(
-            edge_index,
-            unit_shifts,
-            state.positions.shape[0],
-        )
-        cell = state.row_vector_cell.contiguous()
+        if (results := _aperiodic_result(self, state)) is not None:
+            return results
+        edge_index, neighbor_ptr, unit_shifts = _csr_neighbor_list(self, state)
         # The real-space cutoff is fixed, so alpha and k_cutoff follow from accuracy
         log_accuracy = math.log(self.accuracy)
         out = ewald_summation(
             positions=state.positions,
-            charges=charges,
-            cell=cell,
+            charges=state.partial_charges,
+            cell=state.row_vector_cell.contiguous(),
             alpha=math.sqrt(-log_accuracy) / self.cutoff,
             k_cutoff=-2.0 * log_accuracy / self.cutoff,
             neighbor_list=edge_index,
@@ -331,29 +334,13 @@ class EwaldModel(ModelInterface):
             pbc=state.pbc,
             slab_correction=not state.pbc.all(),
         )
-        if not isinstance(out, tuple):
-            out = (out,)
-        per_atom_energy = out[0] * UnitConversion.e2_per_Ang_to_eV
-        dev = state.positions.device
-        energy = torch.zeros(state.n_systems, dtype=torch.float64, device=dev)
-        energy.scatter_add_(0, state.system_idx.long(), per_atom_energy)
-        results: dict[str, torch.Tensor] = {
-            "energy": energy.to(self._dtype).detach(),
-        }
-        if self._compute_forces:
-            forces = out[1] * UnitConversion.e2_per_Ang_to_eV
-            results["forces"] = forces.to(self._dtype).detach()
-        if self._compute_stress:
-            volumes = state.volume.unsqueeze(-1).unsqueeze(-1)
-            # nvalchemiops returns the negative strain-gradient virial; TorchSim stress
-            # follows dE / dstrain / volume, matching ASE and other TorchSim models.
-            stress = -(out[-1] * UnitConversion.e2_per_Ang_to_eV) / volumes
-            # A batch shares one k-space grid, which can give a small cell a 0/0 virial
-            if state.n_systems > 1:
-                non_finite = ~torch.isfinite(stress).all(dim=(1, 2))
-                for sys_idx in non_finite.nonzero().flatten().tolist():
-                    stress[sys_idx] = self(state[sys_idx])["stress"][0]
-            results["stress"] = stress.to(self._dtype).detach()
+        results = _results(self, state, out, per_atom_energy=True)
+        # A batch shares one k-space grid, which can give a small cell a 0/0 virial
+        if self._compute_stress and state.n_systems > 1:
+            stress = results["stress"]
+            non_finite = ~torch.isfinite(stress).all(dim=(1, 2))
+            for sys_idx in non_finite.nonzero().flatten().tolist():
+                stress[sys_idx] = self(state[sys_idx])["stress"][0]
         return results
 
 
@@ -432,37 +419,14 @@ class PMEModel(ModelInterface):
         """
         if not state.has_extras("partial_charges"):
             raise ValueError("Partial charges are required for PME summation.")
-
-        if not state.pbc.any():
-            return _direct_coulomb_result(
-                state,
-                self._dtype,
-                compute_forces=self._compute_forces,
-                compute_stress=self._compute_stress,
-            )
-        if not (has_pbc := state.pbc.any(dim=1)).all():
-            return _masked_forward(self, state, has_pbc)
-        if not state.pbc.all():
-            _check_nonperiodic_cell_vectors(state)
-        charges = state.partial_charges
-        edge_index, _system_mapping, unit_shifts = self.neighbor_list_fn(
-            state.positions,
-            state.row_vector_cell,
-            state.pbc,
-            self.cutoff,
-            state.system_idx,
-        )
-        edge_index, neighbor_ptr, unit_shifts = transforms.build_csr_neighbor_list(
-            edge_index,
-            unit_shifts,
-            state.positions.shape[0],
-        )
-        cell = state.row_vector_cell.contiguous()
+        if (results := _aperiodic_result(self, state)) is not None:
+            return results
+        edge_index, neighbor_ptr, unit_shifts = _csr_neighbor_list(self, state)
         batch_idx = state.system_idx.to(torch.int32) if state.n_systems > 1 else None
         pme_kwargs: dict = {
             "positions": state.positions,
-            "charges": charges,
-            "cell": cell,
+            "charges": state.partial_charges,
+            "cell": state.row_vector_cell.contiguous(),
             # The real-space cutoff is fixed, so alpha follows from accuracy
             "alpha": math.sqrt(-math.log(self.accuracy)) / self.cutoff,
             "neighbor_list": edge_index,
@@ -481,22 +445,4 @@ class PMEModel(ModelInterface):
         if self.mesh_dimensions is not None:
             pme_kwargs["mesh_dimensions"] = self.mesh_dimensions
         out = particle_mesh_ewald(**pme_kwargs)
-        if not isinstance(out, tuple):
-            out = (out,)
-        per_atom_energy = out[0] * UnitConversion.e2_per_Ang_to_eV
-        dev = state.positions.device
-        energy = torch.zeros(state.n_systems, dtype=torch.float64, device=dev)
-        energy.scatter_add_(0, state.system_idx.long(), per_atom_energy)
-        results: dict[str, torch.Tensor] = {
-            "energy": energy.to(self._dtype).detach(),
-        }
-        if self._compute_forces:
-            forces = out[1] * UnitConversion.e2_per_Ang_to_eV
-            results["forces"] = forces.to(self._dtype).detach()
-        if self._compute_stress:
-            volumes = state.volume.unsqueeze(-1).unsqueeze(-1)
-            # nvalchemiops returns the negative strain-gradient virial; TorchSim stress
-            # follows dE / dstrain / volume, matching ASE and other TorchSim models.
-            stress = -(out[-1] * UnitConversion.e2_per_Ang_to_eV) / volumes
-            results["stress"] = stress.to(self._dtype).detach()
-        return results
+        return _results(self, state, out, per_atom_energy=True)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import functools
 import math
-import traceback
 from typing import TYPE_CHECKING
 
 import pytest
@@ -13,7 +12,11 @@ from ase.build import bulk, graphene, molecule
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
-from tests.models.conftest import make_validate_model_outputs_test
+from tests.models.conftest import (
+    finite_difference_forces,
+    finite_strain_stress,
+    make_validate_model_outputs_test,
+)
 from torch_sim.units import UnitConversion
 
 
@@ -25,35 +28,42 @@ if TYPE_CHECKING:
 
 try:
     from torch_sim.models.electrostatics import DSFCoulombModel, EwaldModel, PMEModel
-
-    _IMPORT_ERROR: str | None = None
-except (ImportError, OSError, RuntimeError):
-    _IMPORT_ERROR = traceback.format_exc()
+except (ImportError, OSError, RuntimeError) as exc:
+    # skip at module level: the parametrize lists below reference the model classes
+    pytest.skip(f"nvalchemiops not installed: {exc}", allow_module_level=True)
 
 pytestmark = [
-    pytest.mark.skipif(
-        _IMPORT_ERROR is not None, reason=f"nvalchemiops not installed: {_IMPORT_ERROR}"
-    ),
     # TODO: nvalchemiops deprecated the direct-output flags EwaldModel and PMEModel
     # pass; switch them to autograd forces and stress, then drop this filter
     pytest.mark.filterwarnings("ignore:The direct-output flags:DeprecationWarning"),
 ]
 
 
-def _make_charged_state(
-    device: torch.device = DEVICE,
-    dtype: torch.dtype = DTYPE,
-    repeat: int = 1,
-) -> ts.SimState:
-    """Build a small NaCl-like state with alternating +1/-1 site charges."""
-    atoms = bulk("NaCl", crystalstructure="rocksalt", a=5.64, cubic=True).repeat(repeat)
-    state = ts.io.atoms_to_state(atoms, device, dtype)
-    n = state.n_atoms
-    charges = torch.empty(n, dtype=dtype, device=device)
-    charges[::2] = 1.0
-    charges[1::2] = -1.0
+def _add_partial_charges(state: ts.SimState, charge: float = 0.5) -> ts.SimState:
+    """Inject alternating +/- charge site charges into a state."""
+    charges = torch.zeros(state.n_atoms, dtype=state.dtype, device=state.device)
+    charges[::2] = charge
+    charges[1::2] = -charge
     state._atom_extras["partial_charges"] = charges
     return state
+
+
+def _make_charged_state(repeat: int = 1) -> ts.SimState:
+    """Build a small NaCl-like state with alternating +1/-1 site charges."""
+    atoms = bulk("NaCl", crystalstructure="rocksalt", a=5.64, cubic=True).repeat(repeat)
+    return _add_partial_charges(ts.io.atoms_to_state(atoms, DEVICE, DTYPE), 1.0)
+
+
+EWALD_PME_CLASSES = [
+    pytest.param(EwaldModel, id="ewald"),
+    pytest.param(PMEModel, id="pme"),
+]
+EWALD_PME_PARTIALS = [
+    pytest.param(functools.partial(EwaldModel, cutoff=8.0, accuracy=1e-6), id="ewald"),
+    pytest.param(
+        functools.partial(PMEModel, cutoff=8.0, accuracy=1e-6, mesh_spacing=1.0), id="pme"
+    ),
+]
 
 
 @pytest.fixture
@@ -71,42 +81,18 @@ def pme_model() -> PMEModel:
     return PMEModel(cutoff=8.0, accuracy=1e-6, device=DEVICE, dtype=DTYPE)
 
 
-def _add_partial_charges(state: ts.SimState) -> ts.SimState:
-    """Inject alternating +/-0.5 site charges into a state."""
-    n = state.n_atoms
-    charges = torch.zeros(n, dtype=state.positions.dtype, device=state.device)
-    charges[::2] = 0.5
-    charges[1::2] = -0.5
-    state._atom_extras["partial_charges"] = charges
-    return state
-
-
-test_dsf_model_outputs = make_validate_model_outputs_test(
-    model_fixture_name="dsf_model",
-    device=DEVICE,
-    dtype=DTYPE,
-    state_modifiers=[_add_partial_charges],
-)
-test_ewald_model_outputs = make_validate_model_outputs_test(
-    model_fixture_name="ewald_model",
-    device=DEVICE,
-    dtype=DTYPE,
-    state_modifiers=[_add_partial_charges],
-)
-test_pme_model_outputs = make_validate_model_outputs_test(
-    model_fixture_name="pme_model",
-    device=DEVICE,
-    dtype=DTYPE,
-    state_modifiers=[_add_partial_charges],
+test_dsf_model_outputs, test_ewald_model_outputs, test_pme_model_outputs = (
+    make_validate_model_outputs_test(name, state_modifiers=[_add_partial_charges])
+    for name in ("dsf_model", "ewald_model", "pme_model")
 )
 
 
-def test_dsf_nonzero_energy() -> None:
-    """Charged system should produce nonzero electrostatic energy."""
-    model = DSFCoulombModel(cutoff=8.0, alpha=0.2, device=DEVICE, dtype=DTYPE)
+def test_dsf_energy(dsf_model: DSFCoulombModel, ewald_model: EwaldModel) -> None:
+    """DSF approximates the Ewald energy of rocksalt, to 2% at this cutoff and alpha."""
     state = _make_charged_state()
-    out = model(state)
-    assert out["energy"].abs().item() > 0
+    torch.testing.assert_close(
+        dsf_model(state)["energy"], ewald_model(state)["energy"], rtol=0.03, atol=0
+    )
 
     # A molecule has no cell volume, so its stress is zero rather than NaN
     water = molecule("H2O")
@@ -117,22 +103,11 @@ def test_dsf_nonzero_energy() -> None:
         DTYPE,
         atom_extras_map={"partial_charges": "initial_charges"},
     )
-    stress = model(water_state)["stress"]
+    stress = dsf_model(water_state)["stress"]
     torch.testing.assert_close(stress, torch.zeros_like(stress))
 
 
-@pytest.mark.parametrize(
-    "make_model",
-    [
-        pytest.param(
-            functools.partial(EwaldModel, cutoff=8.0, accuracy=1e-6), id="ewald"
-        ),
-        pytest.param(
-            functools.partial(PMEModel, cutoff=8.0, accuracy=1e-6, mesh_spacing=1.0),
-            id="pme",
-        ),
-    ],
-)
+@pytest.mark.parametrize("make_model", EWALD_PME_PARTIALS)
 def test_mixed_pbc_batch_matches_systems_alone(
     make_model: Callable[..., ModelInterface],
     benzene_sim_state: ts.SimState,
@@ -167,19 +142,13 @@ def test_mixed_pbc_batch_matches_systems_alone(
     "make_model",
     [
         pytest.param(functools.partial(DSFCoulombModel, cutoff=8.0, alpha=0.2), id="dsf"),
-        pytest.param(
-            functools.partial(EwaldModel, cutoff=8.0, accuracy=1e-6), id="ewald"
-        ),
-        pytest.param(
-            functools.partial(PMEModel, cutoff=8.0, accuracy=1e-6, mesh_spacing=1.0),
-            id="pme",
-        ),
+        *EWALD_PME_PARTIALS,
     ],
 )
-def test_electrostatics_stress_matches_finite_strain_sign(
+def test_electrostatics_forces_and_stress_match_energy_derivatives(
     make_model: Callable[..., ModelInterface],
 ) -> None:
-    """Electrostatic stress should match dE/dstrain/V, not the virial sign."""
+    """Stress matches dE/dstrain/V (not the virial sign) and forces match -dE/dr."""
     row_cell = torch.tensor(
         [[5.2, 0.3, 0.1], [0.2, 5.6, 0.4], [0.15, 0.35, 6.1]],
         dtype=DTYPE,
@@ -207,60 +176,21 @@ def test_electrostatics_stress_matches_finite_strain_sign(
         compute_stress=True,
     )
 
-    stress = model(state)["stress"][0]
-    volume = state.volume[0]
-    frac_positions = torch.linalg.solve(row_cell.mT, positions.mT).mT
-    identity = torch.eye(3, dtype=DTYPE, device=DEVICE)
-
-    def strained_energy(strain: torch.Tensor) -> torch.Tensor:
-        strained_row_cell = row_cell @ (identity + strain)
-        strained_state = ts.SimState(
-            positions=frac_positions @ strained_row_cell,
-            masses=state.masses,
-            cell=strained_row_cell.mT.unsqueeze(0),
-            pbc=state.pbc,
-            atomic_numbers=state.atomic_numbers,
-            system_idx=state.system_idx,
-        )
-        strained_state._atom_extras["partial_charges"] = charges
-        return model(strained_state)["energy"][0]
-
-    step = 1e-3
-    finite_diff_stress = torch.zeros((3, 3), dtype=DTYPE, device=DEVICE)
-    for idx_i in range(3):
-        for idx_j in range(idx_i, 3):
-            strain = torch.zeros((3, 3), dtype=DTYPE, device=DEVICE)
-            if idx_i == idx_j:
-                strain[idx_i, idx_i] = step
-                energy_plus = strained_energy(strain)
-                strain[idx_i, idx_i] = -step
-                energy_minus = strained_energy(strain)
-            else:
-                strain[idx_i, idx_j] = 0.5 * step
-                strain[idx_j, idx_i] = 0.5 * step
-                energy_plus = strained_energy(strain)
-                strain[idx_i, idx_j] = -0.5 * step
-                strain[idx_j, idx_i] = -0.5 * step
-                energy_minus = strained_energy(strain)
-            stress_component = (energy_plus - energy_minus) / (2 * step * volume)
-            finite_diff_stress[idx_i, idx_j] = stress_component
-            finite_diff_stress[idx_j, idx_i] = stress_component
-
+    out = model(state)
     torch.testing.assert_close(
-        stress,
-        finite_diff_stress,
-        rtol=5e-3,
-        atol=5e-7,
+        out["stress"][0], finite_strain_stress(model, state), rtol=5e-3, atol=5e-7
+    )
+    # forces of ~1 eV/A agree to ~2e-6, limited by nvalchemiops' approximate erfc
+    torch.testing.assert_close(
+        out["forces"], finite_difference_forces(model, state), rtol=0, atol=5e-6
     )
 
 
-def test_ewald_pme_energy_agreement() -> None:
+def test_ewald_pme_energy_agreement(ewald_model: EwaldModel, pme_model: PMEModel) -> None:
     """Ewald and PME should give the same converged Coulomb energy."""
     state = _make_charged_state()
-    ewald = EwaldModel(cutoff=8.0, accuracy=1e-6, device=DEVICE, dtype=DTYPE)
-    pme = PMEModel(cutoff=8.0, accuracy=1e-6, device=DEVICE, dtype=DTYPE)
     torch.testing.assert_close(
-        ewald(state)["energy"], pme(state)["energy"], atol=1e-3, rtol=1e-3
+        ewald_model(state)["energy"], pme_model(state)["energy"], atol=1e-3, rtol=1e-3
     )
 
     # A primitive cell batched with a large supercell keeps its single-system stress
@@ -273,7 +203,7 @@ def test_ewald_pme_energy_agreement() -> None:
         )
     )
     batch = ts.concatenate_states([small, large])
-    for model in (ewald, pme):
+    for model in (ewald_model, pme_model):
         torch.testing.assert_close(
             model(batch)["stress"][:1], model(small)["stress"], rtol=1e-4, atol=1e-6
         )
@@ -311,10 +241,7 @@ def _slab_reference_energy_forces(
     return energy.detach(), forces
 
 
-@pytest.mark.parametrize(
-    "model_cls",
-    [pytest.param(EwaldModel, id="ewald"), pytest.param(PMEModel, id="pme")],
-)
+@pytest.mark.parametrize("model_cls", EWALD_PME_CLASSES)
 def test_slab_matches_2d_lattice_sum(model_cls: type[EwaldModel | PMEModel]) -> None:
     """A slab state should match the direct Coulomb sum over its 2D lattice."""
     box = 6.0
@@ -343,10 +270,7 @@ def test_slab_matches_2d_lattice_sum(model_cls: type[EwaldModel | PMEModel]) -> 
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize(
-    "model_cls",
-    [pytest.param(EwaldModel, id="ewald"), pytest.param(PMEModel, id="pme")],
-)
+@pytest.mark.parametrize("model_cls", EWALD_PME_CLASSES)
 def test_molecules_match_direct_coulomb_sum(
     model_cls: type[EwaldModel | PMEModel], dtype: torch.dtype
 ) -> None:
@@ -388,10 +312,7 @@ def test_molecules_match_direct_coulomb_sum(
     torch.testing.assert_close(out["stress"], torch.zeros_like(out["stress"]))
 
 
-@pytest.mark.parametrize(
-    "model_cls",
-    [pytest.param(EwaldModel, id="ewald"), pytest.param(PMEModel, id="pme")],
-)
+@pytest.mark.parametrize("model_cls", EWALD_PME_CLASSES)
 def test_zero_nonperiodic_cell_vector_raises(
     model_cls: type[EwaldModel | PMEModel],
 ) -> None:
@@ -408,10 +329,7 @@ def test_zero_nonperiodic_cell_vector_raises(
         model_cls(device=DEVICE, dtype=DTYPE)(state)
 
 
-@pytest.mark.parametrize(
-    "model_cls",
-    [pytest.param(EwaldModel, id="ewald"), pytest.param(PMEModel, id="pme")],
-)
+@pytest.mark.parametrize("model_cls", EWALD_PME_CLASSES)
 def test_bulk_matches_madelung_energy(model_cls: type[EwaldModel | PMEModel]) -> None:
     """A 216-atom NaCl crystal should match its Madelung energy at the default cutoff."""
     state = _make_charged_state(repeat=3)
@@ -429,7 +347,7 @@ def test_bulk_matches_madelung_energy(model_cls: type[EwaldModel | PMEModel]) ->
     )
 
 
-def test_sum_model_lj_plus_dsf() -> None:
+def test_sum_model_lj_plus_dsf(dsf_model: DSFCoulombModel) -> None:
     """LJ + DSF should be additive through SumModel."""
     from torch_sim.models.interface import SumModel
     from torch_sim.models.lennard_jones import LennardJonesModel
@@ -437,11 +355,10 @@ def test_sum_model_lj_plus_dsf() -> None:
     lj = LennardJonesModel(
         sigma=2.8, epsilon=0.01, cutoff=7.0, device=DEVICE, dtype=DTYPE
     )
-    dsf = DSFCoulombModel(cutoff=8.0, alpha=0.2, device=DEVICE, dtype=DTYPE)
-    combined = SumModel(lj, dsf)
+    combined = SumModel(lj, dsf_model)
     state = _make_charged_state()
     lj_out = lj(state)
-    dsf_out = dsf(state)
+    dsf_out = dsf_model(state)
     sum_out = combined(state)
     torch.testing.assert_close(sum_out["energy"], lj_out["energy"] + dsf_out["energy"])
     torch.testing.assert_close(sum_out["forces"], lj_out["forces"] + dsf_out["forces"])

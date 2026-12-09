@@ -22,7 +22,7 @@ with ignore_import_warnings(
         from torch_sim.models.nequix import NequixModel
 
         _IMPORT_ERROR: str | None = None
-    except (ImportError, ModuleNotFoundError):
+    except ImportError:
         _IMPORT_ERROR = traceback.format_exc()
 
 pytestmark = [
@@ -55,12 +55,8 @@ test_nequix_consistency = make_model_calculator_consistency_test(
     calculator_fixture_name="nequix_calculator",
     sim_state_names=tuple(SIMSTATE_BULK_GENERATORS.keys()),
     force_atol=ModelTolerance.LOOSE,
-    dtype=DTYPE,
-    device=DEVICE,
 )
 
 test_nequix_model_outputs = make_validate_model_outputs_test(
-    model_fixture_name="nequix_model",
-    dtype=DTYPE,
-    device=DEVICE,
+    model_fixture_name="nequix_model"
 )

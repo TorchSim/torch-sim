@@ -3,30 +3,18 @@
 Re-exports the metatomic-torchsim package's TorchSim integration.
 """
 
-import traceback
-import warnings
-from typing import Any
+from torch_sim.models.interface import _ImportFailedModel, _warn_import_failure
 
 
 try:
     from metatomic_torchsim import MetatomicModel
 except ImportError as exc:
-    warnings.warn(
-        f"metatomic-torchsim import failed: {traceback.format_exc()}", stacklevel=2
-    )
+    _warn_import_failure("metatomic-torchsim")
 
-    from torch_sim.models.interface import ModelInterface
+    class MetatomicModel(_ImportFailedModel):
+        """Placeholder that raises the metatomic-torchsim ImportError when used."""
 
-    class MetatomicModel(ModelInterface):
-        """Placeholder when metatomic-torchsim is not installed."""
-
-        def __init__(self, *_args: Any, _err: ImportError = exc, **_kwargs: Any) -> None:
-            """Raise the original ImportError."""
-            raise _err
-
-        def forward(self, *_args: Any, **_kwargs: Any) -> Any:
-            """Unreachable — __init__ always raises."""
-            raise NotImplementedError
+        import_error = exc
 
 
 __all__ = ["MetatomicModel"]

@@ -1,14 +1,4 @@
-"""Particle life model.
-
-Thin wrapper around :class:`~torch_sim.models.pair_potential.PairForcesModel` with
-the :func:`particle_life_pair_force` force function
-baked in.
-
-Example::
-
-    model = ParticleLifeModel(sigma=1.0, epsilon=1.0, beta=0.3, cutoff=1.0)
-    results = model(sim_state)
-"""
+"""Particle life model."""
 
 from __future__ import annotations
 

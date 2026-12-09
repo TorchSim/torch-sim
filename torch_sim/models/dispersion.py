@@ -14,44 +14,34 @@ References:
 
 from __future__ import annotations
 
-import traceback
-import warnings
 from typing import TYPE_CHECKING, Any
 
 import torch
 
 from torch_sim import transforms
 from torch_sim._duecredit import dcite
-from torch_sim.models.interface import ModelInterface
+from torch_sim.models.interface import ModelInterface, _warn_import_failure
 from torch_sim.neighbors import torchsim_nl
 from torch_sim.units import UnitConversion
 
 
 try:
     from nvalchemiops.neighbors.neighbor_utils import estimate_max_neighbors
-    from nvalchemiops.torch.interactions.dispersion import D3Parameters
     from nvalchemiops.torch.interactions.dispersion import dftd3 as nvalchemiops_dftd3
-except (ImportError, ModuleNotFoundError) as exc:
-    warnings.warn(f"nvalchemiops import failed: {traceback.format_exc()}", stacklevel=2)
+except ImportError as exc:
+    _warn_import_failure("nvalchemiops")
 
-    class D3Parameters:
-        """Placeholder when nvalchemiops is not installed."""
-
-        def __init__(self, *_a: Any, _err: Exception = exc, **_kw: Any) -> None:
-            """Raise the original import error."""
-            raise _err
-
-    def nvalchemiops_dftd3(*_a: Any, _err: Exception = exc, **_kw: Any) -> Any:
-        """Raise the original import error."""
+    def _raise_import_error(*_a: Any, _err: ImportError = exc, **_kw: Any) -> Any:
+        """Raise the nvalchemiops import error when any of its names is used."""
         raise _err
 
-    def estimate_max_neighbors(*_a: Any, _err: Exception = exc, **_kw: Any) -> Any:
-        """Raise the original import error."""
-        raise _err
+    nvalchemiops_dftd3 = estimate_max_neighbors = _raise_import_error
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from nvalchemiops.torch.interactions.dispersion import D3Parameters
 
     from torch_sim.state import SimState
 
@@ -150,7 +140,7 @@ class D3DispersionModel(ModelInterface):
             n_cap = max(int(state.n_atoms_per_system.max().item()) - 1, 1)
             if n_cap < estimate_max_neighbors(self.cutoff):
                 nl_kwargs["max_neighbors"] = n_cap
-        edge_index, _system_mapping, unit_shifts = self.neighbor_list_fn(
+        edge_index, _, unit_shifts = self.neighbor_list_fn(
             state.positions,
             state.row_vector_cell,
             state.pbc,
@@ -158,12 +148,8 @@ class D3DispersionModel(ModelInterface):
             state.system_idx,
             **nl_kwargs,
         )
-        edge_index_int, neighbor_ptr, unit_shifts_int = (
-            transforms.build_csr_neighbor_list(
-                edge_index,
-                unit_shifts,
-                state.positions.shape[0],
-            )
+        neighbor_list, neighbor_ptr, csr_shifts = transforms.build_csr_neighbor_list(
+            edge_index, unit_shifts, state.n_atoms
         )
         positions_bohr = state.positions * UnitConversion.Ang_to_Bohr
         cell_bohr = state.row_vector_cell.contiguous() * UnitConversion.Ang_to_Bohr
@@ -175,12 +161,11 @@ class D3DispersionModel(ModelInterface):
             a2=self.a2,
             s8=self.s8,
             s6=self.s6,
-            # the import-failure placeholder D3Parameters is never instantiated
-            d3_params=self.d3_params,  # ty: ignore[invalid-argument-type]
-            neighbor_list=edge_index_int,
+            d3_params=self.d3_params,
+            neighbor_list=neighbor_list,
             neighbor_ptr=neighbor_ptr,
             cell=cell_bohr,
-            unit_shifts=unit_shifts_int,
+            unit_shifts=csr_shifts,
             batch_idx=state.system_idx.to(torch.int32),
             compute_virial=self._compute_stress,
             num_systems=state.n_systems,
@@ -191,9 +176,8 @@ class D3DispersionModel(ModelInterface):
             "forces": (d3_out[1] * _FORCE_CONV).to(self._dtype).detach(),
         }
         if self._compute_stress:
-            # d3_out[3] is only defined if compute_virial is True
-            # we use [-1] to index it to avoid typing errors.
-            volumes = state.volume.unsqueeze(-1).unsqueeze(-1)
+            # d3_out[-1] is the virial, only returned with compute_virial=True.
+            volumes = state.volume[:, None, None]
             # nvalchemiops returns the negative strain-gradient virial; TorchSim stress
             # follows dE / dstrain / volume, matching ASE and other TorchSim models.
             stress = -(d3_out[-1] * UnitConversion.Hartree_to_eV) / volumes

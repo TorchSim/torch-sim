@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import functools
-import traceback
 from typing import TYPE_CHECKING, TypedDict
 
 import pytest
@@ -11,7 +10,8 @@ import torch
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE, make_left_handed
-from tests.models.conftest import make_validate_model_outputs_test
+from tests.models.conftest import finite_difference_forces, finite_strain_stress
+from torch_sim.models.interface import validate_model_outputs
 from torch_sim.neighbors import torchsim_nl
 
 
@@ -23,14 +23,8 @@ try:
     from nvalchemiops.torch.interactions.dispersion import D3Parameters
 
     from torch_sim.models.dispersion import D3DispersionModel
-
-    _IMPORT_ERROR: str | None = None
-except (ImportError, OSError, RuntimeError):
-    _IMPORT_ERROR = traceback.format_exc()
-
-pytestmark = pytest.mark.skipif(
-    _IMPORT_ERROR is not None, reason=f"nvalchemiops not installed: {_IMPORT_ERROR}"
-)
+except (ImportError, OSError, RuntimeError) as exc:
+    pytest.skip(f"nvalchemiops not installed: {exc}", allow_module_level=True)
 
 NeighborList = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
@@ -82,10 +76,10 @@ def _make_spy_nl(seen: list[int | None]) -> Callable[..., NeighborList]:
     return spy_nl
 
 
-@pytest.fixture
-def d3_model_pbe() -> D3DispersionModel:
+@pytest.fixture(params=[PBE_BJ, R2SCAN_BJ], ids=["pbe", "r2scan"])
+def d3_model(request: pytest.FixtureRequest) -> D3DispersionModel:
     return D3DispersionModel(
-        **PBE_BJ,
+        **request.param,
         d3_params=_make_d3_params(),
         cutoff=12.0,
         device=DEVICE,
@@ -95,21 +89,8 @@ def d3_model_pbe() -> D3DispersionModel:
     )
 
 
-@pytest.fixture
-def d3_model_r2scan() -> D3DispersionModel:
-    return D3DispersionModel(
-        **R2SCAN_BJ,
-        d3_params=_make_d3_params(),
-        cutoff=12.0,
-        device=DEVICE,
-        dtype=DTYPE,
-        compute_forces=True,
-        compute_stress=True,
-    )
-
-
-def test_d3_stress_matches_finite_strain_sign() -> None:
-    """Stress should match dE/dstrain/V, not the opposite virial sign."""
+def test_d3_forces_and_stress_match_energy_derivatives() -> None:
+    """Stress matches dE/dstrain/V (not the virial sign) and forces match -dE/dr."""
     row_cell = torch.tensor(
         [[4.2, 0.3, 0.1], [0.2, 4.8, 0.4], [0.15, 0.35, 5.1]],
         dtype=DTYPE,
@@ -128,32 +109,13 @@ def test_d3_stress_matches_finite_strain_sign() -> None:
         atomic_numbers=torch.tensor([6, 8, 14], dtype=torch.int64, device=DEVICE),
     )
 
-    gen = torch.Generator(device=DEVICE)
-    gen.manual_seed(1234)
-    max_z = 14
-    mesh = 5
-    rcov = torch.rand(max_z + 1, generator=gen, device=DEVICE) + 0.5
-    r4r2 = torch.rand(max_z + 1, generator=gen, device=DEVICE) + 0.5
-    c6ab = 20.0 * (
-        torch.rand(
-            max_z + 1,
-            max_z + 1,
-            mesh,
-            mesh,
-            generator=gen,
-            device=DEVICE,
-        )
-        + 0.1
-    )
+    gen = torch.Generator(device=DEVICE).manual_seed(1234)
+    n_z, shape = 15, (15, 15, 5, 5)  # elements up to Si=14, 5x5 reference mesh
+    rcov = torch.rand(n_z, generator=gen, device=DEVICE) + 0.5
+    r4r2 = torch.rand(n_z, generator=gen, device=DEVICE) + 0.5
+    c6ab = 20.0 * (torch.rand(shape, generator=gen, device=DEVICE) + 0.1)
     c6ab = 0.5 * (c6ab + c6ab.permute(1, 0, 3, 2))
-    cn_ref = 4.0 * torch.rand(
-        max_z + 1,
-        max_z + 1,
-        mesh,
-        mesh,
-        generator=gen,
-        device=DEVICE,
-    )
+    cn_ref = 4.0 * torch.rand(shape, generator=gen, device=DEVICE)
     cn_ref = 0.5 * (cn_ref + cn_ref.permute(1, 0, 3, 2))
 
     model = D3DispersionModel(
@@ -166,59 +128,19 @@ def test_d3_stress_matches_finite_strain_sign() -> None:
         compute_stress=True,
     )
 
-    stress = model(state)["stress"][0]
-    volume = state.volume[0]
-    frac_positions = torch.linalg.solve(row_cell.mT, positions.mT).mT
-    identity = torch.eye(3, dtype=DTYPE, device=DEVICE)
-
-    def strained_energy(strain: torch.Tensor) -> torch.Tensor:
-        strained_row_cell = row_cell @ (identity + strain)
-        strained_state = ts.SimState(
-            positions=frac_positions @ strained_row_cell,
-            masses=state.masses,
-            cell=strained_row_cell.mT.unsqueeze(0),
-            pbc=state.pbc,
-            atomic_numbers=state.atomic_numbers,
-            system_idx=state.system_idx,
-        )
-        return model(strained_state)["energy"][0]
-
-    step = 1e-3
-    finite_diff_stress = torch.zeros((3, 3), dtype=DTYPE, device=DEVICE)
-    for idx_i in range(3):
-        for idx_j in range(idx_i, 3):
-            strain = torch.zeros((3, 3), dtype=DTYPE, device=DEVICE)
-            if idx_i == idx_j:
-                strain[idx_i, idx_i] = step
-                energy_plus = strained_energy(strain)
-                strain[idx_i, idx_i] = -step
-                energy_minus = strained_energy(strain)
-            else:
-                strain[idx_i, idx_j] = 0.5 * step
-                strain[idx_j, idx_i] = 0.5 * step
-                energy_plus = strained_energy(strain)
-                strain[idx_i, idx_j] = -0.5 * step
-                strain[idx_j, idx_i] = -0.5 * step
-                energy_minus = strained_energy(strain)
-            stress_component = (energy_plus - energy_minus) / (2 * step * volume)
-            finite_diff_stress[idx_i, idx_j] = stress_component
-            finite_diff_stress[idx_j, idx_i] = stress_component
-
+    out = model(state)
     torch.testing.assert_close(
-        stress,
-        finite_diff_stress,
-        rtol=5e-3,
-        atol=5e-7,
+        out["stress"][0], finite_strain_stress(model, state), rtol=5e-3, atol=5e-7
     )
+    # the float32 D3 kernel leaves ~1e-8 eV energy noise, so a 0.01 A step resolves
+    # the ~0.015 eV/A forces to ~5e-7
+    forces = finite_difference_forces(model, state, step=1e-2)
+    torch.testing.assert_close(out["forces"], forces, rtol=0, atol=2e-6)
 
 
-test_d3_pbe_outputs = make_validate_model_outputs_test(
-    model_fixture_name="d3_model_pbe", device=DEVICE, dtype=DTYPE
-)
-
-test_d3_r2scan_outputs = make_validate_model_outputs_test(
-    model_fixture_name="d3_model_r2scan", device=DEVICE, dtype=DTYPE
-)
+def test_d3_outputs(d3_model: D3DispersionModel) -> None:
+    """D3 models follow the ModelInterface contract."""
+    validate_model_outputs(d3_model, DEVICE, DTYPE)
 
 
 def test_d3_molecular_neighbor_cap_is_exact(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -325,11 +247,11 @@ def test_d3_periodic_state_keeps_default_neighbor_width() -> None:
 
 
 def test_d3_stress_is_independent_of_cell_handedness(
-    d3_model_pbe: D3DispersionModel, si_sim_state: ts.SimState
+    d3_model: D3DispersionModel, si_sim_state: ts.SimState
 ) -> None:
     """The Cartesian D3 stress must not depend on the handedness of the cell."""
-    right = d3_model_pbe(si_sim_state)
-    left = d3_model_pbe(make_left_handed(si_sim_state))
+    right = d3_model(si_sim_state)
+    left = d3_model(make_left_handed(si_sim_state))
 
     torch.testing.assert_close(left["energy"], right["energy"])
     torch.testing.assert_close(left["forces"], right["forces"])

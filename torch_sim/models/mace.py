@@ -7,33 +7,18 @@ References:
     - MACE Package: https://github.com/ACEsuit/mace
 """
 
-import traceback
-import warnings
-from typing import Any
-
-from torch_sim.models.interface import ModelInterface
+from torch_sim.models.interface import _ImportFailedModel, _warn_import_failure
 
 
 try:
     from mace.calculators.mace_torchsim import MaceTorchSimModel
 except ImportError as exc:
-    warnings.warn(f"MACE import failed: {traceback.format_exc()}", stacklevel=2)
+    _warn_import_failure("MACE")
 
-    class MaceModel(ModelInterface):
-        """Dummy MACE model wrapper for torch-sim to enable safe imports.
+    class MaceModel(_ImportFailedModel):
+        """Placeholder that raises the MACE ImportError when used."""
 
-        NOTE: This class is a placeholder when `mace` is not installed.
-        It raises an ImportError if accessed.
-        """
-
-        def __init__(self, *_args: Any, _err: ImportError = exc, **_kwargs: Any) -> None:
-            """Dummy init for type checking."""
-            raise _err
-
-        def forward(self, *_args: Any, **_kwargs: Any) -> Any:
-            """Unreachable — __init__ always raises."""
-            raise NotImplementedError
-
+        import_error = exc
 else:
     # Create a backwards-compatible wrapper around MaceTorchSimModel
     class MaceModel(MaceTorchSimModel):
