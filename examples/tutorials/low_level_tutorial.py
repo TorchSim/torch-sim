@@ -33,9 +33,13 @@ First we will create two simple structures of 2x2x2 unit cells of Body Centered 
 """
 
 # %%
+import os
+
 from ase.build import bulk
 import torch
 import torch_sim as ts
+
+SMOKE_TEST = os.getenv("CI") is not None  # shortens runs in CI
 
 si_dc = bulk("Si", "diamond", a=5.43, cubic=True).repeat((2, 2, 2))
 fe_bcc = bulk("Fe", "bcc", a=2.8665, cubic=True).repeat((3, 3, 3))
@@ -147,7 +151,7 @@ high-level API.
 
 # %%
 
-for step in range(20):
+for step in range(5 if SMOKE_TEST else 20):
     state = ts.fire_step(state=state, model=model)
     print(f"{step=}: Total energy: {state.energy} eV")
 
@@ -164,7 +168,7 @@ state = ts.fire_init(
     state=state, model=model, dt_start=0.02, cell_filter=ts.CellFilter.unit
 )
 
-for step in range(5):
+for step in range(2 if SMOKE_TEST else 5):
     state = ts.fire_step(state=state, model=model, dt_max=0.1)
 
 
@@ -209,7 +213,7 @@ simulation is so short.
 state = ts.nvt_langevin_init(state=state, model=model, kT=kT)
 
 initial_kT = kT
-for step in range(30):
+for step in range(5 if SMOKE_TEST else 30):
     current_kT = initial_kT * (1 + step / 30)
     state = ts.nvt_langevin_step(
         state=state, model=model, dt=dt, kT=current_kT, gamma=gamma

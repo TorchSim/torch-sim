@@ -68,7 +68,8 @@ the simulation:
 """
 
 # %% Run NVT simulation at 2000K
-n_steps = 20 if os.getenv("CI") else 50  # shortened in CI
+SMOKE_TEST = os.getenv("CI") is not None  # shortens runs in CI
+n_steps = 20 if SMOKE_TEST else 50
 final_state = ts.integrate(
     system=cu_atoms,  # Input atomic system
     model=lj_model,  # Energy/force model
@@ -93,7 +94,7 @@ settings for the trajectory reporter and write to the specified files.
 """
 
 # %%
-n_steps = 20 if os.getenv("CI") else 50
+n_steps = 20 if SMOKE_TEST else 50
 final_state = ts.integrate(
     system=cu_atoms,
     model=lj_model,
@@ -361,6 +362,7 @@ final_state = ts.optimize(
     system=systems,
     model=mace_model,
     optimizer=ts.Optimizer.fire,
+    max_steps=20 if SMOKE_TEST else 10_000,
     init_kwargs=dict(cell_filter=ts.CellFilter.unit),
 )
 
@@ -410,7 +412,7 @@ final_state = ts.optimize(
     model=mace_model,
     optimizer=ts.Optimizer.fire,
     convergence_fn=default_energy_convergence,
-    max_steps=100,
+    max_steps=20 if SMOKE_TEST else 100,
     init_kwargs=dict(cell_filter=ts.CellFilter.unit),
 )
 
@@ -432,6 +434,7 @@ final_state = ts.optimize(
     model=mace_model,
     optimizer=ts.Optimizer.fire,
     convergence_fn=force_convergence_fn,  # Custom convergence function
+    max_steps=20 if SMOKE_TEST else 10_000,
     init_kwargs=dict(cell_filter=ts.CellFilter.unit),
 )
 
