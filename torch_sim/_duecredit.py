@@ -54,9 +54,6 @@ def dcite(
     doi: str, description: str | None = None, *, path: str | None = None
 ) -> Callable[[_F], _F]:
     """Create a duecredit decorator from a DOI and description."""
-    kwargs: dict[str, Any] = (
-        {"description": description} if description is not None else {}
-    )
-    if path is not None:
-        kwargs["path"] = path
+    kwargs = {"description": description, "path": path}
+    kwargs = {key: val for key, val in kwargs.items() if val is not None}
     return due.dcite(Doi(doi), **kwargs)  # ty: ignore[missing-union-attribute]

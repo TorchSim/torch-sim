@@ -1,7 +1,6 @@
 import os
 import shutil
 import sys
-import tempfile
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
@@ -10,6 +9,7 @@ import h5py
 import numpy as np
 import pytest
 import torch
+from ase import Atoms
 
 import torch_sim as ts
 from tests.conftest import DEVICE
@@ -51,6 +51,12 @@ def trajectory(test_file: Path) -> Generator[TorchSimTrajectory]:
     traj.close()
 
 
+@pytest.fixture
+def positions() -> np.ndarray:
+    """Random float32 positions of 10 atoms."""
+    return np.random.default_rng(seed=0).random((10, 3)).astype(np.float32)
+
+
 def test_initialization(test_file: Path) -> None:
     """New files store header, metadata and bool arrays that read back exactly."""
     metadata = {
@@ -70,8 +76,6 @@ def test_initialization(test_file: Path) -> None:
         "scalar": np.float32(0.25),
     }
     traj = TorchSimTrajectory(test_file, mode="w", metadata=metadata)
-    assert os.path.isfile(test_file)
-    assert traj.is_open
     traj.write_arrays({"converged": torch.tensor([True, False])}, steps=1)
     traj.close()
 
@@ -93,59 +97,42 @@ def test_initialization(test_file: Path) -> None:
         assert (converged.dtype, converged.tolist()) == (np.bool_, [[True, False]])
 
 
-def test_write_arrays_basic(trajectory: TorchSimTrajectory) -> None:
-    """Test writing basic arrays."""
-    rng = np.random.default_rng(seed=0)
-    positions = rng.random((10, 3)).astype(np.float32)
-    velocities = rng.random((10, 3)).astype(np.float32)
+def assert_atoms_match(atoms: Atoms, state: SimState) -> None:
+    """ASE Atoms hold the cell, positions, atomic numbers and pbc of a single system."""
+    assert len(atoms) == len(state.atomic_numbers)
+    np.testing.assert_allclose(atoms.get_cell(), state.row_vector_cell.numpy()[0])
+    np.testing.assert_allclose(atoms.get_positions(), state.positions.numpy())
+    np.testing.assert_allclose(atoms.get_atomic_numbers(), state.atomic_numbers.numpy())
+    np.testing.assert_array_equal(atoms.pbc, state.pbc[0].numpy())
 
-    data = {"positions": positions, "velocities": velocities}
-    trajectory.write_arrays(data, steps=0)
 
-    assert "positions" in trajectory.array_registry
-    assert "velocities" in trajectory.array_registry
+def test_write_arrays(trajectory: TorchSimTrajectory, positions: np.ndarray) -> None:
+    """Arrays are registered and frames stack, keeping their (non-contiguous) steps."""
+    trajectory.write_arrays({"positions": positions, "velocities": positions}, steps=0)
+    assert {"positions", "velocities"} <= trajectory.array_registry.keys()
     assert len(trajectory) == 1
 
-
-def test_write_arrays_multiple_frames(trajectory: TorchSimTrajectory) -> None:
-    """Test writing multiple frames."""
-    rng = np.random.default_rng(seed=0)
-    positions1 = rng.random((10, 3)).astype(np.float32)
-    positions2 = positions1 + 0.1
-
-    trajectory.write_arrays({"positions": positions1}, steps=0)
-    trajectory.write_arrays({"positions": positions2}, steps=1)
-
-    assert len(trajectory) == 2
-    read_positions = trajectory.get_array("positions")
-    assert read_positions.shape == (2, 10, 3)
-
-
-def test_write_state_single(
-    trajectory: TorchSimTrajectory, random_state: MDState
-) -> None:
-    """Test writing a single MDState."""
-    trajectory.write_state(random_state, steps=0)
-
-    assert "positions" in trajectory.array_registry
-    assert len(trajectory) == 1
-
-    assert trajectory.get_array("positions").shape == (1, 10, 3)
-    assert trajectory.get_array("atomic_numbers").shape == (1, 10)
-    assert trajectory.get_array("cell").shape == (1, 3, 3)
-    assert trajectory.get_array("pbc").shape == (3,)
-
-
-def test_write_state_multiple(
-    trajectory: TorchSimTrajectory, random_state: MDState
-) -> None:
-    """Test writing multiple MDStates."""
-    trajectory.write_state([random_state, random_state], [0, 1])
+    trajectory.write_arrays({"positions": positions + 0.1}, steps=5)
 
     assert len(trajectory) == 2
     assert trajectory.get_array("positions").shape == (2, 10, 3)
+    assert trajectory.get_steps("positions").tolist() == [0, 5]
+
+
+@pytest.mark.parametrize("n_frames", [1, 2])
+def test_write_state(
+    trajectory: TorchSimTrajectory, random_state: MDState, n_frames: int
+) -> None:
+    """Positions and cell get a row per frame; atomic numbers and pbc are static."""
+    if n_frames == 1:
+        trajectory.write_state(random_state, steps=0)
+    else:
+        trajectory.write_state([random_state] * n_frames, list(range(n_frames)))
+
+    assert len(trajectory) == n_frames
+    assert trajectory.get_array("positions").shape == (n_frames, 10, 3)
     assert trajectory.get_array("atomic_numbers").shape == (1, 10)
-    assert trajectory.get_array("cell").shape == (2, 3, 3)
+    assert trajectory.get_array("cell").shape == (n_frames, 3, 3)
     assert trajectory.get_array("pbc").shape == (3,)
 
 
@@ -169,75 +156,42 @@ def test_write_state_selects_system_from_batch(
     )
 
 
-def test_optional_arrays(trajectory: TorchSimTrajectory, random_state: MDState) -> None:
-    """Test writing optional arrays."""
-    trajectory.write_state(
-        random_state,
-        steps=0,
-        save_velocities=True,
-        save_forces=True,
-    )
-
-    assert "velocities" in trajectory.array_registry
-    assert "forces" in trajectory.array_registry
-
-
-def test_variable_cell_masses_atomic_numbers(
+def test_optional_and_variable_arrays(
     trajectory: TorchSimTrajectory, random_state: MDState
 ) -> None:
-    """Test handling of variable cell and masses."""
+    """Optional velocities/forces and per-frame cell, masses, atomic numbers."""
     trajectory.write_state(
         [random_state, random_state],
         [0, 1],
+        save_velocities=True,
+        save_forces=True,
         variable_cell=True,
         variable_masses=True,
         variable_atomic_numbers=True,
     )
 
-    assert "cell" in trajectory.array_registry
-    assert "masses" in trajectory.array_registry
-    assert "atomic_numbers" in trajectory.array_registry
-
+    for name in ("velocities", "forces"):
+        expected = getattr(random_state, name).numpy()
+        np.testing.assert_array_equal(trajectory.get_array(name), [expected] * 2)
     assert trajectory.get_array("cell").shape == (2, 3, 3)
     assert trajectory.get_array("masses").shape == (2, 10)
     assert trajectory.get_array("atomic_numbers").shape == (2, 10)
 
-
-def test_data_type_coercion(test_file: Path) -> None:
-    """Test data type coercion options."""
-    traj = TorchSimTrajectory(
-        test_file,
-        coerce_to_float32=True,
-        coerce_to_int32=True,
-        mode="w",
-    )
-
-    rng = np.random.default_rng(seed=0)
-    float64_data = rng.random((10, 3)).astype(np.float64)
-    int64_data = rng.integers(0, 10, (10, 3), dtype=np.int64)
-
-    traj.write_arrays(
-        {"float_array": float64_data, "int_array": int64_data},
-        steps=0,
-    )
-
-    assert traj.get_array("float_array").dtype == np.float32
-    assert traj.get_array("int_array").dtype == np.int32
-    traj.close()
+    # a state without the requested optional array is rejected
+    plain_state = SimState.from_state(random_state)
+    for name in ("velocities", "forces"):
+        with pytest.raises(ValueError, match=f"{name.title()} can only be saved"):
+            trajectory.write_state(plain_state, 2, **{f"save_{name}": True})
 
 
-def test_invalid_writes(trajectory: TorchSimTrajectory) -> None:
+def test_invalid_writes(trajectory: TorchSimTrajectory, positions: np.ndarray) -> None:
     """Test error handling for invalid writes."""
-    rng = np.random.default_rng(seed=0)
-    positions = rng.random((10, 3)).astype(np.float32)
     trajectory.write_arrays({"positions": positions}, steps=0)
 
-    # Test duplicate step
     with pytest.raises(ValueError, match="must be greater than the last recorded step"):
         trajectory.write_arrays({"positions": positions}, steps=0)
 
-    # Test wrong shape
-    wrong_shape = rng.random((11, 3)).astype(np.float32)
+    wrong_shape = np.zeros((11, 3), dtype=np.float32)
     with pytest.raises(ValueError, match="shape mismatch"):
         trajectory.write_arrays({"positions": wrong_shape}, steps=1)
 
@@ -245,24 +199,13 @@ def test_invalid_writes(trajectory: TorchSimTrajectory) -> None:
         trajectory.write_arrays({"forces/x": positions}, steps=1)
     with pytest.raises(ValueError, match="empty frame shape"):
         trajectory.write_arrays({"empty": np.zeros((0, 3))}, steps=1)
-    with pytest.raises(ValueError, match="must match the number of frames"):
-        trajectory.write_arrays({"positions": np.zeros((2, 10, 3))}, steps=[1, 2, 3])
+    two_frames = np.stack([positions, positions])
+    with pytest.raises(ValueError, match="steps 3 must match the number of frames 2"):
+        trajectory.write_arrays({"positions": two_frames}, steps=[1, 2, 3])
     with pytest.raises(OverflowError):  # steps are int32 on disk
         trajectory.write_arrays({"positions": positions}, steps=2**31)
     assert trajectory.get_steps("positions").tolist() == [0]
     assert list(trajectory.array_registry) == ["positions"]
-
-
-def test_context_manager(test_file: Path) -> None:
-    """Test context manager protocol."""
-    with TorchSimTrajectory(test_file, mode="w") as traj:
-        assert traj.is_open
-        rng = np.random.default_rng(seed=0)
-        positions = rng.random((10, 3)).astype(np.float32)
-        traj.write_arrays({"positions": positions}, steps=0)
-
-    assert not traj.is_open
-    assert traj.filename == str(test_file)
 
 
 def test_legacy_pytables_trajectory(tmp_path: Path) -> None:
@@ -357,373 +300,187 @@ def test_failed_init_closes_handle(tmp_path: Path) -> None:
         TorchSimTrajectory(bad_file, mode="r+")  # ty: ignore[invalid-argument-type]
 
 
-def test_closed_reporter_reopen_operations(
-    tmp_path: Path, si_sim_state: SimState
-) -> None:
-    """TrajectoryReporter methods reopen closed files cleanly."""
-    reporter = TrajectoryReporter(tmp_path / "closed_reopen.h5", state_frequency=1)
-    reporter.report(si_sim_state, step=1)
-    reporter.report(si_sim_state, step=2)
-    reporter.close()
-    assert not reporter.trajectories[0].is_open
-    assert reporter.last_steps == [2]
-    assert reporter.last_written_steps == [2]
-    reporter.truncate_to_step(1)
-    assert reporter.last_steps == [1]
-    assert reporter.last_written_steps == [1]
-
-
-def test_get_steps(trajectory: TorchSimTrajectory) -> None:
-    """Test step number retrieval."""
-    rng = np.random.default_rng(seed=0)
-    positions = rng.random((10, 3)).astype(np.float32)
-    trajectory.write_arrays({"positions": positions}, steps=5)
-
-    steps = trajectory.get_steps("positions")
-    assert steps == [5]
-
-
-def test_last_step_returns_none_for_empty(test_file: Path) -> None:
-    """Test that last_step returns None for empty trajectories."""
-    # Test with empty trajectory
+def test_file_modes_and_last_step(test_file: Path, positions: np.ndarray) -> None:
+    """The context manager creates and closes the file; last_step is None when empty
+    and persists across read and append modes.
+    """
     with TorchSimTrajectory(test_file, mode="w") as traj:
+        assert os.path.isfile(test_file)
+        assert traj.is_open
         assert traj.last_step is None
+        assert len(traj) == 0
+    assert not traj.is_open
+    assert traj.filename == str(test_file)
 
-    # Test after writing step 0
-    rng = np.random.default_rng()
     with TorchSimTrajectory(test_file, mode="a") as traj:
-        positions = rng.random((10, 3)).astype(np.float32)
         traj.write_arrays({"positions": positions}, steps=0)
         assert traj.last_step == 0
 
-    # Test that it persists when reopening
     with TorchSimTrajectory(test_file, mode="r") as traj:
+        assert len(traj) == 1
         assert traj.last_step == 0
+
+    with TorchSimTrajectory(test_file, mode="a") as traj:
+        traj.write_arrays({"positions": positions + 0.1}, steps=1)
+        assert len(traj) == 2
 
 
 def test_compression(test_file: Path) -> None:
-    """Test file compression and frame-aligned chunking."""
-    # Write multi-frame structured data with and without compression
+    """Compressed files use gzip with frame-aligned chunks and are smaller."""
     base = np.linspace(0.0, 10.0, 300, dtype=np.float32).reshape(100, 3)
     frames = np.stack([base + 0.001 * idx for idx in range(60)], axis=0)
-    steps = list(range(60))
+    sizes = {}
+    for compress_data in (True, False):
+        with TorchSimTrajectory(test_file, compress_data=compress_data, mode="w") as traj:
+            traj.write_arrays({"data": frames}, steps=list(range(60)))
+            data, steps_node = traj._file["/data/data"], traj._file["/steps/data"]
+            # frame-aligned ~64 KiB chunks: 65536 // (100 * 3 * 4 bytes) = 54 frames,
+            # and int32 steps hit the 1024-frame cap
+            assert (data.chunks, steps_node.chunks) == ((54, 100, 3), (1024,))
+            assert steps_node.dtype == np.int32
+            expected = ("gzip", 1, True) if compress_data else (None, None, False)
+            assert (data.compression, data.compression_opts, data.shuffle) == expected
+            assert steps_node.compression == expected[0]
+        sizes[compress_data] = os.path.getsize(test_file)
 
-    traj_compressed = TorchSimTrajectory(test_file, compress_data=True, mode="w")
-    traj_compressed.write_arrays({"data": frames}, steps=steps)
-    data, steps_node = (
-        traj_compressed._file["/data/data"],
-        traj_compressed._file["/steps/data"],
-    )
-    # frame-aligned ~64 KiB chunks: 65536 // (100 * 3 * 4 bytes) = 54 frames, and
-    # int32 steps hit the 1024-frame cap
-    assert (data.chunks, steps_node.chunks) == ((54, 100, 3), (1024,))
-    assert (data.compression, data.compression_opts, data.shuffle) == ("gzip", 1, True)
-    assert (steps_node.dtype, steps_node.compression) == (np.int32, "gzip")
-    traj_compressed.close()
-    size_compressed = os.path.getsize(test_file)
-
-    traj_uncompressed = TorchSimTrajectory(
-        test_file,
-        compress_data=False,
-        mode="w",
-    )
-    traj_uncompressed.write_arrays({"data": frames}, steps=steps)
-    assert traj_uncompressed._file["/data/data"].compression is None
-    traj_uncompressed.close()
-    size_uncompressed = os.path.getsize(test_file)
-
-    assert size_compressed < size_uncompressed
+    assert sizes[True] < sizes[False]
 
 
-def test_file_modes(test_file: Path) -> None:
-    """Test different file opening modes."""
-    # Write initial data
-    traj = TorchSimTrajectory(test_file, mode="w")
+@pytest.mark.parametrize("coerce", [True, False])
+def test_data_type_conversions(test_file: Path, *, coerce: bool) -> None:
+    """NumPy and torch arrays and scalars keep their dtype unless coerced to
+    float32/int32; bools are never coerced.
+    """
     rng = np.random.default_rng(seed=0)
-    positions = rng.random((10, 3)).astype(np.float32)
-    traj.write_arrays({"positions": positions}, steps=0)
-    traj.close()
-
-    # Try to open in read mode
-    traj_read = TorchSimTrajectory(test_file, mode="r")
-    assert len(traj_read) == 1
-    traj_read.close()
-
-    # Try to append
-    traj_append = TorchSimTrajectory(test_file, mode="a")
-    positions2 = positions + 0.1
-    traj_append.write_arrays({"positions": positions2}, steps=1)
-    assert len(traj_append) == 2
-    traj_append.close()
-
-
-def test_data_type_conversions(test_file: Path) -> None:
-    """Test various data type conversions for both numpy and torch tensors."""
-    traj = TorchSimTrajectory(
-        test_file,
-        coerce_to_float32=True,
-        coerce_to_int32=True,
-        mode="w",
-    )
-
-    rng = np.random.default_rng(seed=0)
-    # Test data with different types
-    test_data: dict[str, np.ndarray | torch.Tensor] = {
-        # NumPy arrays
+    # keys are <library>_<dtype>[_scalar]
+    test_data: dict[str, np.ndarray | np.generic | torch.Tensor] = {
         "np_float64": rng.random((10, 3)).astype(np.float64),
         "np_float32": rng.random((10, 3)).astype(np.float32),
         "np_int64": rng.integers(0, 10, (10, 3), dtype=np.int64),
         "np_int32": rng.integers(0, 10, (10, 3), dtype=np.int32),
         "np_bool": rng.choice([True, False], (10, 3)),
-        # PyTorch tensors
         "torch_float64": torch.randn(10, 3, dtype=torch.float64),
         "torch_float32": torch.randn(10, 3, dtype=torch.float32),
         "torch_int64": torch.randint(0, 10, (10, 3), dtype=torch.int64),
         "torch_int32": torch.randint(0, 10, (10, 3), dtype=torch.int32),
         "torch_bool": torch.randint(0, 2, (10, 3), dtype=torch.bool),
+        "np_float64_scalar": np.float64(1.0),
+        "np_float32_scalar": np.float32(1.0),
+        "np_int64_scalar": np.int64(1),
+        "np_int32_scalar": np.int32(1),
+        "np_bool_scalar": np.bool_(True),  # noqa: FBT003
+        "torch_float64_scalar": torch.tensor(1.0, dtype=torch.float64),
+        "torch_int64_scalar": torch.tensor(1, dtype=torch.int64),
+        "torch_bool_scalar": torch.tensor(data=True),
     }
-
-    # Write all arrays
-    traj.write_arrays(test_data, steps=0)
-
-    # Expected dtype mappings with coercion
-    expected_dtypes = {
-        "np_float64": np.float32,  # Coerced to float32
-        "np_float32": np.float32,  # Already float32
-        "np_int64": np.int32,  # Coerced to int32
-        "np_int32": np.int32,  # Already int32
-        "np_bool": np.bool_,  # Bools unchanged
-        "torch_float64": np.float32,  # Coerced to float32
-        "torch_float32": np.float32,  # Already float32
-        "torch_int64": np.int32,  # Coerced to int32
-        "torch_int32": np.int32,  # Already int32
-        "torch_bool": np.bool_,  # Bools unchanged
-    }
-
-    # Verify all dtypes
-    for name, expected_dtype in expected_dtypes.items():
-        stored_array = traj.get_array(name)
-        assert stored_array.dtype == expected_dtype, f"Wrong dtype for {name}"
-
-    traj.close()
+    coerced = {"float64": "float32", "int64": "int32"} if coerce else {}
+    with TorchSimTrajectory(
+        test_file, coerce_to_float32=coerce, coerce_to_int32=coerce, mode="w"
+    ) as traj:
+        traj.write_arrays(test_data, steps=0)
+        for name in test_data:
+            dtype = name.split("_")[1]
+            expected_dtype = np.dtype(coerced.get(dtype, dtype))
+            assert traj.get_array(name).dtype == expected_dtype, f"Wrong dtype for {name}"
 
 
-def test_no_data_type_coercion(test_file: Path) -> None:
-    """Test behavior when coercion is disabled."""
-    traj = TorchSimTrajectory(
-        test_file,
-        coerce_to_float32=False,
-        coerce_to_int32=False,
-        mode="w",
-    )
+def test_mixed_precision_writes(trajectory: TorchSimTrajectory) -> None:
+    """float64 and float32 frames are both stored as float32."""
+    trajectory.write_arrays({"positions": torch.randn(10, 3, dtype=torch.float64)}, 0)
+    trajectory.write_arrays({"positions": torch.randn(10, 3, dtype=torch.float32)}, 1)
 
-    rng = np.random.default_rng(seed=0)
-    test_data = {
-        "float64": rng.random((10, 3)).astype(np.float64),
-        "int64": rng.integers(0, 10, (10, 3), dtype=np.int64),
-    }
-
-    traj.write_arrays(test_data, steps=0)
-
-    # Verify dtypes are preserved
-    assert traj.get_array("float64").dtype == np.float64
-    assert traj.get_array("int64").dtype == np.int64
-
-    traj.close()
-
-
-def test_mixed_precision_writes(test_file: Path) -> None:
-    """Test writing mixed precision data across multiple frames."""
-    traj = TorchSimTrajectory(
-        test_file,
-        coerce_to_float32=True,
-        mode="w",
-    )
-
-    # Write float64 first
-    frame1 = {"positions": torch.randn(10, 3, dtype=torch.float64)}
-    traj.write_arrays(frame1, steps=0)
-
-    # Write float32 second
-    frame2 = {"positions": torch.randn(10, 3, dtype=torch.float32)}
-    traj.write_arrays(frame2, steps=1)
-
-    # Both should be stored as float32
-    stored_data = traj.get_array("positions")
+    stored_data = trajectory.get_array("positions")
     assert stored_data.dtype == np.float32
     assert stored_data.shape == (2, 10, 3)
 
-    traj.close()
 
-
-def test_invalid_dtype_handling(test_file: Path) -> None:
-    """Test handling of unsupported data types."""
-    traj = TorchSimTrajectory(test_file, mode="w")
-
-    # Test complex numbers
-    complex_data = {
-        "complex": np.random.default_rng(seed=0).random((10, 3)).astype(np.float16)
-    }
+@pytest.mark.parametrize(
+    "array",
+    [
+        np.random.default_rng(seed=0).random((10, 3)).astype(np.float16),
+        np.array([["a", "b", "c"]] * 10),
+    ],
+    ids=["float16", "string"],
+)
+def test_invalid_dtype_handling(
+    trajectory: TorchSimTrajectory, array: np.ndarray
+) -> None:
+    """Unsupported dtypes are rejected."""
     with pytest.raises(ValueError, match=r"Unsupported array.dtype="):
-        traj.write_arrays(complex_data, steps=0)
-
-    # Test string data
-    string_data = {"strings": np.array([["a", "b", "c"]] * 10)}
-    with pytest.raises(ValueError, match=r"Unsupported array.dtype="):
-        traj.write_arrays(string_data, steps=0)
-
-    traj.close()
-
-
-def test_scalar_dtype_handling(test_file: Path) -> None:
-    """Test handling of scalar values with different dtypes."""
-    traj = TorchSimTrajectory(
-        test_file, coerce_to_float32=True, coerce_to_int32=True, mode="w"
-    )
-
-    scalar_data: dict[str, np.ndarray | np.generic | torch.Tensor] = {
-        "float64_scalar": np.float64(1.0),
-        "float32_scalar": np.float32(1.0),
-        "int64_scalar": np.int64(1),
-        "int32_scalar": np.int32(1),
-        "bool_scalar": np.bool_(True),  # noqa: FBT003
-        "torch_float_scalar": torch.tensor(1.0, dtype=torch.float64),
-        "torch_int_scalar": torch.tensor(1, dtype=torch.int64),
-        "torch_bool_scalar": torch.tensor(data=True),
-    }
-
-    traj.write_arrays(scalar_data, steps=0)
-
-    # Verify scalar dtypes
-    assert traj.get_array("float64_scalar").dtype == np.float32
-    assert traj.get_array("int64_scalar").dtype == np.int32
-    assert traj.get_array("bool_scalar").dtype == np.bool_
-    assert traj.get_array("torch_float_scalar").dtype == np.float32
-    assert traj.get_array("torch_int_scalar").dtype == np.int32
-    assert traj.get_array("torch_bool_scalar").dtype == np.bool_
-
-    traj.close()
+        trajectory.write_arrays({"array": array}, steps=0)
 
 
 def test_get_structure(trajectory: TorchSimTrajectory, random_state: MDState) -> None:
     """Test retrieving a pymatgen Structure from trajectory."""
     from pymatgen.core import Structure
 
-    # Write a state to the trajectory
     trajectory.write_state(random_state, steps=0)
-
-    # Get structure
     structure = trajectory.get_structure(frame=0)
 
-    # Test return type
     assert isinstance(structure, Structure)
-
-    # Test basic properties
     assert len(structure) == len(random_state.atomic_numbers)
     np.testing.assert_allclose(random_state.cell.numpy()[0], structure.lattice.matrix.T)
     np.testing.assert_allclose(structure.cart_coords, random_state.positions.numpy())
-
-    # Test species assignment
     expected_species = [int(num) for num in random_state.atomic_numbers]
     assert [int(site.specie.Z) for site in structure] == expected_species
 
 
-def test_get_atoms(trajectory: TorchSimTrajectory, random_state: MDState) -> None:
-    """Test retrieving an ASE Atoms object from trajectory."""
-    from ase import Atoms
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_get_state(
+    trajectory: TorchSimTrajectory, random_state: MDState, dtype: torch.dtype
+) -> None:
+    """get_state returns the written state on the requested device and dtype."""
+    frames: list[SimState] = [random_state]
+    for shift in (1.0, 2.0):  # later frames have moved atoms and a strained cell
+        frame = random_state.clone()
+        frame.positions = frame.positions + shift
+        frame.cell = frame.cell * (1 + shift)
+        frames.append(frame)
+    trajectory.write_state(frames, [0, 4, 9])
+    device = torch.device("cpu")
+    state = trajectory.get_state(frame=0, device=device, dtype=dtype)
 
-    # Write a state to the trajectory
-    trajectory.write_state(random_state, steps=0)
+    assert state.positions.shape == random_state.positions.shape
+    assert state.atomic_numbers.shape == random_state.atomic_numbers.shape
+    assert state.cell.shape == random_state.cell.shape
+    assert state.positions.device == state.cell.device == device
+    assert state.positions.dtype == state.cell.dtype == dtype
+    assert state.atomic_numbers.dtype == torch.int
+    assert state.pbc.dtype == torch.bool
 
-    # Get atoms
-    atoms = trajectory.get_atoms(frame=0)
-
-    # Test return type
-    assert isinstance(atoms, Atoms)
-
-    # Test basic properties
-    assert len(atoms) == len(random_state.atomic_numbers)
-    np.testing.assert_allclose(atoms.get_cell(), random_state.row_vector_cell.numpy()[0])
-    np.testing.assert_allclose(atoms.get_positions(), random_state.positions.numpy())
-    np.testing.assert_allclose(
-        atoms.get_atomic_numbers(), random_state.atomic_numbers.numpy()
-    )
-    np.testing.assert_array_equal(atoms.pbc, random_state.pbc[0].detach().cpu().numpy())
-
-
-def test_get_state(trajectory: TorchSimTrajectory, random_state: MDState) -> None:
-    """Test retrieving a SimState object from trajectory."""
-    # Write a state to the trajectory
-    trajectory.write_state(random_state, steps=0)
-
-    # Get state with different device/dtype combinations
-    test_cases = [
-        (torch.device("cpu"), torch.float32),  # Explicit CPU, float32
-        (torch.device("cpu"), torch.float64),  # Explicit CPU, float64
-    ]
-
-    for device, dtype in test_cases:
-        state = trajectory.get_state(frame=0, device=device, dtype=dtype)
-
-        # Test basic properties
-        assert state.positions.shape == random_state.positions.shape
-        assert state.atomic_numbers.shape == random_state.atomic_numbers.shape
-        assert state.cell.shape == random_state.cell.shape
-
-        # Test device placement
-        expected_device = device or torch.device(
-            "cuda" if torch.cuda.is_available() else "cpu"
-        )
-        assert state.positions.device == expected_device
-        assert state.cell.device == expected_device
-
-        # Test dtype
-        expected_dtype = dtype or torch.float64
-        assert state.positions.dtype == expected_dtype
-        assert state.cell.dtype == expected_dtype
-        assert state.atomic_numbers.dtype == torch.int  # Should always be int
-        assert state.pbc.dtype == torch.bool  # Should always be bool
-
-        # Test values (convert to CPU for comparison)
-        np.testing.assert_allclose(state.positions, random_state.positions)
-        np.testing.assert_allclose(state.cell, random_state.cell)
-        np.testing.assert_allclose(state.atomic_numbers, random_state.atomic_numbers)
-        assert torch.equal(state.pbc, random_state.pbc)
+    np.testing.assert_allclose(state.positions, random_state.positions)
+    np.testing.assert_allclose(state.cell, random_state.cell)
+    np.testing.assert_allclose(state.atomic_numbers, random_state.atomic_numbers)
+    assert torch.equal(state.pbc, random_state.pbc)
+    # negative frames count from the end; positions and cell are read per frame, the
+    # static masses and atomic numbers from their single frame
+    for frame, expected in ((1, frames[1]), (2, frames[2]), (-1, frames[2])):
+        state = trajectory.get_state(frame=frame, device=device, dtype=dtype)
+        np.testing.assert_allclose(state.positions, expected.positions)
+        np.testing.assert_allclose(state.cell, expected.cell)
+        np.testing.assert_allclose(state.masses, expected.masses)
+        np.testing.assert_allclose(state.atomic_numbers, expected.atomic_numbers)
+    # one past either end of the 3-frame trajectory
+    for bad_frame in (3, -4):
+        with pytest.raises(ValueError, match=f"frame={bad_frame} is out of range"):
+            trajectory.get_state(frame=bad_frame)
 
 
 def test_write_ase_trajectory(
     tmp_path: Path, trajectory: TorchSimTrajectory, random_state: MDState
 ) -> None:
-    """Test converting a trajectory to an ASE Trajectory object."""
+    """get_atoms and write_ase_trajectory convert frames to ASE Atoms."""
     from ase.io.trajectory import TrajectoryReader
 
-    # Write states to the trajectory
     trajectory.write_state(random_state, steps=0)
     trajectory.write_state(random_state, steps=1)
-
-    # Convert to ASE trajectory
     ase_traj = trajectory.write_ase_trajectory(tmp_path / "temp.traj")
 
-    # Test that it's the right type
     assert isinstance(ase_traj, TrajectoryReader)
-
-    # Test number of frames
     assert len(ase_traj) == 2
-
-    # Test frame contents
-    for atoms in ase_traj:
-        # Check basic properties match
-        assert len(atoms) == len(random_state.atomic_numbers)
-        np.testing.assert_allclose(
-            atoms.get_cell(), random_state.row_vector_cell.numpy()[0]
-        )
-        np.testing.assert_allclose(atoms.get_positions(), random_state.positions.numpy())
-        np.testing.assert_allclose(
-            atoms.get_atomic_numbers(), random_state.atomic_numbers.numpy()
-        )
-        np.testing.assert_array_equal(atoms.pbc, random_state.pbc[0].numpy())
-
-    # Clean up
+    for atoms in (*ase_traj, trajectory.get_atoms()):
+        assert isinstance(atoms, Atoms)
+        assert_atoms_match(atoms, random_state)
     ase_traj.close()
 
 
@@ -748,88 +505,29 @@ def prop_calculators() -> dict[int, dict[str, Callable]]:
     }
 
 
-def test_report_no_properties(si_sim_state: SimState, tmp_path: Path) -> None:
-    """Test TrajectoryReporter with no properties."""
-    reporter = TrajectoryReporter(tmp_path / "no_properties.hdf5", state_frequency=1)
-    # Run several steps
+@pytest.mark.parametrize("with_props", [False, True])
+def test_single_system_reporter(
+    si_sim_state: SimState, tmp_path: Path, prop_calculators: dict, *, with_props: bool
+) -> None:
+    """A single-system reporter writes state arrays and any requested properties."""
+    filename = tmp_path / "single_system.hdf5"
+    reporter = TrajectoryReporter(
+        filename,
+        state_frequency=1,
+        prop_calculators=prop_calculators if with_props else None,
+    )
     for step in range(5):
         reporter.report(si_sim_state, step)
-
     reporter.close()
 
-    # Verify file was created
-    assert os.path.isfile(tmp_path / "no_properties.hdf5")
-
-    # Open trajectory and check contents
-    with TorchSimTrajectory(tmp_path / "no_properties.hdf5", mode="r") as trajectory:
+    with TorchSimTrajectory(filename, mode="r") as trajectory:
         assert len(trajectory) == 5  # 5 frames
         assert "positions" in trajectory.array_registry
         assert "cell" in trajectory.array_registry
         assert "atomic_numbers" in trajectory.array_registry
-
-
-def test_report_no_filenames(si_sim_state: SimState, prop_calculators: dict) -> None:
-    """Test TrajectoryReporter with no filenames."""
-    triple_state = ts.initialize_state(
-        [si_sim_state.clone() for _ in range(3)],
-        device=si_sim_state.device,
-        dtype=si_sim_state.dtype,
-    )
-
-    reporter = TrajectoryReporter(
-        filenames=None,
-        state_frequency=1,
-        prop_calculators=prop_calculators,
-    )
-    # Run several steps
-    all_props = []
-    for step in range(5):
-        props = reporter.report(triple_state, step)
-        all_props.append(props)
-
-    reporter.close()
-
-    # 5 steps, 3 batches, 2 properties
-    assert len(all_props) == 5
-    assert len(all_props[0]) == 3
-    assert len(all_props[0][0]) == 2
-
-
-def test_single_batch_reporter(
-    si_sim_state: SimState, tmp_path: Path, prop_calculators: dict
-) -> None:
-    """Test TrajectoryReporter with a single batch."""
-    # Create a reporter with a single file
-    reporter = TrajectoryReporter(
-        tmp_path / "single_batch.hdf5",
-        state_frequency=1,
-        prop_calculators=prop_calculators,
-    )
-
-    # Run several steps
-    for step in range(5):
-        reporter.report(si_sim_state, step)
-
-    reporter.close()
-
-    # Verify file was created
-    assert os.path.isfile(tmp_path / "single_batch.hdf5")
-
-    # Open trajectory and check contents
-    trajectory = TorchSimTrajectory(tmp_path / "single_batch.hdf5", mode="r")
-
-    # Check state data
-    assert len(trajectory) == 5  # 5 frames
-    assert "positions" in trajectory.array_registry
-    assert "cell" in trajectory.array_registry
-    assert "atomic_numbers" in trajectory.array_registry
-
-    # Check property data
-    assert "ones" in trajectory.array_registry
-    assert "center_of_mass" in trajectory.array_registry
-    assert trajectory.get_array("ones").shape[0] == 5  # 5 frames
-
-    trajectory.close()
+        assert ("center_of_mass" in trajectory.array_registry) is with_props
+        if with_props:
+            assert trajectory.get_array("ones").shape[0] == 5
 
 
 def test_multi_batch_reporter_filenames_none(
@@ -871,42 +569,25 @@ def test_multi_batch_reporter(
         prop_calculators={1: {**prop_calculators[1], "system_id": system_ids}},
     )
 
-    # Run several steps
     for step in range(5):
         reporter.report(si_double_sim_state, step)
 
     reporter.close()
     assert calls == [2] * 5
+    # systems can't share a file, whether named at init or when reopening
+    for open_duplicates in (TrajectoryReporter, reporter.reopen_trajectories):
+        with pytest.raises(ValueError, match="All filenames must be unique"):
+            open_duplicates([tmp_path / "batch0.hdf5", str(tmp_path / "batch0.hdf5")])
 
-    # Verify files were created
-    assert os.path.isfile(tmp_path / "batch0.hdf5")
-    assert os.path.isfile(tmp_path / "batch1.hdf5")
-
-    # Open trajectories and check contents
-    traj0 = TorchSimTrajectory(tmp_path / "batch0.hdf5", mode="r")
-    traj1 = TorchSimTrajectory(tmp_path / "batch1.hdf5", mode="r")
-
-    # Check state data in both files
-    assert len(traj0) == 5  # 5 frames
-    assert len(traj1) == 5  # 5 frames
-
-    # Check that each trajectory has the correct number of atoms
-    # (should be half of the total in the double state)
-    atoms_per_system = si_double_sim_state.positions.shape[0] // 2
-    assert traj0.get_array("positions").shape[1] == atoms_per_system
-    assert traj1.get_array("positions").shape[1] == atoms_per_system
-
-    # Check property data
-    assert "ones" in traj0.array_registry
-    assert "center_of_mass" in traj0.array_registry
-    assert "ones" in traj1.array_registry
-    assert "center_of_mass" in traj1.array_registry
-    # each file holds its own system's row of the batched result
-    assert traj0.get_array("system_id").ravel().tolist() == [0] * 5
-    assert traj1.get_array("system_id").ravel().tolist() == [1] * 5
-
-    traj0.close()
-    traj1.close()
+    atoms_per_system = si_double_sim_state.n_atoms // 2
+    for sys_idx in range(2):
+        with TorchSimTrajectory(tmp_path / f"batch{sys_idx}.hdf5", mode="r") as traj:
+            assert len(traj) == 5  # 5 frames
+            assert traj.get_array("positions").shape[1] == atoms_per_system
+            assert "ones" in traj.array_registry
+            assert "center_of_mass" in traj.array_registry
+            # each file holds its own system's row of the batched result
+            assert traj.get_array("system_id").ravel().tolist() == [sys_idx] * 5
 
 
 def test_property_model_consistency(
@@ -918,51 +599,36 @@ def test_property_model_consistency(
     """Per-system properties match between single and multi-system reporting."""
     # two different systems, so a property leaking between files is caught
     double_state = ts.concatenate_states([si_sim_state, ar_supercell_sim_state])
-    single_reporters = []
+    per_atom = {"doubled_positions": lambda state: 2 * state.positions}
+    prop_calculators = {1: {**prop_calculators[1], **per_atom}}
     for system_idx in range(2):
-        # Extract single batch states
-        single_state = double_state[system_idx]
-        reporter = TrajectoryReporter(
+        with TrajectoryReporter(
             tmp_path / f"single_{system_idx}.hdf5",
             state_frequency=1,
             prop_calculators=prop_calculators,
-        )
-        # Run one step
-        reporter.report(single_state, 0)
-        reporter.close()
-        single_reporters.append(
-            TorchSimTrajectory(tmp_path / f"single_{system_idx}.hdf5", mode="r")
-        )
-
-    # Create multi-batch reporter
-    multi_reporter = TrajectoryReporter(
+        ) as reporter:
+            reporter.report(double_state[system_idx], 0)
+    with TrajectoryReporter(
         [tmp_path / "multi_0.hdf5", tmp_path / "multi_1.hdf5"],
         state_frequency=1,
         prop_calculators=prop_calculators,
-    )
-    multi_reporter.report(double_state, 0)
-    multi_reporter.close()
+    ) as multi_reporter:
+        multi_reporter.report(double_state, 0)
 
-    multi_trajectories = [
-        TorchSimTrajectory(tmp_path / "multi_0.hdf5", mode="r"),
-        TorchSimTrajectory(tmp_path / "multi_1.hdf5", mode="r"),
-    ]
-
-    # Compare property values between single and multi-system approaches
+    coms = []
     for system_idx in range(2):
-        single_ke = single_reporters[system_idx].get_array("ones")[0]
-        multi_ke = multi_trajectories[system_idx].get_array("ones")[0]
-        assert torch.allclose(torch.tensor(single_ke), torch.tensor(multi_ke))
-
-        single_com = single_reporters[system_idx].get_array("center_of_mass")[0]
-        multi_com = multi_trajectories[system_idx].get_array("center_of_mass")[0]
-        np.testing.assert_array_equal(single_com, multi_com)
-    coms = [traj.get_array("center_of_mass")[0] for traj in multi_trajectories]
+        with (
+            TorchSimTrajectory(
+                tmp_path / f"single_{system_idx}.hdf5", mode="r"
+            ) as single,
+            TorchSimTrajectory(tmp_path / f"multi_{system_idx}.hdf5", mode="r") as multi,
+        ):
+            for name in ("ones", "center_of_mass", "doubled_positions"):
+                np.testing.assert_array_equal(
+                    single.get_array(name)[0], multi.get_array(name)[0]
+                )
+            coms.append(multi.get_array("center_of_mass")[0])
     assert not np.allclose(*coms)  # the two systems differ
-
-    # Close all trajectories
-    for traj in single_reporters + multi_trajectories:
-        traj.close()
 
     # a single value for the whole batch can't be split across the files
     batch_reporter = TrajectoryReporter(
@@ -1010,422 +676,103 @@ def test_reporter_mixed_pbc_batch(
 def test_reporter_with_model(
     si_double_sim_state: SimState, tmp_path: Path, lj_model: LennardJonesModel
 ) -> None:
-    """Test TrajectoryReporter with a model argument in property calculators."""
+    """Property calculators taking a model get it from report()."""
 
-    # Create a property calculator that uses the model
     def energy_calculator(state: SimState, model: ModelInterface) -> torch.Tensor:
-        output = model(state)
-        # Calculate a property that depends on the model
-        return output["energy"]
+        return model(state)["energy"]
 
-    prop_calculators = {1: {"energy": energy_calculator}}
-
-    # Create reporter
+    filenames = [tmp_path / "model_0.hdf5", tmp_path / "model_1.hdf5"]
     reporter = TrajectoryReporter(
-        [tmp_path / "model_0.hdf5", tmp_path / "model_1.hdf5"],
-        state_frequency=1,
-        prop_calculators=prop_calculators,
+        filenames, state_frequency=1, prop_calculators={1: {"energy": energy_calculator}}
     )
-
-    # Run with model and get properties
     props = reporter.report(si_double_sim_state, 0, lj_model)
     reporter.close()
 
-    # Verify properties were returned
     assert len(props) == 2  # One dict per system
-    for system_props in props:
+    for sys_idx, (system_props, filename) in enumerate(
+        zip(props, filenames, strict=True)
+    ):
         assert set(system_props) == {"energy"}
         assert isinstance(system_props["energy"], torch.Tensor)
         assert system_props["energy"].shape == (1,)
         assert system_props["energy"] == pytest.approx(49.4150)
 
-    # Verify property was calculated correctly
-    trajectories = [
-        TorchSimTrajectory(tmp_path / "model_0.hdf5", mode="r"),
-        TorchSimTrajectory(tmp_path / "model_1.hdf5", mode="r"),
-    ]
-
-    for sys_idx, trajectory in enumerate(trajectories):
-        # Get the property value from file
-        file_energy = trajectory.get_array("energy")[0]
-        system_props = props[sys_idx]
-
-        # Calculate expected value
-        substate = si_double_sim_state[sys_idx]
-        expected = lj_model(substate)["energy"]
-
-        # Compare file contents with expected
+        with TorchSimTrajectory(filename, mode="r") as trajectory:
+            file_energy = trajectory.get_array("energy")[0]
+        expected = lj_model(si_double_sim_state[sys_idx])["energy"]
         np.testing.assert_allclose(file_energy, expected)
-        # Compare returned properties with expected
         np.testing.assert_allclose(system_props["energy"], expected)
-        # Compare returned properties with file contents
         np.testing.assert_allclose(system_props["energy"], file_energy)
 
-        trajectory.close()
+
+@pytest.mark.parametrize(
+    ("modules", "convert", "match"),
+    [
+        (
+            ["ase"],
+            lambda traj, _tmp_path: traj.get_atoms(0),
+            "ASE is required for state_to_atoms conversion",
+        ),
+        (
+            ["ase", "ase.io", "ase.io.trajectory"],
+            lambda traj, tmp_path: traj.write_ase_trajectory(tmp_path / "dummy.traj"),
+            "ASE is required to convert to ASE trajectory",
+        ),
+    ],
+    ids=["get_atoms", "write_ase_trajectory"],
+)
+def test_ase_conversion_importerror(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    trajectory: TorchSimTrajectory,
+    random_state: MDState,
+    modules: list[str],
+    convert: Callable[[TorchSimTrajectory, Path], object],
+    match: str,
+) -> None:
+    """ASE conversions raise ImportError when ASE is missing."""
+    for module in modules:
+        monkeypatch.setitem(sys.modules, module, None)
+    trajectory.write_state(random_state, steps=0)
+    with pytest.raises(ImportError, match=match):
+        convert(trajectory, tmp_path)
 
 
-def test_get_atoms_importerror(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    # Simulate missing ase
-    monkeypatch.setitem(sys.modules, "ase", None)
-
-    traj = TorchSimTrajectory(tmp_path / "dummy.h5", mode="w")
-    # Write minimal data so get_atoms can be called
-    state = SimState(
-        positions=torch.zeros(1, 3),
-        masses=torch.ones(1),
-        cell=torch.eye(3).unsqueeze(0),
-        pbc=True,
-        atomic_numbers=torch.ones(1, dtype=torch.int),
+def _integrate(
+    system: SimState, model: ModelInterface, reporter: TrajectoryReporter, n_steps: int
+) -> SimState:
+    """Run 300 K NVT Langevin MD reporting to the given reporter."""
+    return ts.integrate(
+        system=system,
+        model=model,
+        timestep=0.001,
+        n_steps=n_steps,
+        temperature=300.0,
+        integrator=ts.Integrator.nvt_langevin,
+        trajectory_reporter=reporter,
     )
-    traj.write_state(state, steps=0)
-
-    with pytest.raises(
-        ImportError,
-        match="ASE is required for state_to_atoms conversion",
-    ):
-        traj.get_atoms(0)
-    traj.close()
 
 
-def test_write_ase_trajectory_importerror(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    # Simulate missing ase.io.trajectory
-    monkeypatch.setitem(sys.modules, "ase", None)
-    monkeypatch.setitem(sys.modules, "ase.io", None)
-    monkeypatch.setitem(sys.modules, "ase.io.trajectory", None)
-
-    traj = TorchSimTrajectory(tmp_path / "dummy.h5", mode="w")
-    # Write minimal data so write_ase_trajectory can be called
-    state = SimState(
-        positions=torch.zeros(1, 3),
-        masses=torch.ones(1),
-        cell=torch.eye(3).unsqueeze(0),
-        pbc=True,
-        atomic_numbers=torch.ones(1, dtype=torch.int),
+def _run_integrate(
+    system: SimState,
+    model: LennardJonesModel,
+    traj_files: list[str],
+    *,
+    n_steps: int,
+    state_freq: int = 1,
+    prop_freq: int = 1,
+    mode: str = "w",
+    energy_fn: Callable[[SimState], torch.Tensor] | None = None,
+) -> SimState:
+    """Run ts.integrate with independent state and property cadences."""
+    energy_fn = energy_fn or (lambda state: state.energy)
+    reporter = ts.TrajectoryReporter(
+        traj_files,
+        state_frequency=state_freq,
+        prop_calculators={prop_freq: {"potential_energy": energy_fn}},
+        trajectory_kwargs={"mode": mode},
     )
-    traj.write_state(state, steps=0)
-
-    with pytest.raises(ImportError, match="ASE is required to convert to ASE trajectory"):
-        traj.write_ase_trajectory(tmp_path / "dummy.traj")
-    traj.close()
-
-
-def test_optimize_append_to_trajectory(
-    si_double_sim_state: SimState, lj_model: LennardJonesModel
-) -> None:
-    """Test appending to an existing trajectory when running ts.optimize."""
-
-    # Create a temporary trajectory file
-    with tempfile.TemporaryDirectory() as temp_dir:
-        traj_files = [f"{temp_dir}/optimize_trajectory_{idx}.h5" for idx in range(2)]
-
-        # Initialize model and state
-        trajectory_reporter = ts.TrajectoryReporter(
-            traj_files,
-            state_frequency=1,
-        )
-
-        # First optimization run
-        opt_state = ts.optimize(
-            system=si_double_sim_state,
-            model=lj_model,
-            max_steps=5,
-            optimizer=ts.Optimizer.fire,
-            trajectory_reporter=trajectory_reporter,
-            steps_between_swaps=100,
-        )
-
-        for traj in trajectory_reporter.trajectories:
-            with TorchSimTrajectory(traj.filename, mode="r") as read_traj:
-                # Check that the trajectory file has 5 frames
-                np.testing.assert_allclose(read_traj.get_steps("positions"), range(6))
-
-        trajectory_reporter_2 = ts.TrajectoryReporter(
-            traj_files, state_frequency=1, trajectory_kwargs={"mode": "a"}
-        )
-        _ = ts.optimize(
-            system=opt_state,
-            model=lj_model,
-            max_steps=7,
-            optimizer=ts.Optimizer.fire,
-            trajectory_reporter=trajectory_reporter_2,
-            steps_between_swaps=100,
-        )
-        for traj in trajectory_reporter_2.trajectories:
-            with TorchSimTrajectory(traj.filename, mode="r") as read_traj:
-                # Check that the trajectory file now has 7 frames
-                np.testing.assert_allclose(read_traj.get_steps("positions"), range(8))
-
-
-def test_integrate_append_to_trajectory(
-    si_double_sim_state: SimState, lj_model: LennardJonesModel
-) -> None:
-    """Test appending to an existing trajectory when running ts.integrate."""
-
-    # Create a temporary trajectory file
-    with tempfile.TemporaryDirectory() as temp_dir:
-        traj_files = [f"{temp_dir}/integrate_trajectory_{idx}.h5" for idx in range(2)]
-
-        # Initialize model and state
-        trajectory_reporter = ts.TrajectoryReporter(
-            traj_files,
-            state_frequency=1,
-        )
-
-        # First integration run
-        int_state = ts.integrate(
-            system=si_double_sim_state,
-            model=lj_model,
-            timestep=0.001,
-            n_steps=5,
-            temperature=300.0,
-            integrator=ts.Integrator.nvt_langevin,
-            trajectory_reporter=trajectory_reporter,
-        )
-
-        for traj in trajectory_reporter.trajectories:
-            with TorchSimTrajectory(traj.filename, mode="r") as read_traj:
-                # Check that the trajectory file has 5 frames
-                np.testing.assert_allclose(read_traj.get_steps("positions"), range(6))
-
-        trajectory_reporter_2 = ts.TrajectoryReporter(
-            traj_files, state_frequency=1, trajectory_kwargs={"mode": "a"}
-        )
-        # run 7 more steps of integration.
-        _ = ts.integrate(
-            system=int_state,
-            model=lj_model,
-            timestep=0.001,
-            temperature=300.0,
-            n_steps=7,
-            integrator=ts.Integrator.nvt_langevin,
-            trajectory_reporter=trajectory_reporter_2,
-        )
-        for traj in trajectory_reporter_2.trajectories:
-            with TorchSimTrajectory(traj.filename, mode="r") as read_traj:
-                # Check that the trajectory file now has 12 (5 + 7) frames
-                np.testing.assert_allclose(read_traj.get_steps("positions"), range(13))
-
-
-def test_truncate_trajectory(
-    si_double_sim_state: SimState, lj_model: LennardJonesModel
-) -> None:
-    """
-    Test trajectory.truncate_to_step().
-    """
-
-    # Create a temporary trajectory file
-    with tempfile.TemporaryDirectory() as temp_dir:
-        traj_files = [f"{temp_dir}/truncate_trajectory_{idx}.h5" for idx in range(2)]
-
-        # Initialize model and state
-        trajectory_reporter = ts.TrajectoryReporter(
-            traj_files,
-            state_frequency=1,
-            prop_calculators={1: {"velocities": lambda state: state.velocities}},
-        )
-
-        # First integration run for 5 steps.
-        _ = ts.integrate(
-            system=si_double_sim_state,
-            model=lj_model,
-            timestep=0.001,
-            n_steps=5,
-            temperature=300.0,
-            integrator=ts.Integrator.nvt_langevin,
-            trajectory_reporter=trajectory_reporter,
-        )
-
-        # Manually remove last two frames from second trajectory to create unevenness
-        with TorchSimTrajectory(traj_files[1], mode="a") as traj:
-            traj.truncate_to_step(3)
-            # Verify that it has 3 frames now.
-            for array_name in traj.array_registry:
-                target_length = 4
-                target_steps = [0, 1, 2, 3]
-                # Special cases: global arrays
-                if array_name in {"atomic_numbers", "masses"}:
-                    target_length = 1
-                    target_steps = [0]
-                if array_name == "pbc":
-                    target_length = 3
-                    target_steps = [0]
-                assert len(traj.get_array(array_name)) == target_length
-                np.testing.assert_allclose(traj.get_steps(array_name), target_steps)
-            with pytest.raises(
-                ValueError,
-                match=(
-                    r"Cannot truncate to a step greater than the last step\. "
-                    r"last_written_step=3 < step=10"
-                ),
-            ):
-                traj.truncate_to_step(10)
-            with pytest.raises(
-                ValueError, match=r"Step must be larger than 0\. Got step=0"
-            ):
-                traj.truncate_to_step(0)
-
-
-def test_truncate_trajectory_reporter(
-    si_double_sim_state: SimState, lj_model: LennardJonesModel
-) -> None:
-    """
-    Test TrajectoryReporter.truncate_to_step().
-    """
-
-    # Create a temporary trajectory file
-    with tempfile.TemporaryDirectory() as temp_dir:
-        traj_files = [
-            f"{temp_dir}/truncate_reporter_trajectory_{idx}.h5" for idx in range(2)
-        ]
-
-        # Initialize model and state
-        trajectory_reporter = ts.TrajectoryReporter(
-            traj_files,
-            state_frequency=1,
-            prop_calculators={1: {"velocities": lambda state: state.velocities}},
-        )
-
-        # First integration run for 5 steps.
-        _ = ts.integrate(
-            system=si_double_sim_state,
-            model=lj_model,
-            timestep=0.001,
-            n_steps=5,
-            temperature=300.0,
-            integrator=ts.Integrator.nvt_langevin,
-            trajectory_reporter=trajectory_reporter,
-        )
-
-        assert trajectory_reporter.last_written_steps == [5, 5]
-        trajectory_reporter.truncate_to_step(step=5)
-        assert trajectory_reporter.last_written_steps == [5, 5]
-        with pytest.raises(
-            ValueError,
-            match=(
-                "Step 7 is greater than the minimum last step "
-                r"across trajectories \(5\)\."
-            ),
-        ):
-            trajectory_reporter.truncate_to_step(7)
-        # try negative number
-        with pytest.raises(
-            ValueError, match=r"Step must be greater than 0\. Got step=-2"
-        ):
-            trajectory_reporter.truncate_to_step(-2)
-        # truncate to step 3
-        trajectory_reporter.truncate_to_step(3)
-        assert trajectory_reporter.last_written_steps == [3, 3]
-
-
-def test_integrate_uneven_trajectory_append(
-    si_double_sim_state: SimState, lj_model: LennardJonesModel
-) -> None:
-    """
-    Test appending to trajectory files that disagree on their last step.
-    ts.integrate advances a single step counter for the whole batch, so its files
-    must agree before it can resume. Disagreement is an error the caller resolves
-    by truncating to a common step explicitly.
-    """
-
-    # Create a temporary trajectory file
-    with tempfile.TemporaryDirectory() as temp_dir:
-        traj_files = [
-            f"{temp_dir}/uneven_integrate_trajectory_{idx}.h5" for idx in range(2)
-        ]
-
-        # Initialize model and state
-        trajectory_reporter = ts.TrajectoryReporter(
-            traj_files,
-            state_frequency=1,
-            prop_calculators={1: {"velocities": lambda state: state.velocities}},
-        )
-
-        # First integration run for 5 steps.
-        _ = ts.integrate(
-            system=si_double_sim_state,
-            model=lj_model,
-            timestep=0.001,
-            n_steps=5,
-            temperature=300.0,
-            integrator=ts.Integrator.nvt_langevin,
-            trajectory_reporter=trajectory_reporter,
-        )
-
-        # Manually remove last two frames from second trajectory to create unevenness
-        with TorchSimTrajectory(traj_files[1], mode="a") as traj:
-            traj.truncate_to_step(3)
-
-        trajectory_reporter_2 = ts.TrajectoryReporter(
-            traj_files, state_frequency=1, trajectory_kwargs={"mode": "a"}
-        )
-        # Should raise a ValueError:
-        with pytest.raises(
-            ValueError, match="Cannot resume integration from inconsistent states"
-        ):
-            _ = ts.integrate(
-                system=si_double_sim_state,
-                model=lj_model,
-                timestep=0.001,
-                temperature=300.0,
-                n_steps=4,
-                integrator=ts.Integrator.nvt_langevin,
-                trajectory_reporter=trajectory_reporter_2,
-            )
-        trajectory_reporter_2.close()
-
-
-def test_integrate_save_initial_state(
-    si_double_sim_state: SimState, lj_model: LennardJonesModel
-) -> None:
-    """Test that ts.integrate writes step 0 to trajectory."""
-    with tempfile.TemporaryDirectory() as temp_dir:
-        traj_files = [f"{temp_dir}/integrate_with_initial_{idx}.h5" for idx in range(2)]
-        trajectory_reporter = ts.TrajectoryReporter(traj_files, state_frequency=1)
-        _ = ts.integrate(
-            system=si_double_sim_state,
-            model=lj_model,
-            timestep=0.001,
-            n_steps=3,
-            temperature=300.0,
-            integrator=ts.Integrator.nvt_langevin,
-            trajectory_reporter=trajectory_reporter,
-        )
-
-        for traj_file in traj_files:
-            with TorchSimTrajectory(traj_file, mode="r") as traj:
-                steps = traj.get_steps("positions")
-                # Should start at step 0
-                np.testing.assert_allclose(steps, [0, 1, 2, 3])
-
-
-def test_optimize_save_initial_state(
-    si_double_sim_state: SimState, lj_model: LennardJonesModel
-) -> None:
-    """Test that ts.optimize writes step 0 to trajectory."""
-    with tempfile.TemporaryDirectory() as temp_dir:
-        traj_files = [f"{temp_dir}/optimize_with_initial_{idx}.h5" for idx in range(2)]
-        trajectory_reporter = ts.TrajectoryReporter(traj_files, state_frequency=1)
-        _ = ts.optimize(
-            system=si_double_sim_state,
-            model=lj_model,
-            max_steps=3,
-            optimizer=ts.Optimizer.fire,
-            trajectory_reporter=trajectory_reporter,
-            steps_between_swaps=100,
-        )
-
-        for traj_file in traj_files:
-            with TorchSimTrajectory(traj_file, mode="r") as traj:
-                steps = traj.get_steps("positions")
-                # Should start at step 0
-                np.testing.assert_allclose(steps, [0, 1, 2, 3])
-
-
-# ----------------------------------------------------------------------------------
-# Resuming and truncating with mismatched array cadences
-# ----------------------------------------------------------------------------------
+    return _integrate(system, model, reporter, n_steps)
 
 
 def _per_array_steps(traj_file: str | Path) -> dict[str, np.ndarray]:
@@ -1438,53 +785,152 @@ def _per_array_steps(traj_file: str | Path) -> dict[str, np.ndarray]:
         }
 
 
-def _run_integrate(
-    system: SimState,
-    model: LennardJonesModel,
-    traj_files: list[str],
-    *,
-    n_steps: int,
-    state_freq: int,
-    prop_freq: int,
-    mode: str = "w",
-    energy_fn: Callable[[SimState], torch.Tensor] | None = None,
-) -> SimState:
-    """Run ts.integrate with independent state and property cadences."""
-    energy_fn = energy_fn or (lambda state: state.energy)
+def assert_positions_steps(traj_files: list[str], expected_steps: range) -> None:
+    """Every trajectory file holds positions at exactly the expected steps."""
+    for traj_file in traj_files:
+        with TorchSimTrajectory(traj_file, mode="r") as traj:
+            np.testing.assert_allclose(traj.get_steps("positions"), expected_steps)
+
+
+def assert_last_frames_match(traj_files: list[str], final_state: SimState) -> None:
+    """Each file's last positions frame is its system's final geometry."""
+    for traj_file, system in zip(traj_files, final_state.split(), strict=True):
+        with TorchSimTrajectory(traj_file, mode="r") as traj:
+            last_positions = torch.tensor(traj.get_array("positions")[-1])
+        torch.testing.assert_close(
+            last_positions.to(dtype=final_state.dtype), system.positions
+        )
+
+
+def assert_no_inconsistent_steps_warning(
+    recwarn: pytest.WarningsRecorder, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Neither a warning nor a log record complains about inconsistent last steps."""
+    assert not [w for w in recwarn if "Inconsistent last steps" in str(w.message)]
+    assert not [rec for rec in caplog.records if "Inconsistent last steps" in rec.message]
+
+
+def test_optimize_append_to_trajectory(
+    si_double_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
+) -> None:
+    """ts.optimize writes step 0 and appends to existing trajectories."""
+    traj_files = [str(tmp_path / f"optimize_{idx}.h5") for idx in range(2)]
+    opt_state = si_double_sim_state
+    for max_steps, mode in ((5, "w"), (7, "a")):
+        opt_state = ts.optimize(
+            system=opt_state,
+            model=lj_model,
+            max_steps=max_steps,
+            optimizer=ts.Optimizer.fire,
+            trajectory_reporter=ts.TrajectoryReporter(
+                traj_files, state_frequency=1, trajectory_kwargs={"mode": mode}
+            ),
+            steps_between_swaps=100,
+        )
+        # max_steps counts from the start of the first run
+        assert_positions_steps(traj_files, range(max_steps + 1))
+
+
+def test_integrate_append_to_trajectory(
+    si_double_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
+) -> None:
+    """ts.integrate writes step 0 and appends to existing trajectories."""
+    traj_files = [str(tmp_path / f"integrate_{idx}.h5") for idx in range(2)]
+    # without steps, the state is still initialized and written as step 0
+    state = _run_integrate(si_double_sim_state, lj_model, traj_files, n_steps=0)
+    assert isinstance(state, MDState)
+    assert_positions_steps(traj_files, range(1))
+    state = _run_integrate(state, lj_model, traj_files, n_steps=5, mode="a")
+    assert_positions_steps(traj_files, range(6))
+    _run_integrate(state, lj_model, traj_files, n_steps=7, mode="a")
+    assert_positions_steps(traj_files, range(13))  # 5 + 7 steps
+
+
+@pytest.fixture
+def integrated_reporter(
+    si_double_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
+) -> TrajectoryReporter:
+    """Reporter after 5 MD steps of two systems, recording per-atom velocities."""
     reporter = ts.TrajectoryReporter(
-        traj_files,
-        state_frequency=state_freq,
-        prop_calculators={prop_freq: {"potential_energy": energy_fn}},
-        trajectory_kwargs={"mode": mode},
+        [str(tmp_path / f"integrated_{idx}.h5") for idx in range(2)],
+        state_frequency=1,
+        prop_calculators={1: {"velocities": lambda state: state.velocities}},
     )
-    return ts.integrate(
-        system=system,
-        model=model,
-        timestep=0.001,
-        n_steps=n_steps,
-        temperature=300.0,
-        integrator=ts.Integrator.nvt_langevin,
-        trajectory_reporter=reporter,
+    _integrate(si_double_sim_state, lj_model, reporter, n_steps=5)
+    return reporter
+
+
+def test_truncate_trajectory(integrated_reporter: TrajectoryReporter) -> None:
+    """TorchSimTrajectory.truncate_to_step trims every array and validates the step."""
+    filename = integrated_reporter.trajectories[1].filename
+    with TorchSimTrajectory(filename, mode="a") as traj:
+        traj.truncate_to_step(3)
+        global_lengths = {"atomic_numbers": 1, "masses": 1, "pbc": 3}  # step 0 only
+        for name in traj.array_registry:
+            assert len(traj.get_array(name)) == global_lengths.get(name, 4)
+            target_steps = [0] if name in global_lengths else [0, 1, 2, 3]
+            np.testing.assert_allclose(traj.get_steps(name), target_steps)
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"Cannot truncate to a step greater than the last step\. "
+                r"last_written_step=3 < step=10"
+            ),
+        ):
+            traj.truncate_to_step(10)
+        with pytest.raises(ValueError, match=r"Step must be larger than 0\. Got step=0"):
+            traj.truncate_to_step(0)
+
+
+def test_truncate_trajectory_reporter(integrated_reporter: TrajectoryReporter) -> None:
+    """TrajectoryReporter.truncate_to_step truncates all files to a common step,
+    reopening the closed files to read and truncate them.
+    """
+    reporter = integrated_reporter
+    assert not any(traj.is_open for traj in reporter.trajectories)
+    assert reporter.last_written_steps == [5, 5]
+    reporter.truncate_to_step(step=5)
+    assert reporter.last_written_steps == [5, 5]
+    with pytest.raises(
+        ValueError,
+        match=r"Step 7 is greater than the minimum last step across trajectories \(5\)\.",
+    ):
+        reporter.truncate_to_step(7)
+    with pytest.raises(ValueError, match=r"Step must be greater than 0\. Got step=-2"):
+        reporter.truncate_to_step(-2)
+    reporter.truncate_to_step(3)
+    assert reporter.last_written_steps == reporter.last_steps == [3, 3]
+
+
+def test_integrate_uneven_trajectory_append(
+    integrated_reporter: TrajectoryReporter,
+    si_double_sim_state: SimState,
+    lj_model: LennardJonesModel,
+) -> None:
+    """ts.integrate refuses to resume files that disagree on their last step.
+
+    It advances a single step counter for the whole batch, so the caller must
+    truncate the files to a common step explicitly.
+    """
+    traj_files = [traj.filename for traj in integrated_reporter.trajectories]
+    with TorchSimTrajectory(traj_files[1], mode="a") as traj:
+        traj.truncate_to_step(3)
+
+    reporter = ts.TrajectoryReporter(
+        traj_files, state_frequency=1, trajectory_kwargs={"mode": "a"}
     )
+    with pytest.raises(
+        ValueError,
+        match=r"last steps: \{[35], [35]\}\. Cannot resume integration from "
+        r"inconsistent states\. You can truncate",
+    ):
+        _integrate(si_double_sim_state, lj_model, reporter, n_steps=4)
+    reporter.close()
 
 
-def test_last_written_step_vs_last_step(test_file: Path, random_state: MDState) -> None:
-    """last_step tracks positions; last_written_step tracks all arrays."""
-    with TorchSimTrajectory(test_file, mode="w") as traj:
-        # both are None for an empty trajectory
-        assert traj.last_step is None
-        assert traj.last_written_step is None
-
-        traj.write_state(random_state, 0)
-        traj.write_state(random_state, 10)
-        for step in range(16):
-            traj.write_arrays({"potential_energy": torch.tensor([float(step)])}, step)
-
-        assert traj.last_step == 10
-        assert traj.last_written_step == 15
-        assert traj.last_step_of("positions") == 10
-        assert traj.last_step_of("potential_energy") == 15
-        assert traj.last_step_of("not_an_array") is None
+# ----------------------------------------------------------------------------------
+# Resuming and truncating with mismatched array cadences
+# ----------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -1492,17 +938,19 @@ def test_last_written_step_vs_last_step(test_file: Path, random_state: MDState) 
     [(1, 1), (10, 1), (100, 10), (100, 30), (10, 100)],
     ids=["matched", "sparse_state", "multiple", "non_multiple", "sparse_prop"],
 )
-def test_resume_preserves_monotonicity(
+def test_resume_preserves_data_and_monotonicity(
     state_freq: int,
     prop_freq: int,
     si_double_sim_state: SimState,
     lj_model: LennardJonesModel,
     tmp_path: Path,
+    recwarn: pytest.WarningsRecorder,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Resumption preserves strict per-array step monotonicity for any combination
-    of cadences, including non-multiples."""
-    traj_files = [str(tmp_path / f"monotonic_{idx}.h5") for idx in range(2)]
-
+    """Resuming with any cadences, incl. non-multiples, keeps every existing row,
+    strictly increasing steps per array, and doesn't warn about inconsistent steps.
+    """
+    traj_files = [str(tmp_path / f"resume_{idx}.h5") for idx in range(2)]
     state = _run_integrate(
         si_double_sim_state,
         lj_model,
@@ -1510,50 +958,26 @@ def test_resume_preserves_monotonicity(
         n_steps=15,
         state_freq=state_freq,
         prop_freq=prop_freq,
-    )
-    _run_integrate(
-        state,
-        lj_model,
-        traj_files,
-        n_steps=12,
-        state_freq=state_freq,
-        prop_freq=prop_freq,
-        mode="a",
-    )
-
-    for traj_file in traj_files:
-        for name, steps in _per_array_steps(traj_file).items():
-            assert np.all(np.diff(steps) > 0), f"{name} steps not monotonic: {steps}"
-
-
-def test_resume_does_not_discard_data(
-    si_double_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
-) -> None:
-    """No array may lose rows across a close/reopen cycle."""
-    traj_files = [str(tmp_path / f"no_discard_{idx}.h5") for idx in range(2)]
-
-    state = _run_integrate(
-        si_double_sim_state,
-        lj_model,
-        traj_files,
-        n_steps=15,
-        state_freq=100,
-        prop_freq=10,
     )
     before = {traj_file: _per_array_steps(traj_file) for traj_file in traj_files}
 
-    _run_integrate(
-        state,
-        lj_model,
-        traj_files,
-        n_steps=12,
-        state_freq=100,
-        prop_freq=10,
-        mode="a",
-    )
+    recwarn.clear()
+    with caplog.at_level("WARNING", logger="torch_sim.trajectory"):
+        _run_integrate(
+            state,
+            lj_model,
+            traj_files,
+            n_steps=12,
+            state_freq=state_freq,
+            prop_freq=prop_freq,
+            mode="a",
+        )
+    assert_no_inconsistent_steps_warning(recwarn, caplog)
 
     for traj_file in traj_files:
         after = _per_array_steps(traj_file)
+        for name, steps in after.items():
+            assert np.all(np.diff(steps) > 0), f"{name} steps not monotonic: {steps}"
         for name, steps in before[traj_file].items():
             assert len(after[name]) >= len(steps)
             assert after[name][-1] >= steps[-1]
@@ -1566,27 +990,20 @@ def test_resume_continues_on_absolute_grid(
 ) -> None:
     """Each array resumes on its own absolute lattice."""
     traj_files = [str(tmp_path / f"abs_grid_{idx}.h5") for idx in range(2)]
-    state_freq, prop_freq = 10, 3
+    state, state_freq, prop_freq = si_double_sim_state, 10, 3
 
     # both runs end on a step divisible by 10 and by 3, so no final frame is
     # written off-grid and every step must lie on its array's own lattice
-    state = _run_integrate(
-        si_double_sim_state,
-        lj_model,
-        traj_files,
-        n_steps=30,
-        state_freq=state_freq,
-        prop_freq=prop_freq,
-    )
-    _run_integrate(
-        state,
-        lj_model,
-        traj_files,
-        n_steps=30,
-        state_freq=state_freq,
-        prop_freq=prop_freq,
-        mode="a",
-    )
+    for mode in ("w", "a"):
+        state = _run_integrate(
+            state,
+            lj_model,
+            traj_files,
+            n_steps=30,
+            state_freq=state_freq,
+            prop_freq=prop_freq,
+            mode=mode,
+        )
 
     for traj_file in traj_files:
         with TorchSimTrajectory(traj_file, mode="r") as traj:
@@ -1602,15 +1019,26 @@ def test_resume_continues_on_absolute_grid(
 
 
 def test_truncate_aligns_all_arrays(test_file: Path, random_state: MDState) -> None:
-    """Explicit truncation trims every array, not just those on the positions grid."""
+    """last_step tracks positions, last_written_step all arrays; truncation trims every
+    array, not just those on the positions grid, and is a no-op for a step no array
+    exceeds.
+    """
     with TorchSimTrajectory(test_file, mode="w") as traj:
+        assert traj.last_step is None
+        assert traj.last_written_step is None
         for step in (0, 100):
             traj.write_state(random_state, step)
         for step in range(0, 121, 30):
             traj.write_arrays({"potential_energy": torch.tensor([float(step)])}, step)
 
-        assert traj.last_step == 100
-        assert traj.last_written_step == 120
+        assert traj.last_step == traj.last_step_of("positions") == 100
+        assert traj.last_written_step == traj.last_step_of("potential_energy") == 120
+        assert traj.last_step_of("not_an_array") is None
+
+        before = {name: traj.get_steps(name).copy() for name in traj.array_registry}
+        traj.truncate_to_step(120)
+        for name, steps in before.items():
+            np.testing.assert_array_equal(traj.get_steps(name), steps)
 
         # align every array to the last positions frame
         traj.truncate_to_step(100)
@@ -1622,49 +1050,6 @@ def test_truncate_aligns_all_arrays(test_file: Path, random_state: MDState) -> N
         traj.write_state(random_state, 101)
         traj.write_arrays({"potential_energy": torch.tensor([101.0])}, 101)
         assert traj.last_written_step == 101
-
-
-def test_truncate_to_last_written_step_is_noop(
-    test_file: Path, random_state: MDState
-) -> None:
-    """Truncating to a step no array exceeds leaves every array untouched."""
-    with TorchSimTrajectory(test_file, mode="w") as traj:
-        for step in (0, 100):
-            traj.write_state(random_state, step)
-        for step in range(0, 121, 30):
-            traj.write_arrays({"potential_energy": torch.tensor([float(step)])}, step)
-
-        before = {name: traj.get_steps(name).copy() for name in traj.array_registry}
-        traj.truncate_to_step(120)
-        for name, steps in before.items():
-            np.testing.assert_array_equal(traj.get_steps(name), steps)
-
-
-def test_mismatched_cadence_emits_no_warning(
-    si_double_sim_state: SimState,
-    lj_model: LennardJonesModel,
-    tmp_path: Path,
-    recwarn: pytest.WarningsRecorder,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Reopening a multi-cadence trajectory is not an error condition."""
-    traj_files = [str(tmp_path / f"no_warn_{idx}.h5") for idx in range(2)]
-    _run_integrate(
-        si_double_sim_state,
-        lj_model,
-        traj_files,
-        n_steps=15,
-        state_freq=10,
-        prop_freq=1,
-    )
-
-    recwarn.clear()
-    with caplog.at_level("WARNING", logger="torch_sim.trajectory"):
-        for traj_file in traj_files:
-            TorchSimTrajectory(traj_file, mode="a").close()
-
-    assert not [w for w in recwarn if "Inconsistent last steps" in str(w.message)]
-    assert not [rec for rec in caplog.records if "Inconsistent last steps" in rec.message]
 
 
 def test_autobatcher_swap_does_not_warn(
@@ -1728,8 +1113,7 @@ def test_autobatcher_swap_does_not_warn(
         )
 
     assert reopened_mid_run, "no system survived a swap, scenario not exercised"
-    assert not [w for w in recwarn if "Inconsistent last steps" in str(w.message)]
-    assert not [rec for rec in caplog.records if "Inconsistent last steps" in rec.message]
+    assert_no_inconsistent_steps_warning(recwarn, caplog)
 
 
 # ----------------------------------------------------------------------------------
@@ -1739,8 +1123,22 @@ def test_autobatcher_swap_does_not_warn(
 
 @pytest.mark.parametrize(
     ("state_freq", "prop_freq", "n_steps"),
-    [(10, 10, 10), (10, 10, 13), (100, 10, 150), (10, 1, 15), (100, 30, 155)],
-    ids=["on_grid", "off_grid", "on_prop_grid", "dense_prop", "non_multiple"],
+    [
+        (10, 10, 10),
+        (10, 10, 13),
+        (100, 10, 150),
+        (10, 1, 15),
+        (100, 30, 155),
+        (10, 3, 20),
+    ],
+    ids=[
+        "on_grid",
+        "off_grid",
+        "on_prop_grid",
+        "dense_prop",
+        "non_multiple",
+        "on_state_grid",
+    ],
 )
 def test_final_frame_is_recorded(
     state_freq: int,
@@ -1754,7 +1152,8 @@ def test_final_frame_is_recorded(
 
     The ``on_prop_grid`` and ``dense_prop`` cases end on the property cadence but
     off the state cadence, so a guard keyed off the largest step across all arrays
-    would skip the final state write.
+    would skip the final state write. ``on_state_grid`` ends on the state cadence
+    only, so a guard keyed off the positions would skip the final properties.
     """
     traj_files = [str(tmp_path / f"final_frame_{idx}.h5") for idx in range(2)]
     final_state = _run_integrate(
@@ -1766,15 +1165,11 @@ def test_final_frame_is_recorded(
         prop_freq=prop_freq,
     )
 
-    for idx, traj_file in enumerate(traj_files):
+    for traj_file in traj_files:
         with TorchSimTrajectory(traj_file, mode="r") as traj:
             assert traj.get_steps("positions")[-1] == n_steps
             assert traj.get_steps("potential_energy")[-1] == n_steps
-            last_positions = torch.tensor(traj.get_array("positions")[-1])
-        torch.testing.assert_close(
-            last_positions.to(dtype=final_state.dtype),
-            final_state.split()[idx].positions,
-        )
+    assert_last_frames_match(traj_files, final_state)
 
 
 @pytest.mark.parametrize(
@@ -1834,13 +1229,7 @@ def test_optimize_records_converged_state(
         steps_between_swaps=5,
     )
 
-    for idx, traj_file in enumerate(traj_files):
-        with TorchSimTrajectory(traj_file, mode="r") as traj:
-            last_positions = torch.tensor(traj.get_array("positions")[-1])
-        torch.testing.assert_close(
-            last_positions.to(dtype=final_states.dtype),
-            final_states.split()[idx].positions,
-        )
+    assert_last_frames_match(traj_files, final_states)
 
 
 def test_optimize_final_frame_for_early_converging_systems(
@@ -1883,12 +1272,5 @@ def test_optimize_final_frame_for_early_converging_systems(
         steps_between_swaps=5,
     )
 
-    # every file - not just those in the final batch - must end at its own
-    # system's final geometry
-    for idx, traj_file in enumerate(traj_files):
-        with TorchSimTrajectory(traj_file, mode="r") as traj:
-            last_positions = torch.tensor(traj.get_array("positions")[-1])
-        torch.testing.assert_close(
-            last_positions.to(dtype=final_states.dtype),
-            final_states.split()[idx].positions,
-        )
+    # every file, not just those in the final batch, ends at its system's final geometry
+    assert_last_frames_match(traj_files, final_states)
