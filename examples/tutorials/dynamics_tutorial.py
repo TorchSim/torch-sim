@@ -43,7 +43,7 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 dtype = torch.float32
 
 SMOKE_TEST = os.getenv("CI") is not None
-N_steps = 100 if SMOKE_TEST else 2_000
+N_steps = 20 if SMOKE_TEST else 2_000
 
 torch.manual_seed(42)
 
@@ -222,8 +222,8 @@ mace_model_stress = MaceModel(
 
 state = ts.io.atoms_to_state(si_dc, device=device, dtype=dtype)
 
-N_steps_equilibration = 100 if SMOKE_TEST else 1_000
-N_steps_npt = 100 if SMOKE_TEST else 1_000
+N_steps_equilibration = 20 if SMOKE_TEST else 1_000
+N_steps_npt = 20 if SMOKE_TEST else 1_000
 to_gpa = UnitConversion.eV_per_Ang3_to_GPa
 dt = torch.tensor(0.001 * Units.time, device=device, dtype=dtype)  # 1 fs
 kT = torch.tensor(300 * Units.temperature, device=device, dtype=dtype)  # 300 K

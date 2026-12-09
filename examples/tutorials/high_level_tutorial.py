@@ -42,6 +42,7 @@ potential. First, let's set up our model and create an atomic structure:
 """
 
 # %%
+import os
 import torch_sim as ts
 import torch
 from ase.build import bulk
@@ -67,7 +68,7 @@ the simulation:
 """
 
 # %% Run NVT simulation at 2000K
-n_steps = 50
+n_steps = 20 if os.getenv("CI") else 50  # shortened in CI
 final_state = ts.integrate(
     system=cu_atoms,  # Input atomic system
     model=lj_model,  # Energy/force model
@@ -92,7 +93,7 @@ settings for the trajectory reporter and write to the specified files.
 """
 
 # %%
-n_steps = 50
+n_steps = 20 if os.getenv("CI") else 50
 final_state = ts.integrate(
     system=cu_atoms,
     model=lj_model,
