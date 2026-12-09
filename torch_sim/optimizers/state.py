@@ -81,7 +81,7 @@ class BFGSState(OptimState):
     max_step: torch.Tensor
     n_iter: torch.Tensor
     atom_idx_in_system: torch.Tensor
-    max_atoms: torch.Tensor  # Changed from int to Tensor for padding support
+    max_atoms: torch.Tensor
 
     _atom_attributes: ClassVar[set[str]] = {
         "prev_forces",

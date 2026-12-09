@@ -4,14 +4,19 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-import torch_sim as ts
-from torch_sim.optimizers import cell_filters
+from torch_sim.optimizers.cell_filters import (
+    CellOptimState,
+    _broadcast_param,
+    _init_optim_state,
+    _update_from_model,
+    check_filter_kwargs,
+)
+from torch_sim.optimizers.state import OptimState
 from torch_sim.state import SimState
 
 
 if TYPE_CHECKING:
     from torch_sim.models.interface import ModelInterface
-    from torch_sim.optimizers import CellOptimState, OptimState
     from torch_sim.optimizers.cell_filters import CellFilter, CellFilterFuncs
 
 
@@ -25,8 +30,8 @@ def gradient_descent_init(
     """Initialize a gradient descent optimization state.
 
     Args:
-        model: Model that computes energies, forces, and optionally stress
         state: SimState containing positions, masses, cell, etc.
+        model: Model that computes energies, forces, and optionally stress
         cell_filter: Filter for cell optimization (None for position-only optimization)
         **filter_kwargs: Additional arguments passed to cell filter initialization
 
@@ -35,39 +40,17 @@ def gradient_descent_init(
 
     Notes:
         Use cell_filter=None for position-only optimization.
-        Use cell_filter=UNIT_CELL_FILTER or FRECHET_CELL_FILTER for cell optimization.
+        Use cell_filter=CellFilter.unit or CellFilter.frechet for cell optimization.
     """
-    cell_filters.check_filter_kwargs(cell_filter, filter_kwargs)
-    # Import here to avoid circular imports
-    from torch_sim.optimizers import CellOptimState, OptimState
-
-    # Get initial forces and energy from model
-    model_output = model(state)
-    energy = model_output["energy"]
-    forces = model_output["forces"]
-    stress = model_output.get("stress")
-
-    # Optimizer-specific additional attributes
-    optim_attrs = {
-        "forces": forces,
-        "energy": energy,
-        "stress": stress,
-    }
-
-    state.store_model_extras(model_output)
-
-    if cell_filter is not None:  # Create cell optimization state
-        cell_filter_funcs = init_fn, _step_fn = ts.get_cell_filter(cell_filter)
-        optim_attrs["reference_cell"] = state.cell.clone()
-        optim_attrs["cell_filter"] = cell_filter_funcs
-        cell_state = CellOptimState.from_state(state, **optim_attrs)
-
-        # Initialize cell-specific attributes
-        init_fn(cell_state, model, **filter_kwargs)
-
-        return cell_state
-    # Create regular OptimState without cell optimization
-    return OptimState.from_state(state, **optim_attrs)
+    check_filter_kwargs(cell_filter, filter_kwargs)
+    return _init_optim_state(
+        state,
+        model,
+        model(state),
+        (OptimState, CellOptimState),
+        cell_filter,
+        filter_kwargs,
+    )
 
 
 def gradient_descent_step(
@@ -82,43 +65,23 @@ def gradient_descent_step(
     Updates atomic positions and optionally cell parameters based on the filter.
 
     Args:
-        model: Model that computes energies, forces, and optionally stress
         state: Current optimization state
+        model: Model that computes energies, forces, and optionally stress
         pos_lr: Learning rate(s) for atomic positions
         cell_lr: Learning rate(s) for cell optimization (ignored if no cell filter)
 
     Returns:
         Updated OptimState after one optimization step
     """
-    from torch_sim.optimizers import CellOptimState
-
-    device, dtype = model.device, model.dtype
-
-    # Get per-atom learning rates
-    pos_lr = torch.as_tensor(pos_lr, device=device, dtype=dtype)
-    if pos_lr.ndim == 0:
-        pos_lr = pos_lr.expand(state.n_systems)
+    pos_lr = _broadcast_param(
+        pos_lr, state.n_systems, device=model.device, dtype=model.dtype, name="pos_lr"
+    )
     atom_lr = pos_lr[state.system_idx].unsqueeze(-1)
-
-    # Update atomic positions
     state.set_constrained_positions(state.positions + atom_lr * state.forces)
 
-    # Update cell if using cell optimization
     if isinstance(state, CellOptimState):
-        # Compute cell step and update cell
         _init_fn, step_fn = state.cell_filter
         step_fn(state, cell_lr)
 
-    # Get updated forces, energy, and stress
-    model_output = model(state)
-    state.set_constrained_forces(model_output["forces"])
-    state.energy = model_output["energy"]
-    if "stress" in model_output:
-        state.stress = model_output["stress"]
-    state.store_model_extras(model_output)
-
-    # Update cell forces
-    if isinstance(state, CellOptimState):
-        cell_filters.compute_cell_forces(model_output, state)
-
+    _update_from_model(state, model)
     return state

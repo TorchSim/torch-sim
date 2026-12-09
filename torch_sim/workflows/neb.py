@@ -18,6 +18,7 @@ from typing import Any
 import torch
 
 from torch_sim.constraints import AtomConstraint, FixAtoms
+from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import Optimizer, OptimState
 from torch_sim.runners import generate_force_convergence_fn, optimize
@@ -117,10 +118,10 @@ def interpolate_path(initial: SimState, final: SimState, n_images: int) -> SimSt
         )
     )
     for con in initial.constraints:
-        fixed = con.atom_idx if isinstance(con, FixAtoms) else None
         # compare positions, so tolerances scale like those of the endpoints
-        if fixed is not None and not torch.allclose(
-            initial.positions[fixed] + displacement[fixed], initial.positions[fixed]
+        if isinstance(con, FixAtoms) and not torch.allclose(
+            initial.positions[con.atom_idx] + displacement[con.atom_idx],
+            initial.positions[con.atom_idx],
         ):
             raise ValueError("Fixed atoms must sit at the same positions in both ends.")
     images = [initial.clone() for _ in range(n_images)]
@@ -189,9 +190,7 @@ def neb_forces(
     de_plus = energy[(system_range + 1).clamp(max=n_systems - 1)] - energy
 
     def system_sum(atom_values: torch.Tensor) -> torch.Tensor:
-        return torch.zeros(n_systems, device=state.device, dtype=state.dtype).index_add(
-            0, system_idx, atom_values.sum(dim=-1)
-        )
+        return _sum_per_system(atom_values.sum(dim=-1), system_idx, n_systems)
 
     # Improved tangent: the uphill neighbor at a slope, energy-weighted at extrema
     de_max = torch.maximum(de_plus.abs(), de_minus.abs())
@@ -207,10 +206,8 @@ def neb_forces(
         weight_plus[system_idx, None] * dr_plus
         + weight_minus[system_idx, None] * dr_minus
     )
-    tangent_norm = system_sum(tangent**2).sqrt()
-    tangent = (
-        tangent / tangent_norm.clamp(min=torch.finfo(state.dtype).eps)[system_idx, None]
-    )
+    tangent_norm = system_sum(tangent**2).sqrt().clamp(min=torch.finfo(state.dtype).eps)
+    tangent = tangent / tangent_norm[system_idx, None]
 
     force_along_tangent = system_sum(forces * tangent)
     spring = spring_constant * (

@@ -14,9 +14,12 @@ import logging
 import math
 import warnings
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from typing import TYPE_CHECKING, Self, override
 
 import torch
+
+from torch_sim.math import _sum_per_system
 
 
 logger = logging.getLogger(__name__)
@@ -173,6 +176,52 @@ def _cumsum_with_zero(tensor: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _as_index_tensor(
+    idx: torch.Tensor | list[int] | None,
+    mask: torch.Tensor | list[int] | None,
+    kind: str,
+) -> torch.Tensor:
+    """Validate constraint indices given as indices or a boolean mask.
+
+    Args:
+        idx: Indices, a tensor or list of integers
+        mask: Boolean mask selecting the indices
+        kind: "atom" or "system", for error messages
+
+    Returns:
+        The indices as a 1D long tensor
+
+    Raises:
+        ValueError: If both indices and mask are provided, or if indices have
+            wrong shape/type
+    """
+    if idx is not None and mask is not None:
+        raise ValueError(f"Provide either {kind}_idx or {kind}_mask, not both.")
+    if mask is not None:
+        idx = torch.where(torch.as_tensor(mask))[0]
+    idx = torch.atleast_1d(torch.as_tensor(idx))
+    if idx.numel() == 0:  # an empty list becomes float32
+        idx = idx.long()
+    if idx.ndim != 1:
+        raise ValueError(
+            f"{kind}_idx has wrong number of dimensions. "
+            f"Got {idx.ndim}, expected ndim <= 1"
+        )
+    if torch.is_floating_point(idx):
+        raise ValueError(
+            f"Indices must be integers or boolean mask, not dtype={idx.dtype}"
+        )
+    return idx.long()
+
+
+def _merge_inputs[T: Constraint](cls: type[T], constraints: list[Constraint]) -> list[T]:
+    """The constraints of type cls, raising if there are none."""
+    matching = [constraint for constraint in constraints if isinstance(constraint, cls)]
+    if not matching:
+        raise ValueError(f"{cls.__name__}.merge requires at least one {cls.__name__}.")
+    return matching
+
+
 def _mask_constraint_indices(idx: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     cumsum_atom_mask = torch.cumsum(~mask, dim=0)
     new_indices = idx - cumsum_atom_mask[idx]
@@ -198,34 +247,8 @@ class AtomConstraint(Constraint):
         Args:
             atom_idx: Indices of atoms to constrain. Can be a tensor or list of integers.
             atom_mask: Boolean mask for atoms to constrain.
-
-        Raises:
-            ValueError: If both indices and mask are provided, or if indices have
-                       wrong shape/type
         """
-        if atom_idx is not None and atom_mask is not None:
-            raise ValueError("Provide either atom_idx or atom_mask, not both.")
-        if atom_mask is not None:
-            atom_mask = torch.as_tensor(atom_mask)
-            atom_idx = torch.where(atom_mask)[0]
-
-        # Convert to tensor if needed
-        atom_idx = torch.as_tensor(atom_idx)
-
-        # Ensure we have the right shape and type
-        atom_idx = torch.atleast_1d(atom_idx)
-        if atom_idx.ndim != 1:
-            raise ValueError(
-                "atom_idx has wrong number of dimensions. "
-                f"Got {atom_idx.ndim}, expected ndim <= 1"
-            )
-
-        if torch.is_floating_point(atom_idx):
-            raise ValueError(
-                f"Indices must be integers or boolean mask, not dtype={atom_idx.dtype}"
-            )
-
-        self.atom_idx = atom_idx.long()
+        self.atom_idx = _as_index_tensor(atom_idx, atom_mask, "atom")
 
     def get_indices(self) -> torch.Tensor:
         """Get the constrained atom indices.
@@ -247,11 +270,8 @@ class AtomConstraint(Constraint):
             atom_mask: Boolean mask for atoms to keep
             system_mask: Boolean mask for systems to keep
         """
-        indices = self.atom_idx.clone()
-        indices = _mask_constraint_indices(indices, atom_mask)
-        if len(indices) == 0:
-            return None
-        return type(self)(indices)
+        indices = _mask_constraint_indices(self.atom_idx, atom_mask)
+        return type(self)(indices) if len(indices) else None
 
     @override
     def select_sub_constraint(
@@ -265,12 +285,8 @@ class AtomConstraint(Constraint):
             atom_idx: Atom indices for a single system
             sys_idx: System index for a single system
         """
-        mask = torch.isin(self.atom_idx, atom_idx)
-        masked_indices = self.atom_idx[mask]
-        new_atom_idx = masked_indices - atom_idx.min()
-        if len(new_atom_idx) == 0:
-            return None
-        return type(self)(new_atom_idx)
+        new_atom_idx = self.atom_idx[torch.isin(self.atom_idx, atom_idx)] - atom_idx.min()
+        return type(self)(new_atom_idx) if len(new_atom_idx) else None
 
     @override
     def reindex(self, atom_offset: int, system_offset: int) -> Self:
@@ -280,14 +296,7 @@ class AtomConstraint(Constraint):
     @classmethod
     def merge(cls, constraints: list[Constraint]) -> Self:
         """Merge by concatenating already-reindexed atom indices."""
-        atom_constraints = [
-            constraint for constraint in constraints if isinstance(constraint, cls)
-        ]
-        if not atom_constraints:
-            raise ValueError(
-                f"{cls.__name__}.merge requires at least one {cls.__name__}."
-            )
-        return cls(torch.cat([constraint.atom_idx for constraint in atom_constraints]))
+        return cls(torch.cat([c.atom_idx for c in _merge_inputs(cls, constraints)]))
 
     @override
     def to(
@@ -319,35 +328,11 @@ class SystemConstraint(Constraint):
             system_mask: Boolean mask for systems to constrain.
 
         Raises:
-            ValueError: If both indices and mask are provided, or if indices have
-                       wrong shape/type
+            ValueError: If system indices repeat
         """
-        if system_idx is not None and system_mask is not None:
-            raise ValueError("Provide either system_idx or system_mask, not both.")
-        if system_mask is not None:
-            system_idx = torch.where(torch.as_tensor(system_mask))[0]
-
-        # Convert to tensor if needed
-        system_idx = torch.as_tensor(system_idx)
-
-        # Ensure we have the right shape and type
-        system_idx = torch.atleast_1d(system_idx)
-        if system_idx.ndim != 1:
-            raise ValueError(
-                "system_idx has wrong number of dimensions. "
-                f"Got {system_idx.ndim}, expected ndim <= 1"
-            )
-
-        # Check for duplicates
-        if len(system_idx) != len(torch.unique(system_idx)):
+        self.system_idx = _as_index_tensor(system_idx, system_mask, "system")
+        if len(self.system_idx) != len(torch.unique(self.system_idx)):
             raise ValueError("Duplicate system indices found in SystemConstraint.")
-
-        if torch.is_floating_point(system_idx):
-            raise ValueError(
-                f"Indices must be integers or boolean mask, not dtype={system_idx.dtype}"
-            )
-
-        self.system_idx = system_idx.long()
 
     @override
     def select_constraint(
@@ -361,11 +346,8 @@ class SystemConstraint(Constraint):
             atom_mask: Boolean mask for atoms to keep
             system_mask: Boolean mask for systems to keep
         """
-        system_idx = self.system_idx.clone()
-        system_idx = _mask_constraint_indices(system_idx, system_mask)
-        if len(system_idx) == 0:
-            return None
-        return type(self)(system_idx)
+        system_idx = _mask_constraint_indices(self.system_idx, system_mask)
+        return type(self)(system_idx) if len(system_idx) else None
 
     @override
     def select_sub_constraint(
@@ -389,16 +371,7 @@ class SystemConstraint(Constraint):
     @classmethod
     def merge(cls, constraints: list[Constraint]) -> Self:
         """Merge by concatenating already-reindexed system indices."""
-        system_constraints = [
-            constraint for constraint in constraints if isinstance(constraint, cls)
-        ]
-        if not system_constraints:
-            raise ValueError(
-                f"{cls.__name__}.merge requires at least one {cls.__name__}."
-            )
-        return cls(
-            torch.cat([constraint.system_idx for constraint in system_constraints])
-        )
+        return cls(torch.cat([c.system_idx for c in _merge_inputs(cls, constraints)]))
 
     @override
     def to(
@@ -429,9 +402,6 @@ def merge_constraints(
     Returns:
         List of merged constraints
     """
-    from collections import defaultdict
-
-    # Calculate cumulative offsets for atoms and systems
     device, dtype = num_atoms_per_state.device, num_atoms_per_state.dtype
     atom_offsets = _cumsum_with_zero(num_atoms_per_state[:-1])
     if num_systems_per_state is None:
@@ -475,28 +445,15 @@ class FixAtoms(AtomConstraint):
     ) -> None:
         """Initialize FixAtoms constraint and check for duplicate indices."""
         super().__init__(atom_idx=atom_idx, atom_mask=atom_mask)
-        # Check duplicates
         if len(self.atom_idx) != len(torch.unique(self.atom_idx)):
             raise ValueError("Duplicate atom indices found in FixAtoms constraint.")
 
     def get_removed_dof(self, state: SimState) -> torch.Tensor:
-        """Get number of removed degrees of freedom.
-
-        Each fixed atom removes 3 degrees of freedom (x, y, z motion).
-
-        Args:
-            state: Simulation state
-
-        Returns:
-            Number of degrees of freedom removed (3 * number of fixed atoms)
-        """
-        sys_idx = state.system_idx
-        if sys_idx is None:
-            raise ValueError("FixAtoms requires system_idx to be set")
-        fixed_atoms_system_idx = torch.bincount(
-            sys_idx[self.atom_idx], minlength=state.n_systems
+        """Each fixed atom removes 3 degrees of freedom (x, y, z motion)."""
+        fixed_atoms_per_system = torch.bincount(
+            state.system_idx[self.atom_idx], minlength=state.n_systems
         )
-        return 3 * fixed_atoms_system_idx
+        return 3 * fixed_atoms_per_system
 
     def adjust_positions(self, state: SimState, new_positions: torch.Tensor) -> None:
         """Reset positions of fixed atoms to their current values.
@@ -508,11 +465,7 @@ class FixAtoms(AtomConstraint):
         new_positions[self.atom_idx] = state.positions[self.atom_idx]
 
     @override
-    def adjust_forces(
-        self,
-        state: SimState,
-        forces: torch.Tensor,
-    ) -> None:
+    def adjust_forces(self, state: SimState, forces: torch.Tensor) -> None:
         """Set forces on fixed atoms to zero.
 
         Args:
@@ -545,21 +498,18 @@ class FixCom(SystemConstraint):
     coms: torch.Tensor | None = None
 
     def get_removed_dof(self, state: SimState) -> torch.Tensor:
-        """Get number of removed degrees of freedom.
-
-        Fixing center of mass removes 3 degrees of freedom (x, y, z translation).
-
-        Args:
-            state: Simulation state
-
-        Returns:
-            Always returns 3 (center of mass translation degrees of freedom)
-        """
+        """Fixing the center of mass removes 3 degrees of freedom per system."""
         affected_systems = torch.zeros(
             state.n_systems, dtype=torch.long, device=state.device
         )
         affected_systems[self.system_idx] = 1
         return 3 * affected_systems
+
+    def _constrained_rows(self, per_system: torch.Tensor) -> torch.Tensor:
+        """Keep the rows of the constrained systems, zero the others."""
+        rows = torch.zeros_like(per_system)
+        rows[self.system_idx] = per_system[self.system_idx]
+        return rows
 
     def adjust_positions(self, state: SimState, new_positions: torch.Tensor) -> None:
         """Adjust positions to maintain center of mass position.
@@ -568,35 +518,14 @@ class FixCom(SystemConstraint):
             state: Current simulation state
             new_positions: Proposed positions to be adjusted in-place
         """
-        system_idx = state.system_idx
-        dtype = state.positions.dtype
-        device = state.device
-        system_mass = torch.zeros(
-            state.n_systems, dtype=dtype, device=device
-        ).scatter_add_(0, system_idx, state.masses)
+        masses = state.masses.unsqueeze(-1)
+        by_system = (state.system_idx, state.n_systems)
+        system_mass = _sum_per_system(masses, *by_system)
         if self.coms is None:
-            self.coms = torch.zeros(
-                (state.n_systems, 3), dtype=dtype, device=device
-            ).scatter_add_(
-                0,
-                system_idx.unsqueeze(-1).expand(-1, 3),
-                state.masses.unsqueeze(-1) * state.positions,
-            )
-            self.coms /= system_mass.unsqueeze(-1)
-
-        new_com = torch.zeros(
-            (state.n_systems, 3), dtype=dtype, device=device
-        ).scatter_add_(
-            0,
-            system_idx.unsqueeze(-1).expand(-1, 3),
-            state.masses.unsqueeze(-1) * new_positions,
-        )
-        new_com /= system_mass.unsqueeze(-1)
-        displacement = torch.zeros(state.n_systems, 3, dtype=dtype, device=device)
-        displacement[self.system_idx] = (
-            -new_com[self.system_idx] + self.coms[self.system_idx]
-        )
-        new_positions += displacement[system_idx]
+            mass_moment = _sum_per_system(masses * state.positions, *by_system)
+            self.coms = mass_moment / system_mass
+        new_com = _sum_per_system(masses * new_positions, *by_system) / system_mass
+        new_positions += self._constrained_rows(self.coms - new_com)[state.system_idx]
 
     def adjust_momenta(self, state: SimState, momenta: torch.Tensor) -> None:
         """Remove center of mass velocity from momenta.
@@ -605,24 +534,11 @@ class FixCom(SystemConstraint):
             state: Current simulation state
             momenta: Momenta to be adjusted in-place
         """
-        system_idx = state.system_idx
-        # Compute center of mass momenta
-        dtype = momenta.dtype
-        device = state.device
-        com_momenta = torch.zeros(
-            (state.n_systems, 3), dtype=dtype, device=device
-        ).scatter_add_(
-            0,
-            system_idx.unsqueeze(-1).expand(-1, 3),
-            momenta,
-        )
-        system_mass = torch.zeros(
-            state.n_systems, dtype=dtype, device=device
-        ).scatter_add_(0, system_idx, state.masses)
-        velocity_com = com_momenta / system_mass.unsqueeze(-1)
-        velocity_change = torch.zeros(state.n_systems, 3, dtype=dtype, device=device)
-        velocity_change[self.system_idx] = velocity_com[self.system_idx]
-        momenta -= velocity_change[system_idx] * state.masses.unsqueeze(-1)
+        masses = state.masses.unsqueeze(-1)
+        by_system = (state.system_idx, state.n_systems)
+        total_momentum = _sum_per_system(momenta, *by_system)
+        velocity_com = total_momentum / _sum_per_system(masses, *by_system)
+        momenta -= self._constrained_rows(velocity_com)[state.system_idx] * masses
 
     def adjust_forces(self, state: SimState, forces: torch.Tensor) -> None:
         """Remove net force to prevent center of mass acceleration.
@@ -634,25 +550,11 @@ class FixCom(SystemConstraint):
             state: Current simulation state
             forces: Forces to be adjusted in-place
         """
-        system_idx = state.system_idx
-        dtype = state.positions.dtype
-        device = state.device
-        system_square_mass = torch.zeros(
-            state.n_systems, dtype=dtype, device=device
-        ).scatter_add_(
-            0,
-            system_idx,
-            torch.square(state.masses),
-        )
-        lmd = torch.zeros((state.n_systems, 3), dtype=dtype, device=device).scatter_add_(
-            0,
-            system_idx.unsqueeze(-1).expand(-1, 3),
-            forces * state.masses.unsqueeze(-1),
-        )
-        lmd /= system_square_mass.unsqueeze(-1)
-        forces_change = torch.zeros(state.n_systems, 3, dtype=dtype, device=device)
-        forces_change[self.system_idx] = lmd[self.system_idx]
-        forces -= forces_change[system_idx] * state.masses.unsqueeze(-1)
+        masses = state.masses.unsqueeze(-1)
+        by_system = (state.system_idx, state.n_systems)
+        weighted_force = _sum_per_system(forces * masses, *by_system)
+        lmd = weighted_force / _sum_per_system(masses**2, *by_system)
+        forces -= self._constrained_rows(lmd)[state.system_idx] * masses
 
     def __repr__(self) -> str:
         """String representation of the constraint."""
@@ -875,6 +777,7 @@ class FixSymmetry(SystemConstraint):
 
         rotations, symm_maps = [], []
         cumsum = _cumsum_with_zero(state.n_atoms_per_system)
+        tols = {"symprec": symprec, "angle_tolerance": angle_tolerance}
 
         for sys_idx in range(state.n_systems):
             start, end = cumsum[sys_idx].item(), cumsum[sys_idx + 1].item()
@@ -883,23 +786,11 @@ class FixSymmetry(SystemConstraint):
 
             if refine_symmetry_state:
                 # Single moyopy call: refine + get symmetry ops in one pass
-                cell, pos, rots, smap = refine_and_prep_symmetry(
-                    cell,
-                    pos,
-                    nums,
-                    symprec=symprec,
-                    angle_tolerance=angle_tolerance,
-                )
+                cell, pos, rots, smap = refine_and_prep_symmetry(cell, pos, nums, **tols)
                 state.cell[sys_idx] = cell.mT  # row→column vector convention
                 state.positions[start:end] = pos
             else:
-                rots, smap = prep_symmetry(
-                    cell,
-                    pos,
-                    nums,
-                    symprec=symprec,
-                    angle_tolerance=angle_tolerance,
-                )
+                rots, smap = prep_symmetry(cell, pos, nums, **tols)
 
             rotations.append(rots)
             symm_maps.append(smap)
@@ -1004,15 +895,26 @@ class FixSymmetry(SystemConstraint):
         """Returns zero - constrains direction, not DOF count."""
         return torch.zeros(state.n_systems, dtype=torch.long, device=state.device)
 
+    def _replace(
+        self,
+        rotations: list[torch.Tensor],
+        symm_maps: list[torch.Tensor],
+        system_idx: torch.Tensor,
+    ) -> Self:
+        """New constraint with these operations and the same adjust settings."""
+        return type(self)(
+            rotations,
+            symm_maps,
+            system_idx,
+            adjust_positions=self.do_adjust_positions,
+            adjust_cell=self.do_adjust_cell,
+        )
+
     @override
     def reindex(self, atom_offset: int, system_offset: int) -> Self:
         """Return copy with system indices shifted by system_offset."""
-        return type(self)(
-            list(self.rotations),
-            list(self.symm_maps),
-            self.system_idx + system_offset,
-            adjust_positions=self.do_adjust_positions,
-            adjust_cell=self.do_adjust_cell,
+        return self._replace(
+            list(self.rotations), list(self.symm_maps), self.system_idx + system_offset
         )
 
     def to(
@@ -1021,20 +923,16 @@ class FixSymmetry(SystemConstraint):
         dtype: torch.dtype | None = None,
     ) -> Self:
         """Return a copy with tensors moved to *device*/*dtype*."""
-        return type(self)(
+        return self._replace(
             [r.to(device=device, dtype=dtype) for r in self.rotations],
             [s.to(device=device) for s in self.symm_maps],
             self.system_idx.to(device=device),
-            adjust_positions=self.do_adjust_positions,
-            adjust_cell=self.do_adjust_cell,
         )
 
     @classmethod
     def merge(cls, constraints: list[Constraint]) -> Self:
         """Merge by concatenating rotations, symm_maps, and system indices."""
-        fix_sym_constraints = [c for c in constraints if isinstance(c, FixSymmetry)]
-        if not fix_sym_constraints:
-            raise ValueError("Cannot merge empty constraint list")
+        fix_sym_constraints = _merge_inputs(cls, constraints)
         if any(
             c.do_adjust_positions != fix_sym_constraints[0].do_adjust_positions
             or c.do_adjust_cell != fix_sym_constraints[0].do_adjust_cell
@@ -1044,15 +942,10 @@ class FixSymmetry(SystemConstraint):
                 "Cannot merge FixSymmetry constraints with different "
                 "adjust_positions/adjust_cell settings"
             )
-        rotations = [r for c in fix_sym_constraints for r in c.rotations]
-        symm_maps = [s for c in fix_sym_constraints for s in c.symm_maps]
-        system_idx = torch.cat([c.system_idx for c in fix_sym_constraints])
-        return cls(
-            rotations,
-            symm_maps,
-            system_idx=system_idx,
-            adjust_positions=fix_sym_constraints[0].do_adjust_positions,
-            adjust_cell=fix_sym_constraints[0].do_adjust_cell,
+        return fix_sym_constraints[0]._replace(
+            [r for c in fix_sym_constraints for r in c.rotations],
+            [s for c in fix_sym_constraints for s in c.symm_maps],
+            torch.cat([c.system_idx for c in fix_sym_constraints]),
         )
 
     @override
@@ -1067,12 +960,10 @@ class FixSymmetry(SystemConstraint):
         if not mask.any():
             return None
         local_idx = mask.nonzero(as_tuple=False).flatten().tolist()
-        return type(self)(
+        return self._replace(
             [self.rotations[idx] for idx in local_idx],
             [self.symm_maps[idx] for idx in local_idx],
             _mask_constraint_indices(self.system_idx[mask], system_mask),
-            adjust_positions=self.do_adjust_positions,
-            adjust_cell=self.do_adjust_cell,
         )
 
     @override
@@ -1084,13 +975,11 @@ class FixSymmetry(SystemConstraint):
         """Select constraint for a single system."""
         if sys_idx not in self.system_idx:
             return None
-        local = (self.system_idx == sys_idx).nonzero(as_tuple=True)[0].item()
-        return type(self)(
+        local = int((self.system_idx == sys_idx).nonzero(as_tuple=True)[0].item())
+        return self._replace(
             [self.rotations[local]],
             [self.symm_maps[local]],
             torch.tensor([0], device=self.system_idx.device),
-            adjust_positions=self.do_adjust_positions,
-            adjust_cell=self.do_adjust_cell,
         )
 
     def __repr__(self) -> str:

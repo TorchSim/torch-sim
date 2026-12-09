@@ -1,6 +1,7 @@
 import traceback
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pytest
 import torch
 from ase.filters import FrechetCellFilter, UnitCellFilter
@@ -36,14 +37,12 @@ pytestmark = [
 
 @pytest.fixture
 def ts_mace_mpa() -> MaceModel:
-    """Provides a MACE MP model instance for the optimizer tests."""
-    # Use float64 for potentially higher precision needed in optimization
-    dtype = getattr(torch, dtype_str := "float64")
-    raw_mace = mace_mp(model="small", return_raw_model=True, default_dtype=dtype_str)
+    """MACE-MP small in float64 for tight optimizer comparisons."""
+    raw_mace = mace_mp(model="small", return_raw_model=True, default_dtype="float64")
     return MaceModel(
         model=raw_mace,
         device=torch.device("cpu"),
-        dtype=dtype,
+        dtype=torch.float64,
         compute_forces=True,
         compute_stress=True,
     )
@@ -51,446 +50,171 @@ def ts_mace_mpa() -> MaceModel:
 
 @pytest.fixture
 def ase_mace_mpa() -> "MACECalculator":
-    """Provides an ASE MACECalculator instance using mace_mp."""
-    # Ensure dtype matches the one used in the torch-sim fixture (float64)
+    """ASE calculator of the same float64 MACE-MP small model."""
     return mace_mp(model="small", default_dtype="float64")
 
 
 def _compare_ase_and_ts_states(
-    state: ts.SimState,  # Has .energy and .forces when from optimizer
+    state: ts.SimState,
     filtered_ase_atoms: FrechetCellFilter | UnitCellFilter,
     tolerances: dict[str, float],
-    current_test_id: str,
+    test_id: str,
     *,
     compare_structure: bool = True,
 ) -> None:
-    structure_matcher = StructureMatcher(
-        ltol=tolerances["lattice_tol"],
-        stol=tolerances["site_tol"],
-        angle_tol=tolerances["angle_tol"],
-        scale=False,
-    )
-    device, dtype = state.device, state.dtype
+    ts_energy = state.energy.item()
+    ts_force_max = torch.norm(state.forces, dim=-1).max().item()
+    ase_atoms = filtered_ase_atoms.atoms
+    ase_energy = ase_atoms.get_potential_energy()
+    ase_force_max = np.linalg.norm(ase_atoms.get_forces(), axis=-1).max()
 
-    final_custom_energy = state.energy.item()
-    final_custom_forces_max = torch.norm(state.forces, dim=-1).max().item()
-
-    # Convert torch-sim state to pymatgen Structure
-    ts_structure = ts.io.state_to_structures(state)[0]
-
-    # Convert ASE atoms to pymatgen Structure
-    final_ase_atoms = filtered_ase_atoms.atoms
-    final_ase_energy = final_ase_atoms.get_potential_energy()
-    ase_forces_raw = final_ase_atoms.get_forces()
-    final_ase_forces_max = torch.norm(
-        torch.tensor(ase_forces_raw, device=device, dtype=dtype),
-        dim=-1,
-    ).max()
-    ts_state = ts.io.atoms_to_state(final_ase_atoms, device=device, dtype=dtype)
-    ase_structure = ts.io.state_to_structures(ts_state)[0]
-
-    # Compare energies
-    energy_diff = abs(final_custom_energy - final_ase_energy)
+    energy_diff = abs(ts_energy - ase_energy)
     assert energy_diff < tolerances["energy"], (
-        f"{current_test_id}: Final energies differ significantly: "
-        f"torch-sim={final_custom_energy:.6f}, ASE={final_ase_energy:.6f}, "
-        f"Diff={energy_diff:.2e}"
+        f"{test_id}: Final energies differ significantly: torch-sim={ts_energy:.6f}, "
+        f"ASE={ase_energy:.6f}, Diff={energy_diff:.2e}"
     )
-
-    # Compare forces
-    force_max_diff = abs(final_custom_forces_max - final_ase_forces_max)
+    force_max_diff = abs(ts_force_max - ase_force_max)
     assert force_max_diff < tolerances["force_max"], (
-        f"{current_test_id}: Max forces differ significantly: "
-        f"torch-sim={final_custom_forces_max:.4f}, ASE={final_ase_forces_max:.4f}, "
-        f"Diff={force_max_diff:.2e}"
+        f"{test_id}: Max forces differ significantly: torch-sim={ts_force_max:.4f}, "
+        f"ASE={ase_force_max:.4f}, Diff={force_max_diff:.2e}"
     )
 
-    # Compare structures using StructureMatcher
     if compare_structure:
+        structure_matcher = StructureMatcher(
+            ltol=tolerances["lattice_tol"],
+            stol=tolerances["site_tol"],
+            angle_tol=tolerances["angle_tol"],
+            scale=False,
+        )
+        ts_structure = ts.io.state_to_structures(state)[0]
+        ase_state = ts.io.atoms_to_state(
+            ase_atoms, device=state.device, dtype=state.dtype
+        )
+        ase_structure = ts.io.state_to_structures(ase_state)[0]
         assert structure_matcher.fit(ts_structure, ase_structure), (
-            f"{current_test_id}: Structures do not match according to StructureMatcher\n"
+            f"{test_id}: Structures do not match according to StructureMatcher\n"
             f"{ts_structure=}\n{ase_structure=}"
         )
 
 
-def _run_and_compare_optimizers(
-    initial_sim_state_fixture: ts.SimState,
+# Cell filter: matching ASE filter
+ASE_FILTERS = {
+    ts.CellFilter.frechet: FrechetCellFilter,
+    ts.CellFilter.unit: UnitCellFilter,
+}
+# Optimizer: (ASE optimizer, its kwargs, ts init_kwargs, ts step kwargs)
+ASE_OPTIMIZERS: dict[ts.Optimizer, tuple[type, dict, dict, dict[str, Any]]] = {
+    ts.Optimizer.fire: (FIRE, {}, {}, {"fire_flavor": "ase_fire"}),
+    ts.Optimizer.bfgs: (ASE_BFGS, {"alpha": 70.0}, {}, {}),
+    ts.Optimizer.lbfgs: (
+        ASE_LBFGS,
+        {"alpha": 70.0, "damping": 1.0},
+        {"alpha": 70.0, "step_size": 1.0},
+        {"max_step": 0.2},
+    ),
+}
+TOLERANCES = {
+    "energy": 1e-2,
+    "force_max": 5e-2,
+    "lattice_tol": 3e-2,
+    "site_tol": 3e-2,
+    "angle_tol": 1e-1,
+}
+# Structure fixture: (checkpoints, force_tol, tolerances)
+STRUCTURES = {
+    "rattled_sio2_sim_state": ([1, 33, 66, 100], 0.02, TOLERANCES),
+    "osn2_sim_state": ([1, 16, 33, 50], 0.02, TOLERANCES),
+    "distorted_fcc_al_conventional_sim_state": (
+        [1, 33, 66, 100],
+        0.01,
+        TOLERANCES | {"angle_tol": 5e-1},
+    ),
+}
+
+
+@pytest.mark.parametrize("cell_filter", ASE_FILTERS, ids=["frechet", "unit"])
+@pytest.mark.parametrize("sim_state_fixture_name", STRUCTURES)
+@pytest.mark.parametrize("optimizer", ASE_OPTIMIZERS, ids=["fire", "bfgs", "lbfgs"])
+def test_optimizer_vs_ase(
+    optimizer: ts.Optimizer,
+    sim_state_fixture_name: str,
+    cell_filter: ts.CellFilter,
     ts_mace_mpa: MaceModel,
     ase_mace_mpa: "MACECalculator",
-    fire_type: ts.Optimizer,
-    cell_filter: ts.CellFilter,
-    ase_filter_cls: type[FrechetCellFilter | UnitCellFilter],
-    checkpoints: list[int],
-    force_tol: float,
-    tolerances: dict[str, float],
-    test_id_prefix: str,
-    **optim_kwargs: Any,
+    request: pytest.FixtureRequest,
 ) -> None:
-    """Run and compare optimizations between torch-sim and ASE."""
-    pytest.importorskip("mace")
-    device = ts_mace_mpa.device
-
-    state = initial_sim_state_fixture.clone()
+    """torch-sim optimizers with cell filters match ASE at multiple checkpoints."""
+    checkpoints, force_tol, tolerances = STRUCTURES[sim_state_fixture_name]
+    is_fire = optimizer == ts.Optimizer.fire
+    if is_fire and sim_state_fixture_name == "rattled_sio2_sim_state":
+        # FIRE + cell filter trajectories diverge transiently at mid checkpoints, with
+        # larger force deviations while energy and structure still match
+        tolerances = tolerances | {"energy": 2e-2, "force_max": 2.5e-1}
+    ase_optimizer_cls, ase_kwargs, init_kwargs, step_kwargs = ASE_OPTIMIZERS[optimizer]
+    test_id = request.node.callspec.id
+    state = request.getfixturevalue(sim_state_fixture_name).clone()
 
     ase_atoms = ts.io.state_to_atoms(
-        initial_sim_state_fixture.clone().to(dtype=DTYPE, device=device)
+        state.clone().to(dtype=DTYPE, device=ts_mace_mpa.device)
     )[0]
     ase_atoms.calc = ase_mace_mpa
-    filtered_ase_atoms = ase_filter_cls(ase_atoms)
-    ase_optimizer = FIRE(filtered_ase_atoms, logfile=None)
-
-    last_checkpoint_step_count = 0
+    filtered_ase_atoms = ASE_FILTERS[cell_filter](ase_atoms)
+    ase_optimizer = ase_optimizer_cls(filtered_ase_atoms, logfile=None, **ase_kwargs)
     convergence_fn = ts.generate_force_convergence_fn(
         force_tol=force_tol, include_cell_forces=True
     )
 
     results = ts_mace_mpa(state)
-    ts_initial_system_state = state.clone()
-    ts_initial_system_state.forces = results["forces"]
-    ts_initial_system_state.energy = results["energy"]
+    ts_initial = state.clone()
+    ts_initial.forces, ts_initial.energy = results["forces"], results["energy"]
     ase_mace_mpa.calculate(ase_atoms)
-
     _compare_ase_and_ts_states(
-        ts_initial_system_state,
-        filtered_ase_atoms,
-        tolerances,
-        f"{test_id_prefix} (Initial)",
+        ts_initial, filtered_ase_atoms, tolerances, f"{test_id} (Initial)"
     )
 
-    for checkpoint_step in checkpoints:
-        steps_for_current_segment = checkpoint_step - last_checkpoint_step_count
+    last_step = 0
+    for checkpoint in checkpoints:
+        steps = checkpoint - last_step
+        state = ts.optimize(
+            system=state,
+            model=ts_mace_mpa,
+            optimizer=optimizer,
+            max_steps=steps,
+            convergence_fn=convergence_fn,
+            steps_between_swaps=1,
+            init_kwargs={"cell_filter": cell_filter, **init_kwargs},
+            **step_kwargs,
+        )
+        ase_optimizer.run(fmax=force_tol, steps=steps)
 
-        if steps_for_current_segment > 0:
-            updated_ts_state = ts.optimize(
-                system=state,
-                model=ts_mace_mpa,
-                optimizer=fire_type,
-                max_steps=steps_for_current_segment,
-                convergence_fn=convergence_fn,
-                steps_between_swaps=1,
-                fire_flavor="ase_fire",  # optimizer kwargs
-                init_kwargs={"cell_filter": cell_filter},
-                **optim_kwargs,
-            )
-            state = updated_ts_state.clone()
-
-            ase_optimizer.run(fmax=force_tol, steps=steps_for_current_segment)
-
-        current_test_id = f"{test_id_prefix} (Step {checkpoint_step})"
-
-        is_final_checkpoint = checkpoint_step == checkpoints[-1]
+        # FIRE structures can diverge transiently, so only its final one is compared
         _compare_ase_and_ts_states(
             state,
             filtered_ase_atoms,
             tolerances,
-            current_test_id,
-            compare_structure=is_final_checkpoint,
+            f"{test_id} (Step {checkpoint})",
+            compare_structure=not is_fire or checkpoint == checkpoints[-1],
         )
-
-        last_checkpoint_step_count = checkpoint_step
-
-
-SIO2_CHECKPOINTS = [1, 33, 66, 100]
-OSN2_CHECKPOINTS = [1, 16, 33, 50]
-AL_CHECKPOINTS = [1, 33, 66, 100]
-
-FIRE_TOLERANCES_SIO2 = {
-    # FIRE trajectories can diverge transiently at mid checkpoints.
-    "energy": 2e-2,
-    # FIRE + cell filtering can show larger transient force deviation
-    # at intermediate checkpoints while still matching energy/structure.
-    "force_max": 2.5e-1,
-    "lattice_tol": 3e-2,
-    "site_tol": 3e-2,
-    "angle_tol": 1e-1,
-}
-DEFAULT_TOLERANCES_SIO2 = {
-    "energy": 1e-2,
-    "force_max": 5e-2,
-    "lattice_tol": 3e-2,
-    "site_tol": 3e-2,
-    "angle_tol": 1e-1,
-}
-DEFAULT_TOLERANCES_OSN2 = {
-    "energy": 1e-2,
-    "force_max": 5e-2,
-    "lattice_tol": 3e-2,
-    "site_tol": 3e-2,
-    "angle_tol": 1e-1,
-}
-DEFAULT_TOLERANCES_AL = {
-    "energy": 1e-2,
-    "force_max": 5e-2,
-    "lattice_tol": 3e-2,
-    "site_tol": 3e-2,
-    "angle_tol": 5e-1,
-}
-
-FIRE_CASES = [
-    (
-        "rattled_sio2_sim_state",
-        ts.Optimizer.fire,
-        ts.CellFilter.frechet,
-        FrechetCellFilter,
-        SIO2_CHECKPOINTS,
-        0.02,
-        FIRE_TOLERANCES_SIO2,
-        "SiO2 (Frechet)",
-    ),
-    (
-        "osn2_sim_state",
-        ts.Optimizer.fire,
-        ts.CellFilter.frechet,
-        FrechetCellFilter,
-        OSN2_CHECKPOINTS,
-        0.02,
-        DEFAULT_TOLERANCES_OSN2,
-        "OsN2 (Frechet)",
-    ),
-    (
-        "distorted_fcc_al_conventional_sim_state",
-        ts.Optimizer.fire,
-        ts.CellFilter.frechet,
-        FrechetCellFilter,
-        AL_CHECKPOINTS,
-        0.01,
-        DEFAULT_TOLERANCES_AL,
-        "Triclinic Al (Frechet)",
-    ),
-    (
-        "distorted_fcc_al_conventional_sim_state",
-        ts.Optimizer.fire,
-        ts.CellFilter.unit,
-        UnitCellFilter,
-        AL_CHECKPOINTS,
-        0.01,
-        DEFAULT_TOLERANCES_AL,
-        "Triclinic Al (UnitCell)",
-    ),
-    (
-        "rattled_sio2_sim_state",
-        ts.Optimizer.fire,
-        ts.CellFilter.unit,
-        UnitCellFilter,
-        SIO2_CHECKPOINTS,
-        0.02,
-        FIRE_TOLERANCES_SIO2,
-        "SiO2 (UnitCell)",
-    ),
-    (
-        "osn2_sim_state",
-        ts.Optimizer.fire,
-        ts.CellFilter.unit,
-        UnitCellFilter,
-        OSN2_CHECKPOINTS,
-        0.02,
-        DEFAULT_TOLERANCES_OSN2,
-        "OsN2 (UnitCell)",
-    ),
-]
-
-STRICT_FIRE_CASES = [
-    (
-        "rattled_ar_supercell_stretched_sim_state",
-        5,
-        1e-10,
-        1e-11,
-        "Ar stretched-rattled supercell (Frechet)",
-    ),
-    (
-        "rattled_ar_supercell_stretched_sim_state",
-        10,
-        1e-10,
-        5e-11,
-        "Ar stretched-rattled supercell past first alpha decay (Frechet)",
-    ),
-]
-
-BFGS_CASES = [
-    (
-        "rattled_sio2_sim_state",
-        ts.CellFilter.frechet,
-        FrechetCellFilter,
-        SIO2_CHECKPOINTS,
-        0.02,
-        DEFAULT_TOLERANCES_SIO2,
-        "BFGS SiO2 (Frechet)",
-    ),
-    (
-        "osn2_sim_state",
-        ts.CellFilter.frechet,
-        FrechetCellFilter,
-        OSN2_CHECKPOINTS,
-        0.02,
-        DEFAULT_TOLERANCES_OSN2,
-        "BFGS OsN2 (Frechet)",
-    ),
-    (
-        "distorted_fcc_al_conventional_sim_state",
-        ts.CellFilter.frechet,
-        FrechetCellFilter,
-        AL_CHECKPOINTS,
-        0.01,
-        DEFAULT_TOLERANCES_AL,
-        "BFGS Triclinic Al (Frechet)",
-    ),
-    (
-        "distorted_fcc_al_conventional_sim_state",
-        ts.CellFilter.unit,
-        UnitCellFilter,
-        AL_CHECKPOINTS,
-        0.01,
-        DEFAULT_TOLERANCES_AL,
-        "BFGS Triclinic Al (UnitCell)",
-    ),
-    (
-        "rattled_sio2_sim_state",
-        ts.CellFilter.unit,
-        UnitCellFilter,
-        SIO2_CHECKPOINTS,
-        0.02,
-        DEFAULT_TOLERANCES_SIO2,
-        "BFGS SiO2 (UnitCell)",
-    ),
-    (
-        "osn2_sim_state",
-        ts.CellFilter.unit,
-        UnitCellFilter,
-        OSN2_CHECKPOINTS,
-        0.02,
-        DEFAULT_TOLERANCES_OSN2,
-        "BFGS OsN2 (UnitCell)",
-    ),
-]
-
-LBFGS_CASES = [
-    (
-        "rattled_sio2_sim_state",
-        ts.CellFilter.frechet,
-        FrechetCellFilter,
-        SIO2_CHECKPOINTS,
-        0.02,
-        DEFAULT_TOLERANCES_SIO2,
-        "LBFGS SiO2 (Frechet)",
-    ),
-    (
-        "osn2_sim_state",
-        ts.CellFilter.frechet,
-        FrechetCellFilter,
-        OSN2_CHECKPOINTS,
-        0.02,
-        DEFAULT_TOLERANCES_OSN2,
-        "LBFGS OsN2 (Frechet)",
-    ),
-    (
-        "distorted_fcc_al_conventional_sim_state",
-        ts.CellFilter.frechet,
-        FrechetCellFilter,
-        AL_CHECKPOINTS,
-        0.01,
-        DEFAULT_TOLERANCES_AL,
-        "LBFGS Triclinic Al (Frechet)",
-    ),
-    (
-        "distorted_fcc_al_conventional_sim_state",
-        ts.CellFilter.unit,
-        UnitCellFilter,
-        AL_CHECKPOINTS,
-        0.01,
-        DEFAULT_TOLERANCES_AL,
-        "LBFGS Triclinic Al (UnitCell)",
-    ),
-    (
-        "rattled_sio2_sim_state",
-        ts.CellFilter.unit,
-        UnitCellFilter,
-        SIO2_CHECKPOINTS,
-        0.02,
-        DEFAULT_TOLERANCES_SIO2,
-        "LBFGS SiO2 (UnitCell)",
-    ),
-    (
-        "osn2_sim_state",
-        ts.CellFilter.unit,
-        UnitCellFilter,
-        OSN2_CHECKPOINTS,
-        0.02,
-        DEFAULT_TOLERANCES_OSN2,
-        "LBFGS OsN2 (UnitCell)",
-    ),
-]
+        last_step = checkpoint
 
 
 @pytest.mark.parametrize(
-    (
-        "sim_state_fixture_name",
-        "fire_type",
-        "cell_filter",
-        "ase_filter_cls",
-        "checkpoints",
-        "force_tol",
-        "tolerances",
-        "test_id_prefix",
-    ),
-    FIRE_CASES,
-)
-def test_optimizer_vs_ase_parametrized(
-    sim_state_fixture_name: str,
-    fire_type: ts.Optimizer,
-    cell_filter: ts.CellFilter,
-    ase_filter_cls: type[FrechetCellFilter | UnitCellFilter],
-    checkpoints: list[int],
-    force_tol: float,
-    tolerances: dict[str, float],
-    test_id_prefix: str,
-    ts_mace_mpa: MaceModel,
-    ase_mace_mpa: "MACECalculator",
-    request: pytest.FixtureRequest,
-) -> None:
-    """Compare torch-sim optimizers with ASE FIRE and relevant filters at multiple
-    checkpoints."""
-    initial_sim_state_fixture = request.getfixturevalue(sim_state_fixture_name)
-
-    _run_and_compare_optimizers(
-        initial_sim_state_fixture=initial_sim_state_fixture,
-        ts_mace_mpa=ts_mace_mpa,
-        ase_mace_mpa=ase_mace_mpa,
-        fire_type=fire_type,
-        cell_filter=cell_filter,
-        ase_filter_cls=ase_filter_cls,
-        checkpoints=checkpoints,
-        force_tol=force_tol,
-        tolerances=tolerances,
-        test_id_prefix=test_id_prefix,
-    )
-
-
-@pytest.mark.parametrize(
-    (
-        "sim_state_fixture_name",
-        "steps",
-        "position_atol",
-        "cell_atol",
-        "test_id",
-    ),
-    STRICT_FIRE_CASES,
+    ("steps", "position_atol", "cell_atol"),
+    [(5, 1e-10, 1e-11), (10, 1e-10, 5e-11)],
+    ids=["5-steps", "past-first-alpha-decay"],
 )
 def test_fire_frechet_matches_ase_strict(
-    sim_state_fixture_name: str,
     steps: int,
     position_atol: float,
     cell_atol: float,
-    test_id: str,
     ts_mace_mpa: MaceModel,
     ase_mace_mpa: "MACECalculator",
-    request: pytest.FixtureRequest,
+    rattled_ar_supercell_stretched_sim_state: ts.SimState,
 ) -> None:
-    """Compare the first FIRE steps with tight position and cell tolerances."""
-    initial_sim_state = request.getfixturevalue(sim_state_fixture_name)
+    """The first FIRE steps on a stretched, rattled Ar supercell match ASE tightly."""
+    initial_sim_state = rattled_ar_supercell_stretched_sim_state
     state = ts.fire_init(
-        initial_sim_state.clone(),
-        ts_mace_mpa,
-        cell_filter=ts.CellFilter.frechet,
+        initial_sim_state.clone(), ts_mace_mpa, cell_filter=ts.CellFilter.frechet
     )
 
     ase_atoms = ts.io.state_to_atoms(
@@ -519,165 +243,12 @@ def test_fire_frechet_matches_ase_strict(
             ase_positions,
             rtol=0.0,
             atol=position_atol,
-            msg=f"{test_id}: position trajectories diverged at FIRE step {step}",
+            msg=f"position trajectories diverged at FIRE step {step}",
         )
         torch.testing.assert_close(
             state.cell[0].mT,
             ase_cell,
             rtol=0.0,
             atol=cell_atol,
-            msg=f"{test_id}: cell trajectories diverged at FIRE step {step}",
+            msg=f"cell trajectories diverged at FIRE step {step}",
         )
-
-
-# TODO (AG): Can we merge these tests with the FIRE tests?
-
-
-@pytest.mark.parametrize(
-    (
-        "sim_state_fixture_name",
-        "cell_filter",
-        "ase_filter_cls",
-        "checkpoints",
-        "force_tol",
-        "tolerances",
-        "test_id_prefix",
-    ),
-    BFGS_CASES,
-)
-def test_bfgs_vs_ase_parametrized(
-    sim_state_fixture_name: str,
-    cell_filter: ts.CellFilter,
-    ase_filter_cls: type[FrechetCellFilter | UnitCellFilter],
-    checkpoints: list[int],
-    force_tol: float,
-    tolerances: dict[str, float],
-    test_id_prefix: str,
-    ts_mace_mpa: MaceModel,
-    ase_mace_mpa: "MACECalculator",
-    request: pytest.FixtureRequest,
-) -> None:
-    """Compare torch-sim BFGS with ASE BFGS at multiple checkpoints."""
-    pytest.importorskip("mace")
-    device = ts_mace_mpa.device
-
-    initial_sim_state = request.getfixturevalue(sim_state_fixture_name)
-    state = initial_sim_state.clone()
-
-    ase_atoms = ts.io.state_to_atoms(
-        initial_sim_state.clone().to(dtype=DTYPE, device=device)
-    )[0]
-    ase_atoms.calc = ase_mace_mpa
-    filtered_ase_atoms = ase_filter_cls(ase_atoms)
-    ase_optimizer = ASE_BFGS(filtered_ase_atoms, logfile=None, alpha=70.0)
-
-    convergence_fn = ts.generate_force_convergence_fn(
-        force_tol=force_tol, include_cell_forces=True
-    )
-
-    # Compare initial state
-    results = ts_mace_mpa(state)
-    ts_initial = state.clone()
-    ts_initial.forces = results["forces"]
-    ts_initial.energy = results["energy"]
-    ase_mace_mpa.calculate(ase_atoms)
-    _compare_ase_and_ts_states(
-        ts_initial, filtered_ase_atoms, tolerances, f"{test_id_prefix} (Initial)"
-    )
-
-    last_step = 0
-    for checkpoint in checkpoints:
-        steps = checkpoint - last_step
-        if steps > 0:
-            state = ts.optimize(
-                system=state,
-                model=ts_mace_mpa,
-                optimizer=ts.Optimizer.bfgs,
-                max_steps=steps,
-                convergence_fn=convergence_fn,
-                steps_between_swaps=1,
-                init_kwargs={"cell_filter": cell_filter},
-            )
-            ase_optimizer.run(fmax=force_tol, steps=steps)
-
-        _compare_ase_and_ts_states(
-            state, filtered_ase_atoms, tolerances, f"{test_id_prefix} (Step {checkpoint})"
-        )
-        last_step = checkpoint
-
-
-# TODO (AG): Can we merge these tests with the FIRE tests?
-
-
-@pytest.mark.parametrize(
-    (
-        "sim_state_fixture_name",
-        "cell_filter",
-        "ase_filter_cls",
-        "checkpoints",
-        "force_tol",
-        "tolerances",
-        "test_id_prefix",
-    ),
-    LBFGS_CASES,
-)
-def test_lbfgs_vs_ase_parametrized(
-    sim_state_fixture_name: str,
-    cell_filter: ts.CellFilter,
-    ase_filter_cls: type[FrechetCellFilter | UnitCellFilter],
-    checkpoints: list[int],
-    force_tol: float,
-    tolerances: dict[str, float],
-    test_id_prefix: str,
-    ts_mace_mpa: MaceModel,
-    ase_mace_mpa: "MACECalculator",
-    request: pytest.FixtureRequest,
-) -> None:
-    """Compare torch-sim L-BFGS with ASE LBFGS at multiple checkpoints."""
-    pytest.importorskip("mace")
-    device = ts_mace_mpa.device
-
-    initial_sim_state = request.getfixturevalue(sim_state_fixture_name)
-    state = initial_sim_state.clone()
-
-    ase_atoms = ts.io.state_to_atoms(
-        initial_sim_state.clone().to(dtype=DTYPE, device=device)
-    )[0]
-    ase_atoms.calc = ase_mace_mpa
-    filtered_ase_atoms = ase_filter_cls(ase_atoms)
-    ase_optimizer = ASE_LBFGS(filtered_ase_atoms, logfile=None, alpha=70.0, damping=1.0)
-
-    convergence_fn = ts.generate_force_convergence_fn(
-        force_tol=force_tol, include_cell_forces=True
-    )
-
-    # Compare initial state
-    results = ts_mace_mpa(state)
-    ts_initial = state.clone()
-    ts_initial.forces = results["forces"]
-    ts_initial.energy = results["energy"]
-    ase_mace_mpa.calculate(ase_atoms)
-    _compare_ase_and_ts_states(
-        ts_initial, filtered_ase_atoms, tolerances, f"{test_id_prefix} (Initial)"
-    )
-
-    last_step = 0
-    for checkpoint in checkpoints:
-        steps = checkpoint - last_step
-        if steps > 0:
-            state = ts.optimize(
-                system=state,
-                model=ts_mace_mpa,
-                optimizer=ts.Optimizer.lbfgs,
-                max_steps=steps,
-                convergence_fn=convergence_fn,
-                steps_between_swaps=1,
-                init_kwargs={"cell_filter": cell_filter, "alpha": 70.0, "step_size": 1.0},
-                max_step=0.2,
-            )
-            ase_optimizer.run(fmax=force_tol, steps=steps)
-
-        _compare_ase_and_ts_states(
-            state, filtered_ase_atoms, tolerances, f"{test_id_prefix} (Step {checkpoint})"
-        )
-        last_step = checkpoint
