@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys
 import tempfile
 from collections.abc import Callable, Generator
@@ -50,11 +51,23 @@ def trajectory(test_file: Path) -> Generator[TorchSimTrajectory]:
 
 
 def test_initialization(test_file: Path) -> None:
-    """Test trajectory file initialization."""
-    traj = TorchSimTrajectory(test_file, mode="w")
+    """New files store header, metadata and bool arrays that read back exactly."""
+    metadata = {"author": "bob", "unicode": "Åström 日本", "empty": ""}
+    traj = TorchSimTrajectory(test_file, mode="w", metadata=metadata)
     assert os.path.isfile(test_file)
     assert traj.is_open
+    traj.write_arrays({"converged": torch.tensor([True, False])}, steps=1)
     traj.close()
+
+    with TorchSimTrajectory(test_file) as traj:
+        assert traj.metadata == metadata
+        assert dict(traj._file["header"].attrs) == {
+            "program": "TorchSim",
+            "title": "TorchSim Trajectory",
+        }
+        assert traj._file["/data/converged"].dtype == np.bool_
+        converged = traj.get_array("converged")
+        assert (converged.dtype, converged.tolist()) == (np.bool_, [[True, False]])
 
 
 def test_write_arrays_basic(trajectory: TorchSimTrajectory) -> None:
@@ -205,6 +218,12 @@ def test_invalid_writes(trajectory: TorchSimTrajectory) -> None:
     with pytest.raises(ValueError, match="shape mismatch"):
         trajectory.write_arrays({"positions": wrong_shape}, steps=1)
 
+    with pytest.raises(ValueError, match="must not contain '/'"):
+        trajectory.write_arrays({"forces/x": positions}, steps=1)
+    with pytest.raises(ValueError, match="empty frame shape"):
+        trajectory.write_arrays({"empty": np.zeros((0, 3))}, steps=1)
+    assert list(trajectory.array_registry) == ["positions"]
+
 
 def test_context_manager(test_file: Path) -> None:
     """Test context manager protocol."""
@@ -218,89 +237,69 @@ def test_context_manager(test_file: Path) -> None:
     assert traj.filename == str(test_file)
 
 
-def _create_bitfield_dataset(group: h5py.Group, name: bytes, values: list[int]) -> None:
-    space = h5py.h5s.create_simple((len(values),), (h5py.h5s.UNLIMITED,))
-    dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
-    dcpl.set_chunk((16,))
-    ds_id = h5py.h5d.create(group.id, name, h5py.h5t.STD_B8LE, space, dcpl=dcpl)
-    ds_id.write(
-        h5py.h5s.ALL,
-        h5py.h5s.ALL,
-        np.array(values, dtype=np.uint8),
-        mtype=h5py.h5t.NATIVE_B8,
-    )
-
-
-def test_legacy_pytables_compat(test_file: Path) -> None:
-    """Verify reading/appending legacy PyTables HDF5 metadata and BITFIELD booleans."""
-    pickled_blob = b"\x80\x04\x95\x05\x00\x00\x00\x00\x00\x00\x00}\x94."
-    with h5py.File(test_file, mode="w") as h5:
-        h5.attrs["PYTABLES_FORMAT_VERSION"] = b"2.1"
-        h5.create_group("header").attrs.update(
-            {"CLASS": b"GROUP", "program": b"TorchSim"}
-        )
-        h5.create_group("metadata").attrs.update(
-            {
-                "CLASS": b"GROUP",
-                "FILTERS": np.int64(65793),
-                "TITLE": h5py.Empty("S1"),
-                "VERSION": b"1.0",
-                "author": b"alice",
-                "empty_str": h5py.Empty("S1"),
-                "empty_vlen": h5py.Empty(h5py.string_dtype()),
-                "legacy_blob": np.bytes_(pickled_blob),
-                "note": "utf8-value",
-            }
-        )
-        data, steps = h5.create_group("data"), h5.create_group("steps")
-        for key, arr in (
-            ("positions", np.zeros((1, 2, 3), dtype=np.float32)),
-            ("cell", np.eye(3, dtype=np.float32)[None]),
-            ("masses", np.ones((1, 2), dtype=np.float32)),
-            ("atomic_numbers", np.ones((1, 2), dtype=np.int32)),
-        ):
-            data.create_dataset(key, data=arr, maxshape=(None, *arr.shape[1:]))
-            steps.create_dataset(
-                key, data=np.array([0], dtype=np.int32), maxshape=(None,)
-            )
-        # PyTables stores BoolAtom as 1-byte HDF5 BITFIELD (H5T_STD_B8LE)
-        _create_bitfield_dataset(data, b"pbc", [1, 1, 0])
-        steps.create_dataset("pbc", data=np.array([0], dtype=np.int32), maxshape=(None,))
-        _create_bitfield_dataset(data, b"converged", [1])
-        steps.create_dataset(
-            "converged", data=np.array([0], dtype=np.int32), maxshape=(None,)
-        )
-
-    with TorchSimTrajectory(test_file, mode="a") as traj:
-        assert traj.metadata == {
+def test_legacy_pytables_trajectory(tmp_path: Path) -> None:
+    """A file written by the PyTables backend reads, appends and truncates intact."""
+    legacy_file = tmp_path / "legacy.h5"
+    shutil.copy(f"{os.path.dirname(__file__)}/files/pytables_trajectory.h5", legacy_file)
+    with TorchSimTrajectory(legacy_file, mode="a") as traj:
+        metadata = traj.metadata
+        # pickled values stay raw protocol-0 bytes, never unpickled
+        assert metadata.pop("settings").startswith(b"(dp0\nVtemperature")
+        assert metadata == {
             "author": "alice",
-            "empty_str": "",
-            "empty_vlen": "",
-            "legacy_blob": pickled_blob,
-            "note": "utf8-value",
+            "count": 3,
+            "empty": "",
+            "flag": True,
+            "raw": b"raw\xff",
+            "unicode": "Åström 日本",
         }
-        assert len(traj) == 1
-        assert traj.last_step == 0
-        assert "converged: steps=1 with shape=() and dtype=dtype('bool')" in str(traj)
-        assert traj.get_state(0, device=torch.device("cpu")).pbc.tolist() == [
-            [True, True, False]
-        ]
-        assert traj.get_array("converged").dtype == np.bool_
-        traj.write_arrays(
-            {"converged": np.array([False, True], dtype=np.bool_)}, steps=[1, 2]
+        assert [type(metadata[key]) for key in ("author", "raw")] == [str, bytes]
+        assert (len(traj), traj.last_step) == (2, 2)
+        assert "converged: steps=2 with shape=(1,) and dtype=dtype('bool')" in str(traj)
+        assert "positions: steps=2 with shape=(2, 3) and dtype=dtype('float32')" in str(
+            traj
         )
-        assert traj.get_array("converged").tolist() == [True, False, True]
+        state = traj.get_state(frame=-1)
+        assert state.positions.tolist() == [[1, 1, 1], [2, 2, 2]]
+        assert state.pbc.tolist() == [[True, True, False]]
+        assert state.atomic_numbers.tolist() == [14, 8]
+        assert traj.get_array("energy").tolist() == [[-1.5], [-3.0]]
+
+        traj.write_arrays(
+            {"converged": np.array([True]), "energy": np.array([-4.5])}, steps=3
+        )
+        converged = traj.get_array("converged")
+        assert converged.dtype == np.bool_
+        assert converged.tolist() == [[False], [True], [True]]
+        traj.truncate_to_step(1)
+        assert traj.get_steps("converged").tolist() == [1]
+        assert len(traj) == 1
+    with TorchSimTrajectory(legacy_file) as traj:
+        assert traj.get_array("energy").tolist() == [[-1.5]]
 
 
-def test_open_invalid_readonly_file_closes_handle(tmp_path: Path) -> None:
-    """Opening a non-TorchSim HDF5 file in read mode raises ValueError cleanly."""
+def test_failed_init_closes_handle(tmp_path: Path) -> None:
+    """Failed opens close the file; a rejected metadata value leaves it reopenable."""
     bad_file = tmp_path / "not_a_traj.h5"
     with h5py.File(bad_file, mode="w") as h5:
         h5.create_group("other")
-    with pytest.raises(ValueError, match="missing 'header' group"):
+    # keep the exception (and its traceback frames) alive so a leaked handle stays open
+    with pytest.raises(ValueError, match="has no 'header' group") as exc_info:
         TorchSimTrajectory(bad_file, mode="r")
     with h5py.File(bad_file, mode="a") as h5:
         assert "other" in h5
+    del exc_info
+
+    bad_metadata = tmp_path / "bad_metadata.h5"
+    with pytest.raises(TypeError) as exc_info:
+        TorchSimTrajectory(bad_metadata, mode="w", metadata={"opts": {"a": 1}})  # ty: ignore[invalid-argument-type]
+    with TorchSimTrajectory(bad_metadata, mode="a") as traj:
+        traj.write_arrays({"positions": np.zeros((2, 3))}, steps=1)
+        assert len(traj) == 1
+    del exc_info
+
+    with pytest.raises(ValueError, match=r"mode='r\+' must be one of"):
+        TorchSimTrajectory(bad_file, mode="r+")  # ty: ignore[invalid-argument-type]
 
 
 def test_closed_reporter_reopen_operations(
@@ -356,11 +355,15 @@ def test_compression(test_file: Path) -> None:
 
     traj_compressed = TorchSimTrajectory(test_file, compress_data=True, mode="w")
     traj_compressed.write_arrays({"data": frames}, steps=steps)
-    dataset = traj_compressed._file["/data/data"]
-    assert isinstance(dataset, h5py.Dataset)
-    assert dataset.chunks is not None
-    assert dataset.chunks[1:] == base.shape
-    assert dataset.chunks[0] <= 1024
+    data, steps_node = (
+        traj_compressed._file["/data/data"],
+        traj_compressed._file["/steps/data"],
+    )
+    # frame-aligned ~64 KiB chunks: 65536 // (100 * 3 * 4 bytes) = 54 frames, and
+    # int32 steps hit the 1024-frame cap
+    assert (data.chunks, steps_node.chunks) == ((54, 100, 3), (1024,))
+    assert (data.compression, data.compression_opts, data.shuffle) == ("gzip", 1, True)
+    assert steps_node.dtype == np.int32
     traj_compressed.close()
     size_compressed = os.path.getsize(test_file)
 
@@ -370,6 +373,7 @@ def test_compression(test_file: Path) -> None:
         mode="w",
     )
     traj_uncompressed.write_arrays({"data": frames}, steps=steps)
+    assert traj_uncompressed._file["/data/data"].compression is None
     traj_uncompressed.close()
     size_uncompressed = os.path.getsize(test_file)
 
