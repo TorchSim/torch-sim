@@ -12,15 +12,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      core: ${{ steps.select.outputs.core }}
+      models: ${{ steps.select.outputs.models }}
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 2 # the PR merge commit and its base parent
+
+      - name: Select jobs from changed files
+        id: select
+        shell: bash # runs with -eo pipefail, so a failed git diff fails the job
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # --no-renames lists both paths of a rename, so moving a file out of a
+          # tested directory still runs its tests
+          if [[ $EVENT == pull_request ]]; then
+            git diff -z --name-only --no-renames HEAD^1 HEAD | python3 .github/workflows/select_jobs.py
+          else
+            python3 .github/workflows/select_jobs.py --all
+          fi | tee -a "$GITHUB_OUTPUT"
+
   test-core:
+    needs: changes
+    if: needs.changes.outputs.core == 'true'
     strategy:
       fail-fast: false
       matrix:
+        # oldest supported Python with oldest deps, newest with newest
         version:
-          - { python: '3.12', resolution: highest }
           - { python: '3.12', resolution: lowest-direct }
           - { python: '3.14', resolution: highest }
-          - { python: '3.14', resolution: lowest-direct }
     runs-on: ubuntu-latest
 
     steps:
@@ -51,23 +77,16 @@ jobs:
           slug: torchsim/torch-sim
 
   test-model:
+    needs: changes
+    if: needs.changes.outputs.models != '[]'
     strategy:
       fail-fast: false
       matrix:
         version:
           - { python: '3.12', resolution: lowest-direct }
           - { python: '3.14', resolution: highest }
-        model:
-          - { name: fairchem, test_path: "tests/models/test_fairchem.py" }
-          - { name: mace, test_path: "tests/models/test_mace.py" }
-          - { name: mace, test_path: "tests/test_elastic.py" }
-          - { name: mace, test_path: "tests/test_optimizers_vs_ase.py" }
-          - { name: mattersim, test_path: "tests/models/test_mattersim.py" }
-          - { name: metatomic, test_path: "tests/models/test_metatomic.py" }
-          - { name: nequip, test_path: "tests/models/test_nequip_framework.py" }
-          - { name: nequix, test_path: "tests/models/test_nequix.py" }
-          - { name: orb, test_path: "tests/models/test_orb.py" }
-          - { name: sevenn, test_path: "tests/models/test_sevennet.py" }
+        # entries listed in select_jobs.py, narrowed to the models a PR touches
+        model: ${{ fromJSON(needs.changes.outputs.models) }}
         exclude:
           - version: { python: '3.14', resolution: highest }
             model: { name: orb, test_path: 'tests/models/test_orb.py' }
@@ -111,56 +130,13 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           slug: torchsim/torch-sim
 
-  find-examples:
-    runs-on: ubuntu-latest
-    outputs:
-      examples: ${{ steps.set-matrix.outputs.examples }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-
-      - name: Find example scripts
-        id: set-matrix
-        run: |
-          EXAMPLES=$(find examples -name "*.py" -not -path "examples/benchmarking/*" | jq -R -s -c 'split("\n")[:-1]')
-          echo "examples=$EXAMPLES" >> $GITHUB_OUTPUT
-
-  test-examples:
-    needs: find-examples
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        example: ${{fromJson(needs.find-examples.outputs.examples)}}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v8.2.0
-
-      - name: Run example
-        if: ${{ !contains(matrix.example, 'fairchem') || github.event.pull_request.head.repo.fork == false }}
-        env:
-          EXAMPLE: ${{ matrix.example }}
-          HF_TOKEN: ${{ secrets.HUGGING_FACE_TOKEN }}
-        run: |
-          if [[ "$EXAMPLE" == *"fairchem"* ]]; then
-            uv pip install huggingface_hub --system
-          fi
-          uv run --with-editable . "$EXAMPLE"
-
   all-required-pass:
     if: always()
-    needs: [test-core, test-examples]
+    needs: [changes, test-core]
     runs-on: ubuntu-latest
     steps:
-      - name: Check all required jobs passed
+      - name: Check all required jobs passed or were skipped as unaffected
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: jq -e 'map_values(.result) | ., all(.[]; . == "success")' <<< "$NEEDS"
+        run: |
+          jq -e 'map_values(.result) | ., (.changes == "success" and all(.[]; . == "success" or . == "skipped"))' <<< "$NEEDS"

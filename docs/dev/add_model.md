@@ -16,8 +16,9 @@ from `torch_sim.models.interface.ModelInterface` and `torch.nn.module`.
 `torch_sim.models.tests.make_model_calculator_consistency_test` as
 models tests. See any of the other model tests for examples.
 
-1. Update `test.yml` to include proper installation and
-testing of the relevant model.
+1. Add the model's test files to `MODEL_TESTS` and its wrapper to `MODEL_SOURCES` in
+`.github/workflows/select_jobs.py` so CI runs them, and to the `exclude` list in
+`test.yml` for any Python version the model doesn't support.
 
 1. Pull the model import up to `torch_sim.models` by adding import to
 `torch_sim.models.__init__.py` in try except clause.
