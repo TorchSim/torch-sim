@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# superseded PR pushes cancel their runs; pushes to main always finish
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-docs:
     runs-on: ubuntu-latest
