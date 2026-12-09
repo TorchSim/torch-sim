@@ -691,9 +691,28 @@ class TorchSimTrajectory:  # noqa: PLR0904
         self._file = h5py.File(self._filename, mode=mode)
         self.array_registry: dict[str, tuple[tuple[int, ...], np.dtype]] = {}
 
+        try:
+            self._init_open_file(
+                mode=mode,
+                coerce_to_float32=coerce_to_float32,
+                coerce_to_int32=coerce_to_int32,
+                metadata=metadata,
+            )
+        except Exception:
+            self._file.close()
+            raise
+
+    def _init_open_file(
+        self,
+        *,
+        mode: Literal["w", "a", "r"],
+        coerce_to_float32: bool,
+        coerce_to_int32: bool,
+        metadata: dict[str, str] | None,
+    ) -> None:
+        """Initialize header, registry, and type map on an opened HDF5 handle."""
         if "header" not in self._file:
             if mode == "r":
-                self._file.close()
                 raise ValueError(
                     f"Trajectory file {self._filename!r} is missing 'header' group"
                 )
@@ -963,10 +982,19 @@ class TorchSimTrajectory:  # noqa: PLR0904
         data_node = self._dataset(f"/data/{name}")
         steps_node = self._dataset(f"/steps/{name}")
         steps_array = np.asarray(steps, dtype=np.int32)
-        for node, values in ((data_node, data), (steps_node, steps_array)):
-            old_len = node.shape[0]
-            node.resize(old_len + len(values), axis=0)
-            node[old_len:] = values
+        old_data_len, old_steps_len = data_node.shape[0], steps_node.shape[0]
+        try:
+            data_node.resize(old_data_len + data.shape[0], axis=0)
+            data_node[old_data_len:] = data
+            steps_node.resize(old_steps_len + len(steps_array), axis=0)
+            steps_node[old_steps_len:] = steps_array
+        except Exception:
+            # Keep /data and /steps lengths synchronized if writing fails mid-append
+            if data_node.shape[0] != old_data_len:
+                data_node.resize(old_data_len, axis=0)
+            if steps_node.shape[0] != old_steps_len:
+                steps_node.resize(old_steps_len, axis=0)
+            raise
 
     def get_array(
         self,
@@ -1423,19 +1451,25 @@ class TorchSimTrajectory:  # noqa: PLR0904
             return  # no array holds steps beyond `step`, nothing to truncate
         if step <= 0:
             raise ValueError(f"Step must be larger than 0. Got {step=}")
+        plan: list[tuple[h5py.Dataset, h5py.Dataset, int]] = []
         for name in self.array_registry:
             steps_node = self._dataset(f"/steps/{name}")
-            data_node = self._dataset(f"/data/{name}")
-            if steps_node.chunks is None or data_node.chunks is None:
-                continue
             steps_data = np.asarray(steps_node[:])
             if set(steps_data) == {0}:
                 continue  # skip global arrays
+            data_node = self._dataset(f"/data/{name}")
+            if steps_node.chunks is None or data_node.chunks is None:
+                raise TypeError(
+                    f"Datasets for '{name}' must be chunked to support truncation"
+                )
             # Find the index where the step is less than or equal to the desired step
             indices = np.where(steps_data <= step)[0]
             # +1 because we want to include this index; an array written entirely
             # after `step` is emptied.
             length = int(indices[-1]) + 1 if len(indices) else 0
+            plan.append((data_node, steps_node, length))
+
+        for data_node, steps_node, length in plan:
             data_node.resize(length, axis=0)
             steps_node.resize(length, axis=0)
 

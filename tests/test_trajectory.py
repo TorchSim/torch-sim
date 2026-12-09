@@ -218,6 +218,19 @@ def test_context_manager(test_file: Path) -> None:
     assert traj.filename == str(test_file)
 
 
+def _create_bitfield_dataset(group: h5py.Group, name: bytes, values: list[int]) -> None:
+    space = h5py.h5s.create_simple((len(values),), (h5py.h5s.UNLIMITED,))
+    dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+    dcpl.set_chunk((16,))
+    ds_id = h5py.h5d.create(group.id, name, h5py.h5t.STD_B8LE, space, dcpl=dcpl)
+    ds_id.write(
+        h5py.h5s.ALL,
+        h5py.h5s.ALL,
+        np.array(values, dtype=np.uint8),
+        mtype=h5py.h5t.NATIVE_B8,
+    )
+
+
 def test_legacy_pytables_compat(test_file: Path) -> None:
     """Verify reading/appending legacy PyTables HDF5 metadata and BITFIELD booleans."""
     pickled_blob = b"\x80\x04\x95\x05\x00\x00\x00\x00\x00\x00\x00}\x94."
@@ -240,21 +253,20 @@ def test_legacy_pytables_compat(test_file: Path) -> None:
             }
         )
         data, steps = h5.create_group("data"), h5.create_group("steps")
-        data.create_dataset("positions", data=np.zeros((1, 2, 3), dtype=np.float32))
-        steps.create_dataset("positions", data=np.array([0], dtype=np.int32))
+        for key, arr in (
+            ("positions", np.zeros((1, 2, 3), dtype=np.float32)),
+            ("cell", np.eye(3, dtype=np.float32)[None]),
+            ("masses", np.ones((1, 2), dtype=np.float32)),
+            ("atomic_numbers", np.ones((1, 2), dtype=np.int32)),
+        ):
+            data.create_dataset(key, data=arr, maxshape=(None, *arr.shape[1:]))
+            steps.create_dataset(
+                key, data=np.array([0], dtype=np.int32), maxshape=(None,)
+            )
         # PyTables stores BoolAtom as 1-byte HDF5 BITFIELD (H5T_STD_B8LE)
-        space = h5py.h5s.create_simple((1,), (h5py.h5s.UNLIMITED,))
-        dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
-        dcpl.set_chunk((16,))
-        ds_id = h5py.h5d.create(
-            data.id, b"converged", h5py.h5t.STD_B8LE, space, dcpl=dcpl
-        )
-        ds_id.write(
-            h5py.h5s.ALL,
-            h5py.h5s.ALL,
-            np.array([1], dtype=np.uint8),
-            mtype=h5py.h5t.NATIVE_B8,
-        )
+        _create_bitfield_dataset(data, b"pbc", [1, 1, 0])
+        steps.create_dataset("pbc", data=np.array([0], dtype=np.int32), maxshape=(None,))
+        _create_bitfield_dataset(data, b"converged", [1])
         steps.create_dataset(
             "converged", data=np.array([0], dtype=np.int32), maxshape=(None,)
         )
@@ -267,7 +279,12 @@ def test_legacy_pytables_compat(test_file: Path) -> None:
             "legacy_blob": pickled_blob,
             "note": "utf8-value",
         }
+        assert len(traj) == 1
+        assert traj.last_step == 0
         assert "converged: steps=1 with shape=() and dtype=dtype('bool')" in str(traj)
+        assert traj.get_state(0, device=torch.device("cpu")).pbc.tolist() == [
+            [True, True, False]
+        ]
         assert traj.get_array("converged").dtype == np.bool_
         traj.write_arrays(
             {"converged": np.array([False, True], dtype=np.bool_)}, steps=[1, 2]
@@ -298,6 +315,7 @@ def test_closed_reporter_reopen_operations(
     assert reporter.last_steps == [2]
     assert reporter.last_written_steps == [2]
     reporter.truncate_to_step(1)
+    assert reporter.last_steps == [1]
     assert reporter.last_written_steps == [1]
 
 
