@@ -16,7 +16,6 @@ from torch_sim.integrators.md import (
     InverseTimeArg,
     MDState,
     NoseHooverChain,
-    NoseHooverChainFns,
     PressureArg,
     TimeArg,
     _chain_energy,
@@ -25,9 +24,11 @@ from torch_sim.integrators.md import (
     _per_atom,
     _randn_for_state,
     _update_from_model,
-    construct_nose_hoover_chain,
     momentum_conserving_dof,
     momentum_step,
+    nose_hoover_chain_half_step,
+    nose_hoover_chain_init,
+    nose_hoover_chain_update_masses,
     sample_momenta,
 )
 from torch_sim.integrators.nvt import _vrescale_update
@@ -638,8 +639,6 @@ class NPTNoseHooverIsotropicState(NPTState):
             coupling between volume fluctuations and pressure
         barostat (NoseHooverChain): Chain thermostat coupled to the cell dynamics
         thermostat (NoseHooverChain): Chain thermostat coupled to the particles
-        barostat_fns (NoseHooverChainFns): Functions for barostat chain updates
-        thermostat_fns (NoseHooverChainFns): Functions for thermostat chain updates
     """
 
     reference_cell: torch.Tensor
@@ -648,9 +647,7 @@ class NPTNoseHooverIsotropicState(NPTState):
     cell_mass: torch.Tensor
 
     thermostat: NoseHooverChain
-    thermostat_fns: NoseHooverChainFns
     barostat: NoseHooverChain
-    barostat_fns: NoseHooverChainFns
 
     _system_attributes: ClassVar[set[str]] = {
         "reference_cell",
@@ -660,7 +657,6 @@ class NPTNoseHooverIsotropicState(NPTState):
         "thermostat",
         "barostat",
     }
-    _global_attributes: ClassVar[set[str]] = {"thermostat_fns", "barostat_fns"}
     momentum_conserving: ClassVar[bool] = True
 
     @property
@@ -771,7 +767,7 @@ def _npt_nose_hoover_isotropic_inner_step(
     V_0 = ts.quantities.cell_volume(state.reference_cell)
     volume = V_0 * torch.exp(dim * state.cell_position)
     # alpha = 1 + dim / N_f, with N_f = 3 * n_atoms - 3 degrees of freedom
-    alpha = 1 + 3 / state.get_number_of_degrees_of_freedom()
+    alpha = 1 + 3 / state.get_number_of_degrees_of_freedom().to(state.dtype)
 
     # Reuse stress from previous step since positions and cell unchanged
     cell_force = _npt_nose_hoover_isotropic_compute_cell_force(
@@ -810,11 +806,11 @@ def npt_nose_hoover_isotropic_init(
     kT: EnergyArg,
     dt: TimeArg,
     chain_length: int = 3,
-    chain_steps: int = 2,
-    sy_steps: int = 3,
     t_tau: TimeArg | None = None,
     b_tau: TimeArg | None = None,
-    **kwargs: Any,
+    momenta: torch.Tensor | None = None,
+    atomic_numbers: torch.Tensor | None = None,
+    **_kwargs: Any,
 ) -> NPTNoseHooverIsotropicState:
     """Initialize the NPT Nose-Hoover state.
 
@@ -831,14 +827,14 @@ def npt_nose_hoover_isotropic_init(
         kT: Target temperature in energy units
         dt: Integration timestep
         chain_length: Length of Nose-Hoover chains. Defaults to 3.
-        chain_steps: Chain integration substeps. Defaults to 2.
-        sy_steps: Suzuki-Yoshida integration order. Defaults to 3.
         t_tau: Thermostat relaxation time. Controls how quickly temperature
             equilibrates. Defaults to 10*dt
         b_tau: Barostat relaxation time. Controls how quickly pressure equilibrates.
             Defaults to 100*dt
-        **kwargs: Additional state variables like atomic_numbers or
-            pre-initialized momenta
+        momenta: Initial momenta, sampled from Maxwell-Boltzmann if None
+        atomic_numbers: Atomic numbers, defaulting to the state's
+        **_kwargs: Ignored, so step arguments such as ``external_pressure`` can be
+            passed along
 
     Returns:
         NPTNoseHooverIsotropicState: Initialized state
@@ -852,20 +848,9 @@ def npt_nose_hoover_isotropic_init(
     b_tau_tensor = torch.as_tensor(
         100 * dt_tensor if b_tau is None else b_tau, device=device, dtype=dtype
     )
-    barostat_fns = construct_nose_hoover_chain(
-        chain_length, chain_steps, sy_steps, b_tau_tensor
-    )
-    thermostat_fns = construct_nose_hoover_chain(
-        chain_length, chain_steps, sy_steps, t_tau_tensor
-    )
-
     n_systems = state.n_systems
-    momenta = sample_momenta(
-        state, kT_tensor, NPTNoseHooverIsotropicState, kwargs.get("momenta")
-    )
-    # The cell starts at rest, so the barostat's single DOF has no kinetic energy
-    barostat_dof = torch.ones(n_systems, device=device, dtype=dtype)
-    KE_cell = torch.zeros(n_systems, device=device, dtype=dtype)
+    momenta = sample_momenta(state, kT_tensor, NPTNoseHooverIsotropicState, momenta)
+    barostat_dof = torch.ones(n_systems, device=device, dtype=dtype)  # the cell
 
     model_output = model(state)
     _warn_if_constrained(state, "NPT Nosé Hoover")
@@ -875,17 +860,17 @@ def npt_nose_hoover_isotropic_init(
         energy=model_output["energy"],
         forces=model_output["forces"],
         stress=model_output["stress"],
-        atomic_numbers=kwargs.get("atomic_numbers", state.atomic_numbers),
+        atomic_numbers=state.atomic_numbers if atomic_numbers is None else atomic_numbers,
         reference_cell=state.cell.clone(),
         cell_position=torch.zeros(n_systems, device=device, dtype=dtype),
         cell_momentum=torch.zeros(n_systems, 1, device=device, dtype=dtype),
         cell_mass=_npt_nose_hoover_isotropic_cell_mass(state, kT_tensor, b_tau_tensor),
-        barostat=barostat_fns.initialize(barostat_dof, KE_cell, kT_tensor),
-        thermostat=thermostat_fns.initialize(
-            momentum_conserving_dof(state), _kinetic_energy(state, momenta), kT_tensor
+        barostat=nose_hoover_chain_init(
+            barostat_dof, kT_tensor, b_tau_tensor, chain_length
         ),
-        barostat_fns=barostat_fns,
-        thermostat_fns=thermostat_fns,
+        thermostat=nose_hoover_chain_init(
+            momentum_conserving_dof(state), kT_tensor, t_tau_tensor, chain_length
+        ),
     )
     npt_state.store_model_extras(model_output)
     return npt_state
@@ -900,6 +885,8 @@ def npt_nose_hoover_isotropic_step(
     dt: TimeArg,
     kT: EnergyArg,
     external_pressure: PressureArg,
+    chain_steps: int = 2,
+    sy_steps: int = 3,
 ) -> NPTNoseHooverIsotropicState:
     r"""Perform a complete NPT integration step with Nose-Hoover chain thermostats.
 
@@ -987,6 +974,9 @@ def npt_nose_hoover_isotropic_step(
         dt: Integration timestep
         kT: Target temperature
         external_pressure: Target external pressure
+        chain_steps: Chain integration substeps per half step, for both chains.
+            Defaults to 2.
+        sy_steps: Suzuki-Yoshida steps per substep, 1, 3, 5 or 7. Defaults to 3.
 
     Returns:
         NPTNoseHooverIsotropicState: Updated state after complete integration step
@@ -1003,31 +993,37 @@ def npt_nose_hoover_isotropic_step(
     kT = torch.as_tensor(kT, device=device, dtype=dtype)
     external_pressure = torch.as_tensor(external_pressure, device=device, dtype=dtype)
 
-    state.barostat = state.barostat_fns.update_mass(state.barostat, kT)
-    state.thermostat = state.thermostat_fns.update_mass(state.thermostat, kT)
+    state.barostat = nose_hoover_chain_update_masses(state.barostat, kT)
+    state.thermostat = nose_hoover_chain_update_masses(state.thermostat, kT)
     state.cell_mass = _npt_nose_hoover_isotropic_cell_mass(state, kT, state.barostat.tau)
 
     cell_system_idx = torch.arange(state.n_systems, device=device)
-    state.cell_momentum, state.barostat = state.barostat_fns.half_step(
-        state.cell_momentum, state.barostat, kT, dt, cell_system_idx
-    )
-    state.momenta, state.thermostat = state.thermostat_fns.half_step(
-        state.momenta, state.thermostat, kT, dt, state.system_idx
-    )
+    steps = {"chain_steps": chain_steps, "sy_steps": sy_steps}
 
+    # kinetic energies are computed fresh: a cached one goes stale when kT changes
+    # the cell mass or anything changes the momenta between steps
+    def barostat_half_step() -> None:
+        cell_KE = torch.square(state.cell_momentum.squeeze(-1)) / (2 * state.cell_mass)
+        state.cell_momentum, state.barostat = nose_hoover_chain_half_step(
+            state.cell_momentum, cell_KE, state.barostat, kT, dt, cell_system_idx, **steps
+        )
+
+    def thermostat_half_step() -> None:
+        state.momenta, state.thermostat = nose_hoover_chain_half_step(
+            state.momenta,
+            _kinetic_energy(state),
+            state.thermostat,
+            kT,
+            dt,
+            state.system_idx,
+            **steps,
+        )
+
+    barostat_half_step()
+    thermostat_half_step()
     state = _npt_nose_hoover_isotropic_inner_step(state, model, dt, external_pressure)
-
-    state.thermostat.kinetic_energy = _kinetic_energy(state)
-    state.barostat.kinetic_energy = torch.square(state.cell_momentum.squeeze(-1)) / (
-        2 * state.cell_mass
-    )
-
-    state.momenta, state.thermostat = state.thermostat_fns.half_step(
-        state.momenta, state.thermostat, kT, dt, state.system_idx
-    )
-    state.cell_momentum, state.barostat = state.barostat_fns.half_step(
-        state.cell_momentum, state.barostat, kT, dt, cell_system_idx
-    )
+    thermostat_half_step()  # reverse order, so the step is time symmetric
+    barostat_half_step()
     return state
 
 
@@ -1309,7 +1305,7 @@ def _crescale_triclinic_average_barostat_step(
 ) -> NPTCRescaleState:
     volume = state.volume
     P_int = compute_average_pressure_tensor(
-        degrees_of_freedom=state.get_number_of_degrees_of_freedom() / 3,
+        degrees_of_freedom=state.get_number_of_degrees_of_freedom().to(state.dtype) / 3,
         kT=kT,
         stress=state.stress,
         volumes=volume,

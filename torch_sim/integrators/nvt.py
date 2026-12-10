@@ -11,7 +11,6 @@ from torch_sim.integrators.md import (
     InverseTimeArg,
     MDState,
     NoseHooverChain,
-    NoseHooverChainFns,
     TimeArg,
     _chain_energy,
     _init_md_state,
@@ -19,9 +18,11 @@ from torch_sim.integrators.md import (
     _per_atom,
     _randn_for_state,
     _update_from_model,
-    construct_nose_hoover_chain,
     momentum_conserving_dof,
     momentum_step,
+    nose_hoover_chain_half_step,
+    nose_hoover_chain_init,
+    nose_hoover_chain_update_masses,
     position_step,
     sample_momenta,
     velocity_verlet_step,
@@ -177,10 +178,8 @@ class NVTNoseHooverState(MDState):
     """
 
     chain: NoseHooverChain
-    _chain_fns: NoseHooverChainFns
 
     _system_attributes: ClassVar[set[str]] = {"chain"}
-    _global_attributes: ClassVar[set[str]] = {"_chain_fns"}
 
     momentum_conserving: ClassVar[bool] = True
 
@@ -193,9 +192,9 @@ def nvt_nose_hoover_init(
     dt: TimeArg,
     tau: TimeArg | None = None,
     chain_length: int = 3,
-    chain_steps: int = 3,
-    sy_steps: int = 3,
-    **kwargs: Any,
+    momenta: torch.Tensor | None = None,
+    atomic_numbers: torch.Tensor | None = None,
+    **_kwargs: Any,
 ) -> NVTNoseHooverState:
     """Initialize the NVT Nose-Hoover state.
 
@@ -213,9 +212,10 @@ def nvt_nose_hoover_init(
         dt: Integration timestep
         tau: Thermostat relaxation time (defaults to 10*dt)
         chain_length: Number of thermostats in Nose-Hoover chain (default: 3)
-        chain_steps: Number of chain integration substeps (default: 3)
-        sy_steps: Number of Suzuki-Yoshida steps - must be 1, 3, 5, or 7 (default: 3)
-        **kwargs: Additional state variables
+        momenta: Initial momenta, sampled from Maxwell-Boltzmann if None
+        atomic_numbers: Atomic numbers, defaulting to the state's
+        **_kwargs: Ignored, so step arguments such as ``external_pressure`` can be
+            passed along
 
     Returns:
         Initialized NVTNoseHooverState with positions, momenta, forces,
@@ -227,23 +227,19 @@ def nvt_nose_hoover_init(
         10.0 * dt_tensor if tau is None else tau, device=state.device, dtype=state.dtype
     )
 
-    chain_fns = construct_nose_hoover_chain(
-        chain_length, chain_steps, sy_steps, tau_tensor
-    )
     model_output = model(state)
-    momenta = sample_momenta(state, kT_tensor, NVTNoseHooverState, kwargs.get("momenta"))
+    momenta = sample_momenta(state, kT_tensor, NVTNoseHooverState, momenta)
     # 3N - 3 DOF without constraints, matching LAMMPS compute_temp
-    chain = chain_fns.initialize(
-        momentum_conserving_dof(state), _kinetic_energy(state, momenta), kT_tensor
+    chain = nose_hoover_chain_init(
+        momentum_conserving_dof(state), kT_tensor, tau_tensor, chain_length
     )
     nh_state = NVTNoseHooverState.from_state(
         state,
         momenta=momenta,
         energy=model_output["energy"],
         forces=model_output["forces"],
-        atomic_numbers=kwargs.get("atomic_numbers", state.atomic_numbers),
+        atomic_numbers=state.atomic_numbers if atomic_numbers is None else atomic_numbers,
         chain=chain,
-        _chain_fns=chain_fns,
     )
     nh_state.store_model_extras(model_output)
     return nh_state
@@ -256,6 +252,8 @@ def nvt_nose_hoover_step(
     *,
     dt: TimeArg,
     kT: EnergyArg,
+    chain_steps: int = 3,
+    sy_steps: int = 3,
 ) -> NVTNoseHooverState:
     r"""Perform one complete Nose-Hoover chain (NHC) integration step.
 
@@ -318,8 +316,10 @@ def nvt_nose_hoover_step(
     Args:
         state: Current system state containing positions, momenta, forces, and chain
         model: Neural network model that computes energies and forces
-        dt: Integration timestep
-        kT: Target temperature in energy units
+        dt: Integration timestep, scalar or [n_systems]
+        kT: Target temperature in energy units, scalar or [n_systems]
+        chain_steps: Number of chain integration substeps per half step (default: 3)
+        sy_steps: Number of Suzuki-Yoshida steps, 1, 3, 5 or 7 (default: 3)
 
     Returns:
         Updated state after one complete Nose-Hoover step
@@ -329,20 +329,26 @@ def nvt_nose_hoover_step(
            "Explicit reversible integrators for extended systems dynamics."
            Molecular Physics 87(5), 1117-1157 (1996).
     """
-    chain_fns = state._chain_fns  # noqa: SLF001
     dt = torch.as_tensor(dt, device=state.device, dtype=state.dtype)
     kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
+    steps = {"chain_steps": chain_steps, "sy_steps": sy_steps}
 
-    chain = chain_fns.update_mass(state.chain, kT)
-    momenta, chain = chain_fns.half_step(state.momenta, chain, kT, dt, state.system_idx)
-    state.set_constrained_momenta(momenta)
+    def chain_half_step(chain: NoseHooverChain) -> NoseHooverChain:
+        momenta, chain = nose_hoover_chain_half_step(
+            state.momenta,
+            _kinetic_energy(state),
+            chain,
+            kT,
+            dt,
+            state.system_idx,
+            **steps,
+        )
+        state.set_constrained_momenta(momenta)
+        return chain
 
+    chain = chain_half_step(nose_hoover_chain_update_masses(state.chain, kT))
     state = velocity_verlet_step(state=state, dt=dt, model=model)
-
-    chain.kinetic_energy = _kinetic_energy(state)
-    momenta, chain = chain_fns.half_step(state.momenta, chain, kT, dt, state.system_idx)
-    state.set_constrained_momenta(momenta)
-    state.chain = chain
+    state.chain = chain_half_step(chain)
 
     return state
 

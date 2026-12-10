@@ -158,7 +158,8 @@ class _SpeciesFieldModel(ModelInterface):
     def forward(self, state: ts.SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
         site_energies = state.atomic_numbers * state.positions[:, 0]
         energy = torch.zeros(state.n_systems, device=DEVICE, dtype=torch.float64)
-        return {"energy": energy.index_add(0, state.system_idx, site_energies)}
+        energy = energy.index_add(0, state.system_idx, site_energies)
+        return {"energy": energy, "energies": site_energies}
 
 
 @pytest.mark.parametrize(
@@ -186,9 +187,11 @@ def test_monte_carlo_integration(
         assert torch.equal(permutation.sort().values, identity)
         assert torch.equal(system_idx[permutation], system_idx)
         # accepted systems hold swapped positions, rejected ones their old positions,
-        # and the stored energy is that of the positions actually kept
+        # and the stored energy and per-atom extras are those of the positions kept
         assert torch.equal(mc_state.positions, old_positions[permutation])
-        torch.testing.assert_close(mc_state.energy, model(mc_state)["energy"])
+        fresh = model(mc_state)
+        torch.testing.assert_close(mc_state.energy, fresh["energy"])
+        torch.testing.assert_close(mc_state.energies, fresh["energies"])
         accepted = ts.math._sum_per_system(
             (permutation != identity).long(), system_idx, mc_state.n_systems
         )

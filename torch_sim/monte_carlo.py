@@ -239,6 +239,16 @@ def swap_mc_step[T: SwapMCState](
 
     state.energy = torch.where(accepted, energies_new, energies_old)
     state.last_permutation = permutation[reverse_rejected_swaps].clone()
+    # rejected systems keep the extras of their unchanged configuration
+    old_extras = [dict(state._atom_extras), dict(state._system_extras)]  # noqa: SLF001
     state.store_model_extras(model_output)
+    new_extras = [state._atom_extras, state._system_extras]  # noqa: SLF001
+    for extras, old, keep_new in zip(
+        new_extras, old_extras, (accepted[state.system_idx], accepted), strict=True
+    ):
+        for key, new in extras.items():
+            if key in old:
+                mask = keep_new.view(-1, *[1] * (new.ndim - 1))
+                extras[key] = torch.where(mask, new, old[key])
 
     return state

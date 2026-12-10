@@ -1,5 +1,6 @@
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -9,10 +10,18 @@ from ase.build import bulk
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE, make_left_handed
 from torch_sim.integrators import initialize_momenta, npt
-from torch_sim.integrators.md import SUZUKI_YOSHIDA_WEIGHTS, MDState, momentum_step
+from torch_sim.integrators.md import (
+    SUZUKI_YOSHIDA_WEIGHTS,
+    MDState,
+    momentum_step,
+    nose_hoover_chain_half_step,
+    nose_hoover_chain_init,
+    nose_hoover_chain_update_masses,
+)
 from torch_sim.integrators.npt import _npt_langevin_anisotropic_compute_cell_force
 from torch_sim.integrators.nvt import NVTVRescaleState, _ou_step, _vrescale_update
 from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.quantities import calc_kinetic_energy
 from torch_sim.state import coerce_prng
 from torch_sim.units import MetalUnits
 
@@ -210,6 +219,61 @@ def test_nose_hoover_chain_time_steps(
             torch.testing.assert_close(
                 getattr(states[1][idx], attr), getattr(single, attr), rtol=0, atol=0
             )
+
+
+def test_nose_hoover_chain_half_step() -> None:
+    """A half step is undone by -dt, is the identity at dt=0, and follows kT changes."""
+    n_systems, system_idx = 3, torch.tensor([0, 0, 1, 1, 2, 2])
+    gen = torch.Generator().manual_seed(0)
+    P = torch.randn(6, 3, dtype=DTYPE, generator=gen)
+    KE = calc_kinetic_energy(
+        momenta=P, masses=torch.ones(6, dtype=DTYPE), system_idx=system_idx
+    )
+    kT = torch.tensor([0.01, 0.02, 0.03], dtype=DTYPE)
+    tau = torch.tensor([0.05, 0.1, 0.2], dtype=DTYPE)
+    chain = nose_hoover_chain_init(torch.full((n_systems,), 9), kT, tau, 3)
+    # Q_j = kT·tau², with the first link also scaled by the 9 DOF
+    expected_Q = (kT * tau**2).unsqueeze(-1) * torch.tensor([9.0, 1.0, 1.0], dtype=DTYPE)
+    torch.testing.assert_close(chain.masses, expected_Q, rtol=1e-15, atol=0)
+    torch.testing.assert_close(
+        nose_hoover_chain_update_masses(chain, 2 * kT).masses,
+        2 * expected_Q,
+        rtol=1e-15,
+        atol=0,
+    )
+    dts = torch.tensor([0.01, 0.02, 0.03], dtype=DTYPE)
+    steps = {"chain_steps": 2, "sy_steps": 3}
+    # thermal chain momenta, p_xi ~ sqrt(Q·kT)
+    p_xi = torch.randn(n_systems, 3, dtype=DTYPE, generator=gen)
+    chain = replace(chain, momenta=p_xi * torch.sqrt(chain.masses * kT.unsqueeze(-1)))
+    P_fwd, chain_fwd = nose_hoover_chain_half_step(
+        P, KE, chain, kT, dts, system_idx, **steps
+    )
+    assert not torch.allclose(P_fwd, P)
+    KE_fwd = calc_kinetic_energy(
+        momenta=P_fwd, masses=torch.ones(6, dtype=DTYPE), system_idx=system_idx
+    )
+    P_back, chain_back = nose_hoover_chain_half_step(
+        P_fwd, KE_fwd, chain_fwd, kT, -dts, system_idx, **steps
+    )
+    torch.testing.assert_close(P_back, P, rtol=0, atol=1e-13)
+    for attr in ("positions", "momenta"):
+        torch.testing.assert_close(
+            getattr(chain_back, attr), getattr(chain, attr), rtol=0, atol=1e-13
+        )
+    P_same, chain_same = nose_hoover_chain_half_step(
+        P, KE, chain, kT, torch.zeros_like(dts), system_idx, **steps
+    )
+    assert torch.equal(P_same, P)
+    assert torch.equal(chain_same.momenta, chain.momenta)
+    # fewer substeps integrate the same dt less accurately, so the step counts are used
+    P_coarse, _ = nose_hoover_chain_half_step(
+        P, KE, chain, kT, dts, system_idx, chain_steps=1, sy_steps=1
+    )
+    assert not torch.equal(P_coarse, P_fwd)
+    for bad in ({"chain_steps": 0, "sy_steps": 3}, {"chain_steps": 1, "sy_steps": 2}):
+        with pytest.raises(ValueError, match="Need chain_steps >= 1 and sy_steps in"):
+            nose_hoover_chain_half_step(P, KE, chain, kT, dts, system_idx, **bad)
 
 
 @pytest.mark.parametrize(
@@ -815,8 +879,8 @@ def test_npt_nose_hoover_step_accepts_float_inputs(
             state=state, kT=300 * MetalUnits.temperature, **kwargs
         )
     assert state.positions.shape == state.momenta.shape == (state.n_atoms, 3)
-    barostat_ke = state.barostat.kinetic_energy
-    for tensor in (state.positions, state.momenta, state.cell, barostat_ke):
+    barostat_p = state.barostat.momenta
+    for tensor in (state.positions, state.momenta, state.cell, barostat_p):
         assert torch.isfinite(tensor).all()
 
 
