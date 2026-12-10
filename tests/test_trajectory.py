@@ -578,6 +578,10 @@ def test_multi_batch_reporter(
     for open_duplicates in (TrajectoryReporter, reporter.reopen_trajectories):
         with pytest.raises(ValueError, match="All filenames must be unique"):
             open_duplicates([tmp_path / "batch0.hdf5", str(tmp_path / "batch0.hdf5")])
+    # one step per system, also when no files are written
+    in_memory = TrajectoryReporter(None, prop_calculators=prop_calculators)
+    with pytest.raises(ValueError, match=r"Number of steps \(1\) doesn't match"):
+        in_memory.report(si_double_sim_state, [0])
 
     atoms_per_system = si_double_sim_state.n_atoms // 2
     for sys_idx in range(2):

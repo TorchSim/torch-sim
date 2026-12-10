@@ -366,6 +366,8 @@ def integrate[T: SimState](  # noqa: C901
     Returns:
         T: Final state after integration
     """
+    if n_steps < 0:
+        raise ValueError(f"n_steps must be non-negative, got {n_steps}")
     unit_system = UnitSystem.metal
 
     initial_state: SimState = ts.initialize_state(system, model.device, model.dtype)
@@ -376,35 +378,6 @@ def integrate[T: SimState](  # noqa: C901
         integrator,
     )
     dtype, device = initial_state.dtype, initial_state.device
-    # at least one step's temperature, so n_steps=0 can still initialize the state
-    kTs = _normalize_temperature_tensor(temperature, max(n_steps, 1), initial_state)
-    kTs = kTs * unit_system.temperature
-
-    if isinstance(integrator, Integrator):
-        init_func, step_func = INTEGRATOR_REGISTRY[integrator]
-    elif (
-        isinstance(integrator, tuple)
-        and len(integrator) == 2
-        and all(map(callable, integrator))
-    ):
-        init_func, step_func = integrator
-    else:
-        raise ValueError(
-            f"integrator must be key from Integrator or a tuple of "
-            f"(init_func, step_func), got {type(integrator)}"
-        )
-
-    # Convert unit-carrying kwargs to internal units per the init/step annotations
-    init_kwargs = {} if init_kwargs is None else init_kwargs.copy()
-    dt = torch.as_tensor(timestep * unit_system.time, dtype=dtype, device=device)
-    for kwargs, func in ((init_kwargs, init_func), (integrator_kwargs, step_func)):
-        for key, factor in _unit_kwargs(func).items():
-            if kwargs.get(key) is not None:
-                kwargs[key] = kwargs[key] * factor
-
-    batch_iterator = _configure_batches_iterator(
-        initial_state, model, autobatcher=autobatcher
-    )
     if trajectory_reporter is not None:
         trajectory_reporter = _configure_reporter(
             trajectory_reporter,
@@ -412,6 +385,36 @@ def integrate[T: SimState](  # noqa: C901
         )
     # close the trajectory files however the run ends, so a failed run can be retried
     with trajectory_reporter or contextlib.nullcontext():
+        # at least one step's temperature, so n_steps=0 can still initialize the state
+        kTs = _normalize_temperature_tensor(temperature, max(n_steps, 1), initial_state)
+        kTs = kTs * unit_system.temperature
+
+        if isinstance(integrator, Integrator):
+            init_func, step_func = INTEGRATOR_REGISTRY[integrator]
+        elif (
+            isinstance(integrator, tuple)
+            and len(integrator) == 2
+            and all(map(callable, integrator))
+        ):
+            init_func, step_func = integrator
+        else:
+            raise ValueError(
+                f"integrator must be key from Integrator or a tuple of "
+                f"(init_func, step_func), got {type(integrator)}"
+            )
+
+        # Convert unit-carrying kwargs to internal units per the init/step annotations
+        init_kwargs = {} if init_kwargs is None else init_kwargs.copy()
+        dt = torch.as_tensor(timestep * unit_system.time, dtype=dtype, device=device)
+        for kwargs, func in ((init_kwargs, init_func), (integrator_kwargs, step_func)):
+            for key, factor in _unit_kwargs(func).items():
+                if kwargs.get(key) is not None:
+                    kwargs[key] = kwargs[key] * factor
+
+        batch_iterator = _configure_batches_iterator(
+            initial_state, model, autobatcher=autobatcher
+        )
+
         initial_step = _determine_initial_step_for_integrate(trajectory_reporter)
 
         final_states: list[T] = []
@@ -670,63 +673,63 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         max_steps,
         optimizer,
     )
-    if isinstance(optimizer, Optimizer):
-        init_fn, step_fn = OPTIM_REGISTRY[optimizer]
-    elif (
-        isinstance(optimizer, tuple)
-        and len(optimizer) == 2
-        and all(map(callable, optimizer))
-    ):
-        init_fn, step_fn = optimizer
-    else:
-        optimizer_type = type(optimizer).__name__
-        raise TypeError(
-            f"Invalid {optimizer_type=}, must be key from Optimizer or a tuple of "
-            f"(init_func, step_func), got {optimizer_type}"
-        )
-
-    max_iterations = max_steps // steps_between_swaps
-    # the autobatcher retires groups after max(max_iterations, 1) swaps, which is
-    # before max_steps when max_steps isn't a multiple of steps_between_swaps
-    step_limit = min(max_steps, max(max_iterations, 1) * steps_between_swaps)
-    autobatcher = _configure_in_flight_autobatcher(
-        initial_state, model, autobatcher=autobatcher, max_iterations=max_iterations
-    )
-
-    if isinstance(optimizer, Optimizer):
-        resume = _resumes_optimizer_state(initial_state, optimizer, init_kwargs)
-    else:
-        resume = isinstance(initial_state, OptimState) and not init_kwargs
-    if resume:
-        state = initial_state
-    else:
-        logger.info(
-            "optimize: initializing optimizer state via chunked apply "
-            "(BinningAutoBatcher); InFlightAutoBatcher will be used for optimization"
-        )
-        # The in-flight batcher reuses the limit estimated for the init, instead of
-        # probing the same systems again
-        state, autobatcher.max_memory_scaler = _chunked_apply(
-            init_fn,
-            initial_state,
-            model,
-            init_kwargs=init_kwargs or {},
-            max_memory_scaler=autobatcher.max_memory_scaler,
-            memory_scales_with=autobatcher.memory_scales_with,
-            cutoff=autobatcher.cutoff,
-            memory_scaling_factor=autobatcher.memory_scaling_factor,
-            max_atoms_to_try=autobatcher.max_atoms_to_try,
-            oom_error_message=autobatcher.oom_error_message,
-            max_memory_padding=autobatcher.max_memory_padding,
-        )
-    autobatcher.load_states(state)
     if trajectory_reporter is not None:
         trajectory_reporter = _configure_reporter(
             trajectory_reporter, properties=["potential_energy"]
         )
-
     # close the trajectory files however the run ends, so a failed run can be retried
     with trajectory_reporter or contextlib.nullcontext():
+        if isinstance(optimizer, Optimizer):
+            init_fn, step_fn = OPTIM_REGISTRY[optimizer]
+        elif (
+            isinstance(optimizer, tuple)
+            and len(optimizer) == 2
+            and all(map(callable, optimizer))
+        ):
+            init_fn, step_fn = optimizer
+        else:
+            optimizer_type = type(optimizer).__name__
+            raise TypeError(
+                f"Invalid {optimizer_type=}, must be key from Optimizer or a tuple of "
+                f"(init_func, step_func), got {optimizer_type}"
+            )
+
+        max_iterations = max_steps // steps_between_swaps
+        # the autobatcher retires groups after max(max_iterations, 1) swaps, which is
+        # before max_steps when max_steps isn't a multiple of steps_between_swaps
+        step_limit = min(max_steps, max(max_iterations, 1) * steps_between_swaps)
+        autobatcher = _configure_in_flight_autobatcher(
+            initial_state, model, autobatcher=autobatcher, max_iterations=max_iterations
+        )
+
+        if isinstance(optimizer, Optimizer):
+            resume = _resumes_optimizer_state(initial_state, optimizer, init_kwargs)
+        else:
+            resume = isinstance(initial_state, OptimState) and not init_kwargs
+        if resume:
+            state = initial_state
+        else:
+            logger.info(
+                "optimize: initializing optimizer state via chunked apply "
+                "(BinningAutoBatcher); InFlightAutoBatcher will be used for optimization"
+            )
+            # The in-flight batcher reuses the limit estimated for the init, instead of
+            # probing the same systems again
+            state, autobatcher.max_memory_scaler = _chunked_apply(
+                init_fn,
+                initial_state,
+                model,
+                init_kwargs=init_kwargs or {},
+                max_memory_scaler=autobatcher.max_memory_scaler,
+                memory_scales_with=autobatcher.memory_scales_with,
+                cutoff=autobatcher.cutoff,
+                memory_scaling_factor=autobatcher.memory_scaling_factor,
+                max_atoms_to_try=autobatcher.max_atoms_to_try,
+                oom_error_message=autobatcher.oom_error_message,
+                max_memory_padding=autobatcher.max_memory_padding,
+            )
+        autobatcher.load_states(state)
+
         # Per-system next step, continuing the steps already on file when resuming
         step = torch.ones(state.n_systems, dtype=torch.long, device=state.device)
         if resumed_steps := _resumed_steps(trajectory_reporter):
@@ -873,7 +876,6 @@ def static(
     state: SimState = ts.initialize_state(system, model.device, model.dtype)
     logger.info("static: n_systems=%d", state.n_systems)
 
-    batch_iterator = _configure_batches_iterator(state, model, autobatcher=autobatcher)
     properties = ["potential_energy"]
     if model.compute_forces:
         properties.append("forces")
@@ -916,6 +918,9 @@ def static(
 
     # close the trajectory files however the run ends, so a failed run can be retried
     with trajectory_reporter:
+        batch_iterator = _configure_batches_iterator(
+            state, model, autobatcher=autobatcher
+        )
         original_indices: list[int] = []
         for sub_state, system_indices in batch_iterator:
             original_indices.extend(system_indices)

@@ -769,31 +769,53 @@ def test_failed_runs_close_trajectory_files(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A run that fails midway closes its trajectory file, so it can be retried."""
+    """A run failing in setup or midway closes its trajectory files and rejects
+    negative n_steps."""
 
     def out_of_memory(*_args: object, **_kwargs: object) -> NoReturn:
         raise RuntimeError("out of memory")
 
     md_init, _ = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator.nve]
-    opt_init, _ = ts.optimizers.OPTIM_REGISTRY[ts.Optimizer.fire]
-    runs: dict[str, Callable[..., object]] = {
-        "integrate": functools.partial(
-            ts.integrate,
-            integrator=(md_init, out_of_memory),
-            n_steps=2,
-            temperature=300.0,
-            timestep=0.001,
+    opt_init, opt_step = ts.optimizers.OPTIM_REGISTRY[ts.Optimizer.fire]
+    md_kwargs = {"n_steps": 2, "temperature": 300.0, "timestep": 0.001}
+    runs: dict[str, tuple[Callable[..., object], str]] = {
+        "integrate_setup": (
+            functools.partial(ts.integrate, integrator=(md_init,), **md_kwargs),
+            "integrator must be key from Integrator",
         ),
-        "optimize": functools.partial(ts.optimize, optimizer=(opt_init, out_of_memory)),
-        "static": ts.static,
+        "integrate_step": (
+            functools.partial(
+                ts.integrate, integrator=(md_init, out_of_memory), **md_kwargs
+            ),
+            "out of memory",
+        ),
+        "optimize_init": (  # runs before the first step, during setup
+            functools.partial(ts.optimize, optimizer=(out_of_memory, opt_step)),
+            "out of memory",
+        ),
+        "optimize_step": (
+            functools.partial(ts.optimize, optimizer=(opt_init, out_of_memory)),
+            "out of memory",
+        ),
+        "static": (ts.static, "out of memory"),
     }
-    for name, run in runs.items():
+    for name, (run, match) in runs.items():
         if name == "static":
             monkeypatch.setattr(lj_model, "forward", out_of_memory)
-        reporter = {"filenames": tmp_path / f"{name}.h5", "state_frequency": 1}
-        for _attempt in range(2):  # a file left open can't be reopened to write
-            with pytest.raises(RuntimeError, match="out of memory"):
-                run(ar_supercell_sim_state, lj_model, trajectory_reporter=reporter)
+        reporter = TrajectoryReporter(tmp_path / f"{name}.h5", state_frequency=1)
+        with pytest.raises((RuntimeError, ValueError), match=match):
+            run(ar_supercell_sim_state, lj_model, trajectory_reporter=reporter)
+        assert not any(traj.is_open for traj in reporter.trajectories), name
+
+    with pytest.raises(ValueError, match="n_steps must be non-negative, got -1"):
+        ts.integrate(
+            ar_supercell_sim_state,
+            lj_model,
+            integrator=ts.Integrator.nve,
+            n_steps=-1,
+            temperature=300.0,
+            timestep=0.001,
+        )
 
 
 @pytest.mark.parametrize("mode", ["w", "a"])

@@ -343,6 +343,11 @@ class TrajectoryReporter:
                 f"Number of systems ({state.n_systems}) doesn't match "
                 f"number of trajectory files ({len(self.trajectories)})"
             )
+        if isinstance(step, list) and len(step) != state.n_systems:
+            raise ValueError(
+                f"Number of steps ({len(step)}) doesn't match "
+                f"number of systems ({state.n_systems})"
+            )
         steps = step if isinstance(step, list) else [step] * state.n_systems
         all_props = self._extract_props_batched(
             state,
