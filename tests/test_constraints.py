@@ -640,6 +640,7 @@ def test_count_degrees_of_freedom_rejects_out_of_bounds_constraint(
         count_degrees_of_freedom(cu_sim_state, invalid_constraints)
 
 
+@pytest.mark.parametrize("constraint_type", ["fix_atoms", "fix_com"])
 @pytest.mark.parametrize("cell_filter", list(ts.CellFilter))
 @pytest.mark.parametrize("optimizer", list(OPTIMIZERS))
 def test_cell_optimization_with_constraints(
@@ -647,26 +648,43 @@ def test_cell_optimization_with_constraints(
     lj_model: LennardJonesModel,
     cell_filter: ts.CellFilter,
     optimizer: str,
+    constraint_type: str,
 ) -> None:
-    """Fixed atoms follow the relaxing cell at fixed fractional coordinates."""
+    """Fixed atoms and a fixed center of mass follow the relaxing cell at fixed
+    fractional coordinates, as in ASE."""
     sim_state = ar_supercell_sim_state
     sim_state.positions += torch.randn_like(sim_state.positions) * 0.05
+    # with unequal masses, forces that sum to zero still move the center of mass
+    sim_state.masses = sim_state.masses * torch.linspace(1, 3, sim_state.n_atoms)
     fixed_idx = [0, 1]
-    sim_state.constraints = [FixAtoms(atom_idx=fixed_idx)]
+    is_fix_atoms = constraint_type == "fix_atoms"
+    sim_state.constraints = [
+        FixAtoms(atom_idx=fixed_idx) if is_fix_atoms else FixCom([0])
+    ]
     init_fn, step_fn = OPTIMIZERS[optimizer]
     if optimizer.endswith("fire"):  # smaller max time step for FIRE
         init_fn = partial(init_fn, dt_max=0.1)
     state = init_fn(sim_state, lj_model, cell_filter=cell_filter)
     initial_energy, initial_cell = state.energy.clone(), state.cell.clone()
-    initial_frac = torch.linalg.solve(state.cell[0], state.positions[fixed_idx].T)
+
+    def constrained_frac() -> torch.Tensor:
+        if is_fix_atoms:
+            positions = state.positions[fixed_idx]
+        else:
+            positions = get_centers_of_mass(
+                state.positions, state.masses, state.system_idx, state.n_systems
+            )
+        return torch.linalg.solve(state.cell[0], positions.T)
+
+    initial_frac = constrained_frac()
     for _ in range(50):
         state = step_fn(state=state, model=lj_model)
 
     assert state.energy < initial_energy
     assert (state.cell - initial_cell).abs().max() > 1e-4
-    assert torch.all(state.forces[fixed_idx] == 0)
-    frac = torch.linalg.solve(state.cell[0], state.positions[fixed_idx].T)
-    torch.testing.assert_close(frac, initial_frac, rtol=0, atol=1e-12)
+    if is_fix_atoms:
+        assert torch.all(state.forces[fixed_idx] == 0)
+    torch.testing.assert_close(constrained_frac(), initial_frac, rtol=0, atol=1e-12)
 
 
 def test_batched_constraints(ar_double_sim_state: ts.SimState) -> None:
@@ -941,23 +959,6 @@ class TestConstraintToDeviceDtype:
         # dtype change should not affect integer indices, but the constraint
         # object must be a distinct copy
         assert c is not ar_supercell_sim_state.constraints[0]
-
-    def test_fix_com_dtype_propagation(self, ar_supercell_sim_state: ts.SimState) -> None:
-        """FixCom's cached coms tensor should follow state dtype changes."""
-        ar_supercell_sim_state.constraints = [FixCom([0])]
-        # Trigger lazy COM initialisation
-        ar_supercell_sim_state.set_constrained_positions(
-            ar_supercell_sim_state.positions.clone()
-        )
-        fix_com = ar_supercell_sim_state.constraints[0]
-        assert isinstance(fix_com, FixCom)
-        assert fix_com.coms is not None
-
-        new_state = ar_supercell_sim_state.to(dtype=torch.float32)
-        c = new_state.constraints[0]
-        assert isinstance(c, FixCom)
-        assert c.coms is not None
-        assert c.coms.dtype == torch.float32
 
     @pytest.mark.parametrize("target_dtype", [torch.float32, torch.float64])
     def test_fix_symmetry_dtype_propagation(self, target_dtype: torch.dtype) -> None:
