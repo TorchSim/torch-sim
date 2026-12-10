@@ -25,7 +25,7 @@ from torch_sim.optimizers.cell_filters import (
     _update_from_model,
     check_filter_kwargs,
 )
-from torch_sim.optimizers.state import BFGSState
+from torch_sim.optimizers.state import BFGSState, PerSystemArg
 from torch_sim.state import SimState
 
 
@@ -40,8 +40,8 @@ def bfgs_init(
     state: SimState,
     model: "ModelInterface",
     *,
-    max_step: float | torch.Tensor = 0.2,
-    alpha: float | torch.Tensor = 70.0,
+    max_step: PerSystemArg = 0.2,
+    alpha: PerSystemArg = 70.0,
     cell_filter: "CellFilter | CellFilterFuncs | None" = None,
     **filter_kwargs: Any,
 ) -> "BFGSState | CellBFGSState":

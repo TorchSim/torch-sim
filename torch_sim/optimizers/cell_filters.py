@@ -17,7 +17,14 @@ import torch
 
 import torch_sim.math as tsm
 from torch_sim.models.interface import ModelInterface
-from torch_sim.optimizers.state import BFGSState, FireState, LBFGSState, OptimState
+from torch_sim.optimizers.state import (
+    BFGSState,
+    FireState,
+    GradientDescentState,
+    LBFGSState,
+    OptimState,
+    PerSystemArg,
+)
 from torch_sim.state import DEFERRED, DeformGradMixin, SimState
 
 
@@ -136,8 +143,7 @@ def check_filter_kwargs(cell_filter: object, filter_kwargs: dict[str, object]) -
         raise TypeError(
             f"Unexpected init keyword arguments {sorted(filter_kwargs)}: extra init "
             "kwargs are cell filter options (e.g. scalar_pressure) and need a "
-            "cell_filter. Step options (e.g. fire_flavor) go to the step function, "
-            "i.e. optimize(..., fire_flavor=...) rather than init_kwargs."
+            "cell_filter."
         )
 
 
@@ -187,7 +193,7 @@ def _init_cell_filter(
     state: "AnyCellState",
     model: ModelInterface,
     *,
-    cell_factor: float | torch.Tensor | None,
+    cell_factor: PerSystemArg | None,
     hydrostatic_strain: bool,
     constant_volume: bool,
     scalar_pressure: float,
@@ -507,6 +513,19 @@ class CellOptimState(OptimState, DeformGradMixin):
 
 
 @dataclass(kw_only=True)
+class CellGradientDescentState(CellOptimState, GradientDescentState):
+    """State class for gradient descent with cell optimization.
+
+    Attributes:
+        cell_lr: Learning rate of the cell positions [n_systems]
+    """
+
+    cell_lr: torch.Tensor = DEFERRED
+
+    _system_attributes: ClassVar[set[str]] = {"cell_lr"}
+
+
+@dataclass(kw_only=True)
 class CellFireState(CellOptimState, FireState):
     """State class for FIRE optimization with cell optimization."""
 
@@ -535,4 +554,10 @@ class CellLBFGSState(CellOptimState, LBFGSState):
     """
 
 
-AnyCellState = CellFireState | CellOptimState | CellBFGSState | CellLBFGSState
+AnyCellState = (
+    CellOptimState
+    | CellGradientDescentState
+    | CellFireState
+    | CellBFGSState
+    | CellLBFGSState
+)

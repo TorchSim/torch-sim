@@ -28,6 +28,24 @@ from torch_sim.state import (
 )
 
 
+def _fire_settings(n_groups: int, **tensor_kwargs: typing.Any) -> dict[str, typing.Any]:
+    """The settings a hand-built FireState needs, as fire_init defaults them."""
+    defaults = {
+        "dt_max": 1.0,
+        "n_min": 5.0,
+        "f_inc": 1.1,
+        "f_dec": 0.5,
+        "alpha_start": 0.1,
+        "f_alpha": 0.99,
+        "max_step": 0.2,
+    }
+    settings: dict[str, typing.Any] = {
+        name: torch.full((n_groups,), value, **tensor_kwargs)
+        for name, value in defaults.items()
+    }
+    return settings | {"fire_flavor": "ase_fire"}
+
+
 def test_get_attrs_for_scope(si_sim_state: SimState) -> None:
     """Test getting attributes for a scope."""
     per_atom_attrs = dict(get_attrs_for_scope(si_sim_state, "per-atom"))
@@ -160,6 +178,7 @@ def test_slice_remaps_group_idx(
         dt=torch.tensor([10.0, 20.0], device=triple.device, dtype=triple.dtype),
         alpha=torch.tensor([0.1, 0.2], device=triple.device, dtype=triple.dtype),
         n_pos=torch.tensor([1, 2], device=triple.device, dtype=torch.int32),
+        **_fire_settings(2, device=triple.device, dtype=triple.dtype),
     )
     reordered = fire_triple[[2, 0]]
     assert torch.equal(
@@ -194,6 +213,7 @@ def test_slice_system_range_matches_indexing(
         dt=torch.arange(3, device=device, dtype=dtype),
         alpha=torch.arange(3, device=device, dtype=dtype),
         n_pos=torch.arange(3, device=device, dtype=torch.int32),
+        **_fire_settings(3, device=device, dtype=dtype),
         group_idx=torch.tensor([0, 1, 1, 2, 2], device=device),
         charges=torch.randn(n_atoms, device=device, dtype=dtype),
         dipole=torch.randn(n_systems, 3, device=device, dtype=dtype),
@@ -255,6 +275,7 @@ def test_group_idx_setter_validates_and_rejects_mismatched_group_attrs(
         dt=torch.tensor([0.1, 0.1], device=state.device, dtype=state.dtype),
         alpha=torch.tensor([0.1, 0.1], device=state.device, dtype=state.dtype),
         n_pos=torch.zeros(2, device=state.device, dtype=torch.int32),
+        **_fire_settings(2, device=state.device, dtype=state.dtype),
     )
     with pytest.raises(
         ValueError, match=r"Group attribute '.*' leading dim must be n_groups=1, got 2"
@@ -932,7 +953,8 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
             "dt": torch.tensor([0.01]),
             "alpha": torch.tensor([0.1]),
             "n_pos": torch.tensor([0]),
-        },
+        }
+        | _fire_settings(1),
         BFGSState: optim
         | {
             "hessian": torch.eye(n_atoms * 3).unsqueeze(0),
@@ -945,6 +967,9 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
             "y_history": torch.zeros(1, history, n_atoms, 3),
             "step_size": torch.tensor([0.1]),
             "alpha": torch.ones(1),
+            "max_step": torch.tensor([0.2]),
+            "max_history": history,
+            "curvature_eps": 1e-12,
         },
         SwapMCState: {
             "energy": torch.zeros(1),

@@ -80,10 +80,8 @@ final_state = ts.optimize(
     model=model,
     optimizer=ts.Optimizer.fire,
     max_steps=max_steps,
-    init_kwargs={
-        "cell_filter": ts.CellFilter.frechet,
-        "hydrostatic_strain": True,
-    },
+    cell_filter=ts.CellFilter.frechet,
+    hydrostatic_strain=True,
 )
 lattice_constant = final_state.row_vector_cell[0, 0, 0].item()
 print(f"Relaxed lattice constant: {lattice_constant:.4f} A (start: 5.4310 A)")

@@ -95,9 +95,9 @@ lj_model = LennardJonesModel(
 
 initial_results = lj_model(ar_state)
 
-state = ts.fire_init(state=ar_state, model=lj_model, dt_start=0.005)
+state = ts.fire_init(state=ar_state, model=lj_model, dt_start=0.005, dt_max=0.01)
 for _step in range(n_steps):
-    state = ts.fire_step(state=state, model=lj_model, dt_max=0.01)
+    state = ts.fire_step(state=state, model=lj_model)
 
 print(f"Energy: {initial_results['energy'][0]:.4f} -> {state.energy[0]:.4f} eV")
 initial_max_force = initial_results["forces"].abs().max()
@@ -165,11 +165,11 @@ state = perturbed_state()
 print(f"Atoms per system: {state.n_atoms_per_system.tolist()}")
 initial_results = model(state)
 
-state = ts.fire_init(state=state, model=model, dt_start=0.005)
+state = ts.fire_init(state=state, model=model, dt_start=0.005, dt_max=0.01)
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: energies {energies(state.energy)} eV")
-    state = ts.fire_step(state=state, model=model, dt_max=0.01)
+    state = ts.fire_step(state=state, model=model)
 
 print(f"Initial energies: {energies(initial_results['energy'])} eV")
 print(f"Final energies: {energies(state.energy)} eV")
@@ -187,11 +187,11 @@ simple and robust but usually needs more steps than FIRE or the quasi-Newton met
 state = perturbed_state()
 initial_results = model(state)
 
-state = ts.gradient_descent_init(state=state, model=model)
+state = ts.gradient_descent_init(state=state, model=model, pos_lr=0.01)
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: energies {energies(state.energy)} eV")
-    state = ts.gradient_descent_step(state=state, model=model, pos_lr=0.01)
+    state = ts.gradient_descent_step(state=state, model=model)
 
 print(f"Initial energies: {energies(initial_results['energy'])} eV")
 print(f"Final energies: {energies(state.energy)} eV")
@@ -221,12 +221,17 @@ state = perturbed_state()
 initial_results = model(state)
 
 state = ts.gradient_descent_init(
-    state=state, model=model, cell_filter=ts.CellFilter.unit, **cell_filter_kwargs
+    state=state,
+    model=model,
+    pos_lr=0.01,
+    cell_lr=0.1,
+    cell_filter=ts.CellFilter.unit,
+    **cell_filter_kwargs,
 )
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: pressures {pressures(state.stress)} GPa")
-    state = ts.gradient_descent_step(state=state, model=model, pos_lr=0.01, cell_lr=0.1)
+    state = ts.gradient_descent_step(state=state, model=model)
 
 print(f"Energies: {energies(initial_results['energy'])} -> {energies(state.energy)} eV")
 print(
@@ -297,11 +302,13 @@ Hessian guess to `1/alpha`, matching ASE's `LBFGS(alpha=70.0, damping=1.0)`.
 state = perturbed_state()
 initial_results = model(state)
 
-state = ts.lbfgs_init(state=state, model=model, alpha=70.0, step_size=1.0)
+state = ts.lbfgs_init(
+    state=state, model=model, alpha=70.0, step_size=1.0, max_history=100
+)
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: energies {energies(state.energy)} eV")
-    state = ts.lbfgs_step(state=state, model=model, max_history=100)
+    state = ts.lbfgs_step(state=state, model=model)
 
 print(f"Initial energies: {energies(initial_results['energy'])} eV")
 print(f"Final energies: {energies(state.energy)} eV")

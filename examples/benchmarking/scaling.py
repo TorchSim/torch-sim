@@ -121,11 +121,9 @@ def run_torchsim_relax(
             system=structures,
             model=model,
             optimizer=ts.optimizers.Optimizer.fire,
-            init_kwargs={
-                "cell_filter": ts.optimizers.cell_filters.CellFilter.frechet,
-                "constant_volume": False,
-                "hydrostatic_strain": True,
-            },
+            cell_filter=ts.optimizers.cell_filters.CellFilter.frechet,
+            constant_volume=False,
+            hydrostatic_strain=True,
             max_steps=RELAX_STEPS,
             convergence_fn=ts.runners.generate_force_convergence_fn(
                 force_tol=1e-3,

@@ -546,7 +546,7 @@ def test_optimize_fire(
         optimizer=ts.Optimizer.fire,
         convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
         trajectory_reporter=reporter,
-        init_kwargs={"cell_filter": ts.CellFilter.unit},
+        cell_filter=ts.CellFilter.unit,
     )
 
     with TorchSimTrajectory(trajectory_files[0]) as traj:
@@ -596,7 +596,7 @@ def test_default_converged_fn(
         model=lj_model,
         optimizer=ts.Optimizer.fire,
         trajectory_reporter=reporter,
-        init_kwargs={"cell_filter": ts.CellFilter.unit},
+        cell_filter=ts.CellFilter.unit,
     )
 
     with TorchSimTrajectory(traj_file) as traj:
@@ -637,7 +637,7 @@ def test_batched_optimize_fire(
         convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-5),
         trajectory_reporter=reporter,
         max_steps=500,
-        init_kwargs={"cell_filter": ts.CellFilter.unit},
+        cell_filter=ts.CellFilter.unit,
     )
 
     assert torch.all(final_state.forces < 1e-4)
@@ -645,32 +645,35 @@ def test_batched_optimize_fire(
 
 @pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")
 @pytest.mark.parametrize("group_idx", [[0, 1, 2], [0, 0, 1]])
-def test_optimize_per_system_init_kwargs_follow_their_systems(
+def test_optimize_per_system_kwargs_follow_their_systems(
     si_sim_state: SimState,
     ar_supercell_sim_state: SimState,
     lj_model: LennardJonesModel,
     group_idx: list[int],
 ) -> None:
-    """Per-system and per-group init tensors reach their systems, although the state
-    is initialized in memory-sorted batches."""
+    """Per-system and per-group tensors reach their systems and stay with them, although
+    the state is initialized in memory-sorted batches."""
     state = ts.concatenate_states([si_sim_state, ar_supercell_sim_state, si_sim_state])
     state.group_idx = torch.tensor(group_idx, device=DEVICE)
     cell_factor = torch.tensor([10.0, 20.0, 30.0], device=DEVICE, dtype=DTYPE)
     dt_start = torch.tensor([0.01, 0.02, 0.03], device=DEVICE, dtype=DTYPE)
     dt_start = dt_start[: state.n_groups]
+    max_step = 2 * dt_start
     final_state = ts.optimize(
         state,
         lj_model,
         optimizer=ts.Optimizer.fire,
         max_steps=1,
-        init_kwargs={
-            "cell_filter": ts.CellFilter.unit,
-            "cell_factor": cell_factor,
-            "dt_start": dt_start,
-        },
+        cell_filter=ts.CellFilter.unit,
+        cell_factor=cell_factor,
+        dt_start=dt_start,
+        max_step=max_step,
     )
     assert torch.equal(final_state.cell_factor.flatten(), cell_factor)
     assert torch.equal(final_state.dt, dt_start)  # FIRE's first step keeps dt
+    assert torch.equal(final_state.max_step, max_step)
+    with pytest.raises(ValueError, match="dt_start must have"):
+        ts.optimize(state, lj_model, optimizer=ts.Optimizer.fire, dt_start=torch.ones(4))
 
 
 def test_optimize_with_autobatcher(
@@ -694,7 +697,7 @@ def test_optimize_with_autobatcher(
         optimizer=ts.Optimizer.fire,
         convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
         autobatcher=autobatcher,
-        init_kwargs={"cell_filter": ts.CellFilter.unit},
+        cell_filter=ts.CellFilter.unit,
     )
 
     assert isinstance(final_states, SimState)
@@ -746,7 +749,7 @@ def test_optimize_with_autobatcher_and_reporting(
         convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
         trajectory_reporter=reporter,
         autobatcher=autobatcher,
-        init_kwargs={"cell_filter": ts.CellFilter.unit},
+        cell_filter=ts.CellFilter.unit,
     )
 
     assert all(traj_file.is_file() for traj_file in trajectory_files)
@@ -838,7 +841,7 @@ def test_optimize_with_default_autobatcher(
         optimizer=ts.Optimizer.fire,
         convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
         autobatcher=True,
-        init_kwargs={"cell_filter": ts.CellFilter.unit},
+        cell_filter=ts.CellFilter.unit,
     )
 
     assert isinstance(final_states, SimState)
@@ -1215,6 +1218,13 @@ FIRE_OPT = ts.Optimizer.fire
         pytest.param(
             None, FIRE_OPT, {"dt_start": 0.05}, FIRE, False, id="keep-initial-values"
         ),
+        pytest.param(
+            None, FIRE_OPT, {"fire_flavor": "ase_fire"}, FIRE, False, id="same-setting"
+        ),
+        pytest.param(None, FIRE_OPT, {"max_step": 0.1}, FIRE, True, id="change-setting"),
+        pytest.param(
+            None, FIRE_OPT, {"fire_flavor": "vv_fire"}, FIRE, True, id="change-flavor"
+        ),
         pytest.param(None, FIRE_OPT, FRECHET, CELL_FIRE, True, id="add-cell-filter"),
         pytest.param(UNIT, FIRE_OPT, FRECHET, CELL_FIRE, True, id="switch-cell-filter"),
         *(
@@ -1257,7 +1267,7 @@ def test_optimize_from_optimizer_state(
         lj_model,
         optimizer=ts.Optimizer.fire,
         max_steps=20,
-        init_kwargs=first_init_kwargs,
+        **(first_init_kwargs or {}),
     )
     init_fn, step_fn = ts.optimizers.OPTIM_REGISTRY[second_optimizer]
     n_init_calls = 0
@@ -1275,7 +1285,7 @@ def test_optimize_from_optimizer_state(
         lj_model,
         optimizer=second_optimizer,
         max_steps=20,
-        init_kwargs=second_init_kwargs,
+        **(second_init_kwargs or {}),
     )
     assert type(second) is expected_type
     assert (n_init_calls > 0) == reinit
@@ -1348,7 +1358,7 @@ def test_readme_example(lj_model: LennardJonesModel, tmp_path: Path) -> None:
         model=lj_model,
         optimizer=ts.Optimizer.fire,
         # autobatcher left off for the CPU-based LJ model in this test
-        init_kwargs={"cell_filter": ts.CellFilter.frechet},
+        cell_filter=ts.CellFilter.frechet,
     )
 
     assert relaxed_state.energy.shape == (final_state.n_systems,)

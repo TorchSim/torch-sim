@@ -1,11 +1,40 @@
 """Optimizer state classes."""
 
+import typing
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import Annotated, ClassVar, Literal
 
 import torch
 
 from torch_sim.state import SimState
+
+
+@dataclass(frozen=True)
+class ScopeAnnotation:
+    """Marks an optimizer init argument that takes one value per system or group."""
+
+    scope: Literal["per-system", "per-group"]
+
+
+# A scalar for all systems (or optimizer groups), or a tensor with one value for each.
+# ts.optimize initializes states in batches and hands each batch its own values.
+PerSystemArg = Annotated[float | torch.Tensor, ScopeAnnotation("per-system")]
+PerGroupArg = Annotated[float | torch.Tensor, ScopeAnnotation("per-group")]
+
+
+def scope_from_annotation(hint: object) -> str | None:
+    """Return the scope of an annotation, including optional annotations."""
+    scopes: set[str] = {
+        meta.scope
+        for meta in getattr(hint, "__metadata__", ())
+        if isinstance(meta, ScopeAnnotation)
+    }
+    for argument in typing.get_args(hint):
+        if (scope := scope_from_annotation(argument)) is not None:
+            scopes.add(scope)
+    if len(scopes) > 1:
+        raise TypeError(f"Annotation {hint!r} contains multiple scopes")
+    return next(iter(scopes), None)
 
 
 @dataclass(kw_only=True)
@@ -40,16 +69,51 @@ class OptimState(SimState):
 class FireState(OptimState):
     """State class for FIRE optimization.
 
-    Extends OptimState with FIRE-specific parameters for velocity-based optimization.
+    Extends OptimState with the velocities, the adaptive timestep ``dt``, mixing
+    parameter ``alpha`` and downhill step count ``n_pos`` of each optimizer group, and
+    with the FIRE settings, which ``fire_init`` documents.
     """
 
     velocities: torch.Tensor
     dt: torch.Tensor
     alpha: torch.Tensor
     n_pos: torch.Tensor
+    dt_max: torch.Tensor
+    n_min: torch.Tensor
+    f_inc: torch.Tensor
+    f_dec: torch.Tensor
+    alpha_start: torch.Tensor
+    f_alpha: torch.Tensor
+    max_step: torch.Tensor
+    fire_flavor: Literal["vv_fire", "ase_fire"]
 
     _atom_attributes: ClassVar[set[str]] = {"velocities"}
-    _group_attributes: ClassVar[set[str]] = {"dt", "alpha", "n_pos"}
+    _group_attributes: ClassVar[set[str]] = {
+        "dt",
+        "alpha",
+        "n_pos",
+        "dt_max",
+        "n_min",
+        "f_inc",
+        "f_dec",
+        "alpha_start",
+        "f_alpha",
+        "max_step",
+    }
+    _global_attributes: ClassVar[set[str]] = {"fire_flavor"}
+
+
+@dataclass(kw_only=True)
+class GradientDescentState(OptimState):
+    """State class for gradient descent.
+
+    Attributes:
+        pos_lr: Learning rate of the atomic positions [n_systems]
+    """
+
+    pos_lr: torch.Tensor
+
+    _system_attributes: ClassVar[set[str]] = {"pos_lr"}
 
 
 @dataclass(kw_only=True)
@@ -94,21 +158,26 @@ class LBFGSState(OptimState):
             May be padded when systems have different sizes.
         step_size: Per-system fixed step size [n_systems]
         alpha: Initial inverse Hessian scale (stiffness) [n_systems]
+        max_step: Cap on the largest atom (or cell row) displacement [n_systems]
+        max_history: Number of (s, y) pairs kept
+        curvature_eps: Pairs with curvature ⟨y, s⟩ at or below this are skipped
     """
 
     s_history: torch.Tensor
     y_history: torch.Tensor
     step_size: torch.Tensor
     alpha: torch.Tensor
+    max_step: torch.Tensor
+    max_history: int
+    curvature_eps: float
 
     _system_attributes: ClassVar[set[str]] = {
         "step_size",
         "alpha",
+        "max_step",
         "s_history",
         "y_history",
     }
+    _global_attributes: ClassVar[set[str]] = {"max_history", "curvature_eps"}
     # Attributes that need padding when concatenating different-sized systems
     _padded_system_attributes: ClassVar[set[str]] = {"s_history", "y_history"}
-
-
-# there's no GradientDescentState, it's the same as OptimState

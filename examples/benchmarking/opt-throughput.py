@@ -275,9 +275,7 @@ def run_torchsim_optimization(
         max_memory_scaler=max_atoms,
     )
 
-    init_kwargs: dict[str, Any] = {}
-    if cell_filter_name != "none":
-        init_kwargs["cell_filter"] = ts.CellFilter[cell_filter_name]
+    cell_filter = None if cell_filter_name == "none" else ts.CellFilter[cell_filter_name]
 
     t0 = time.perf_counter()
     final_state = ts.optimize(
@@ -288,7 +286,7 @@ def run_torchsim_optimization(
         convergence_fn=convergence_fn,
         steps_between_swaps=5,
         autobatcher=autobatcher,
-        init_kwargs=init_kwargs or None,
+        cell_filter=cell_filter,
     )
     elapsed = time.perf_counter() - t0
 

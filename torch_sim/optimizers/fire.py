@@ -15,7 +15,7 @@ from torch_sim.optimizers.cell_filters import (
     _update_from_model,
     check_filter_kwargs,
 )
-from torch_sim.optimizers.state import FireState
+from torch_sim.optimizers.state import FireState, PerGroupArg
 from torch_sim.state import SimState
 
 
@@ -30,22 +30,38 @@ def fire_init(
     state: SimState,
     model: "ModelInterface",
     *,
-    dt_start: float | torch.Tensor = 0.1,
-    alpha_start: float | torch.Tensor = 0.1,
+    fire_flavor: "FireFlavor" = "ase_fire",
+    dt_start: PerGroupArg = 0.1,
+    dt_max: PerGroupArg = 1.0,
+    n_min: PerGroupArg = 5,
+    f_inc: PerGroupArg = 1.1,
+    f_dec: PerGroupArg = 0.5,
+    alpha_start: PerGroupArg = 0.1,
+    f_alpha: PerGroupArg = 0.99,
+    max_step: PerGroupArg = 0.2,
     cell_filter: "CellFilter | CellFilterFuncs | None" = None,
     **filter_kwargs: Any,
 ) -> "FireState | CellFireState":
     """Initialize a FIRE optimization state.
 
     Creates an optimizer that performs FIRE (Fast Inertial Relaxation Engine)
-    optimization on atomic positions and optionally cell parameters.
+    optimization on atomic positions and optionally cell parameters. All settings are
+    stored on the state, so they follow their systems through slicing, concatenation
+    and autobatching. Each is a scalar or has one value per optimizer group.
 
     Args:
         state: Input SimState
         model: Model that computes energies, forces, and optionally stress
-        dt_start: Initial timestep per optimizer group (scalar or shape ``(n_groups,)``)
-        alpha_start: Initial mixing parameter per optimizer group
-            (scalar or shape ``(n_groups,)``)
+        fire_flavor: Optimization flavor ("vv_fire" or "ase_fire")
+        dt_start: Initial timestep
+        dt_max: Maximum allowed timestep
+        n_min: Minimum steps before timestep increase
+        f_inc: Factor for timestep increase when power is positive
+        f_dec: Factor for timestep decrease when power is negative
+        alpha_start: Velocity mixing parameter at the start and after uphill steps
+        f_alpha: Factor for mixing parameter decrease
+        max_step: Cap on the norm of each optimizer group's step, over its atoms and
+            cell DOFs (ase_fire only)
         cell_filter: Filter for cell optimization (None for position-only optimization)
         **filter_kwargs: Additional arguments passed to cell filter initialization
 
@@ -53,12 +69,28 @@ def fire_init(
         FireState with initialized optimization tensors
 
     Notes:
-        - The FIRE flavor is a ``fire_step`` argument
-        - Use cell_filter=CellFilter.unit or CellFilter.frechet for cell optimization
+        Use cell_filter=CellFilter.unit or CellFilter.frechet for cell optimization
     """
+    from torch_sim.optimizers import FireFlavor
+
+    if fire_flavor not in get_args(FireFlavor):
+        raise ValueError(f"Unknown {fire_flavor=}, must be one of {get_args(FireFlavor)}")
     check_filter_kwargs(cell_filter, filter_kwargs)
     device, dtype = model.device, model.dtype
     n_groups = state.n_groups
+    settings = {
+        "dt_max": dt_max,
+        "n_min": n_min,
+        "f_inc": f_inc,
+        "f_dec": f_dec,
+        "alpha_start": alpha_start,
+        "f_alpha": f_alpha,
+        "max_step": max_step,
+    }
+    per_group = {
+        name: _broadcast_param(value, n_groups, device=device, dtype=dtype, name=name)
+        for name, value in {"dt_start": dt_start, **settings}.items()
+    }
     fire_state = _init_optim_state(
         state,
         model,
@@ -70,13 +102,11 @@ def fire_init(
         velocities=torch.full(
             state.positions.shape, torch.nan, device=device, dtype=dtype
         ),
-        dt=_broadcast_param(
-            dt_start, n_groups, device=device, dtype=dtype, name="dt_start"
-        ),
-        alpha=_broadcast_param(
-            alpha_start, n_groups, device=device, dtype=dtype, name="alpha_start"
-        ),
+        dt=per_group.pop("dt_start"),
+        alpha=per_group["alpha_start"].clone(),
         n_pos=torch.zeros((n_groups,), device=device, dtype=torch.int32),
+        fire_flavor=fire_flavor,
+        **per_group,
     )
     if isinstance(fire_state, CellFireState):
         fire_state.cell_velocities = torch.full(
@@ -86,65 +116,25 @@ def fire_init(
 
 
 def fire_step(
-    state: "FireState | CellFireState",
-    model: "ModelInterface",
-    *,
-    dt_max: float | torch.Tensor = 1.0,
-    n_min: int | torch.Tensor = 5,
-    f_inc: float | torch.Tensor = 1.1,
-    f_dec: float | torch.Tensor = 0.5,
-    alpha_start: float | torch.Tensor = 0.1,
-    f_alpha: float | torch.Tensor = 0.99,
-    max_step: float | torch.Tensor = 0.2,
-    fire_flavor: "FireFlavor" = "ase_fire",
+    state: "FireState | CellFireState", model: "ModelInterface"
 ) -> "FireState | CellFireState":
-    """Perform one FIRE optimization step.
+    """Perform one FIRE optimization step with the settings stored on the state.
 
     Args:
         state: Current FIRE optimization state
         model: Model that computes energies, forces, and optionally stress
-        dt_max: Maximum allowed timestep
-        n_min: Minimum steps before timestep increase
-        f_inc: Factor for timestep increase when power is positive
-        f_dec: Factor for timestep decrease when power is negative
-        alpha_start: Initial velocity mixing parameter
-        f_alpha: Factor for mixing parameter decrease
-        max_step: Cap on the norm of each optimizer group's step, over its atoms and
-            cell DOFs (ase_fire only). Like the other parameters, a scalar or one
-            value per group.
-        fire_flavor: Optimization flavor ("vv_fire" or "ase_fire")
 
     Returns:
         Updated FireState after one optimization step
     """
-    from torch_sim.optimizers import FireFlavor, vv_fire_key
+    if state.fire_flavor == "vv_fire":
+        return _vv_fire_step(state, model)
+    return _ase_fire_step(state, model)
 
-    if fire_flavor not in get_args(FireFlavor):
-        raise ValueError(f"Unknown {fire_flavor=}, must be one of {get_args(FireFlavor)}")
 
-    device, dtype = model.device, model.dtype
-    params = {
-        "dt_max": dt_max,
-        "n_min": n_min,
-        "f_inc": f_inc,
-        "f_dec": f_dec,
-        "alpha_start": alpha_start,
-        "f_alpha": f_alpha,
-        "max_step": max_step,
-    }
-    # One value per group, so that e.g. an (n_groups, 1) tensor can't broadcast the
-    # state's dt and alpha to (n_groups, n_groups)
-    step_kwargs: dict[str, Any] = {
-        name: _broadcast_param(
-            value, state.n_groups, device=device, dtype=dtype, name=name
-        )
-        for name, value in params.items()
-    }
-    step_kwargs["eps"] = 1e-8 if dtype == torch.float32 else 1e-16
-    if fire_flavor == vv_fire_key:
-        del step_kwargs["max_step"]
-        return _vv_fire_step(state, model, **step_kwargs)
-    return _ase_fire_step(state, model, **step_kwargs)
+def _eps(dtype: torch.dtype) -> float:
+    """Guard against division by zero norms."""
+    return 1e-8 if dtype == torch.float32 else 1e-16
 
 
 def _group_power(
@@ -167,7 +157,6 @@ def _mix_velocities(
     forces: torch.Tensor,
     atom_group_idx: torch.Tensor,
     mix_mask: torch.Tensor,
-    eps: float,
 ) -> None:
     """Mix velocities toward the forces, ``v <- (1 - alpha) v + alpha |v| F / |F|``.
 
@@ -175,6 +164,7 @@ def _mix_velocities(
     ``mix_mask`` restart from rest.
     """
     n_systems, n_groups = state.n_systems, state.n_groups
+    eps = _eps(state.dtype)
     v_scaling_system = tsm.batched_vdot(
         state.velocities, state.velocities, atom_group_idx, n_systems=n_groups
     )
@@ -218,18 +208,7 @@ def _mix_velocities(
     )
 
 
-def _vv_fire_step[T: "FireState | CellFireState"](
-    state: T,
-    model: "ModelInterface",
-    *,
-    dt_max: torch.Tensor,
-    n_min: torch.Tensor,
-    f_inc: torch.Tensor,
-    f_dec: torch.Tensor,
-    alpha_start: torch.Tensor,
-    f_alpha: torch.Tensor,
-    eps: float,
-) -> T:
+def _vv_fire_step[T: "FireState | CellFireState"](state: T, model: "ModelInterface") -> T:
     """Perform one Velocity-Verlet based FIRE optimization step."""
     n_systems = state.n_systems
     atom_group_idx = state.group_idx[state.system_idx]
@@ -266,37 +245,30 @@ def _vv_fire_step[T: "FireState | CellFireState"](
 
     pos_mask_system = _group_power(state, state.forces, atom_group_idx) > 0.0
     neg_mask_system = ~pos_mask_system
-    _mix_velocities(state, state.forces, atom_group_idx, pos_mask_system, eps)
+    _mix_velocities(state, state.forces, atom_group_idx, pos_mask_system)
 
     # Update dt, alpha, n_pos after mixing with the current alpha, as in the FIRE paper
     state.n_pos = torch.where(pos_mask_system, state.n_pos + 1, 0)
-    inc_mask = (state.n_pos > n_min) & pos_mask_system
-    state.dt = torch.where(inc_mask, torch.minimum(state.dt * f_inc, dt_max), state.dt)
-    state.alpha = torch.where(inc_mask, state.alpha * f_alpha, state.alpha)
+    inc_mask = (state.n_pos > state.n_min) & pos_mask_system
+    state.dt = torch.where(
+        inc_mask, torch.minimum(state.dt * state.f_inc, state.dt_max), state.dt
+    )
+    state.alpha = torch.where(inc_mask, state.alpha * state.f_alpha, state.alpha)
 
-    state.dt = torch.where(neg_mask_system, state.dt * f_dec, state.dt)
-    state.alpha = torch.where(neg_mask_system, alpha_start, state.alpha)
+    state.dt = torch.where(neg_mask_system, state.dt * state.f_dec, state.dt)
+    state.alpha = torch.where(neg_mask_system, state.alpha_start, state.alpha)
 
     return state
 
 
 def _ase_fire_step[T: "FireState | CellFireState"](
-    state: T,
-    model: "ModelInterface",
-    *,
-    dt_max: torch.Tensor,
-    n_min: torch.Tensor,
-    f_inc: torch.Tensor,
-    f_dec: torch.Tensor,
-    alpha_start: torch.Tensor,
-    f_alpha: torch.Tensor,
-    max_step: torch.Tensor,
-    eps: float,
+    state: T, model: "ModelInterface"
 ) -> T:
     """Perform one ASE-style FIRE optimization step."""
     n_systems, n_groups = state.n_systems, state.n_groups
     atom_group_idx = state.group_idx[state.system_idx]
     is_cell_state = isinstance(state, CellFireState)
+    max_step, eps = state.max_step, _eps(state.dtype)
 
     # NaN velocities mark systems/groups that haven't stepped yet, including ones swapped
     # in by an autobatcher; reduce without a GPU-syncing Python branch
@@ -327,16 +299,18 @@ def _ase_fire_step[T: "FireState | CellFireState"](
 
     # As in ASE, mix with the current alpha before adapting it and before acceleration;
     # uphill and first-step groups restart from rest
-    _mix_velocities(state, forces, atom_group_idx, pos_mask_system, eps)
+    _mix_velocities(state, forces, atom_group_idx, pos_mask_system)
 
     # Update dt, alpha, n_pos
-    inc_mask = (state.n_pos > n_min) & pos_mask_system
-    state.dt = torch.where(inc_mask, torch.minimum(state.dt * f_inc, dt_max), state.dt)
-    state.alpha = torch.where(inc_mask, state.alpha * f_alpha, state.alpha)
+    inc_mask = (state.n_pos > state.n_min) & pos_mask_system
+    state.dt = torch.where(
+        inc_mask, torch.minimum(state.dt * state.f_inc, state.dt_max), state.dt
+    )
+    state.alpha = torch.where(inc_mask, state.alpha * state.f_alpha, state.alpha)
     state.n_pos = state.n_pos + pos_mask_system.to(state.n_pos.dtype)
 
-    state.dt = torch.where(neg_mask_system, state.dt * f_dec, state.dt)
-    state.alpha = torch.where(neg_mask_system, alpha_start, state.alpha)
+    state.dt = torch.where(neg_mask_system, state.dt * state.f_dec, state.dt)
+    state.alpha = torch.where(neg_mask_system, state.alpha_start, state.alpha)
     state.n_pos = torch.where(neg_mask_system, 0, state.n_pos)
 
     # Acceleration (single forward-Euler, no mass for ASE FIRE), then cap each

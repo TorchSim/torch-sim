@@ -642,7 +642,7 @@ def constrained_atoms() -> list[Atoms]:
     ("kwargs", "match"),
     [
         ({"optimizer": ts.Optimizer.lbfgs}, "FIRE and gradient descent"),
-        ({"init_kwargs": {"cell_filter": ts.CellFilter.frechet}}, "cell filters"),
+        ({"cell_filter": ts.CellFilter.frechet}, "cell filters"),
         ({"convergence_fn": lambda *_: None}, "set fmax instead"),
         ({"model": forceless_model()}, "model that computes forces"),
         ({"initial": constrained_atoms()}, "constraints are dropped"),

@@ -102,15 +102,14 @@ ASE_FILTERS = {
     ts.CellFilter.frechet: FrechetCellFilter,
     ts.CellFilter.unit: UnitCellFilter,
 }
-# Optimizer: (ASE optimizer, its kwargs, ts init_kwargs, ts step kwargs)
-ASE_OPTIMIZERS: dict[ts.Optimizer, tuple[type, dict, dict, dict[str, Any]]] = {
-    ts.Optimizer.fire: (FIRE, {}, {}, {"fire_flavor": "ase_fire"}),
-    ts.Optimizer.bfgs: (ASE_BFGS, {"alpha": 70.0}, {}, {}),
+# Optimizer: (ASE optimizer, its kwargs, ts optimizer kwargs)
+ASE_OPTIMIZERS: dict[ts.Optimizer, tuple[type, dict, dict[str, Any]]] = {
+    ts.Optimizer.fire: (FIRE, {}, {"fire_flavor": "ase_fire"}),
+    ts.Optimizer.bfgs: (ASE_BFGS, {"alpha": 70.0}, {}),
     ts.Optimizer.lbfgs: (
         ASE_LBFGS,
         {"alpha": 70.0, "damping": 1.0},
-        {"alpha": 70.0, "step_size": 1.0},
-        {"max_step": 0.2},
+        {"alpha": 70.0, "step_size": 1.0, "max_step": 0.2},
     ),
 }
 TOLERANCES = {
@@ -150,7 +149,7 @@ def test_optimizer_vs_ase(
         # FIRE + cell filter trajectories diverge transiently at mid checkpoints, with
         # larger force deviations while energy and structure still match
         tolerances = tolerances | {"energy": 2e-2, "force_max": 2.5e-1}
-    ase_optimizer_cls, ase_kwargs, init_kwargs, step_kwargs = ASE_OPTIMIZERS[optimizer]
+    ase_optimizer_cls, ase_kwargs, optimizer_kwargs = ASE_OPTIMIZERS[optimizer]
     test_id = request.node.callspec.id
     state = request.getfixturevalue(sim_state_fixture_name).clone()
 
@@ -182,8 +181,8 @@ def test_optimizer_vs_ase(
             max_steps=steps,
             convergence_fn=convergence_fn,
             steps_between_swaps=1,
-            init_kwargs={"cell_filter": cell_filter, **init_kwargs},
-            **step_kwargs,
+            cell_filter=cell_filter,
+            **optimizer_kwargs,
         )
         ase_optimizer.run(fmax=force_tol, steps=steps)
 

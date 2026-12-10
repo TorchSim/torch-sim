@@ -29,16 +29,16 @@ DT = torch.tensor(0.001, dtype=DTYPE)
 
 OPTIMIZERS: dict[str, tuple[Callable, Callable]] = {
     "gradient_descent": (
-        ts.gradient_descent_init,
-        partial(ts.gradient_descent_step, pos_lr=0.01),
+        partial(ts.gradient_descent_init, pos_lr=0.01),
+        ts.gradient_descent_step,
     ),
     "vv_fire": (
-        partial(ts.fire_init, dt_start=0.1),
-        partial(ts.fire_step, dt_max=0.3, fire_flavor="vv_fire"),
+        partial(ts.fire_init, dt_start=0.1, dt_max=0.3, fire_flavor="vv_fire"),
+        ts.fire_step,
     ),
     "ase_fire": (
-        partial(ts.fire_init, dt_start=0.1),
-        partial(ts.fire_step, dt_max=0.3, fire_flavor="ase_fire"),
+        partial(ts.fire_init, dt_start=0.1, dt_max=0.3, fire_flavor="ase_fire"),
+        ts.fire_step,
     ),
     "bfgs": (ts.bfgs_init, ts.bfgs_step),
     "lbfgs": (ts.lbfgs_init, ts.lbfgs_step),
@@ -654,8 +654,8 @@ def test_cell_optimization_with_constraints(
     fixed_idx = [0, 1]
     sim_state.constraints = [FixAtoms(atom_idx=fixed_idx)]
     init_fn, step_fn = OPTIMIZERS[optimizer]
-    if optimizer.endswith("fire"):  # plain init and a smaller max time step for FIRE
-        init_fn, step_fn = ts.fire_init, partial(step_fn, dt_max=0.1)
+    if optimizer.endswith("fire"):  # smaller max time step for FIRE
+        init_fn = partial(init_fn, dt_max=0.1)
     state = init_fn(sim_state, lj_model, cell_filter=cell_filter)
     initial_energy, initial_cell = state.energy.clone(), state.cell.clone()
     initial_frac = torch.linalg.solve(state.cell[0], state.positions[fixed_idx].T)

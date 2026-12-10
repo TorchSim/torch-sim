@@ -28,14 +28,21 @@ from torch_sim.optimizers import (
     BFGSState,
     CellBFGSState,
     CellFireState,
+    CellGradientDescentState,
     CellLBFGSState,
     CellOptimState,
     FireState,
+    GradientDescentState,
     LBFGSState,
     Optimizer,
     OptimState,
 )
-from torch_sim.optimizers.cell_filters import _setup_cell_factor, get_cell_filter
+from torch_sim.optimizers.cell_filters import (
+    _init_cell_filter,
+    _setup_cell_factor,
+    get_cell_filter,
+)
+from torch_sim.optimizers.state import scope_from_annotation
 from torch_sim.state import _CANONICAL_MODEL_KEYS, SimState, detach_state_graph
 from torch_sim.trajectory import TrajectoryReporter
 from torch_sim.typing import StateLike
@@ -124,32 +131,59 @@ def _configure_batches_iterator(
 
 # State types each registered optimizer's init returns, without and with a cell filter
 _OPTIM_STATE_TYPES: dict[Optimizer, tuple[type[OptimState], type[CellOptimState]]] = {
-    Optimizer.gradient_descent: (OptimState, CellOptimState),
+    Optimizer.gradient_descent: (GradientDescentState, CellGradientDescentState),
     Optimizer.fire: (FireState, CellFireState),
     Optimizer.lbfgs: (LBFGSState, CellLBFGSState),
     Optimizer.bfgs: (BFGSState, CellBFGSState),
 }
 
 
+_FILTER_KWARGS = (
+    "cell_filter",
+    "cell_factor",
+    "scalar_pressure",
+    "hydrostatic_strain",
+    "constant_volume",
+    "frechet_method",
+)
+
+
+def _stores_settings(state: SimState, init_kwargs: dict[str, Any]) -> bool:
+    """Whether the optimizer settings in init_kwargs equal those ``state`` stores."""
+    for name, value in init_kwargs.items():
+        stored = getattr(state, name, None)
+        if name in _FILTER_KWARGS or stored is None or value is None:
+            continue
+        if not isinstance(stored, torch.Tensor):
+            if stored != value:
+                return False
+            continue
+        given = torch.as_tensor(value, device=stored.device, dtype=stored.dtype)
+        if given.ndim > 0 and given.numel() != stored.numel():
+            return False
+        if not bool((stored == given.reshape(-1 if given.ndim else ())).all()):
+            return False
+    return True
+
+
 def _resumes_optimizer_state(
-    state: SimState, optimizer: Optimizer, init_kwargs: dict[str, Any] | None
+    state: SimState, optimizer: Optimizer, init_kwargs: dict[str, Any]
 ) -> bool:
     """Whether ``optimize`` continues from ``state`` instead of re-initializing.
 
     It continues only if ``state`` is what this optimizer's init would build with
-    ``init_kwargs`` (state type, cell filter and the settings it stores), so
+    ``init_kwargs`` (state type, cell filter and every setting the state stores), so
     chunked runs keep their velocities/Hessians, while e.g. adding a cell filter in a
-    second relaxation stage, changing the pressure or switching optimizers
-    re-initializes. Without ``init_kwargs`` any state of this optimizer continues.
-    Other init kwargs (e.g. FIRE's ``dt_start``, BFGS's ``max_step``) keep the
-    state's values when continuing: pass ``SimState.from_state(state)`` to
-    re-initialize with new ones.
+    second relaxation stage, changing the pressure, the FIRE flavor or ``max_step``,
+    or switching optimizers re-initializes. Without ``init_kwargs`` any state of this
+    optimizer continues. Settings that are not given keep the state's values, as do
+    those the state doesn't store (FIRE's ``dt_start``, which only seeds ``dt``).
     """
     plain_type, cell_type = _OPTIM_STATE_TYPES[optimizer]
     if not init_kwargs:
         return type(state) in {plain_type, cell_type}
     if (cell_filter := init_kwargs.get("cell_filter")) is None:
-        return type(state) is plain_type
+        return type(state) is plain_type and _stores_settings(state, init_kwargs)
     if type(state) is not cell_type or state.cell_filter != get_cell_filter(cell_filter):
         return False
     # the cell filter settings the state stores, with the filter inits' defaults
@@ -158,7 +192,8 @@ def _resumes_optimizer_state(
     cell_factor = init_kwargs.get("cell_factor")
     cell_factor = _setup_cell_factor(state, cell_factor, state.device, state.dtype)
     return (
-        bool((state.pressure == pressure).all())
+        _stores_settings(state, init_kwargs)
+        and bool((state.pressure == pressure).all())
         and bool((state.cell_factor == cell_factor).all())
         and state.hydrostatic_strain == init_kwargs.get("hydrostatic_strain", False)
         and state.constant_volume == init_kwargs.get("constant_volume", False)
@@ -170,10 +205,35 @@ def _unit_kwargs(func: Callable[..., Any]) -> dict[str, float]:
     """Map the unit-annotated kwargs of an integrator function to their unit factors.
 
     Reads ``TimeArg``/``InverseTimeArg``/``PressureArg``/``InversePressureArg``
-    annotations, including through ``functools.partial`` and decorators. String
-    annotations (``from __future__ import annotations``) are evaluated in the
-    function's globals; names imported only under ``TYPE_CHECKING`` can't carry a
-    unit and are skipped, quoted or not (lazy annotations on Python 3.14+).
+    annotations as :func:`_annotations` resolves them.
+    """
+    return {
+        name: factor
+        for name, hint in _annotations(func).items()
+        if (factor := unit_factor_from_annotation(hint)) is not None
+    }
+
+
+def _kwarg_scopes(func: Callable[..., Any]) -> dict[str, str]:
+    """Map the kwargs of an optimizer init that take per-system or per-group values.
+
+    Reads ``PerSystemArg``/``PerGroupArg`` annotations as :func:`_annotations`
+    resolves them.
+    """
+    return {
+        name: scope
+        for name, hint in _annotations(func).items()
+        if (scope := scope_from_annotation(hint)) is not None
+    }
+
+
+def _annotations(func: Callable[..., Any]) -> dict[str, object]:
+    """The parameter annotations of a function that can be resolved.
+
+    Looks through ``functools.partial`` and decorators. String annotations
+    (``from __future__ import annotations``) are evaluated in the function's globals;
+    names imported only under ``TYPE_CHECKING`` can't carry metadata and are skipped,
+    quoted or not (lazy annotations on Python 3.14+).
     """
     func_globals = getattr(inspect.unwrap(getattr(func, "func", func)), "__globals__", {})
     if sys.version_info >= (3, 14):
@@ -182,7 +242,7 @@ def _unit_kwargs(func: Callable[..., Any]) -> dict[str, float]:
         sig = inspect.signature(func, annotation_format=annotationlib.Format.FORWARDREF)
     else:
         sig = inspect.signature(func)
-    factors: dict[str, float] = {}
+    hints: dict[str, object] = {}
     for name, param in sig.parameters.items():
         hint = param.annotation
         if isinstance(hint, str):
@@ -190,9 +250,8 @@ def _unit_kwargs(func: Callable[..., Any]) -> dict[str, float]:
                 hint = eval(hint, func_globals)  # noqa: S307
             except (NameError, AttributeError):
                 continue
-        if (factor := unit_factor_from_annotation(hint)) is not None:
-            factors[name] = factor
-    return factors
+        hints[name] = hint
+    return hints
 
 
 def _is_resuming(
@@ -631,33 +690,44 @@ def _configure_in_flight_autobatcher(
 
 
 def _batch_init_kwargs(
-    init_kwargs: dict[str, Any], states: SimState, system_indices: list[int]
+    init_kwargs: dict[str, Any],
+    kwarg_scopes: dict[str, str],
+    states: SimState,
+    system_indices: list[int],
 ) -> dict[str, Any]:
     """Select a batch's entries of the per-system and per-group tensors in init_kwargs.
 
     Batches hold whole optimizer groups, in an order of their own, so a tensor with one
     value per system or group of ``states`` has to follow its systems into the batch.
+    Which kwargs take such values is declared by the init function's annotations
+    (``kwarg_scopes``), other kwargs pass through.
     """
     system_idx = torch.as_tensor(system_indices, device=states.device)
-    group_idx = torch.unique_consecutive(states.group_idx[system_idx])
+    batch_idx = {
+        "per-system": (system_idx, states.n_systems),
+        "per-group": (
+            torch.unique_consecutive(states.group_idx[system_idx]),
+            states.n_groups,
+        ),
+    }
 
-    def select(value: object) -> object:
-        if not isinstance(value, torch.Tensor) or value.ndim == 0:
+    def select(name: str, value: object) -> object:
+        scope = kwarg_scopes.get(name)
+        if scope is None or not isinstance(value, torch.Tensor) or value.ndim == 0:
             return value
-        if len(value) == states.n_systems:
-            return value[system_idx.to(value.device)]
-        if len(value) == states.n_groups:
-            return value[group_idx.to(value.device)]
-        return value
+        idx, n_values = batch_idx[scope]
+        if value.numel() != n_values:
+            raise ValueError(f"{name} must have {n_values} values, got {value.numel()}")
+        return value.reshape(n_values)[idx.to(value.device)]
 
-    return {key: select(value) for key, value in init_kwargs.items()}
+    return {name: select(name, value) for name, value in init_kwargs.items()}
 
 
 def _chunked_apply[T: SimState](
     fn: Callable[..., T],
     states: SimState,
     model: ModelInterface,
-    init_kwargs: Any,
+    init_kwargs: dict[str, Any],
     **batcher_kwargs: Any,
 ) -> tuple[T, float | None]:
     """Apply a function to a state in chunks.
@@ -669,7 +739,8 @@ def _chunked_apply[T: SimState](
         fn (Callable): The state function to apply
         states (SimState): The states to apply the function to
         model (ModelInterface): The model to use for the autobatcher
-        init_kwargs (Any): Unpacked into state init function.
+        init_kwargs (dict[str, Any]): Unpacked into state init function. Tensors of
+            kwargs annotated ``PerSystemArg``/``PerGroupArg`` are sliced to each batch.
         **batcher_kwargs: Additional keyword arguments for the autobatcher
 
     Returns:
@@ -679,6 +750,8 @@ def _chunked_apply[T: SimState](
     """
     autobatcher = BinningAutoBatcher(model=model, **batcher_kwargs)
     autobatcher.load_states(states)
+    # optimizer inits forward their extra kwargs to the cell filter init
+    kwarg_scopes = _kwarg_scopes(fn) | _kwarg_scopes(_init_cell_filter)
 
     # Each initialized bin is accumulated and held until every bin is done, then
     # concatenated. Models such as UMA return a graph-carrying energy, so without
@@ -692,7 +765,7 @@ def _chunked_apply[T: SimState](
             fn(
                 model=model,
                 state=system,
-                **_batch_init_kwargs(init_kwargs, states, system_indices),
+                **_batch_init_kwargs(init_kwargs, kwarg_scopes, states, system_indices),
             )
         )
         for system, system_indices in autobatcher
@@ -777,7 +850,6 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     trajectory_reporter: TrajectoryReporter | dict | None = None,
     autobatcher: InFlightAutoBatcher | bool = False,
     pbar: bool | dict[str, Any] = False,
-    init_kwargs: dict[str, Any] | None = None,
     **optimizer_kwargs: Any,
 ) -> T:
     """Optimize a system using a model and optimizer.
@@ -805,13 +877,15 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         pbar (bool | dict[str, Any], optional): Show a progress bar.
             Only works with an autobatcher in interactive shell. If a dict is given,
             it's passed to `tqdm` as kwargs.
-        init_kwargs (dict[str, Any], optional): Additional keyword arguments for optimizer
-            init function. An optimizer state ``system`` is not re-initialized if
-            it's what this optimizer's init would build: its own state type, with a
-            cell filter only if init_kwargs set one (any cell filter state if no
-            init_kwargs are given). Custom (init, step) tuples continue from any
-            optimizer state unless init_kwargs are given.
-        **optimizer_kwargs: Additional keyword arguments for optimizer step function
+        **optimizer_kwargs: Keyword arguments for the optimizer's init function, which
+            stores every setting on the state (e.g. ``cell_filter``, ``fire_flavor``,
+            ``max_step``). Settings that take one value per system or optimizer group
+            may be tensors in the order of ``system``. An optimizer state ``system``
+            is not re-initialized if it's what this optimizer's init would build with
+            these kwargs: its own state type, with a cell filter only if one is given,
+            and with the same value for every given setting (any state of this
+            optimizer if no kwargs are given). Custom (init, step) tuples continue
+            from any optimizer state unless kwargs are given.
 
     Returns:
         T: Optimized system state
@@ -857,9 +931,9 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     )
 
     if isinstance(optimizer, Optimizer):
-        resume = _resumes_optimizer_state(initial_state, optimizer, init_kwargs)
+        resume = _resumes_optimizer_state(initial_state, optimizer, optimizer_kwargs)
     else:
-        resume = isinstance(initial_state, OptimState) and not init_kwargs
+        resume = isinstance(initial_state, OptimState) and not optimizer_kwargs
     if resume:
         state = initial_state
     else:
@@ -873,7 +947,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             init_fn,
             initial_state,
             model,
-            init_kwargs=dict(**init_kwargs or {}),
+            init_kwargs=optimizer_kwargs,
             max_memory_scaler=autobatcher.max_memory_scaler,
             memory_scales_with=autobatcher.memory_scales_with,
             cutoff=autobatcher.cutoff,
@@ -943,7 +1017,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         for _step in range(steps_between_swaps):
             if hasattr(state, "energy"):
                 last_energy = state.energy
-            state = step_fn(state=state, model=model, **optimizer_kwargs)
+            state = step_fn(state=state, model=model)
 
             if trajectory_reporter:
                 trajectory_reporter.report(

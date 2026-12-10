@@ -168,9 +168,9 @@ def simulation(
         pbc=True,
         atomic_numbers=species,
     )
-    state = gradient_descent_init(state, model)
+    state = gradient_descent_init(state, model, pos_lr=0.1)
     for _ in range(simulation_steps):
-        state = gradient_descent_step(state, model, pos_lr=0.1)
+        state = gradient_descent_step(state, model)
     return box_size, model(state)["energy"], state.positions
 
 
@@ -269,9 +269,9 @@ def short_simulation(
         pbc=True,
         atomic_numbers=species,
     )
-    state = gradient_descent_init(state, model)
+    state = gradient_descent_init(state, model, pos_lr=0.1)
     for _ in range(short_simulation_steps):
-        state = gradient_descent_step(state, model, pos_lr=0.1)
+        state = gradient_descent_step(state, model)
     energy = model(state)["energy"]
     (dU_dd,) = torch.autograd.grad(energy, diameter, create_graph=True)
     return energy, dU_dd

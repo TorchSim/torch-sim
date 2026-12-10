@@ -24,7 +24,7 @@ from torch_sim.optimizers.cell_filters import (
     _update_from_model,
     check_filter_kwargs,
 )
-from torch_sim.optimizers.state import LBFGSState
+from torch_sim.optimizers.state import LBFGSState, PerSystemArg
 from torch_sim.state import SimState
 
 
@@ -44,8 +44,11 @@ def lbfgs_init(
     state: SimState,
     model: "ModelInterface",
     *,
-    step_size: float | torch.Tensor = 1.0,
-    alpha: float | torch.Tensor | None = None,
+    step_size: PerSystemArg = 1.0,
+    alpha: PerSystemArg | None = None,
+    max_step: PerSystemArg = 0.2,
+    max_history: int = 20,
+    curvature_eps: float = 1e-12,
     cell_filter: "CellFilter | CellFilterFuncs | None" = None,
     **filter_kwargs: Any,
 ) -> "LBFGSState | CellLBFGSState":
@@ -68,6 +71,12 @@ def lbfgs_init(
         alpha: Initial inverse Hessian stiffness guess (ASE parameter).
             If provided (e.g. 70.0), fixes H0 = 1/alpha for all steps (ASE-style).
             If None (default), H0 is updated dynamically (Standard L-BFGS).
+        max_step: Cap on the largest atom (or cell row) displacement per iteration,
+            a scalar or one value per system.
+        max_history: Number of (s, y) pairs retained for the two-loop recursion.
+        curvature_eps: History pairs with curvature ⟨y, s⟩ at or below this are
+            skipped, so the inverse Hessian estimate stays positive definite and
+            every step points downhill.
         cell_filter: Filter for cell optimization (None for position-only optimization)
         **filter_kwargs: Additional arguments passed to cell filter initialization
 
@@ -118,22 +127,23 @@ def lbfgs_init(
             dtype=dtype,
             name="alpha",
         ),
+        max_step=_broadcast_param(
+            max_step, n_systems, device=device, dtype=dtype, name="max_step"
+        ),
+        max_history=max_history,
+        curvature_eps=curvature_eps,
     )
 
 
 def lbfgs_step(  # noqa: PLR0915
-    state: "LBFGSState | CellLBFGSState",
-    model: "ModelInterface",
-    *,
-    max_history: int = 20,
-    max_step: float | torch.Tensor = 0.2,
-    curvature_eps: float = 1e-12,
+    state: "LBFGSState | CellLBFGSState", model: "ModelInterface"
 ) -> "LBFGSState | CellLBFGSState":
     r"""Advance one L-BFGS iteration using the two-loop recursion.
 
     Computes the search direction via the two-loop recursion, applies a
     fixed step with optional per-system capping, evaluates new forces and
-    energy, and appends the new (s, y) pair to the limited-memory history.
+    energy, and appends the new (s, y) pair to the limited-memory history. The
+    settings are those stored on the state by ``lbfgs_init``.
 
     When cell_filter is active, forces are transformed using the deformation
     gradient to work in the same scaled coordinate space as ASE's cell filters.
@@ -150,11 +160,6 @@ def lbfgs_step(  # noqa: PLR0915
     Args:
         state: Current L-BFGS optimization state
         model: Model that computes energies, forces, and optionally stress
-        max_history: Number of (s, y) pairs retained for the two-loop recursion.
-        max_step: If set, caps the maximum per-atom displacement per iteration.
-        curvature_eps: History pairs with curvature ⟨y, s⟩ at or below this are
-            skipped, so the inverse Hessian estimate stays positive definite and
-            every step points downhill.
 
     Returns:
         Updated LBFGSState after one optimization step
@@ -211,7 +216,7 @@ def lbfgs_step(  # noqa: PLR0915
         s_i = state.s_history[:, i]  # [S, M_ext, 3]
         y_i = state.y_history[:, i]  # [S, M_ext, 3]
         ys = _per_system_vdot(y_i, s_i, ext_mask)  # [S]
-        rho = torch.where(ys > curvature_eps, 1.0 / ys, torch.zeros_like(ys))  # [S]
+        rho = torch.where(ys > state.curvature_eps, 1.0 / ys, torch.zeros_like(ys))  # [S]
         alpha = rho * _per_system_vdot(s_i, q, ext_mask)  # [S]
         alphas.append(alpha)
         rhos.append(rho)
@@ -225,7 +230,9 @@ def lbfgs_step(  # noqa: PLR0915
         sy = _per_system_vdot(s_last, y_last, ext_mask)  # [S]
         yy = _per_system_vdot(y_last, y_last, ext_mask)  # [S]
         # yy > 0 wherever sy > 0, by Cauchy-Schwarz
-        gamma_dynamic = torch.where(sy > curvature_eps, sy / yy, torch.ones_like(yy))
+        gamma_dynamic = torch.where(
+            sy > state.curvature_eps, sy / yy, torch.ones_like(yy)
+        )
     else:
         gamma_dynamic = torch.ones((n_systems,), device=device, dtype=dtype)  # [S]
 
@@ -245,14 +252,11 @@ def lbfgs_step(  # noqa: PLR0915
     # Step along the search direction d = -z, scaled by step_size and capped at
     # max_step over each system's valid atoms/DOFs
     step = state.step_size.view(-1, 1, 1) * -z  # [S, M_ext, 3]
-    max_step = _broadcast_param(
-        max_step, n_systems, device=device, dtype=dtype, name="max_step"
-    )  # [S]
     step_norms = torch.linalg.norm(step, dim=-1) * ext_mask.float()  # [S, M_ext]
     sys_max = step_norms.max(dim=1).values  # [S]
     scale = torch.where(
-        sys_max > max_step,
-        max_step / (sys_max + eps),
+        sys_max > state.max_step,
+        state.max_step / (sys_max + eps),
         torch.ones_like(sys_max),
     )  # [S]
     step = scale.view(-1, 1, 1) * step  # [S, M_ext, 3]
@@ -298,7 +302,9 @@ def lbfgs_step(  # noqa: PLR0915
 
     # Like ASE, every pair enters the history. Pairs without positive curvature
     # are skipped in the two-loop recursion by zeroing rho.
-    n_drop = max(cur_history_len + 1 - max_history, 0)  # oldest pairs beyond the limit
+    n_drop = max(
+        cur_history_len + 1 - state.max_history, 0
+    )  # oldest pairs beyond the limit
     state.s_history = torch.cat([state.s_history, s_new.unsqueeze(1)], dim=1)[
         :, n_drop:
     ].detach()  # [S, H, M_ext, 3]
