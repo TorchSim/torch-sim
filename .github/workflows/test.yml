@@ -67,8 +67,10 @@ jobs:
           uv pip install -e ".[test]" --resolution=${{ matrix.version.resolution }} --system
 
       - name: Run core tests
+        env:
+          OMP_NUM_THREADS: 1 # one torch thread per xdist worker
         run: |
-          pytest --cov=torch_sim --cov-branch --cov-report=xml --cov-fail-under=83
+          pytest -n 4 --cov=torch_sim --cov-branch --cov-report=xml --cov-fail-under=83
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
