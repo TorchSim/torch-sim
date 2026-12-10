@@ -659,16 +659,18 @@ def test_optimize_per_system_kwargs_follow_their_systems(
     dt_start = torch.tensor([0.01, 0.02, 0.03], device=DEVICE, dtype=DTYPE)
     dt_start = dt_start[: state.n_groups]
     max_step = 2 * dt_start
+    cell_filters = [ts.CellFilter.unit, ts.CellFilter.frechet, ts.CellFilter.unit]
     final_state = ts.optimize(
         state,
         lj_model,
         optimizer=ts.Optimizer.fire,
         max_steps=1,
-        cell_filter=ts.CellFilter.unit,
+        cell_filter=cell_filters,
         cell_factor=cell_factor,
         dt_start=dt_start,
         max_step=max_step,
     )
+    assert final_state.is_frechet.tolist() == [False, True, False]
     assert torch.equal(final_state.cell_factor.flatten(), cell_factor)
     assert torch.equal(final_state.dt, dt_start)  # FIRE's first step keeps dt
     assert torch.equal(final_state.max_step, max_step)

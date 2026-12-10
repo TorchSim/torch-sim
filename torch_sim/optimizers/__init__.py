@@ -1,9 +1,8 @@
 """Optimizers for geometry relaxations.
 
 This module provides optimization algorithms for atomic structures in a batched format,
-enabling efficient relaxation of multiple atomic structures simultaneously. It uses a
-filter-based design where cell optimization constraints and parameterizations are
-handled by separate filter functions.
+enabling efficient relaxation of multiple atomic structures simultaneously. Cell
+relaxation is a per-system cell filter setting of the optimizer states.
 """
 
 from collections.abc import Callable

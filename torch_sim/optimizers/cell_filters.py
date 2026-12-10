@@ -1,9 +1,8 @@
 """Cell filters for optimization algorithms.
 
-This module provides filter functions that can be applied to optimization algorithms
-to handle different types of cell optimization constraints and parameterizations.
-Filters encapsulate the logic for computing cell forces and updating cell parameters
-during optimization.
+Cell filters add the cell to the degrees of freedom an optimizer relaxes. This module
+holds their per-system settings, the cell forces and cell steps of the unit and Frechet
+parameterizations, and the cell variants of the optimizer states.
 """
 
 import os

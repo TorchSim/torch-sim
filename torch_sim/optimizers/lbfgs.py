@@ -7,8 +7,7 @@ for large systems while achieving superlinear convergence near the minimum.
 
 When cell_filter is active, forces are transformed using the deformation gradient
 to work in the same scaled coordinate space as ASE's UnitCellFilter/FrechetCellFilter.
-The prev_forces and prev_positions are stored in the scaled/fractional space to match
-ASE's behavior exactly.
+The history pairs are differences in that scaled/fractional space, as in ASE.
 """
 
 from typing import TYPE_CHECKING, Any
@@ -152,8 +151,8 @@ def lbfgs_step(  # noqa: PLR0915
 
     When cell_filter is active, forces are transformed using the deformation
     gradient to work in the same scaled coordinate space as ASE's cell filters.
-    The prev_positions are stored as fractional coordinates and prev_forces as
-    scaled forces, exactly matching ASE's pos0/forces0.
+    The history pair is taken between fractional coordinates and scaled forces,
+    exactly matching ASE's pos0/forces0.
 
     Shape notation:
         N = total atoms across all systems (n_atoms)
