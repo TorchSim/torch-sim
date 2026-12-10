@@ -693,14 +693,21 @@ _EYE = torch.eye(3)
         (_EYE[None], 2 * _EYE[None]),
         (_EYE[None], torch.tensor([[[2.0, 0.1, 0.0], [0.1, 1.5, 0.0], [0.0, 0.0, 1.8]]])),
         (_EYE.repeat(3, 1, 1), torch.stack([2.0 * _EYE, _EYE, 0.5 * _EYE])),
+        (  # non-symmetric reference and cell catch a transposed deformation gradient
+            torch.tensor([[[2.0, 0.3, 0.0], [0.0, 1.5, 0.2], [0.1, 0.0, 1.8]]]),
+            torch.tensor([[[2.2, 0.1, 0.4], [0.3, 1.4, 0.0], [0.0, 0.5, 1.9]]]),
+        ),
     ],
-    ids=["uniform", "non-uniform", "batched"],
+    ids=["uniform", "non-uniform", "batched", "non-symmetric"],
 )
 def test_deform_grad(reference_cell: torch.Tensor, cell: torch.Tensor) -> None:
     """The deformation gradient maps the reference cell onto the current cell."""
     deform_grad = _deform_state(reference_cell, cell).deform_grad()
     assert deform_grad.shape == cell.shape
-    assert torch.allclose(deform_grad @ reference_cell.to(DEVICE), cell.to(DEVICE))
+    # f32 inputs: measured max residual 3e-8, vs 0.8 for a transposed gradient
+    torch.testing.assert_close(
+        deform_grad @ reference_cell.to(DEVICE), cell.to(DEVICE), rtol=0, atol=1e-6
+    )
 
 
 def test_derived_classes_trigger_init_subclass() -> None:
@@ -717,9 +724,15 @@ def test_state_to_device_no_side_effects(si_sim_state: SimState) -> None:
     """SimState.to() returns a new state and leaves the original unchanged."""
     original_positions = si_sim_state.positions.clone()
     original_dtype, original_device = si_sim_state.dtype, si_sim_state.device
+    # a used generator: its state can't be copied across device types
+    torch.rand(1, generator=si_sim_state.rng, device=original_device)
+    rng_state = si_sim_state.rng.get_state()
     targets = [(original_device, torch.float64)]
-    if torch.cuda.is_available():
-        targets.append((torch.device("cuda"), original_dtype))
+    targets.extend(
+        (torch.device(device_type), torch.float32)
+        for device_type in ("cuda", "mps")
+        if getattr(torch, device_type).is_available()
+    )
     for device, dtype in targets:
         new_state = si_sim_state.to(device=device, dtype=dtype)
         assert new_state is not si_sim_state
@@ -727,6 +740,8 @@ def test_state_to_device_no_side_effects(si_sim_state: SimState) -> None:
         assert torch.equal(si_sim_state.positions, original_positions)
         assert si_sim_state.dtype == original_dtype
         assert si_sim_state.device == original_device
+        assert new_state.rng.device.type == device.type
+        assert torch.equal(si_sim_state.rng.get_state(), rng_state)
 
 
 def test_state_set_cell(ti_sim_state: SimState) -> None:

@@ -48,6 +48,9 @@ jobs:
           cp -r examples/tutorials docs/
           jupytext --set-formats "py:percent,ipynb" docs/tutorials/*.py
           jupytext --set-kernel python3 docs/tutorials/*.py
+          # mace writes checkpoints straight to their cache path, so parallel notebooks
+          # could load a partial download: fetch the ones the tutorials use first
+          python -c "from mace.calculators.foundations_models import download_mace_mp_checkpoint as dl; dl('small'); dl('medium-mpa-0')"
           # 4 notebooks at a time (one per vCPU), logging each one's run time
           printf '%s\0' docs/tutorials/*.py | OMP_NUM_THREADS=1 xargs -0 -P 4 -n 1 bash -c \
             'start=$SECONDS; jupytext --to notebook --execute "$1" > /dev/null && echo "$((SECONDS - start))s $1"' _

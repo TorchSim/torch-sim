@@ -67,8 +67,7 @@ jobs:
           uv pip install -e ".[test]" --resolution=${{ matrix.version.resolution }} --system
 
       - name: Run core tests
-        env:
-          OMP_NUM_THREADS: 1 # one torch thread per xdist worker
+        # tests/conftest.py gives each xdist worker one torch thread
         run: |
           pytest -n 4 --cov=torch_sim --cov-branch --cov-report=xml --cov-fail-under=83
 

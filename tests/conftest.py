@@ -1,4 +1,5 @@
 import contextlib
+import os
 import warnings
 from collections.abc import Callable, Generator
 from typing import Any
@@ -15,7 +16,8 @@ from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.testing import SIMSTATE_GENERATORS
 
 
-torch.set_num_threads(4)
+# one torch thread per pytest-xdist worker (CI runs 4 on 4 vCPUs), else 4
+torch.set_num_threads(1 if "PYTEST_XDIST_WORKER" in os.environ else 4)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

@@ -70,9 +70,12 @@ def coerce_prng(rng: PRNGLike, device: DeviceLikeType | None) -> torch.Generator
     if isinstance(rng, torch.Generator):
         if rng.device == device:
             return rng
-        new_generator = torch.Generator(device=device)
-        new_generator.set_state(rng.get_state())
-        return new_generator
+        # generator states are device-specific, so seed the new generator from a draw
+        # of a copy of the old one, leaving the old one untouched
+        source = torch.Generator(device=rng.device)
+        source.set_state(rng.get_state())
+        seed = int(torch.randint(2**62, (1,), generator=source, device=rng.device))
+        return torch.Generator(device=device).manual_seed(seed)
 
     if isinstance(rng, int):
         generator = torch.Generator(device=device)
@@ -1069,6 +1072,20 @@ def _take(value: Any, index: Any) -> Any:
     return _map_tensor_fields(value, lambda t: t[index] if t.ndim else t)
 
 
+def _declared_attrs(
+    state: SimState, scope: str
+) -> Generator[tuple[str, Any], None, None]:
+    """Names and values of the dataclass fields of a scope, without extras.
+
+    Yields:
+        tuple[str, Any]: Attribute names and values
+    """
+    if scope not in SCOPE_SETS:
+        raise ValueError(f"Unknown scope: {scope!r}")
+    for attr_name in getattr(state, SCOPE_SETS[scope]):
+        yield attr_name, getattr(state, attr_name)
+
+
 def get_attrs_for_scope(
     state: SimState, scope: Literal["per-atom", "per-system", "per-group", "global"]
 ) -> Generator[tuple[str, Any], None, None]:
@@ -1082,18 +1099,14 @@ def get_attrs_for_scope(
     Yields:
         tuple[str, Any]: Attribute names and values
     """
-    if scope not in SCOPE_SETS:
-        raise ValueError(f"Unknown scope: {scope!r}")
-    for attr_name in getattr(state, SCOPE_SETS[scope]):
-        yield attr_name, getattr(state, attr_name)
-
+    yield from _declared_attrs(state, scope)
     if scope == "per-system":
         yield from state.system_extras.items()
     elif scope == "per-atom":
         yield from state.atom_extras.items()
 
 
-def _filter_attrs_by_index(  # noqa: C901
+def _filter_attrs_by_index(
     state: SimState,
     atom_indices: torch.Tensor,
     system_indices: torch.Tensor,
@@ -1153,14 +1166,12 @@ def _filter_attrs_by_index(  # noqa: C901
         elif isinstance(c, SystemConstraint):
             c.system_idx = new_system_idx[c.system_idx]
 
-    for name, val in get_attrs_for_scope(state, "per-atom"):
-        if name not in state.atom_extras:
-            filtered_attrs[name] = val[atom_indices]
+    for name, val in _declared_attrs(state, "per-atom"):
+        filtered_attrs[name] = val[atom_indices]
     filtered_attrs["system_idx"] = system_remap[filtered_attrs["system_idx"]]
 
-    for name, val in get_attrs_for_scope(state, "per-system"):
-        if name != "group_idx" and name not in state.system_extras:
-            filtered_attrs[name] = _take(val, system_indices)
+    for name, val in _declared_attrs(state, "per-system"):
+        filtered_attrs[name] = _take(val, system_indices)
     filtered_attrs["group_idx"] = new_group_idx
 
     for name, val in get_attrs_for_scope(state, "per-group"):
@@ -1209,8 +1220,8 @@ def _split_state[T: SimState](
     )
     local_system_idx = state.system_idx - first_system[output_of_system][state.system_idx]
     split_per_atom = {"system_idx": torch.split(local_system_idx, output_atom_sizes)}
-    for attr_name, attr_value in get_attrs_for_scope(state, "per-atom"):
-        if attr_name != "system_idx" and attr_name not in state.atom_extras:
+    for attr_name, attr_value in _declared_attrs(state, "per-atom"):
+        if attr_name != "system_idx":
             split_per_atom[attr_name] = torch.split(attr_value, output_atom_sizes)
 
     # Single systems get the default single group without validating it
@@ -1219,8 +1230,8 @@ def _split_state[T: SimState](
         if by == "system"
         else torch.zeros_like(state.group_idx).split(output_system_sizes)
     }
-    for attr_name, attr_value in get_attrs_for_scope(state, "per-system"):
-        if attr_name != "group_idx" and attr_name not in state.system_extras:
+    for attr_name, attr_value in _declared_attrs(state, "per-system"):
+        if attr_name != "group_idx":
             split_per_system[attr_name] = [
                 _take(attr_value, slice(start, stop))
                 for start, stop in itertools.pairwise(system_offsets)
@@ -1300,19 +1311,16 @@ def _slice_system_range[T: SimState](
 
     def take(values: Any, first: int, last: int) -> Any:
         # clone so the slice shares no memory with the state
-        if isinstance(values, torch.Tensor):
-            return values[first:last].clone()
-        return _map_tensor_fields(
-            values, lambda t: t[first:last].clone() if t.ndim else t
-        )
+        sliced = _take(values, slice(first, last))
+        if isinstance(sliced, torch.Tensor):
+            return sliced.clone()
+        return _map_tensor_fields(sliced, torch.clone)
 
     attrs: dict[str, Any] = dict(get_attrs_for_scope(state, "global"))
-    for name, val in get_attrs_for_scope(state, "per-atom"):
-        if name not in state.atom_extras:
-            attrs[name] = take(val, atom_start, atom_stop)
-    for name, val in get_attrs_for_scope(state, "per-system"):
-        if name not in state.system_extras:
-            attrs[name] = take(val, start, stop)
+    for name, val in _declared_attrs(state, "per-atom"):
+        attrs[name] = take(val, atom_start, atom_stop)
+    for name, val in _declared_attrs(state, "per-system"):
+        attrs[name] = take(val, start, stop)
     for name, val in get_attrs_for_scope(state, "per-group"):
         attrs[name] = take(val, first_group, last_group + 1)
     attrs["system_idx"] -= start
@@ -1489,11 +1497,11 @@ def concatenate_states[T: SimState](  # noqa: C901
             else source_state.to(target_device)
         )
         # system_idx, group_idx and extras are handled separately
-        for prop, val in get_attrs_for_scope(state, "per-atom"):
-            if prop != "system_idx" and prop not in state.atom_extras:
+        for prop, val in _declared_attrs(state, "per-atom"):
+            if prop != "system_idx":
                 per_atom_tensors[prop].append(val)
-        for prop, val in get_attrs_for_scope(state, "per-system"):
-            if prop != "group_idx" and prop not in state.system_extras:
+        for prop, val in _declared_attrs(state, "per-system"):
+            if prop != "group_idx":
                 per_system_tensors[prop].append(val)
         for prop, val in get_attrs_for_scope(state, "per-group"):
             per_group_tensors[prop].append(val)

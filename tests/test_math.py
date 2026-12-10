@@ -77,11 +77,11 @@ class TestExpmFrechet:
         )
 
     def test_fuzz(self) -> None:
-        """Both methods match scipy on random inputs with 1-norms from 3e-4 to 6.7."""
+        """Both methods match scipy on random inputs with 1-norms from 3e-4 to 20."""
         rng = np.random.default_rng(1726500908359153)
-        # the largest norms need a squaring step in SPS
-        for norm_scale in (1e-3, 0.1, 0.5, 1, 3) * 4:
-            target_norm_1 = norm_scale * rng.exponential()
+        # None is a fixed 1-norm of 20: without SPS squaring its error is 1e-8, not 3e-15
+        for norm_scale in (*(1e-3, 0.1, 0.5, 1, 3) * 4, None):
+            target_norm_1 = 20.0 if norm_scale is None else norm_scale * rng.exponential()
             A_original = rng.standard_normal((3, 3))
             E_original = rng.standard_normal((3, 3))
             scale = target_norm_1 / scipy.linalg.norm(A_original, 1)
