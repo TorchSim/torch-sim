@@ -643,6 +643,36 @@ def test_batched_optimize_fire(
     assert torch.all(final_state.forces < 1e-4)
 
 
+@pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")
+@pytest.mark.parametrize("group_idx", [[0, 1, 2], [0, 0, 1]])
+def test_optimize_per_system_init_kwargs_follow_their_systems(
+    si_sim_state: SimState,
+    ar_supercell_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    group_idx: list[int],
+) -> None:
+    """Per-system and per-group init tensors reach their systems, although the state
+    is initialized in memory-sorted batches."""
+    state = ts.concatenate_states([si_sim_state, ar_supercell_sim_state, si_sim_state])
+    state.group_idx = torch.tensor(group_idx, device=DEVICE)
+    cell_factor = torch.tensor([10.0, 20.0, 30.0], device=DEVICE, dtype=DTYPE)
+    dt_start = torch.tensor([0.01, 0.02, 0.03], device=DEVICE, dtype=DTYPE)
+    dt_start = dt_start[: state.n_groups]
+    final_state = ts.optimize(
+        state,
+        lj_model,
+        optimizer=ts.Optimizer.fire,
+        max_steps=1,
+        init_kwargs={
+            "cell_filter": ts.CellFilter.unit,
+            "cell_factor": cell_factor,
+            "dt_start": dt_start,
+        },
+    )
+    assert torch.equal(final_state.cell_factor.flatten(), cell_factor)
+    assert torch.equal(final_state.dt, dt_start)  # FIRE's first step keeps dt
+
+
 def test_optimize_with_autobatcher(
     ar_supercell_sim_state: SimState,
     fe_supercell_sim_state: SimState,

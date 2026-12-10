@@ -123,22 +123,28 @@ def fire_step(
         raise ValueError(f"Unknown {fire_flavor=}, must be one of {get_args(FireFlavor)}")
 
     device, dtype = model.device, model.dtype
-    dt_max, n_min, f_inc, f_dec, alpha_start, f_alpha, max_step = (
-        torch.as_tensor(p, device=device, dtype=dtype)
-        for p in (dt_max, n_min, f_inc, f_dec, alpha_start, f_alpha, max_step)
-    )
-    step_kwargs: dict[str, Any] = {
+    params = {
         "dt_max": dt_max,
         "n_min": n_min,
         "f_inc": f_inc,
         "f_dec": f_dec,
         "alpha_start": alpha_start,
         "f_alpha": f_alpha,
-        "eps": 1e-8 if dtype == torch.float32 else 1e-16,
+        "max_step": max_step,
     }
+    # One value per group, so that e.g. an (n_groups, 1) tensor can't broadcast the
+    # state's dt and alpha to (n_groups, n_groups)
+    step_kwargs: dict[str, Any] = {
+        name: _broadcast_param(
+            value, state.n_groups, device=device, dtype=dtype, name=name
+        )
+        for name, value in params.items()
+    }
+    step_kwargs["eps"] = 1e-8 if dtype == torch.float32 else 1e-16
     if fire_flavor == vv_fire_key:
+        del step_kwargs["max_step"]
         return _vv_fire_step(state, model, **step_kwargs)
-    return _ase_fire_step(state, model, max_step=max_step, **step_kwargs)
+    return _ase_fire_step(state, model, **step_kwargs)
 
 
 def _group_power(
@@ -292,7 +298,6 @@ def _ase_fire_step[T: "FireState | CellFireState"](
     n_systems, n_groups = state.n_systems, state.n_groups
     atom_group_idx = state.group_idx[state.system_idx]
     is_cell_state = isinstance(state, CellFireState)
-    max_step = max_step.expand(n_groups)
 
     # NaN velocities mark systems/groups that haven't stepped yet, including ones swapped
     # in by an autobatcher; reduce without a GPU-syncing Python branch

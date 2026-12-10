@@ -7,6 +7,20 @@ import torch
 from torch_sim._duecredit import dcite
 
 
+def matrix_exp(matrices: torch.Tensor) -> torch.Tensor:
+    """Matrix exponential of a batch of matrices, shape (n, d, d).
+
+    ``torch.matrix_exp`` evaluates a single matrix on a separate code path that is far
+    less accurate than its batched one: float64 3x3 matrices with a 1-norm of 0.01 to
+    0.2 come out with relative errors up to 7e-11 (torch 2.13), against 7e-16 when the
+    same matrix sits in a batch. A lone matrix is therefore evaluated as a batch of
+    two, so that a system gets the same result alone and in a batch.
+    """
+    if matrices.shape[0] == 1:
+        return torch.matrix_exp(matrices.expand(2, -1, -1))[:1]
+    return torch.matrix_exp(matrices)
+
+
 def expm_frechet(
     A: torch.Tensor,
     E: torch.Tensor,

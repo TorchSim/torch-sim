@@ -250,6 +250,9 @@ def lbfgs_step(  # noqa: PLR0915
     # Step along the search direction d = -z, scaled by step_size and capped at
     # max_step over each system's valid atoms/DOFs
     step = state.step_size.view(-1, 1, 1) * -z  # [S, M_ext, 3]
+    max_step = _broadcast_param(
+        max_step, n_systems, device=device, dtype=dtype, name="max_step"
+    )  # [S]
     step_norms = torch.linalg.norm(step, dim=-1) * ext_mask.float()  # [S, M_ext]
     sys_max = step_norms.max(dim=1).values  # [S]
     scale = torch.where(
@@ -269,12 +272,11 @@ def lbfgs_step(  # noqa: PLR0915
         state.prev_cell_forces = state.cell_forces.clone()  # [S, 3, 3]
         _apply_cell_step(state, step[:, max_atoms:])
 
-        # Store prev_positions/prev_forces in the ADJUSTED cell's frame so they are
-        # consistent with the next step's start-of-step deformation gradient.
-        # Without this, the LBFGS history vectors (s, y) mix two different
-        # coordinate frames, corrupting the Hessian estimate.
+        # As ASE's pos0 and forces0: the reference-frame positions, which the cell
+        # step leaves unchanged, and the gradient at the start of the step, i.e. the
+        # old forces under the old deformation gradient
         state.prev_positions = state.frac_positions()  # [N, 3]
-        state.prev_forces = state.deform_grad_forces()  # [N, 3]
+        state.prev_forces = forces_scaled  # [N, 3]
 
         # Apply position step in fractional space, then convert to Cartesian
         new_frac = frac_positions + step_positions  # [N, 3]

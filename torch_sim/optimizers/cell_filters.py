@@ -114,7 +114,14 @@ def _virial(model_output: dict[str, torch.Tensor], state: "AnyCellState") -> tor
         stress = stress.clone()
         for constraint in state.constraints:
             constraint.adjust_stress(state, stress)
-    virial = -state.volume.view(state.n_systems, 1, 1) * (stress + state.pressure)
+    return -state.volume.view(state.n_systems, 1, 1) * (stress + state.pressure)
+
+
+def _project_strain(virial: torch.Tensor, state: "AnyCellState") -> torch.Tensor:
+    """Apply the state's hydrostatic_strain and constant_volume to a (S, 3, 3) virial.
+
+    Hydrostatic strain keeps the isotropic part, constant volume removes it.
+    """
     eye = torch.eye(3, device=virial.device, dtype=virial.dtype)
     if state.hydrostatic_strain:
         virial = torch.diagonal(virial, dim1=1, dim2=2).mean(dim=1)[:, None, None] * eye
@@ -200,7 +207,7 @@ def _init_cell_filter(
     state.hydrostatic_strain = hydrostatic_strain
     state.constant_volume = constant_volume
     state.reference_cell = state.cell.clone()
-    return _virial(model(state), state)
+    return _project_strain(_virial(model(state), state), state)
 
 
 def unit_cell_filter_init[T: AnyCellState](
@@ -275,6 +282,9 @@ def compute_cell_forces[T: AnyCellState](
     virial = _virial(model_output, state)
     cur_deform_grad = state.deform_grad()
     if _is_frechet(state):
+        # Projecting the virial equals ASE's projection of the log-space cell forces:
+        # their trace is the virial's, as d log det(exp(A)) = tr(dA)
+        virial = _project_strain(virial, state)
         ucf_cell_grad = torch.bmm(
             virial, torch.linalg.inv(torch.transpose(cur_deform_grad, 1, 2))
         )
@@ -291,11 +301,12 @@ def compute_cell_forces[T: AnyCellState](
         )
         state.cell_forces = cell_forces / state.cell_factor
     else:
-        # Like ASE's np.linalg.solve(cur_deform_grad, virial.T).T
+        # Like ASE's np.linalg.solve(cur_deform_grad, virial.T).T, which ASE's
+        # UnitCellFilter also projects only after this transform
         virial_transformed = torch.linalg.solve(
             cur_deform_grad, virial.transpose(-2, -1)
         ).transpose(-2, -1)
-        state.cell_forces = virial_transformed / state.cell_factor
+        state.cell_forces = _project_strain(virial_transformed, state) / state.cell_factor
 
 
 def _apply_cell_step(state: "AnyCellState", dr_cell: torch.Tensor) -> None:
@@ -316,7 +327,7 @@ def _apply_cell_step(state: "AnyCellState", dr_cell: torch.Tensor) -> None:
     cell_positions = state.cell_positions + dr_cell
     if is_frechet:
         deform_grad_log = _clamp_deform_grad_log(cell_positions / state.cell_factor)
-        new_deform_grad = torch.matrix_exp(deform_grad_log)
+        new_deform_grad = tsm.matrix_exp(deform_grad_log)
     else:
         new_deform_grad = cell_positions / state.cell_factor
     state.set_constrained_cell(

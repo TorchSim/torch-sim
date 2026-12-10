@@ -435,29 +435,39 @@ def test_unit_cell_multi_batch(
     torch.testing.assert_close(state.energy[0], state.energy[1], rtol=0, atol=energy_atol)
 
 
-def test_bfgs_unit_cell_relaxation_independent_of_batch(
-    ar_supercell_sim_state: SimState, lj_model: ModelInterface
+@pytest.mark.parametrize("cell_filter", list(ts.CellFilter))
+def test_bfgs_cell_relaxation_independent_of_batch(
+    ar_supercell_sim_state: SimState,
+    lj_model: ModelInterface,
+    cell_filter: ts.CellFilter,
 ) -> None:
     """A smaller system relaxes its cell as it does alone, however the batch is built."""
     perturbed = _perturbed(ar_supercell_sim_state)
     small = ts.io.atoms_to_state(
         bulk("Ar", "fcc", a=5.5, cubic=True), perturbed.device, perturbed.dtype
     )
-    alone = ts.bfgs_init(state=small, model=lj_model, cell_filter=ts.CellFilter.unit)
+    small.cell = small.cell + 0.1 * torch.tensor(
+        [[0.3, -0.1, 0.2], [0.1, 0.2, -0.3], [-0.2, 0.3, 0.1]],
+        device=small.device,
+        dtype=small.dtype,
+    )
+    alone = ts.bfgs_init(state=small, model=lj_model, cell_filter=cell_filter)
     mixed = ts.bfgs_init(
         state=ts.concatenate_states([small, perturbed]),
         model=lj_model,
-        cell_filter=ts.CellFilter.unit,
+        cell_filter=cell_filter,
     )
-    large = ts.bfgs_init(state=perturbed, model=lj_model, cell_filter=ts.CellFilter.unit)
+    large = ts.bfgs_init(state=perturbed, model=lj_model, cell_filter=cell_filter)
     merged = ts.concatenate_states([alone, large])
     for _ in range(5):
         alone = ts.bfgs_step(state=alone, model=lj_model)
         mixed = ts.bfgs_step(state=mixed, model=lj_model)
         merged = ts.bfgs_step(state=merged, model=lj_model)
     assert not torch.allclose(alone.cell, small.cell)
-    torch.testing.assert_close(mixed.cell[:1], alone.cell)
-    torch.testing.assert_close(merged.cell[:1], alone.cell)
+    # the same arithmetic per system, so a few ulp of the 5.5 A cell (1e-15 A) that
+    # five BFGS steps amplify; a lone matrix_exp used to be off by 1e-10
+    torch.testing.assert_close(mixed.cell[:1], alone.cell, rtol=0, atol=1e-12)
+    torch.testing.assert_close(merged.cell[:1], alone.cell, rtol=0, atol=1e-12)
 
 
 def test_lbfgs_concatenated_mid_run_histories_stay_consistent(
@@ -751,6 +761,123 @@ def test_cell_optim_state_deform_grad_forces(
     torch.testing.assert_close(state.deform_grad_forces(), state.forces / scale)
 
 
+@pytest.mark.parametrize("filter_kwarg", ["hydrostatic_strain", "constant_volume"])
+def test_unit_cell_forces_are_projected_after_deform_grad_transform(
+    ar_supercell_sim_state: SimState, lj_model: ModelInterface, filter_kwarg: str
+) -> None:
+    """Like ASE's UnitCellFilter, the unit filter projects the cell forces of a deformed
+    cell, not the virial they are transformed from."""
+    state = ts.fire_init(
+        _perturbed(ar_supercell_sim_state),
+        lj_model,
+        cell_filter=ts.CellFilter.unit,
+        **{filter_kwarg: True},
+    )
+    assert isinstance(state, CellOptimState)
+    deformation = torch.tensor(
+        [[1.0, 0.05, 0.0], [0.0, 1.02, 0.03], [0.04, 0.0, 0.97]],
+        device=DEVICE,
+        dtype=DTYPE,
+    )
+    state.reference_cell = deformation @ state.cell
+    ts.optimizers.cell_filters.compute_cell_forces(lj_model(state), state)
+
+    cell_forces = state.cell_forces[0]
+    assert cell_forces.abs().max() > 1e-5
+    isotropic = cell_forces.diagonal().mean() * torch.eye(3, device=DEVICE, dtype=DTYPE)
+    # exact up to round-off of the 1e-3 eV/A cell forces
+    expected = isotropic if filter_kwarg == "hydrostatic_strain" else cell_forces * 0
+    projected = cell_forces if filter_kwarg == "hydrostatic_strain" else isotropic
+    torch.testing.assert_close(projected, expected, rtol=0, atol=1e-17)
+
+
+@pytest.mark.parametrize(
+    ("first_kwargs", "second_kwargs", "setting"),
+    [
+        ({"cell_filter": "unit"}, {"cell_filter": "frechet"}, "cell_filter"),
+        (
+            {"cell_filter": "unit"},
+            {"cell_filter": "unit", "hydrostatic_strain": True},
+            "hydrostatic_strain",
+        ),
+        (
+            {"cell_filter": "frechet", "constant_volume": True},
+            {"cell_filter": "frechet"},
+            "constant_volume",
+        ),
+    ],
+)
+def test_concatenate_rejects_states_with_different_cell_filter_settings(
+    ar_supercell_sim_state: SimState,
+    lj_model: ModelInterface,
+    first_kwargs: dict[str, Any],
+    second_kwargs: dict[str, Any],
+    setting: str,
+) -> None:
+    """Settings a batch shares can't differ between the states it is built from."""
+    first = ts.fire_init(ar_supercell_sim_state, lj_model, **first_kwargs)
+    second = ts.fire_init(ar_supercell_sim_state, lj_model, **second_kwargs)
+    with pytest.raises(ValueError, match=f"states with different {setting}"):
+        ts.concatenate_states([first, second])
+    assert ts.concatenate_states([first, first.clone()]).n_systems == 2
+
+
+@pytest.mark.parametrize("cell_filter", list(ts.CellFilter))
+def test_lbfgs_cell_history_takes_each_gradient_at_its_own_deform_grad(
+    ar_supercell_sim_state: SimState, lj_model: ModelInterface, cell_filter: ts.CellFilter
+) -> None:
+    """Like ASE's forces0, the gradient before a cell step uses the cell before it."""
+    state = ts.lbfgs_init(
+        _perturbed(ar_supercell_sim_state), lj_model, cell_filter=cell_filter
+    )
+    for _ in range(2):  # the second step starts from a deformed cell
+        assert isinstance(state, CellLBFGSState)
+        old_gradient = -state.deform_grad_forces()
+        old_cell = state.cell.clone()
+        state = ts.lbfgs_step(state, lj_model)
+        assert isinstance(state, CellLBFGSState)
+        assert not torch.allclose(state.cell, old_cell)
+        # one subtraction of 1e-2 eV/A gradients
+        torch.testing.assert_close(
+            state.y_history[0, -1, : state.n_atoms],
+            -state.deform_grad_forces() - old_gradient,
+            rtol=0,
+            atol=1e-16,
+        )
+
+
+@pytest.mark.parametrize("fire_flavor", get_args(FireFlavor))
+@pytest.mark.parametrize(
+    "param", ["dt_max", "n_min", "f_inc", "f_dec", "alpha_start", "f_alpha", "max_step"]
+)
+def test_fire_step_params_take_one_value_per_group(
+    ar_double_sim_state: SimState,
+    lj_model: ModelInterface,
+    fire_flavor: FireFlavor,
+    param: str,
+) -> None:
+    """Step parameters of shape (n_groups, 1) act like (n_groups,) ones and don't
+    broadcast dt and alpha to (n_groups, n_groups); other sizes raise."""
+    values = torch.tensor([2.0, 3.0] if param == "n_min" else [0.3, 0.6], dtype=DTYPE)
+
+    def relax(value: torch.Tensor) -> FireState:
+        state = ts.fire_init(
+            _perturbed(ar_double_sim_state), lj_model, cell_filter=ts.CellFilter.unit
+        )
+        for _ in range(8):
+            state = ts.fire_step(
+                state, lj_model, fire_flavor=fire_flavor, **{param: value}
+            )
+        return state
+
+    flat, column = relax(values), relax(values.view(2, 1))
+    assert column.dt.shape == column.alpha.shape == column.n_pos.shape == (2,)
+    assert torch.equal(column.positions, flat.positions)
+    assert torch.equal(column.dt, flat.dt)
+    with pytest.raises(ValueError, match=f"{param} must have 2 values, got 3"):
+        relax(torch.ones(3, dtype=DTYPE))
+
+
 @pytest.mark.parametrize("optimizer", list(ts.Optimizer))
 def test_frechet_clamps_extreme_deformation(
     optimizer: ts.Optimizer,
@@ -911,6 +1038,8 @@ def test_lbfgs_history_is_capped(
             torch.testing.assert_close(
                 state.s_history[0, -1], state.positions - positions
             )
+    with pytest.raises(ValueError, match="max_step must have 1 values, got 2"):
+        ts.lbfgs_step(state, lj_model, max_step=torch.ones(2, dtype=DTYPE))
 
 
 def test_lbfgs_prev_cell_positions_stored_before_step(lj_model: ModelInterface) -> None:
