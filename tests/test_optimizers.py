@@ -841,7 +841,7 @@ def test_batch_mixes_cell_filter_settings(
     with patch.object(lj_model, "forward", wraps=lj_model.forward) as forward:
         batched = init_fn(start.clone(), lj_model, **init_kwargs, **batch_kwargs)
     assert forward.call_count == 1
-    assert batched.is_frechet.tolist() == [False, True]
+    assert batched.cell_filter.tolist() == [ts.CellFilter.unit, ts.CellFilter.frechet]
     concatenated = ts.concatenate_states([single.clone() for single in singles])
 
     for _ in range(5):
@@ -858,14 +858,19 @@ def test_batch_mixes_cell_filter_settings(
         for state in (batched, concatenated):
             torch.testing.assert_close(getattr(state, attr), expected, rtol=0, atol=1e-12)
 
-    with pytest.raises(ValueError, match="'bogus' is not a valid CellFilter"):
-        init_fn(systems[0], lj_model, cell_filter="bogus")
+    for bogus in ("bogus", "Frechet"):  # exact member names
+        with pytest.raises(ValueError, match=r"must be one of \['unit', 'frechet'\]"):
+            init_fn(systems[0], lj_model, cell_filter=bogus)
     with pytest.raises(ValueError, match="cell_filter must have 1 values, got 2"):
         init_fn(systems[0], lj_model, cell_filter=per_system["cell_filter"])
     with pytest.raises(TypeError, match="frechet_method needs a system with a Frechet"):
         init_fn(systems[0], lj_model, cell_filter="unit", frechet_method="SPS")
-    other_method = init_fn(
-        systems[1], lj_model, cell_filter="frechet", frechet_method="blockEnlarge"
+    other_method = init_fn(  # differs from singles[1] only in frechet_method
+        systems[1],
+        lj_model,
+        **init_kwargs,
+        cell_filter="frechet",
+        frechet_method="blockEnlarge",
     )
     with pytest.raises(ValueError, match="states with different frechet_method"):
         ts.concatenate_states([singles[1], other_method])

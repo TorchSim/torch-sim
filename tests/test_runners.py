@@ -670,7 +670,11 @@ def test_optimize_per_system_kwargs_follow_their_systems(
         dt_start=dt_start,
         max_step=max_step,
     )
-    assert final_state.is_frechet.tolist() == [False, True, False]
+    assert final_state.cell_filter.tolist() == [
+        ts.CellFilter.unit,
+        ts.CellFilter.frechet,
+        ts.CellFilter.unit,
+    ]
     assert torch.equal(final_state.cell_factor.flatten(), cell_factor)
     assert torch.equal(final_state.dt, dt_start)  # FIRE's first step keeps dt
     assert torch.equal(final_state.max_step, max_step)
@@ -1293,8 +1297,7 @@ def test_optimize_from_optimizer_state(
     assert (n_init_calls > 0) == reinit
     if isinstance(second, ts.optimizers.CellFireState):  # requested settings hold
         kwargs = second_init_kwargs or first_init_kwargs or {}
-        is_frechet = kwargs["cell_filter"] is ts.CellFilter.frechet
-        assert second.is_frechet.tolist() == [is_frechet]
+        assert second.cell_filter.tolist() == [kwargs["cell_filter"]]
         hydrostatic_strain = kwargs.get("hydrostatic_strain", False)
         assert second.hydrostatic_strain.tolist() == [hydrostatic_strain]
         constant_volume = kwargs.get("constant_volume", False)

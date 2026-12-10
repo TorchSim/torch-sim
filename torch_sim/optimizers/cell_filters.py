@@ -9,7 +9,7 @@ import os
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import IntEnum
 from typing import Annotated, Any, ClassVar
 
 import torch
@@ -98,11 +98,27 @@ def _compute_atom_idx(system_idx: torch.Tensor, n_systems: int) -> torch.Tensor:
     return torch.arange(len(system_idx), device=system_idx.device) - offsets[system_idx]
 
 
-class CellFilter(StrEnum):
-    """Enumeration of the cell filters."""
+class CellFilter(IntEnum):
+    """How a cell optimizer parameterizes the cell of each system.
 
-    unit = "unit"
-    frechet = "frechet"
+    Cell states store one per system in ``cell_filter`` as integers, so
+    ``state.cell_filter == CellFilter.frechet`` masks the Frechet systems of a batch.
+    Init functions also accept the names, e.g. ``cell_filter="frechet"``.
+    """
+
+    unit = 0  # the deformation gradient
+    frechet = 1  # the log of the deformation gradient
+
+    @classmethod
+    def parse(cls, value: "CellFilter | str") -> "CellFilter":
+        """The cell filter given by itself or its name."""
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, str) and value in cls.__members__:
+            return cls[value]
+        raise ValueError(
+            f"Unknown cell_filter={value!r}, must be one of {list(cls.__members__)}"
+        )
 
 
 PER_SYSTEM = ScopeAnnotation("per-system")
@@ -129,8 +145,7 @@ def cell_filter_settings(
 
     Args:
         state: State to relax the cells of
-        cell_filter: ``CellFilter.unit`` parameterizes the cell by its deformation
-            gradient, ``CellFilter.frechet`` by the log of it
+        cell_filter: A :class:`CellFilter` or its name, for all systems or per system
         cell_factor: Scale of the cell DOFs relative to the atomic ones, defaults to
             the number of atoms of each system
         hydrostatic_strain: Whether the cell only scales isotropically
@@ -140,20 +155,22 @@ def cell_filter_settings(
             (``"SPS"`` or ``"blockEnlarge"``), needs a system with a Frechet filter
 
     Returns:
-        The state attributes ``is_frechet``, ``cell_factor``, ``pressure``,
+        The state attributes ``cell_filter``, ``cell_factor``, ``pressure``,
         ``hydrostatic_strain``, ``constant_volume`` and ``frechet_method``
     """
     n_systems, device, dtype = state.n_systems, state.device, state.dtype
-    if isinstance(cell_filter, str):
+    if isinstance(cell_filter, (str, CellFilter)):
         cell_filter = [cell_filter] * n_systems
     if len(cell_filter) != n_systems:
         raise ValueError(
             f"cell_filter must have {n_systems} values, got {len(cell_filter)}"
         )
-    is_frechet = torch.tensor(
-        [CellFilter(name) is CellFilter.frechet for name in cell_filter], device=device
+    cell_filters = torch.tensor(
+        [CellFilter.parse(value) for value in cell_filter],
+        device=device,
+        dtype=torch.long,
     )
-    if frechet_method is not None and not is_frechet.any():
+    if frechet_method is not None and not (cell_filters == CellFilter.frechet).any():
         raise TypeError("frechet_method needs a system with a Frechet cell filter")
 
     def per_system(
@@ -168,7 +185,7 @@ def cell_filter_settings(
     pressure = per_system("scalar_pressure", scalar_pressure, dtype)
     eye = torch.eye(3, device=device, dtype=dtype)
     return {
-        "is_frechet": is_frechet,
+        "cell_filter": cell_filters,
         "cell_factor": per_system("cell_factor", cell_factor, dtype).view(-1, 1, 1),
         "pressure": pressure.view(-1, 1, 1) * eye,
         "hydrostatic_strain": per_system(
@@ -262,43 +279,59 @@ def _frechet_cell_forces(
     return forces_flat.reshape(n_systems, 3, 3)
 
 
+def _unit_cell_forces(
+    virial: torch.Tensor,
+    deform_grad: torch.Tensor,
+    strain_flags: tuple[torch.Tensor, torch.Tensor],
+    _frechet_method: str | None,
+) -> torch.Tensor:
+    """Cell forces of unit-filter systems, before the division by cell_factor."""
+    # Like ASE's np.linalg.solve(deform_grad, virial.T).T, which ASE's UnitCellFilter
+    # also projects only after this transform
+    return _project_strain(torch.linalg.solve(deform_grad, virial.mT).mT, *strain_flags)
+
+
+def _log_cell_forces(
+    virial: torch.Tensor,
+    deform_grad: torch.Tensor,
+    strain_flags: tuple[torch.Tensor, torch.Tensor],
+    frechet_method: str | None,
+) -> torch.Tensor:
+    """Cell forces of Frechet-filter systems, before the division by cell_factor."""
+    # Projecting the virial equals ASE's projection of the log-space cell forces:
+    # their trace is the virial's, as d log det(exp(A)) = tr(dA)
+    ucf_cell_grad = torch.bmm(
+        _project_strain(virial, *strain_flags), torch.linalg.inv(deform_grad.mT)
+    )
+    # Clamp to the limit of the cell steps to keep NaN out of expm_frechet. Systems
+    # hitting the clamp have diverging cells; their cell forces will be approximate
+    # but finite.
+    deform_grad_log = tsm.matrix_log_33(deform_grad, sim_dtype=deform_grad.dtype)
+    deform_grad_log = deform_grad_log.clamp(-MAX_LOG_DEFORM, MAX_LOG_DEFORM)
+    return _frechet_cell_forces(
+        deform_grad_log, ucf_cell_grad, frechet_method=frechet_method
+    )
+
+
+_CELL_FORCES = {CellFilter.unit: _unit_cell_forces, CellFilter.frechet: _log_cell_forces}
+
+
 def compute_cell_forces(
     model_output: dict[str, torch.Tensor], state: "AnyCellState"
 ) -> None:
     """Set the cell forces of every system from the stress, as its cell filter does."""
     virial = _virial(model_output["stress"], state, state.pressure)
-    cur_deform_grad = state.deform_grad()
-    strain_flags = (state.hydrostatic_strain, state.constant_volume)
-    is_frechet, is_unit = state.is_frechet, ~state.is_frechet
+    deform_grad = state.deform_grad()
     cell_forces = torch.empty_like(virial)
-    if is_unit.any():
-        # Like ASE's np.linalg.solve(cur_deform_grad, virial.T).T, which ASE's
-        # UnitCellFilter also projects only after this transform
-        virial_transformed = torch.linalg.solve(
-            cur_deform_grad[is_unit], virial[is_unit].mT
-        ).mT
-        cell_forces[is_unit] = _project_strain(
-            virial_transformed, *(flag[is_unit] for flag in strain_flags)
-        )
-    if is_frechet.any():
-        frechet_deform_grad = cur_deform_grad[is_frechet]
-        # Projecting the virial equals ASE's projection of the log-space cell forces:
-        # their trace is the virial's, as d log det(exp(A)) = tr(dA)
-        projected = _project_strain(
-            virial[is_frechet], *(flag[is_frechet] for flag in strain_flags)
-        )
-        ucf_cell_grad = torch.bmm(projected, torch.linalg.inv(frechet_deform_grad.mT))
-        # Map gradient back to log-space via Frechet derivative of matrix exp
-        deform_grad_log = tsm.matrix_log_33(
-            frechet_deform_grad, sim_dtype=frechet_deform_grad.dtype
-        )
-        # Clamp to the limit of the cell steps to keep NaN out of expm_frechet.
-        # Systems hitting the clamp have diverging cells; their cell forces will be
-        # approximate but finite.
-        deform_grad_log = deform_grad_log.clamp(-MAX_LOG_DEFORM, MAX_LOG_DEFORM)
-        cell_forces[is_frechet] = _frechet_cell_forces(
-            deform_grad_log, ucf_cell_grad, frechet_method=state.frechet_method
-        )
+    for cell_filter, filter_cell_forces in _CELL_FORCES.items():
+        mask = state.cell_filter == cell_filter
+        if mask.any():
+            cell_forces[mask] = filter_cell_forces(
+                virial[mask],
+                deform_grad[mask],
+                (state.hydrostatic_strain[mask], state.constant_volume[mask]),
+                state.frechet_method,
+            )
     state.cell_forces = cell_forces / state.cell_factor
 
 
@@ -316,7 +349,7 @@ def _apply_cell_step(state: "AnyCellState", dr_cell: torch.Tensor) -> None:
         state: Cell optimization state, updated in place
         dr_cell: Step of the cell positions, shape (n_systems, 3, 3)
     """
-    is_frechet = state.is_frechet
+    is_frechet = state.cell_filter == CellFilter.frechet
     has_frechet = bool(is_frechet.any())
     new_deform_grad = (state.cell_positions + dr_cell) / state.cell_factor
     if has_frechet:
@@ -375,7 +408,9 @@ def _init_optim_state[T: OptimState](
         # have the projected virial as their cell gradient.
         eye = torch.eye(3, device=state.device, dtype=state.dtype)
         cell_positions = torch.where(
-            settings["is_frechet"][:, None, None], 0.0, eye * cell_factor
+            (settings["cell_filter"] == CellFilter.frechet)[:, None, None],
+            0.0,
+            eye * cell_factor,
         )
         opt_state = cell_type.from_state(
             state,
@@ -409,9 +444,9 @@ class CellOptimState(OptimState, DeformGradMixin):
     """State class for cell optimization.
 
     Attributes:
-        is_frechet: Whether a system's cell positions are the log of its deformation
-            gradient (Frechet filter) rather than the gradient itself (unit filter),
-            times ``cell_factor`` [n_systems]
+        cell_filter: Each system's :class:`CellFilter`, i.e. whether its cell positions
+            are its deformation gradient (unit) or the log of it (Frechet), times
+            ``cell_factor`` [n_systems]
         cell_factor: Scale of the cell DOFs relative to the atomic ones [n_systems, 1, 1]
         pressure: Target pressure tensor [n_systems, 3, 3]
         hydrostatic_strain: Whether the cell only scales isotropically [n_systems]
@@ -421,7 +456,7 @@ class CellOptimState(OptimState, DeformGradMixin):
         cell_forces: Forces on the cell DOFs [n_systems, 3, 3]
     """
 
-    is_frechet: torch.Tensor
+    cell_filter: torch.Tensor
     cell_factor: torch.Tensor
     pressure: torch.Tensor
     hydrostatic_strain: torch.Tensor
@@ -431,7 +466,7 @@ class CellOptimState(OptimState, DeformGradMixin):
     cell_forces: torch.Tensor
 
     _system_attributes: ClassVar[set[str]] = {
-        "is_frechet",
+        "cell_filter",
         "cell_factor",
         "pressure",
         "hydrostatic_strain",
