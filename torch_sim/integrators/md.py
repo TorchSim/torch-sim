@@ -391,7 +391,6 @@ SUZUKI_YOSHIDA_WEIGHTS = {  # Python floats: float32 tensors lost 1e-7 of each s
 @dcite("10.2183/pjab.69.161")
 @dcite("10.1016/0375-9601(90)90092-3")
 def construct_nose_hoover_chain(  # noqa: C901
-    dt: TimeArg,
     chain_length: int,
     chain_steps: int,
     sy_steps: int,
@@ -408,12 +407,14 @@ def construct_nose_hoover_chain(  # noqa: C901
     - Each substep is further split into sy_steps
     - Each SY step has length δi = Δt*wi/nc where wi are the SY weights
 
+    ``half_step`` takes the timestep of the step it is part of, so it may change
+    between steps and differ per system.
+
     Args:
-        dt: Simulation timestep, the same for every system
         chain_length: Number of thermostats in the chain
         chain_steps: Number of outer substeps for chain integration
         sy_steps: Number of Suzuki-Yoshida steps (must be 1, 3, 5, or 7)
-        tau: Temperature equilibration timescale (in units of dt)
+        tau: Temperature equilibration timescale
             Larger values give better stability but slower equilibration
 
     Returns:
@@ -426,13 +427,7 @@ def construct_nose_hoover_chain(  # noqa: C901
         Martyna et al. "Nose-Hoover chains: the canonical ensemble via
             continuous dynamics"
         J. Chem. Phys. 97, 2635 (1992)
-
-    Raises:
-        ValueError: If ``dt`` is per-system. The chain keeps the ``dt`` it was built
-            with, which states can't slice, and would misbroadcast it over its links.
     """
-    if torch.as_tensor(dt).numel() > 1:
-        raise ValueError("Nose-Hoover chains need a scalar dt, got a per-system tensor")
 
     def chain_masses(
         kT: float | torch.Tensor,
@@ -503,7 +498,7 @@ def construct_nose_hoover_chain(  # noqa: C901
         P = P * scale[system_idx].unsqueeze(-1)
 
         # Update positions
-        xi = xi + delta_2 * p_xi / Q
+        xi = xi + delta_2.unsqueeze(-1) * p_xi / Q
 
         # Update chain momenta forwards
         G = 2.0 * KE - DOF * kT
@@ -519,10 +514,16 @@ def construct_nose_hoover_chain(  # noqa: C901
         P: torch.Tensor,
         state: NoseHooverChain,
         kT: torch.Tensor,
+        dt: torch.Tensor,
         system_idx: torch.Tensor,
     ) -> tuple[torch.Tensor, NoseHooverChain]:
-        """Evolve the chain over dt/2 in Suzuki-Yoshida substeps, rescaling ``P``."""
-        delta = torch.as_tensor(dt, device=P.device, dtype=P.dtype) / chain_steps
+        """Evolve the chain over dt/2 in Suzuki-Yoshida substeps, rescaling ``P``.
+
+        ``dt`` is scalar or per-system [n_systems].
+        """
+        n_systems = state.positions.shape[0]
+        delta = torch.as_tensor(dt, device=P.device, dtype=P.dtype).expand(n_systems)
+        delta = delta / chain_steps
         weights = SUZUKI_YOSHIDA_WEIGHTS[sy_steps]
         for step in range(chain_steps * sy_steps):
             P, state = substep_fn(

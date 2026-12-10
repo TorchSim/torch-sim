@@ -707,13 +707,12 @@ def _npt_nose_hoover_isotropic_exp_iL1(  # noqa: N802
     R_new = R + (exp(x) - 1)·R + dt·V·exp(x/2)·sinh(x/2)/(x/2) with x = V_b·dt
     for the per-system cell velocity V_b.
     """
-    x = cell_velocity[state.system_idx] * dt
+    dt_atoms = _per_atom(dt, state).expand(state.n_atoms).unsqueeze(-1)
+    x = cell_velocity[state.system_idx].unsqueeze(-1) * dt_atoms
     x_2 = x / 2
-    sinh_term = _npt_nose_hoover_isotropic_sinhx_x(x_2).unsqueeze(-1)
-    x, x_2 = x.unsqueeze(-1), x_2.unsqueeze(-1)
     return state.positions + (
         state.positions * (torch.exp(x) - 1)
-        + dt * velocities * torch.exp(x_2) * sinh_term
+        + dt_atoms * velocities * torch.exp(x_2) * _npt_nose_hoover_isotropic_sinhx_x(x_2)
     )
 
 
@@ -730,11 +729,11 @@ def _npt_nose_hoover_isotropic_exp_iL2(  # noqa: N802
     P_new = P·exp(-x) + dt/2·F·exp(-x/2)·sinh(x/2)/(x/2) with x = α·V_b·dt/2
     for the per-system cell velocity V_b and α = 1 + d/N_f.
     """
-    x = alpha[state.system_idx] * cell_velocity[state.system_idx] * dt_2
+    dt_2_atoms = _per_atom(dt_2, state).expand(state.n_atoms).unsqueeze(-1)
+    x = (alpha * cell_velocity)[state.system_idx].unsqueeze(-1) * dt_2_atoms
     x_2 = x / 2
-    sinh_term = _npt_nose_hoover_isotropic_sinhx_x(x_2).unsqueeze(-1)
-    x, x_2 = x.unsqueeze(-1), x_2.unsqueeze(-1)
-    return momenta * torch.exp(-x) + dt_2 * forces * sinh_term * torch.exp(-x_2)
+    sinh_term = _npt_nose_hoover_isotropic_sinhx_x(x_2)
+    return momenta * torch.exp(-x) + dt_2_atoms * forces * sinh_term * torch.exp(-x_2)
 
 
 def _npt_nose_hoover_isotropic_compute_cell_force(
@@ -764,9 +763,10 @@ def _npt_nose_hoover_isotropic_inner_step(
     """Velocity Verlet step of particles and cell between the chain half steps.
 
     Half step of cell and particle momenta, full step of positions and cell, force
-    update, and half step of the momenta.
+    update, and half step of the momenta. ``dt`` is scalar or per-system.
     """
     dt_2 = dt / 2
+    dt_2_col = dt_2.reshape(-1, 1)  # broadcasts with the [n_systems, 1] cell momentum
     dim = state.positions.shape[1]
     V_0 = ts.quantities.cell_volume(state.reference_cell)
     volume = V_0 * torch.exp(dim * state.cell_position)
@@ -777,7 +777,7 @@ def _npt_nose_hoover_isotropic_inner_step(
     cell_force = _npt_nose_hoover_isotropic_compute_cell_force(
         state, alpha, volume, state.momenta, state.stress, external_pressure
     )
-    cell_momentum = state.cell_momentum + dt_2 * cell_force.unsqueeze(-1)
+    cell_momentum = state.cell_momentum + dt_2_col * cell_force.unsqueeze(-1)
     cell_velocities = cell_momentum.squeeze(-1) / state.cell_mass
     momenta = _npt_nose_hoover_isotropic_exp_iL2(
         state, alpha, state.momenta, state.forces, cell_velocities, dt_2
@@ -798,7 +798,7 @@ def _npt_nose_hoover_isotropic_inner_step(
     cell_force = _npt_nose_hoover_isotropic_compute_cell_force(
         state, alpha, volume, momenta, state.stress, external_pressure
     )
-    state.cell_momentum = cell_momentum + dt_2 * cell_force.unsqueeze(-1)
+    state.cell_momentum = cell_momentum + dt_2_col * cell_force.unsqueeze(-1)
     state.set_constrained_momenta(momenta)
     return state
 
@@ -853,10 +853,10 @@ def npt_nose_hoover_isotropic_init(
         100 * dt_tensor if b_tau is None else b_tau, device=device, dtype=dtype
     )
     barostat_fns = construct_nose_hoover_chain(
-        dt_tensor, chain_length, chain_steps, sy_steps, b_tau_tensor
+        chain_length, chain_steps, sy_steps, b_tau_tensor
     )
     thermostat_fns = construct_nose_hoover_chain(
-        dt_tensor, chain_length, chain_steps, sy_steps, t_tau_tensor
+        chain_length, chain_steps, sy_steps, t_tau_tensor
     )
 
     n_systems = state.n_systems
@@ -1009,10 +1009,10 @@ def npt_nose_hoover_isotropic_step(
 
     cell_system_idx = torch.arange(state.n_systems, device=device)
     state.cell_momentum, state.barostat = state.barostat_fns.half_step(
-        state.cell_momentum, state.barostat, kT, cell_system_idx
+        state.cell_momentum, state.barostat, kT, dt, cell_system_idx
     )
     state.momenta, state.thermostat = state.thermostat_fns.half_step(
-        state.momenta, state.thermostat, kT, state.system_idx
+        state.momenta, state.thermostat, kT, dt, state.system_idx
     )
 
     state = _npt_nose_hoover_isotropic_inner_step(state, model, dt, external_pressure)
@@ -1023,10 +1023,10 @@ def npt_nose_hoover_isotropic_step(
     )
 
     state.momenta, state.thermostat = state.thermostat_fns.half_step(
-        state.momenta, state.thermostat, kT, state.system_idx
+        state.momenta, state.thermostat, kT, dt, state.system_idx
     )
     state.cell_momentum, state.barostat = state.barostat_fns.half_step(
-        state.cell_momentum, state.barostat, kT, cell_system_idx
+        state.cell_momentum, state.barostat, kT, dt, cell_system_idx
     )
     return state
 

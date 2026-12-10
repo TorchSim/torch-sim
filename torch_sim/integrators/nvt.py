@@ -228,7 +228,7 @@ def nvt_nose_hoover_init(
     )
 
     chain_fns = construct_nose_hoover_chain(
-        dt_tensor, chain_length, chain_steps, sy_steps, tau_tensor
+        chain_length, chain_steps, sy_steps, tau_tensor
     )
     model_output = model(state)
     momenta = sample_momenta(state, kT_tensor, NVTNoseHooverState, kwargs.get("momenta"))
@@ -334,13 +334,13 @@ def nvt_nose_hoover_step(
     kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
 
     chain = chain_fns.update_mass(state.chain, kT)
-    momenta, chain = chain_fns.half_step(state.momenta, chain, kT, state.system_idx)
+    momenta, chain = chain_fns.half_step(state.momenta, chain, kT, dt, state.system_idx)
     state.set_constrained_momenta(momenta)
 
     state = velocity_verlet_step(state=state, dt=dt, model=model)
 
     chain.kinetic_energy = _kinetic_energy(state)
-    momenta, chain = chain_fns.half_step(state.momenta, chain, kT, state.system_idx)
+    momenta, chain = chain_fns.half_step(state.momenta, chain, kT, dt, state.system_idx)
     state.set_constrained_momenta(momenta)
     state.chain = chain
 

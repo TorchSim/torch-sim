@@ -163,22 +163,53 @@ def test_vrescale_kinetic_energy_statistics(dt_over_tau: float) -> None:
 
 
 @pytest.mark.parametrize(
-    "init_fn", [ts.nvt_nose_hoover_init, ts.npt_nose_hoover_isotropic_init]
+    ("init_fn", "step_fn", "tau_kwargs", "step_kwargs"),
+    [
+        (ts.nvt_nose_hoover_init, ts.nvt_nose_hoover_step, {"tau": 0.05}, {}),
+        (
+            ts.npt_nose_hoover_isotropic_init,
+            ts.npt_nose_hoover_isotropic_step,
+            {"t_tau": 0.05, "b_tau": 0.5},
+            {"external_pressure": PRESSURE},
+        ),
+    ],
+    ids=["nvt", "npt"],
 )
 def test_nose_hoover_chain_time_steps(
     ar_double_sim_state: ts.SimState,
     lj_model: LennardJonesModel,
     init_fn: Callable[..., MDState],
+    step_fn: Callable[..., MDState],
+    tau_kwargs: dict[str, float],
+    step_kwargs: dict[str, torch.Tensor],
 ) -> None:
-    """Chains span exactly dt/2 per half step and reject a per-system dt."""
+    """Chains span dt/2 of each step's dt, which may be per-system."""
     for weights in SUZUKI_YOSHIDA_WEIGHTS.values():  # float32 weights summed to 1 - 1e-7
         assert sum(weights) == pytest.approx(1, abs=1e-14)
         assert weights == weights[::-1]  # symmetric, so time reversible
-    # 3 systems with the default 3 chain links applied each system's dt to a link
-    state = ts.concatenate_states([ar_double_sim_state, ar_double_sim_state[0]])
+    # 3 systems, so a (3,) dt misbroadcast over the 3 chain links would go unnoticed
+    three = ts.concatenate_states([ar_double_sim_state, ar_double_sim_state[0]])
     dts = torch.tensor([0.001, 0.002, 0.003], dtype=DTYPE)
-    with pytest.raises(ValueError, match="Nose-Hoover chains need a scalar dt"):
-        init_fn(state, lj_model, kT=KT, dt=dts)
+    states = []
+    for init_dt in (0.01, dts):  # the chains used to keep their init dt
+        three.rng = 42
+        states.append(init_fn(three, lj_model, kT=KT, dt=init_dt, **tau_kwargs))
+    kwargs = {"model": lj_model, "kT": KT} | step_kwargs
+    singles = [states[1][idx] for idx in range(3)]
+    for _ in range(10):
+        states = [step_fn(state, dt=dts, **kwargs) for state in states]
+        singles = [
+            step_fn(sub, dt=dt, **kwargs) for sub, dt in zip(singles, dts, strict=True)
+        ]
+    for attr in ("positions", "momenta", "cell"):
+        torch.testing.assert_close(
+            getattr(states[0], attr), getattr(states[1], attr), rtol=0, atol=0
+        )
+        # each system steps as it would alone with its dt
+        for idx, single in enumerate(singles):
+            torch.testing.assert_close(
+                getattr(states[1][idx], attr), getattr(single, attr), rtol=0, atol=0
+            )
 
 
 @pytest.mark.parametrize(
