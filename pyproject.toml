@@ -190,6 +190,9 @@ filterwarnings = [
     "ignore:warp.config.quiet is deprecated:DeprecationWarning",  # set by nvalchemiops
     "ignore:`torch.jit.",  # torch.jit on Python 3.14, a FutureWarning in newer torch
     "ignore:record_context_cpp is not support:UserWarning",  # torch.compile on macOS arm64
+    # raised inside torch.compile on torch 2.13+ (nequip, orb), not by the model code
+    'ignore:`isinstance\(treespec, LeafSpec\)` is deprecated:FutureWarning',
+    "ignore:The .grad attribute of a Tensor that is not a leaf Tensor:UserWarning",
 ]
 testpaths = ["tests", "torch_sim"]
 markers = [
