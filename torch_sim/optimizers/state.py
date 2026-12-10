@@ -63,38 +63,15 @@ class BFGSState(OptimState):
         hessian: Hessian matrix [n_systems, dim, dim] where dim = 3*max_atoms
             for position-only or 3*max_atoms + 9 with cell filter.
             May be padded when systems have different sizes.
-        prev_forces: Previous-step forces [n_atoms, 3]. For cell filter,
-            these are scaled forces (forces @ deform_grad) for ASE compatibility.
-        prev_positions: Previous-step positions [n_atoms, 3]. For cell filter,
-            these are fractional coordinates for ASE compatibility.
         alpha: Initial Hessian scale (stiffness) [n_systems]
         max_step: Maximum step size per atom [n_systems]
-        n_iter: Per-system iteration counter [n_systems] (int32)
-        atom_idx_in_system: Index of each atom within its system [n_atoms]
-        max_atoms: Atoms per system [n_systems] - used for size-binned eigendecomp
     """
 
     hessian: torch.Tensor
-    prev_forces: torch.Tensor
-    prev_positions: torch.Tensor
     alpha: torch.Tensor
     max_step: torch.Tensor
-    n_iter: torch.Tensor
-    atom_idx_in_system: torch.Tensor
-    max_atoms: torch.Tensor
 
-    _atom_attributes: ClassVar[set[str]] = {
-        "prev_forces",
-        "prev_positions",
-        "atom_idx_in_system",
-    }
-    _system_attributes: ClassVar[set[str]] = {
-        "hessian",
-        "alpha",
-        "max_step",
-        "n_iter",
-        "max_atoms",
-    }
+    _system_attributes: ClassVar[set[str]] = {"hessian", "alpha", "max_step"}
     # Attributes that need padding when concatenating different-sized systems
     _padded_system_attributes: ClassVar[set[str]] = {"hessian"}
 
@@ -109,10 +86,6 @@ class LBFGSState(OptimState):
     systems via `system_idx`.
 
     Attributes:
-        prev_forces: Previous-step forces [n_atoms, 3]. For cell filter,
-            these are scaled forces (forces @ deform_grad) for ASE compatibility.
-        prev_positions: Previous-step positions [n_atoms, 3]. For cell filter,
-            these are fractional coordinates for ASE compatibility.
         s_history: Displacement history [n_systems, h, max_atoms, 3] per-system.
             For cell filter: [n_systems, h, max_atoms + 3, 3] to include cell DOFs.
             May be padded when systems have different sizes.
@@ -121,28 +94,16 @@ class LBFGSState(OptimState):
             May be padded when systems have different sizes.
         step_size: Per-system fixed step size [n_systems]
         alpha: Initial inverse Hessian scale (stiffness) [n_systems]
-        n_iter: Per-system iteration counter [n_systems] (int32)
-        max_atoms: Atoms per system [n_systems] - used for size-binned operations
     """
 
-    prev_forces: torch.Tensor
-    prev_positions: torch.Tensor
     s_history: torch.Tensor
     y_history: torch.Tensor
     step_size: torch.Tensor
     alpha: torch.Tensor
-    n_iter: torch.Tensor
-    max_atoms: torch.Tensor  # [S] atoms per system for padding support
 
-    _atom_attributes: ClassVar[set[str]] = {
-        "prev_forces",
-        "prev_positions",
-    }
     _system_attributes: ClassVar[set[str]] = {
         "step_size",
         "alpha",
-        "n_iter",
-        "max_atoms",
         "s_history",
         "y_history",
     }

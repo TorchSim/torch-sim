@@ -27,26 +27,17 @@ FORCES = torch.tensor([[0.1, -0.2, 0.3], [-0.1, 0.2, -0.3]], dtype=F64)
             BFGSState,
             {
                 "hessian": torch.eye(6, dtype=F64).unsqueeze(0),
-                "prev_forces": FORCES.clone(),
-                "prev_positions": POSITIONS.clone(),
                 "alpha": torch.tensor([70.0], dtype=F64),
                 "max_step": torch.tensor([0.2], dtype=F64),
-                "n_iter": torch.tensor([0], dtype=torch.int32),
-                "atom_idx_in_system": torch.arange(2),
-                "max_atoms": torch.tensor([2]),
             },
         ),
         (
             LBFGSState,
             {
-                "prev_forces": FORCES.clone(),
-                "prev_positions": POSITIONS.clone(),
                 "s_history": torch.zeros((1, 0, 2, 3), dtype=F64),  # [S, H, M, 3]
                 "y_history": torch.zeros((1, 0, 2, 3), dtype=F64),
                 "step_size": torch.tensor([1.0], dtype=F64),
                 "alpha": torch.tensor([70.0], dtype=F64),
-                "n_iter": torch.tensor([0], dtype=torch.int32),
-                "max_atoms": torch.tensor([2]),
             },
         ),
     ],

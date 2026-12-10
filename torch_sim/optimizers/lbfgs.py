@@ -21,7 +21,6 @@ from torch_sim.optimizers.cell_filters import (
     _broadcast_param,
     _compute_atom_idx,
     _init_optim_state,
-    _init_prev_frame,
     _update_from_model,
     check_filter_kwargs,
 )
@@ -95,15 +94,13 @@ def lbfgs_init(
     # Per-system history, cell DOFs extend it by 3 "virtual atoms" per system
     history_size = int(counts.max().item()) + (3 if cell_filter is not None else 0)
 
-    lbfgs_state = _init_optim_state(
+    return _init_optim_state(
         state,
         model,
         model_output,
         (LBFGSState, CellLBFGSState),
         cell_filter,
         filter_kwargs,
-        prev_forces=model_output["forces"].clone(),  # [N, 3]
-        prev_positions=state.positions.clone(),  # [N, 3]
         s_history=torch.zeros(
             (n_systems, 0, history_size, 3), device=device, dtype=dtype
         ),
@@ -121,11 +118,7 @@ def lbfgs_init(
             dtype=dtype,
             name="alpha",
         ),
-        n_iter=torch.zeros((n_systems,), device=device, dtype=torch.int32),
-        max_atoms=counts.clone(),  # [S] atoms per system for padding
     )
-    _init_prev_frame(lbfgs_state)
-    return lbfgs_state
 
 
 def lbfgs_step(  # noqa: PLR0915
@@ -192,7 +185,9 @@ def lbfgs_step(  # noqa: PLR0915
         return padded
 
     # Valid atom mask for per-system operations, extended by the cell DOFs: [S, M_ext]
-    ext_mask = torch.arange(max_atoms, device=device)[None] < state.max_atoms[:, None]
+    ext_mask = (
+        torch.arange(max_atoms, device=device)[None] < state.n_atoms_per_system[:, None]
+    )
     if is_cell_state:
         cell_mask = torch.ones((n_systems, 3), device=device, dtype=torch.bool)
         ext_mask = torch.cat([ext_mask, cell_mask], dim=1)
@@ -264,26 +259,23 @@ def lbfgs_step(  # noqa: PLR0915
     step_positions = step[:, :max_atoms][state.system_idx, atom_idx]  # [N, 3]
 
     if is_cell_state:
-        # Store prev_cell_positions BEFORE the cell step so that the history update
-        # computes s_new_cell = resynced_current - start_of_step, correctly capturing
-        # the actual cell displacement. prev_cell_forces comes from
-        # compute_cell_forces which already uses the adjusted cell.
-        state.prev_cell_positions = state.cell_positions.clone()  # [S, 3, 3]
-        state.prev_cell_forces = state.cell_forces.clone()  # [S, 3, 3]
+        # The cell positions and forces at the start of the step, so that the history
+        # gets the cell displacement that the constraints and resync actually leave
+        prev_cell_positions = state.cell_positions  # [S, 3, 3]
+        prev_cell_forces = state.cell_forces  # [S, 3, 3]
         _apply_cell_step(state, step[:, max_atoms:])
 
         # As ASE's pos0 and forces0: the reference-frame positions, which the cell
         # step leaves unchanged, and the gradient at the start of the step, i.e. the
         # old forces under the old deformation gradient
-        state.prev_positions = state.frac_positions()  # [N, 3]
-        state.prev_forces = forces_scaled  # [N, 3]
+        prev_positions = state.frac_positions()  # [N, 3]
+        prev_forces = forces_scaled  # [N, 3]
 
         # Apply position step in fractional space, then convert to Cartesian
         new_frac = frac_positions + step_positions  # [N, 3]
         state.set_constrained_positions(state.positions_from_frac(new_frac))  # [N, 3]
     else:
-        state.prev_positions = state.positions.clone()  # [N, 3]
-        state.prev_forces = state.forces.clone()  # [N, 3]
+        prev_positions, prev_forces = state.positions, state.forces  # [N, 3]
         state.set_constrained_positions(state.positions + step_positions)  # [N, 3]
 
     _update_from_model(state, model)
@@ -293,13 +285,13 @@ def lbfgs_step(  # noqa: PLR0915
     if is_cell_state:
         new_positions = state.frac_positions()  # [N, 3]
         new_forces = state.deform_grad_forces()  # [N, 3]
-        s_new_cell = state.cell_positions - state.prev_cell_positions  # [S, 3, 3]
-        y_new_cell = state.prev_cell_forces - state.cell_forces  # [S, 3, 3]
+        s_new_cell = state.cell_positions - prev_cell_positions  # [S, 3, 3]
+        y_new_cell = prev_cell_forces - state.cell_forces  # [S, 3, 3]
     else:
         new_positions = state.positions  # [N, 3]
         new_forces = state.forces  # [N, 3]
-    s_new = pad(new_positions - state.prev_positions)  # [S, M, 3]
-    y_new = pad(state.prev_forces - new_forces)  # [S, M, 3]
+    s_new = pad(new_positions - prev_positions)  # [S, M, 3]
+    y_new = pad(prev_forces - new_forces)  # [S, M, 3]
     if is_cell_state:
         s_new = torch.cat([s_new, s_new_cell], dim=1)  # [S, M_ext, 3]
         y_new = torch.cat([y_new, y_new_cell], dim=1)  # [S, M_ext, 3]
@@ -313,8 +305,4 @@ def lbfgs_step(  # noqa: PLR0915
     state.y_history = torch.cat([state.y_history, y_new.unsqueeze(1)], dim=1)[
         :, n_drop:
     ].detach()
-    state.prev_positions = new_positions.clone()  # [N, 3] (fractional for cells)
-    state.prev_forces = new_forces.clone()  # [N, 3] (scaled for cells)
-    state.n_iter = state.n_iter + 1  # [S]
-
     return state

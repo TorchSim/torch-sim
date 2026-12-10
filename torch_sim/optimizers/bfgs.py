@@ -10,8 +10,6 @@ matrices are similarly padded to shape (n_systems, 3*max_atoms, 3*max_atoms).
 
 Note: When cell_filter is active, forces are transformed using the deformation gradient
 to work in the same scaled coordinate space as ASE's UnitCellFilter/FrechetCellFilter.
-The prev_forces and prev_positions are stored in the scaled/fractional space to match
-ASE's behavior.
 """
 
 from typing import TYPE_CHECKING, Any
@@ -24,7 +22,6 @@ from torch_sim.optimizers.cell_filters import (
     _broadcast_param,
     _compute_atom_idx,
     _init_optim_state,
-    _init_prev_frame,
     _update_from_model,
     check_filter_kwargs,
 )
@@ -85,7 +82,7 @@ def bfgs_init(
         n_systems, 1, 1
     ) * alpha_t.view(n_systems, 1, 1)  # [S, D, D] or [S, D_ext, D_ext]
 
-    bfgs_state = _init_optim_state(
+    return _init_optim_state(
         state,
         model,
         model_output,
@@ -93,18 +90,11 @@ def bfgs_init(
         cell_filter,
         filter_kwargs,
         hessian=hessian,
-        prev_forces=model_output["forces"].clone(),  # [N, 3]
-        prev_positions=state.positions.clone(),  # [N, 3]
         alpha=alpha_t,  # [S]
         max_step=_broadcast_param(
             max_step, n_systems, device=device, dtype=dtype, name="max_step"
         ),  # [S]
-        n_iter=torch.zeros((n_systems,), device=device, dtype=torch.int32),  # [S]
-        atom_idx_in_system=_compute_atom_idx(state.system_idx, n_systems),  # [N]
-        max_atoms=counts.clone(),  # [S] each system's atom count
     )
-    _init_prev_frame(bfgs_state)
-    return bfgs_state
 
 
 def bfgs_step(  # noqa: PLR0915
@@ -113,12 +103,9 @@ def bfgs_step(  # noqa: PLR0915
 ) -> "BFGSState | CellBFGSState":
     """Perform one BFGS optimization step.
 
-    Updates the Hessian estimate and moves atoms. If state is a CellBFGSState,
-    forces are transformed using the deformation gradient to work in the same
-    scaled coordinate space as ASE's cell filters (matching FIRE's approach).
-
-    For cell optimization, prev_positions are stored as fractional coordinates
-    and prev_forces as scaled forces, exactly matching ASE's pos0/forces0.
+    Moves the atoms, then updates the Hessian estimate with the step taken. If state
+    is a CellBFGSState, positions and forces are those of ASE's cell filters:
+    reference-frame positions and forces transformed by the deformation gradient.
 
     Shape notation:
         N = total atoms across all systems (n_atoms)
@@ -137,63 +124,38 @@ def bfgs_step(  # noqa: PLR0915
     n_systems = state.n_systems  # S
     is_cell_state = isinstance(state, CellBFGSState)
     # Derive global_max_atoms from hessian shape
-    global_max_atoms = (state.hessian.shape[1] - (9 if is_cell_state else 0)) // 3  # M
+    hessian_dim = state.hessian.shape[1]  # D or D_ext
+    global_max_atoms = (hessian_dim - (9 if is_cell_state else 0)) // 3  # M
     atom_dim = 3 * global_max_atoms  # D
+    n_atoms_per_system = state.n_atoms_per_system  # [S]
+    atom_idx = _compute_atom_idx(state.system_idx, n_systems)  # [N]
 
-    def pad(atom_values: torch.Tensor) -> torch.Tensor:
-        """Pack per-atom values into padded per-system rows, [N, 3] -> [S, D]."""
-        dense = atom_values.new_zeros(n_systems, global_max_atoms, 3)
-        dense[state.system_idx, state.atom_idx_in_system] = atom_values
-        return dense.reshape(n_systems, -1)
+    def extended() -> tuple[torch.Tensor, torch.Tensor]:
+        """Positions and forces as padded per-system rows, [S, D] or [S, D_ext].
 
-    if is_cell_state:
-        # prev_positions and prev_forces are stored fractional and scaled, as in ASE
-        forces_scaled = state.deform_grad_forces()  # [N, 3]
-        frac_positions = state.frac_positions()  # [N, 3]
-        # Extend with the cell DOFs: [S, D] + [S, 9] -> [S, D_ext]
-        pos_new = torch.cat([pad(frac_positions), state.cell_positions.flatten(1)], dim=1)
-        forces_new = torch.cat([pad(forces_scaled), state.cell_forces.flatten(1)], dim=1)
-        pos_old = torch.cat(
-            [pad(state.prev_positions), state.prev_cell_positions.flatten(1)], dim=1
+        With a cell filter these are ASE's filter coordinates: reference-frame
+        positions and ``forces @ deform_grad``, followed by the cell DOFs.
+        """
+        cell_state = state if isinstance(state, CellBFGSState) else None
+        atom_values = (
+            (state.positions, state.forces)
+            if cell_state is None
+            else (cell_state.frac_positions(), cell_state.deform_grad_forces())
         )
-        forces_old = torch.cat(
-            [pad(state.prev_forces), state.prev_cell_forces.flatten(1)], dim=1
-        )
-    else:
-        pos_new, forces_new = pad(state.positions), pad(state.forces)  # [S, D]
-        pos_old, forces_old = pad(state.prev_positions), pad(state.prev_forces)
+        rows = []
+        for values in atom_values:
+            dense = values.new_zeros(n_systems, global_max_atoms, 3)
+            dense[state.system_idx, atom_idx] = values
+            rows.append(dense.reshape(n_systems, -1))
+        if cell_state is not None:
+            cell_rows = (cell_state.cell_positions, cell_state.cell_forces)
+            rows = [
+                torch.cat([row, cell.flatten(1)], dim=1)
+                for row, cell in zip(rows, cell_rows, strict=True)
+            ]
+        return rows[0], rows[1]
 
-    # Calculate displacements and force changes
-    # dim = D or D_ext depending on cell_state
-    dpos = pos_new - pos_old  # [S, dim]
-    dforces = forces_new - forces_old  # [S, dim]
-
-    # Identify systems with significant movement
-    max_disp = torch.max(torch.abs(dpos), dim=1).values  # [S]
-    update_mask = max_disp >= BFGS_EPS  # [S] bool
-
-    # Update Hessian for active systems (BFGS update formula)
-    if update_mask.any():
-        idx = update_mask
-        H = state.hessian[idx]  # [S_active, dim, dim]
-
-        dp = dpos[idx].unsqueeze(2)  # [S_active, dim, 1]
-        df = dforces[idx].unsqueeze(2)  # [S_active, dim, 1]
-
-        # a = dp^T @ df: [S_active, 1, dim] @ [S_active, dim, 1] -> [S_active, 1, 1]
-        a = torch.bmm(dp.transpose(1, 2), df).squeeze(2)  # [S_active, 1]
-        # dg = H @ dp: [S_active, dim, dim] @ [S_active, dim, 1] -> [S_active, dim, 1]
-        dg = torch.bmm(H, dp)  # [S_active, dim, 1]
-        # b = dp^T @ dg: [S_active, 1, dim] @ [S_active, dim, 1] -> [S_active, 1, 1]
-        b = torch.bmm(dp.transpose(1, 2), dg).squeeze(2)  # [S_active, 1]
-
-        # term1 = df @ df^T / a: [S_active, dim, dim]
-        term1 = torch.bmm(df, df.transpose(1, 2)) / (a.unsqueeze(2) + 1e-30)
-        # term2 = dg @ dg^T / b: [S_active, dim, dim]
-        term2 = torch.bmm(dg, dg.transpose(1, 2)) / (b.unsqueeze(2) + 1e-30)
-
-        state.hessian[idx] = H - term1 - term2  # [S_active, dim, dim]
-        state.hessian = state.hessian.detach()
+    pos_old, forces_old = extended()  # [S, dim]
 
     # Calculate step direction using eigendecomposition
     # step = V @ (|omega|^-1) @ V^T @ forces (pseudo-inverse via eigendecomposition)
@@ -202,7 +164,6 @@ def bfgs_step(  # noqa: PLR0915
     # in a descent direction even if the Hessian approximation has negative eigenvalues.
 
     # Size-binned eigendecomposition: group systems by actual Hessian size
-    hessian_dim = state.hessian.shape[1]
     step_dense = torch.zeros(
         n_systems, hessian_dim, device=state.device, dtype=state.dtype
     )  # [S, dim]
@@ -210,19 +171,19 @@ def bfgs_step(  # noqa: PLR0915
     # Get unique sizes and process each group with batched eigendecomp
     # TODO(AG): If we sort and get the sizes before hand we can reduce the
     # python loop overhead.
-    for size in state.max_atoms.unique():
+    for size in n_atoms_per_system.unique():
         dof_idx = torch.arange(int(3 * size.item()), device=state.device)  # [d]
         if is_cell_state:
             # Cell DOFs follow the padded atom block, not this system's atoms
             cell_idx = torch.arange(atom_dim, atom_dim + 9, device=state.device)  # [9]
             dof_idx = torch.cat([dof_idx, cell_idx])  # [d]
-        indices = (state.max_atoms == size).nonzero(as_tuple=True)[0]  # [G]
+        indices = (n_atoms_per_system == size).nonzero(as_tuple=True)[0]  # [G]
 
         # Extract actual-sized Hessians and forces for this group in one gather
         H_group = state.hessian[
             indices[:, None, None], dof_idx[:, None], dof_idx
         ]  # [G, d, d]
-        f_group = forces_new[indices[:, None], dof_idx]  # [G, d]
+        f_group = forces_old[indices[:, None], dof_idx]  # [G, d]
 
         # Batched eigendecomposition on actual size (no padding overhead)
         omega, V = torch.linalg.eigh(H_group)  # omega: [G, d], V: [G, d, d]
@@ -254,15 +215,11 @@ def bfgs_step(  # noqa: PLR0915
     # Unpack dense step to flat: [S, M, 3] -> [N, 3]
     step_pos = step_pos * scale.unsqueeze(1)  # [S, D]
     flat_step = step_pos.view(n_systems, global_max_atoms, 3)[
-        state.system_idx, state.atom_idx_in_system
+        state.system_idx, atom_idx
     ]  # [N, 3]
 
-    # Save previous state for next Hessian update
     if is_cell_state:
-        state.prev_positions = frac_positions.clone()  # [N, 3] (fractional)
-        state.prev_forces = forces_scaled.clone()  # [N, 3] (scaled)
-        state.prev_cell_positions = state.cell_positions.clone()  # [S, 3, 3]
-        state.prev_cell_forces = state.cell_forces.clone()  # [S, 3, 3]
+        frac_positions = state.frac_positions()  # [N, 3]
         dr_cell = (step_cell * scale.unsqueeze(1)).view(n_systems, 3, 3)
         _apply_cell_step(state, dr_cell)
         # Apply position step in fractional space, then convert to Cartesian
@@ -270,10 +227,35 @@ def bfgs_step(  # noqa: PLR0915
             state.positions_from_frac(frac_positions + flat_step)
         )
     else:
-        state.prev_positions = state.positions.clone()  # [N, 3]
-        state.prev_forces = state.forces.clone()  # [N, 3]
         state.set_constrained_positions(state.positions + flat_step)  # [N, 3]
 
     _update_from_model(state, model)
-    state.n_iter += 1
+
+    # BFGS update of the Hessian with the displacement and force change of this step,
+    # for systems that moved
+    pos_new, forces_new = extended()  # [S, dim]
+    dpos = pos_new - pos_old  # [S, dim]
+    dforces = forces_new - forces_old  # [S, dim]
+    update_mask = torch.max(torch.abs(dpos), dim=1).values >= BFGS_EPS  # [S] bool
+    if update_mask.any():
+        idx = update_mask
+        H = state.hessian[idx]  # [S_active, dim, dim]
+
+        dp = dpos[idx].unsqueeze(2)  # [S_active, dim, 1]
+        df = dforces[idx].unsqueeze(2)  # [S_active, dim, 1]
+
+        # a = dp^T @ df: [S_active, 1, dim] @ [S_active, dim, 1] -> [S_active, 1, 1]
+        a = torch.bmm(dp.transpose(1, 2), df).squeeze(2)  # [S_active, 1]
+        # dg = H @ dp: [S_active, dim, dim] @ [S_active, dim, 1] -> [S_active, dim, 1]
+        dg = torch.bmm(H, dp)  # [S_active, dim, 1]
+        # b = dp^T @ dg: [S_active, 1, dim] @ [S_active, dim, 1] -> [S_active, 1, 1]
+        b = torch.bmm(dp.transpose(1, 2), dg).squeeze(2)  # [S_active, 1]
+
+        # term1 = df @ df^T / a: [S_active, dim, dim]
+        term1 = torch.bmm(df, df.transpose(1, 2)) / (a.unsqueeze(2) + 1e-30)
+        # term2 = dg @ dg^T / b: [S_active, dim, dim]
+        term2 = torch.bmm(dg, dg.transpose(1, 2)) / (b.unsqueeze(2) + 1e-30)
+
+        state.hessian[idx] = H - term1 - term2  # [S_active, dim, dim]
+        state.hessian = state.hessian.detach()
     return state

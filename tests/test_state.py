@@ -899,13 +899,6 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
         "energy": torch.zeros(1),
         "stress": torch.zeros(1, 3, 3),
     }
-    prev = {
-        "prev_forces": torch.zeros(n_atoms, 3),
-        "prev_positions": torch.zeros(n_atoms, 3),
-        "alpha": torch.ones(1),
-        "n_iter": torch.zeros(1, dtype=torch.int32),
-        "max_atoms": torch.tensor([n_atoms]),
-    }
     kwargs_by_cls: dict[type[SimState], dict[str, typing.Any]] = {
         SimState: {},
         MDState: md,
@@ -941,18 +934,17 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
             "n_pos": torch.tensor([0]),
         },
         BFGSState: optim
-        | prev
         | {
             "hessian": torch.eye(n_atoms * 3).unsqueeze(0),
+            "alpha": torch.ones(1),
             "max_step": torch.tensor([0.2]),
-            "atom_idx_in_system": torch.arange(n_atoms),
         },
         LBFGSState: optim
-        | prev
         | {
             "s_history": torch.zeros(1, history, n_atoms, 3),
             "y_history": torch.zeros(1, history, n_atoms, 3),
             "step_size": torch.tensor([0.1]),
+            "alpha": torch.ones(1),
         },
         SwapMCState: {
             "energy": torch.zeros(1),

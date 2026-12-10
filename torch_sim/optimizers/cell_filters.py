@@ -16,7 +16,6 @@ from typing import Any, ClassVar
 import torch
 
 import torch_sim.math as tsm
-from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers.state import BFGSState, FireState, LBFGSState, OptimState
 from torch_sim.state import DEFERRED, DeformGradMixin, SimState
@@ -202,8 +201,6 @@ def _init_cell_filter(
     state.cell_factor = _setup_cell_factor(state, cell_factor, device, dtype)
     pressure = scalar_pressure * torch.eye(3, device=device, dtype=dtype)
     state.pressure = pressure.unsqueeze(0).expand(n_systems, -1, -1)
-    cell_masses = _sum_per_system(state.masses, state.system_idx, n_systems)
-    state.cell_masses = cell_masses.unsqueeze(-1).expand(-1, 3)
     state.hydrostatic_strain = hydrostatic_strain
     state.constant_volume = constant_volume
     state.reference_cell = state.cell.clone()
@@ -415,15 +412,6 @@ def _update_from_model(state: OptimState, model: ModelInterface) -> None:
         compute_cell_forces(model_output, state)
 
 
-def _init_prev_frame(state: BFGSState | LBFGSState) -> None:
-    """Move a cell state's raw prev_* to the reference frame, as ASE's pos0, forces0."""
-    if isinstance(state, CellBFGSState | CellLBFGSState):
-        state.prev_positions = state.frac_positions()  # [N, 3]
-        state.prev_forces = state.deform_grad_forces(state.prev_forces)  # [N, 3]
-        state.prev_cell_positions = state.cell_positions.clone()  # [S, 3, 3]
-        state.prev_cell_forces = state.cell_forces.clone()  # [S, 3, 3]
-
-
 CellFilterFuncs = tuple[Callable[..., None], Callable[..., None]]  # (init_fn, update_fn)
 
 CELL_FILTER_REGISTRY: dict[CellFilter, CellFilterFuncs] = {
@@ -460,14 +448,12 @@ class CellOptimState(OptimState, DeformGradMixin):
     frechet_method: str | None = None
     cell_positions: torch.Tensor = DEFERRED
     cell_forces: torch.Tensor = DEFERRED
-    cell_masses: torch.Tensor = DEFERRED
 
     _system_attributes: ClassVar[set[str]] = {
         "cell_factor",
         "pressure",
         "cell_positions",
         "cell_forces",
-        "cell_masses",
         "cell_filter",
     }
     _global_attributes: ClassVar[set[str]] = {
@@ -538,12 +524,6 @@ class CellBFGSState(CellOptimState, BFGSState):
     extended coordinate space (positions + cell DOFs).
     """
 
-    # Previous cell state for Hessian update
-    prev_cell_positions: torch.Tensor = DEFERRED
-    prev_cell_forces: torch.Tensor = DEFERRED
-
-    _system_attributes: ClassVar[set[str]] = {"prev_cell_positions", "prev_cell_forces"}
-
 
 @dataclass(kw_only=True)
 class CellLBFGSState(CellOptimState, LBFGSState):
@@ -553,12 +533,6 @@ class CellLBFGSState(CellOptimState, LBFGSState):
     optimization of atomic positions and unit cell parameters using a unified
     extended coordinate space (positions + cell DOFs).
     """
-
-    # Previous cell state for history update
-    prev_cell_positions: torch.Tensor = DEFERRED
-    prev_cell_forces: torch.Tensor = DEFERRED
-
-    _system_attributes: ClassVar[set[str]] = {"prev_cell_positions", "prev_cell_forces"}
 
 
 AnyCellState = CellFireState | CellOptimState | CellBFGSState | CellLBFGSState

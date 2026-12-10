@@ -247,9 +247,10 @@ def _vv_fire_step[T: "FireState | CellFireState"](
     state.velocities += 0.5 * atom_wise_dt * state.forces / state.masses.unsqueeze(-1)
     if is_cell_state:
         cell_wise_dt = state.dt[state.group_idx].view(n_systems, 1, 1)
-        state.cell_velocities += (
-            0.5 * cell_wise_dt * state.cell_forces / state.cell_masses.unsqueeze(-1)
-        )
+        # the cell DOFs carry the mass of their system
+        cell_masses = _sum_per_system(state.masses, state.system_idx, n_systems)
+        half_kick = 0.5 * cell_wise_dt / cell_masses.view(n_systems, 1, 1)
+        state.cell_velocities += half_kick * state.cell_forces
 
     # Position update, then the cell update scales the atoms with the cell
     state.set_constrained_positions(state.positions + atom_wise_dt * state.velocities)
@@ -261,9 +262,7 @@ def _vv_fire_step[T: "FireState | CellFireState"](
     # Second half of velocity update
     state.velocities += 0.5 * atom_wise_dt * state.forces / state.masses.unsqueeze(-1)
     if is_cell_state:
-        state.cell_velocities += (
-            0.5 * cell_wise_dt * state.cell_forces / state.cell_masses.unsqueeze(-1)
-        )
+        state.cell_velocities += half_kick * state.cell_forces
 
     pos_mask_system = _group_power(state, state.forces, atom_group_idx) > 0.0
     neg_mask_system = ~pos_mask_system

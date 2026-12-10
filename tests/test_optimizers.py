@@ -1048,8 +1048,8 @@ def test_lbfgs_history_is_capped(
         ts.lbfgs_step(state, lj_model, max_step=torch.ones(2, dtype=DTYPE))
 
 
-def test_lbfgs_prev_cell_positions_stored_before_step(lj_model: ModelInterface) -> None:
-    """prev_cell_positions captures start-of-step, prev_positions use adjusted frame."""
+def test_lbfgs_history_gets_resynced_cell_displacement(lj_model: ModelInterface) -> None:
+    """The cell rows of an L-BFGS (s, y) pair hold the displacement constraints leave."""
     atoms = bulk("Ti", "hcp", a=2.95, c=4.68).repeat([2, 2, 2])
     state = ts.io.atoms_to_state(atoms, lj_model.device, lj_model.dtype)
     constraint = FixSymmetry.from_state(state, symprec=0.01)
@@ -1064,25 +1064,11 @@ def test_lbfgs_prev_cell_positions_stored_before_step(lj_model: ModelInterface) 
     opt_state = ts.lbfgs_step(state=opt_state, model=lj_model)
     assert isinstance(opt_state, CellLBFGSState)
 
-    # prev_cell_positions is the start-of-step value, not the post-resync one, which
-    # would make s_new_cell zero on this compressed structure
-    torch.testing.assert_close(
-        opt_state.prev_cell_positions, cell_pos_before, rtol=1e-5, atol=1e-6
-    )
-    assert not torch.allclose(
-        opt_state.prev_cell_positions, opt_state.cell_positions, atol=1e-6
-    )
-
-    # prev_positions are fractional coordinates in the adjusted cell frame
-    cur_deform_grad = torch.linalg.solve(
-        opt_state.reference_cell.mT, opt_state.row_vector_cell
-    ).mT
-    expected_prev = torch.linalg.solve(
-        cur_deform_grad[opt_state.system_idx], opt_state.positions.unsqueeze(-1)
-    ).squeeze(-1)
-    torch.testing.assert_close(
-        opt_state.prev_positions, expected_prev, rtol=1e-5, atol=1e-5
-    )
+    # measured from the start-of-step cell positions to the resynced ones, which is
+    # non-zero on this compressed structure
+    cell_displacement = opt_state.cell_positions - cell_pos_before
+    assert cell_displacement.abs().max() > 1e-6
+    assert torch.equal(opt_state.s_history[:, -1, state.n_atoms :], cell_displacement)
 
 
 @pytest.mark.parametrize("cell_filter", [ts.CellFilter.unit, ts.CellFilter.frechet])
