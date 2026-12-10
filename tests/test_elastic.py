@@ -44,21 +44,47 @@ def test_calculate_elastic_tensor_requires_full_pbc(
 ) -> None:
     """Elastic tensor calculation rejects systems that are not fully periodic."""
     with pytest.raises(ValueError, match="fully periodic"):
-        # plain SimState on purpose: the PBC check runs before stress is needed
-        calculate_elastic_tensor(benzene_sim_state, lj_model)  # ty: ignore[invalid-argument-type]
+        calculate_elastic_tensor(benzene_sim_state, lj_model)
 
 
-def test_calculate_elastic_tensor_state_dtype_differs_from_model(
-    lj_model: LennardJonesModel,
-) -> None:
-    """A float32 state with a float64 model gives the float64 tensor in float32."""
-    atoms = bulk("Ar", "fcc", a=5.26, cubic=True)
-    state = ts.fire_init(ts.initialize_state(atoms, DEVICE, torch.float64), lj_model)
-    elastic_64 = calculate_elastic_tensor(state, lj_model)
-    elastic_32 = calculate_elastic_tensor(state.to(dtype=torch.float32), lj_model)
+def test_calculate_elastic_tensor_of_a_batch(lj_model: LennardJonesModel) -> None:
+    """A batch of plain states gives each system's tensor for its own Bravais type and
+    reference pressure, and a float32 state with a float64 model a float32 tensor."""
+    cases = [  # the second crystal is compressed, so its reference pressure counts
+        (bulk("Ar", "fcc", a=5.26, cubic=True), BravaisType.CUBIC),
+        (bulk("Ar", "fcc", a=5.0, cubic=True), BravaisType.TRICLINIC),
+        (bulk("Ar", "hcp", a=3.8, c=6.2), BravaisType.HEXAGONAL),
+    ]
+    states = [ts.initialize_state(atoms, DEVICE, torch.float64) for atoms, _ in cases]
+    bravais_types = [bravais_type for _, bravais_type in cases]
+    batch = ts.concatenate_states(states)
+    elastic_64 = calculate_elastic_tensor(batch, lj_model, bravais_type=bravais_types)
+    assert elastic_64.shape == (3, 6, 6)
+    for system_idx, (state, bravais_type) in enumerate(
+        zip(states, bravais_types, strict=True)
+    ):
+        single = calculate_elastic_tensor(state, lj_model, bravais_type=bravais_type)
+        # an optimizer state gives the same tensor, its own stress is not used
+        opt_state = ts.fire_init(state, lj_model)
+        opt_state.stress = opt_state.stress + 1.0
+        from_opt_state = calculate_elastic_tensor(
+            opt_state, lj_model, bravais_type=bravais_type
+        )
+        # measured differences are 0, the tolerance allows for a different summation
+        # order in the batched model call on entries up to 0.08 eV/A^3
+        for tensor in (elastic_64[system_idx : system_idx + 1], from_opt_state):
+            torch.testing.assert_close(tensor, single, rtol=0, atol=1e-12)
+    assert elastic_64[0].abs().max() > 0.02
+    assert (elastic_64[1] - elastic_64[0]).abs().max() > 0.01
+
+    elastic_32 = calculate_elastic_tensor(
+        batch.to(dtype=torch.float32), lj_model, bravais_type=bravais_types
+    )
     assert elastic_32.dtype == torch.float32
     # float32 strains: 2.8e-8 max difference measured on entries up to 0.028 eV/A^3
-    torch.testing.assert_close(elastic_32.double(), elastic_64, rtol=0, atol=1e-7)
+    torch.testing.assert_close(elastic_32[0].double(), elastic_64[0], rtol=0, atol=1e-7)
+    with pytest.raises(ValueError, match="bravais_type must have 3 values, got 2"):
+        calculate_elastic_tensor(batch, lj_model, bravais_type=bravais_types[:2])
 
 
 @pytest.mark.parametrize(
@@ -339,7 +365,7 @@ def test_elastic_tensor_symmetries(
     assert get_bravais_type(state) == expected_bravais_type, "relaxed"
 
     C_symmetric, C_triclinic = (
-        calculate_elastic_tensor(state=state, model=mace_model, bravais_type=bravais)
+        calculate_elastic_tensor(state=state, model=mace_model, bravais_type=bravais)[0]
         * UnitConversion.eV_per_Ang3_to_GPa
         for bravais in (expected_bravais_type, BravaisType.TRICLINIC)
     )
@@ -361,7 +387,7 @@ def test_copper_elastic_properties(
     elastic_tensor = (
         calculate_elastic_tensor(
             state=state, model=mace_model, bravais_type=get_bravais_type(state)
-        )
+        )[0]
         * UnitConversion.eV_per_Ang3_to_GPa
     )
     moduli = calculate_elastic_moduli(elastic_tensor)

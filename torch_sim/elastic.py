@@ -18,6 +18,8 @@ Online Resources:
   https://docs.materialsproject.org/methodology/elasticity/
 """
 
+import itertools
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,7 +29,6 @@ import torch
 import torch_sim as ts
 from torch_sim.autobatching import BinningAutoBatcher
 from torch_sim.models.interface import ModelInterface
-from torch_sim.optimizers import OptimState
 from torch_sim.state import SimState, require_full_pbc
 from torch_sim.typing import BravaisType
 
@@ -526,22 +527,30 @@ def get_elastic_tensor_from_coeffs(  # noqa: C901, PLR0915
 
 
 def calculate_elastic_tensor(
-    state: OptimState,
+    state: SimState,
     model: ModelInterface,
     *,
-    bravais_type: BravaisType = BravaisType.TRICLINIC,
+    bravais_type: BravaisType | Sequence[BravaisType] = BravaisType.TRICLINIC,
     max_strain_normal: float = 0.01,
     max_strain_shear: float = 0.06,
     n_deform: int = 5,
     autobatcher: BinningAutoBatcher | bool = False,
     pbar: bool | dict[str, Any] = False,
 ) -> torch.Tensor:
-    """Calculate the elastic tensor of a structure.
+    """Calculate the elastic tensors of the systems of a state.
+
+    The stresses of every system's deformed cells and of its undeformed reference
+    come from one batched static calculation, so ``state`` can be any ``SimState``
+    and needs no stress of its own.
 
     Args:
+        state: SimState containing the reference structures, usually relaxed ones
         model: Model to use for stress calculation
-        state: SimState containing the reference structure
-        bravais_type: Bravais type of the structure
+        bravais_type: Bravais type of the structures, or one per system. It sets the
+            deformations applied and the symmetry the fit imposes. The default
+            triclinic fit is valid for every crystal. :func:`get_bravais_type` detects
+            a type from the lattice alone, so check that the atomic basis shares the
+            lattice symmetry before relying on it.
         max_strain_normal: Maximum normal strain
         max_strain_shear: Maximum shear strain
         n_deform: Number of deformations
@@ -553,40 +562,65 @@ def calculate_elastic_tensor(
             If a dict, passed as kwargs to tqdm. Defaults to False.
 
     Returns:
-        torch.Tensor: Elastic tensor
+        torch.Tensor: Elastic tensors in Voigt notation, shape (n_systems, 6, 6)
     """
     require_full_pbc(state, "Elastic tensor calculation")
     if not model.compute_stress:
         raise ValueError("Model must compute stress for elastic tensor calculation")
+    n_systems = state.n_systems
+    if isinstance(bravais_type, str):
+        bravais_types = [BravaisType(bravais_type)] * n_systems
+    else:
+        bravais_types = [BravaisType(system_type) for system_type in bravais_type]
+    if len(bravais_types) != n_systems:
+        raise ValueError(
+            f"bravais_type must have {n_systems} values, got {len(bravais_types)}"
+        )
 
-    deformations = get_elementary_deformations(
-        state,
-        n_deform=n_deform,
-        max_strain_normal=max_strain_normal,
-        max_strain_shear=max_strain_shear,
-        bravais_type=bravais_type,
-    )
-    ref_pressure = -torch.trace(state.stress.squeeze()) / 3
+    # plain states: optimizer or MD attributes play no role in the static calculation
+    systems = SimState.from_state(state).split()
+    deformations = [
+        get_elementary_deformations(
+            system,
+            n_deform=n_deform,
+            max_strain_normal=max_strain_normal,
+            max_strain_shear=max_strain_shear,
+            bravais_type=system_type,
+        )
+        for system, system_type in zip(systems, bravais_types, strict=True)
+    ]
 
-    # Stresses of all deformations from one batched static calculation
+    # Stresses of all references and deformations from one batched static calculation
     properties_list = ts.static(
-        system=ts.concatenate_states(deformations),
+        system=ts.concatenate_states([*systems, *itertools.chain(*deformations)]),
         model=model,
         autobatcher=autobatcher,
         pbar=pbar,
     )
     # static runs on the model's device and dtype, the fit on the state's
-    stresses = torch.stack(
-        [
-            full_3x3_to_voigt_6_stress(props["stress"].squeeze())
-            for props in properties_list
-        ]
-    ).to(device=state.device, dtype=state.dtype)
-
-    C_ij, _residuals = get_elastic_coeffs(
-        state, deformations, stresses, ref_pressure, bravais_type
+    stresses = torch.stack([props["stress"].squeeze() for props in properties_list]).to(
+        device=state.device, dtype=state.dtype
     )
-    return get_elastic_tensor_from_coeffs(C_ij, bravais_type)
+
+    elastic_tensors = []
+    n_done = n_systems
+    for system_idx, (system, system_type) in enumerate(
+        zip(systems, bravais_types, strict=True)
+    ):
+        n_deformations = len(deformations[system_idx])
+        deformed_stresses = torch.stack(
+            [
+                full_3x3_to_voigt_6_stress(stress)
+                for stress in stresses[n_done : n_done + n_deformations]
+            ]
+        )
+        n_done += n_deformations
+        ref_pressure = -torch.trace(stresses[system_idx]) / 3
+        C_ij, _residuals = get_elastic_coeffs(
+            system, deformations[system_idx], deformed_stresses, ref_pressure, system_type
+        )
+        elastic_tensors.append(get_elastic_tensor_from_coeffs(C_ij, system_type))
+    return torch.stack(elastic_tensors)
 
 
 def calculate_elastic_moduli(
