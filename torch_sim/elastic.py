@@ -575,12 +575,13 @@ def calculate_elastic_tensor(
         autobatcher=autobatcher,
         pbar=pbar,
     )
+    # static runs on the model's device and dtype, the fit on the state's
     stresses = torch.stack(
         [
             full_3x3_to_voigt_6_stress(props["stress"].squeeze())
             for props in properties_list
         ]
-    )
+    ).to(device=state.device, dtype=state.dtype)
 
     C_ij, _residuals = get_elastic_coeffs(
         state, deformations, stresses, ref_pressure, bravais_type

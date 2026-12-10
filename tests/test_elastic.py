@@ -48,6 +48,19 @@ def test_calculate_elastic_tensor_requires_full_pbc(
         calculate_elastic_tensor(benzene_sim_state, lj_model)  # ty: ignore[invalid-argument-type]
 
 
+def test_calculate_elastic_tensor_state_dtype_differs_from_model(
+    lj_model: LennardJonesModel,
+) -> None:
+    """A float32 state with a float64 model gives the float64 tensor in float32."""
+    atoms = bulk("Ar", "fcc", a=5.26, cubic=True)
+    state = ts.fire_init(ts.initialize_state(atoms, DEVICE, torch.float64), lj_model)
+    elastic_64 = calculate_elastic_tensor(state, lj_model)
+    elastic_32 = calculate_elastic_tensor(state.to(dtype=torch.float32), lj_model)
+    assert elastic_32.dtype == torch.float32
+    # float32 strains: 2.8e-8 max difference measured on entries up to 0.028 eV/A^3
+    torch.testing.assert_close(elastic_32.double(), elastic_64, rtol=0, atol=1e-7)
+
+
 @pytest.mark.parametrize(
     ("axis", "size", "expected_component"),
     [

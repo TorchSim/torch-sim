@@ -234,14 +234,24 @@ def test_fire_group_of_copies_relaxes_like_one_copy(
             dt_start=dt_start,
             cell_filter=cell_filter,
         )
-        first_step = None
-        for _ in range(10):
-            before = opt_state.positions.clone()
+        # ase_fire caps the step in its parameters: reference-frame positions and the
+        # cell positions, so measure the first step there rather than in Cartesians
+        assert isinstance(opt_state, CellOptimState)
+        frac, cell = opt_state.frac_positions(), opt_state.cell_positions.clone()
+        opt_state = ts.fire_step(
+            opt_state, lj_model, fire_flavor=fire_flavor, max_step=max_step
+        )
+        assert isinstance(opt_state, CellOptimState)
+        first_step = torch.cat(
+            [
+                (opt_state.frac_positions() - frac).flatten(),
+                (opt_state.cell_positions - cell).flatten(),
+            ]
+        )
+        for _ in range(9):
             opt_state = ts.fire_step(
                 opt_state, lj_model, fire_flavor=fire_flavor, max_step=max_step
             )
-            if first_step is None:
-                first_step = opt_state.positions - before
         return opt_state, first_step
 
     grouped, _ = relax(
@@ -254,7 +264,7 @@ def test_fire_group_of_copies_relaxes_like_one_copy(
         single_cap = max_steps[group_idx] / 2**0.5
         single, first_step = relax(state, dt_start, single_cap)
         if fire_flavor == "ase_fire":  # the cap binds, shared by atoms and cell
-            assert first_step.norm().item() == pytest.approx(single_cap, rel=0.1)
+            assert first_step.norm().item() == pytest.approx(single_cap, rel=1e-9)
         for copy_idx in (2 * group_idx, 2 * group_idx + 1):
             copy = grouped[copy_idx]
             torch.testing.assert_close(
