@@ -516,14 +516,9 @@ def _pad_batched_positions(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pad flat per-system positions and return the atom mask and offsets."""
     device = positions.device
-    n_systems = n_atoms.shape[0]
-    n_max = int(n_atoms.max().item())
-    offsets = torch.zeros(n_systems, dtype=torch.long, device=device)
-    if n_systems > 1:
-        offsets[1:] = torch.cumsum(n_atoms[:-1], dim=0)
-    pos_list = [positions[offsets[i] : offsets[i] + n_atoms[i]] for i in range(n_systems)]
-    batch_positions = pad_sequence(pos_list, batch_first=True, padding_value=0.0)
-    atom_mask = torch.arange(n_max, device=device).unsqueeze(0) < n_atoms.unsqueeze(1)
+    offsets = n_atoms.cumsum(0) - n_atoms
+    batch_positions = pad_sequence(positions.split(n_atoms.tolist()), batch_first=True)
+    atom_mask = torch.arange(batch_positions.shape[1], device=device) < n_atoms[:, None]
     return batch_positions, atom_mask, offsets
 
 
@@ -642,12 +637,6 @@ def unravel_3d(idx_linear: torch.Tensor, shape: torch.Tensor) -> torch.Tensor:
     return torch.stack([x, y, z], dim=-1)
 
 
-def _neighbor_bin_shifts_3d(device: torch.device) -> torch.Tensor:
-    """Return the 27 neighboring 3D bin offsets."""
-    dd = torch.tensor([0, 1, -1], dtype=torch.long, device=device)
-    return torch.cartesian_prod(dd, dd, dd)
-
-
 def _within_bin_position(sorted_bin: torch.Tensor) -> torch.Tensor:
     """Compute within-bin position for a sorted bin index tensor.
 
@@ -727,15 +716,8 @@ def _bin_linked_cell_images(
     n_bins_s_per_sys = torch.ceil(box_length / cutoff).clamp_min(1).long()  # (n_sys, 3)
     n_bins_s = n_bins_s_per_sys.max(dim=0).values  # (3,)
     n_bins = int(n_bins_s.prod().item())
-    box_diag_per_sys = n_bins_s_per_sys.to(dtype) * cutoff
-    scaled_pos = images_shifted / box_diag_per_sys.unsqueeze(1)
-    bin_3d = torch.floor(scaled_pos * n_bins_s_per_sys.to(dtype).unsqueeze(1)).to(
-        torch.long
-    )
-    bin_3d = bin_3d.clamp(
-        min=torch.zeros(3, device=device, dtype=torch.long),
-        max=(n_bins_s - 1),
-    )
+    bin_3d = torch.minimum(torch.floor(images_shifted / cutoff).long(), n_bins_s - 1)
+    bin_3d = bin_3d.clamp_min(0)
     bin_linear = ravel_3d(bin_3d, n_bins_s)  # (n_systems, n_shifts * max_atoms)
     # Sort-by-bin lets us scatter images into a dense (bin, slot) lookup table.
     safe_bin = torch.where(image_valid, bin_linear, torch.full_like(bin_linear, n_bins))
@@ -754,14 +736,9 @@ def _bin_linked_cell_images(
         (n_structure, n_bins * max_apb + 1), sentinel, dtype=torch.long, device=device
     )
     flat_target = sorted_bin_clamped * max_apb + within_pos
-    scatter_mask = sorted_valid & (within_pos < max_apb)
-    trash_idx = n_bins * max_apb
-    safe_target = torch.where(
-        scatter_mask, flat_target, torch.full_like(flat_target, trash_idx)
-    )
-    src_vals = torch.where(
-        scatter_mask, sorted_order, torch.full_like(sorted_order, sentinel)
-    )
+    # invalid images go to a trash slot past the last bin
+    safe_target = torch.where(sorted_valid, flat_target, n_bins * max_apb)
+    src_vals = torch.where(sorted_valid, sorted_order, sentinel)
     bin_id_j.scatter_(1, safe_target, src_vals)
     bin_id_j = bin_id_j[:, : n_bins * max_apb].view(
         n_structure, n_bins, max_apb
@@ -784,7 +761,8 @@ def _gather_linked_cell_candidates(
     zero_shift_idx = (shifts_idx_unique == 0).all(dim=1).nonzero(as_tuple=True)[0][0]
     orig_start = int(zero_shift_idx.item()) * n_max
     bin_index_i = bin_linear[:, orig_start : orig_start + n_max]
-    bin_shifts_27 = _neighbor_bin_shifts_3d(device)
+    dd = torch.tensor([0, 1, -1], device=device)
+    bin_shifts_27 = torch.cartesian_prod(dd, dd, dd)  # the 27 neighboring bin offsets
     n_nb = bin_shifts_27.shape[0]
     # Each central atom only needs images from its own bin and the 26 adjacent bins.
     i_bins_3d = unravel_3d(bin_index_i, n_bins_s)

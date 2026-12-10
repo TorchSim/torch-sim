@@ -186,6 +186,24 @@ def test_build_quadruplets_multi_input_triplets() -> None:
     assert (main[1][d_to_b] == 1).all()
 
 
+def test_build_quadruplets_two_internal_edges() -> None:
+    """Each quadruplet pairs d→b and c→a edges around the same internal edge."""
+    # q0 = 1→2 with d = 0, c = 5; q1 = 3→4 with d in {6, 8}, c = 7
+    main = torch.tensor([[0, 5, 6, 7, 8], [1, 2, 3, 4, 3]])
+    qint = torch.tensor([[1, 3], [2, 4]])
+    result = build_quadruplets(main, qint, 9, torch.zeros(5, 3), torch.zeros(2, 3))
+    d_to_b = result["d_to_b_edge"][result["quad_d_to_b_trip_idx"]]
+    central = result["b_to_a_edge"][result["quad_d_to_b_trip_idx"]]
+    quads = zip(
+        d_to_b.tolist(),
+        central.tolist(),
+        result["quad_c_to_a_edge"].tolist(),
+        strict=True,
+    )
+    # (d→b edge, internal edge, c→a edge)
+    assert set(quads) == {(0, 0, 1), (2, 1, 3), (4, 1, 3)}
+
+
 def test_build_quadruplets_empty() -> None:
     """Disconnected main and qint graphs produce zero quadruplets."""
     main_edge_index = torch.tensor([[0], [1]])

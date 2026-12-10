@@ -44,17 +44,25 @@ def test_inverse_box_invalid() -> None:
     "pbc", [*list(itertools.product([False, True], repeat=3)), True, False]
 )
 @pytest.mark.parametrize("pretty_translation", [True, False])
+@pytest.mark.parametrize("center", [(0.5, 0.5, 0.5), (0.0, 0.25, 0.9)])
 def test_wrap_positions_matches_ase(
-    *, pbc: bool | list[bool], pretty_translation: bool
+    *,
+    pbc: bool | list[bool],
+    pretty_translation: bool,
+    center: tuple[float, float, float],
 ) -> None:
     torch.manual_seed(42)
     positions = torch.randn(10, 3)
     cell = torch.eye(3) + 0.1 * torch.randn(3, 3)
     torch_result = tst.wrap_positions(
-        positions, cell, pbc=pbc, pretty_translation=pretty_translation
+        positions, cell, pbc=pbc, center=center, pretty_translation=pretty_translation
     )
     ase_result = ase_wrap_positions(
-        positions.numpy(), cell.numpy(), pbc=pbc, pretty_translation=pretty_translation
+        positions.numpy(),
+        cell.numpy(),
+        pbc=pbc,
+        center=center,
+        pretty_translation=pretty_translation,
     )
 
     np.testing.assert_allclose(torch_result.numpy(), ase_result, rtol=1e-6, atol=1e-6)
@@ -491,6 +499,15 @@ def test_minimum_image_displacement(
             torch.tensor([[3.0, 0.0, 0.0]]),
             torch.tensor([3.0]),
         ),
+        (  # explicit shifts are ignored without PBC
+            torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+            torch.eye(3) * 2.0,
+            False,
+            (torch.tensor([0]), torch.tensor([1])),
+            torch.tensor([[1.0, 0.0, 0.0]]),
+            torch.tensor([[1.0, 0.0, 0.0]]),
+            torch.tensor([1.0]),
+        ),
         (  # all pairs: dr[i, j] = r_j - r_i as for explicit pairs, inf self-distances
             torch.tensor([[0.0, 0.0, 0.0], [1.9, 0.0, 0.0]]),
             torch.eye(3) * 2.0,
@@ -804,3 +821,9 @@ def test_unwrap_positions(
     assert (wrapped_positions - reference).abs().max() > 1
     # measured max error 7e-15, from summing 50 steps of positions up to 10 A
     torch.testing.assert_close(unwrapped_positions, reference, rtol=0, atol=1e-12)
+
+
+def test_unwrap_positions_invalid_cell_shape() -> None:
+    """A single (3, 3) cell without a system axis raises a ValueError."""
+    with pytest.raises(ValueError, match="box must have shape"):
+        tst.unwrap_positions(torch.zeros(2, 1, 3), torch.eye(3), torch.zeros(1).long())
