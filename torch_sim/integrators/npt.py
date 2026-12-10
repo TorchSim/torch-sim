@@ -9,6 +9,7 @@ from typing import Any, ClassVar
 import torch
 
 import torch_sim as ts
+import torch_sim.math as tsm
 from torch_sim._duecredit import dcite
 from torch_sim.integrators.md import (
     EnergyArg,
@@ -1218,7 +1219,7 @@ def _crescale_triclinic_scaling(
     random_matrix_tilde = (
         random_matrix - torch.einsum("bii->b", random_matrix)[:, None, None] / 3 * I
     )
-    deformation_matrix = torch.matrix_exp(
+    deformation_matrix = tsm.matrix_exp(
         a_tilde * dt.view(-1, 1, 1)
         + prefactor_random_matrix[:, None, None] * random_matrix_tilde
     )

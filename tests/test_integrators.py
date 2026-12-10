@@ -1039,13 +1039,9 @@ def test_npt_per_system_dt(
                 step_fn(sub, dt=dt, **kwargs)
                 for sub, dt in zip(singles, dts, strict=True)
             ]
-        # batched 3x3 matrix_exp and inverse differ from single ones by a few ulp
-        tol = 1e-14 if "triclinic" in kind else 0
         for idx, single in enumerate(singles):
             for attr in ("positions", "momenta", "cell"):
-                torch.testing.assert_close(
-                    getattr(state[idx], attr), getattr(single, attr), rtol=tol, atol=tol
-                )
+                assert torch.equal(getattr(state[idx], attr), getattr(single, attr))
 
 
 def test_compute_cell_force_atoms_per_system() -> None:
