@@ -337,9 +337,9 @@ def test_lbfgs_skips_negative_curvature_pairs(lj_model: ModelInterface) -> None:
         (ts.gradient_descent_init, ts.gradient_descent_step),
     ],
 )
-@pytest.mark.parametrize("filter_kwarg", ["hydrostatic_strain", "constant_volume"])
+@pytest.mark.parametrize("cell_strain", ["hydrostatic", "constant_volume"])
 def test_cell_filter_constraints_keep_model_dtype(
-    init_fn: Callable, step_fn: Callable, filter_kwarg: str
+    init_fn: Callable, step_fn: Callable, cell_strain: str
 ) -> None:
     """Constrained cell filters run a float32 model under a float64 torch default."""
     model = LennardJonesModel(
@@ -356,7 +356,7 @@ def test_cell_filter_constraints_keep_model_dtype(
     torch.set_default_dtype(torch.float64)  # as mace_mp(default_dtype="float64") does
     try:
         opt_state = init_fn(
-            state, model, cell_filter=ts.CellFilter.unit, **{filter_kwarg: True}
+            state, model, cell_filter=ts.CellFilter.unit, cell_strain=cell_strain
         )
         opt_state = step_fn(state=opt_state, model=model)
     finally:
@@ -772,18 +772,17 @@ def test_cell_optim_state_deform_grad_forces(
     torch.testing.assert_close(state.deform_grad_forces(), state.forces / scale)
 
 
-@pytest.mark.parametrize("filter_kwarg", ["hydrostatic_strain", "constant_volume"])
+@pytest.mark.parametrize("cell_strain", ["hydrostatic", "constant_volume", "fixed"])
 def test_unit_cell_forces_are_projected_after_deform_grad_transform(
-    ar_supercell_sim_state: SimState, lj_model: ModelInterface, filter_kwarg: str
+    ar_supercell_sim_state: SimState, lj_model: ModelInterface, cell_strain: str
 ) -> None:
     """Like ASE's UnitCellFilter, the unit filter projects the cell forces of a deformed
     cell, not the virial they are transformed from."""
-    filter_kwargs: dict[str, Any] = {filter_kwarg: True}
     state = ts.fire_init(
         _perturbed(ar_supercell_sim_state),
         lj_model,
         cell_filter=ts.CellFilter.unit,
-        **filter_kwargs,
+        cell_strain=cell_strain,
     )
     assert isinstance(state, CellOptimState)
     deformation = torch.tensor(
@@ -795,11 +794,14 @@ def test_unit_cell_forces_are_projected_after_deform_grad_transform(
     ts.optimizers.cell_filters.compute_cell_forces(lj_model(state), state)
 
     cell_forces = state.cell_forces[0]
+    if cell_strain == "fixed":
+        assert not cell_forces.any()
+        return
     assert cell_forces.abs().max() > 1e-5
     isotropic = cell_forces.diagonal().mean() * torch.eye(3, device=DEVICE, dtype=DTYPE)
     # exact up to round-off of the 1e-3 eV/A cell forces
-    expected = isotropic if filter_kwarg == "hydrostatic_strain" else cell_forces * 0
-    projected = cell_forces if filter_kwarg == "hydrostatic_strain" else isotropic
+    expected = isotropic if cell_strain == "hydrostatic" else cell_forces * 0
+    projected = cell_forces if cell_strain == "hydrostatic" else isotropic
     torch.testing.assert_close(projected, expected, rtol=0, atol=1e-17)
 
 
@@ -818,14 +820,13 @@ def test_batch_mixes_cell_filter_settings(
     start = ts.concatenate_states(systems)
     per_system: dict[str, list[Any]] = {
         "cell_filter": ["unit", ts.CellFilter.frechet],
-        "hydrostatic_strain": [False, True],
-        "constant_volume": [True, False],
+        "cell_strain": ["constant_volume", ts.CellStrain.hydrostatic],
         "scalar_pressure": [0.0, 0.01],
         "cell_factor": [20.0, 5.0],
     }
-    batch_kwargs: dict[str, Any] = {"cell_filter": per_system["cell_filter"]}
-    for name in ("hydrostatic_strain", "constant_volume"):
-        batch_kwargs[name] = torch.tensor(per_system[name], device=DEVICE)
+    batch_kwargs: dict[str, Any] = {
+        name: per_system[name] for name in ("cell_filter", "cell_strain")
+    }
     for name in ("scalar_pressure", "cell_factor"):
         batch_kwargs[name] = torch.tensor(per_system[name], device=DEVICE, dtype=DTYPE)
 
@@ -1010,8 +1011,7 @@ def test_fire_fixed_cell_unit_cell_consistency(
     energies = []
     unit_cell_kwargs: dict[str, Any] = {
         "cell_filter": ts.CellFilter.unit,
-        "hydrostatic_strain": True,
-        "constant_volume": True,
+        "cell_strain": ts.CellStrain.fixed,
     }
     for cell_kwargs in (unit_cell_kwargs, {}):
         state = ts.fire_init(perturbed, lj_model, dt_start=0.1, dt_max=0.3, **cell_kwargs)

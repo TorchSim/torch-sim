@@ -122,8 +122,7 @@ def run_torchsim_relax(
             model=model,
             optimizer=ts.optimizers.Optimizer.fire,
             cell_filter=ts.optimizers.cell_filters.CellFilter.frechet,
-            constant_volume=False,
-            hydrostatic_strain=True,
+            cell_strain=ts.CellStrain.hydrostatic,
             max_steps=RELAX_STEPS,
             convergence_fn=ts.runners.generate_force_convergence_fn(
                 force_tol=1e-3,

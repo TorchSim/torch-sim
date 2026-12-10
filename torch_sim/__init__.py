@@ -76,6 +76,7 @@ from torch_sim.optimizers.cell_filters import (
     CellFireState,
     CellLBFGSState,
     CellOptimState,
+    CellStrain,
 )
 from torch_sim.properties.correlations import CorrelationCalculator
 from torch_sim.quantities import (
@@ -119,6 +120,7 @@ __all__ = [
     "CellFireState",
     "CellLBFGSState",
     "CellOptimState",
+    "CellStrain",
     "CorrelationCalculator",
     "FireState",
     "InFlightAutoBatcher",

@@ -204,16 +204,16 @@ print(f"Final energies: {energies(state.energy)} eV")
 So far only positions moved. Passing a `cell_filter` to an optimizer's init function
 also relaxes the cell against the stress until the target `scalar_pressure` is reached.
 `ts.CellFilter.unit` treats the deformation gradient as extra degrees of freedom scaled
-by `cell_factor` (default: number of atoms per system). `hydrostatic_strain=True` would
-restrict the cell to isotropic scaling and `constant_volume=True` would keep its volume
-fixed. With gradient descent, the cell gets its own learning rate `cell_lr`.
+by `cell_factor` (default: number of atoms per system). `cell_strain` picks which
+deformations the cell may undergo: `"full"` (default), `"hydrostatic"` (isotropic
+scaling only), `"constant_volume"` or `"fixed"`. Like `cell_filter`, it can take one
+value per system. With gradient descent, the cell gets its own learning rate `cell_lr`.
 """
 
 # %%
 cell_filter_kwargs: dict[str, Any] = dict(
     cell_factor=None,  # defaults to the number of atoms per system
-    hydrostatic_strain=False,
-    constant_volume=False,
+    cell_strain=ts.CellStrain.full,
     scalar_pressure=0.0,
 )
 

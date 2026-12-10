@@ -49,7 +49,7 @@ dtype = torch.float32
 Phonon frequencies are only meaningful at a stationary point of the model's potential
 energy surface. In ideal diamond silicon the forces vanish by symmetry, but the
 experimental lattice constant is not the model's equilibrium one, so we relax the cell
-with FIRE. The Frechet cell filter with `hydrostatic_strain` scales the cell uniformly,
+with FIRE. The Frechet cell filter with `cell_strain="hydrostatic"` scales the cell uniformly,
 keeping its cubic shape.
 """
 
@@ -81,7 +81,7 @@ final_state = ts.optimize(
     optimizer=ts.Optimizer.fire,
     max_steps=max_steps,
     cell_filter=ts.CellFilter.frechet,
-    hydrostatic_strain=True,
+    cell_strain=ts.CellStrain.hydrostatic,
 )
 lattice_constant = final_state.row_vector_cell[0, 0, 0].item()
 print(f"Relaxed lattice constant: {lattice_constant:.4f} A (start: 5.4310 A)")
