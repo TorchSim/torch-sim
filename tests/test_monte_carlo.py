@@ -126,14 +126,21 @@ def test_metropolis_criterion_statistics() -> None:
     """Uphill moves are accepted with probability exp(-dE/kT), reproducibly per seed."""
     energy_old = torch.zeros(20_000, device=DEVICE)
     energy_new = torch.ones(20_000, device=DEVICE)
-    rates = []
-    for seed in (42, 42, 43):
-        rng = torch.Generator(device=DEVICE).manual_seed(seed)
-        accepted = metropolis_criterion(energy_new, energy_old, kT=2.0, rng=rng)
-        rates.append(accepted.float().mean().item())
-    assert rates[0] == rates[1] != rates[2]
+    accepted = [
+        metropolis_criterion(
+            energy_new,
+            energy_old,
+            kT=2.0,
+            rng=torch.Generator(device=DEVICE).manual_seed(seed),
+        )
+        for seed in (42, 42, 43)
+    ]
+    # same seed gives the same decisions, another seed different ones (equal aggregate
+    # rates across seeds are possible, so compare the decisions themselves)
+    assert torch.equal(accepted[0], accepted[1])
+    assert not torch.equal(accepted[0], accepted[2])
     # exp(-1/2) = 0.6065 with a standard error of 0.0035
-    assert rates[0] == pytest.approx(math.exp(-0.5), abs=0.012)
+    assert accepted[0].float().mean().item() == pytest.approx(math.exp(-0.5), abs=0.012)
 
 
 class _SpeciesFieldModel(ModelInterface):

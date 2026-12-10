@@ -282,7 +282,8 @@ def calc_heat_flux(
         stress_idx = [[0, 3, 4], [6, 1, 5], [7, 8, 2]]
     else:
         stress_idx = [[0, 3, 4], [3, 1, 5], [4, 5, 2]]
-    virial_flux = -torch.einsum("nij,nj->ni", stresses[:, stress_idx], velocities)
+    # elementwise rather than einsum, so mixed float32/float64 inputs promote
+    virial_flux = -torch.sum(stresses[:, stress_idx] * velocities.unsqueeze(-2), dim=-1)
 
     def total(flux: torch.Tensor) -> torch.Tensor:
         if batch is None:

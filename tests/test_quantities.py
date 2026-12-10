@@ -55,6 +55,16 @@ _FLUX_STRESS = torch.cat(
             )
             for n_components, extra, flux, test_id in (
                 (6, {}, [-540.0, -614.0, -265.0], "voigt_off_diagonal"),
+                (  # float32 stresses with float64 velocities promote
+                    6,
+                    {
+                        "velocities": torch.tensor(
+                            [[1.0, 10.0, 100.0]], dtype=torch.float64
+                        )
+                    },
+                    [-540.0, -614.0, -265.0],
+                    "voigt_mixed_dtype",
+                ),
                 (9, {}, [-540.0, -617.0, -298.0], "centroid_off_diagonal"),
                 (
                     9,
