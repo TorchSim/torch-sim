@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import pytest
 import torch
@@ -35,48 +37,46 @@ def batched_diverse_state() -> ts.SimState:
     return ts.io.structures_to_state([structure] * 2, device=DEVICE, dtype=torch.float64)
 
 
+@pytest.fixture
+def ragged_state() -> ts.SimState:
+    """Systems of 2 and 5 atoms: with wrong per-system offsets, picks go out of bounds."""
+    s1 = Structure(np.eye(3), ["H", "He"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+    s2 = Structure(
+        np.eye(3),
+        ["Li", "Be", "B", "C", "N"],
+        [[0, 0, 0], [0.1, 0.1, 0.1], [0.2, 0.2, 0.2], [0.3, 0.3, 0.3], [0.4, 0.4, 0.4]],
+    )
+    return ts.io.structures_to_state([s1, s2], device=DEVICE, dtype=torch.float64)
+
+
+@pytest.mark.parametrize("state_name", ["batched_diverse_state", "ragged_state"])
 @pytest.mark.parametrize("use_generator", [True, False])
 def test_generate_swaps(
-    batched_diverse_state: ts.SimState, *, use_generator: bool
+    state_name: str, request: pytest.FixtureRequest, *, use_generator: bool
 ) -> None:
-    """Test swap generation with and without generator."""
-    rng = torch.Generator(device=DEVICE) if use_generator else None
-    if rng:
+    """Swaps pair different species within a system, reproducibly given a generator."""
+    state = request.getfixturevalue(state_name)
+    rng = torch.Generator(device=DEVICE).manual_seed(42) if use_generator else None
+    system_idx, atomic_numbers = state.system_idx, state.atomic_numbers
+    all_swaps = [generate_swaps(state, rng=rng) for _ in range(10)]
+    for swaps in all_swaps:
+        assert swaps.shape == (state.n_systems, 2)
+        assert torch.all((swaps >= 0) & (swaps < state.n_atoms))
+        assert torch.all(system_idx[swaps[:, 0]] == system_idx[swaps[:, 1]])
+        assert torch.all(atomic_numbers[swaps[:, 0]] != atomic_numbers[swaps[:, 1]])
+
+    if rng is not None:
         rng.manual_seed(42)
-
-    swaps = generate_swaps(batched_diverse_state, rng=rng)
-
-    # Basic validation
-    assert isinstance(swaps, torch.Tensor)
-    assert swaps.shape[1] == 2
-    assert torch.all(swaps >= 0)
-    assert torch.all(swaps < batched_diverse_state.n_atoms)
-
-    # System consistency
-    system_idx = batched_diverse_state.system_idx
-    assert system_idx is not None
-    assert torch.all(system_idx[swaps[:, 0]] == system_idx[swaps[:, 1]])
-
-    # Different atomic numbers
-    atomic_numbers = batched_diverse_state.atomic_numbers
-    for swap in swaps:
-        assert atomic_numbers[swap[0]] != atomic_numbers[swap[1]]
-
-    # Test reproducibility with generator
-    if use_generator and rng is not None:
-        rng.manual_seed(42)
-        swaps2 = generate_swaps(batched_diverse_state, rng=rng)
-        assert torch.equal(swaps, swaps2)
+        assert torch.equal(generate_swaps(state, rng=rng), all_swaps[0])
 
 
 @pytest.mark.parametrize("n_swaps", [0, 1, 3])
 def test_swaps_to_permutation(
     batched_diverse_state: ts.SimState, *, n_swaps: int
 ) -> None:
-    """Test permutation generation with different numbers of swaps."""
+    """Composed swaps give a permutation that keeps every atom in its system."""
     n_atoms = batched_diverse_state.n_atoms
-    rng = torch.Generator(device=DEVICE)
-    rng.manual_seed(42)
+    rng = torch.Generator(device=DEVICE).manual_seed(42)
 
     if n_swaps == 0:
         combined_swaps = torch.empty((0, 2), dtype=torch.long, device=DEVICE)
@@ -88,15 +88,10 @@ def test_swaps_to_permutation(
 
     permutation = swaps_to_permutation(combined_swaps, n_atoms)
 
-    # Validation
-    assert isinstance(permutation, torch.Tensor)
     assert permutation.shape == (n_atoms,)
     expected_range = torch.arange(n_atoms, device=permutation.device)
     assert torch.sort(permutation)[0].equal(expected_range)
-
-    # Test permutation preserves system assignments
     original_system = batched_diverse_state.system_idx
-    assert original_system is not None
     assert torch.all(original_system == original_system[permutation])
 
 
@@ -108,6 +103,7 @@ def test_swaps_to_permutation(
         ([10.0, 20.0], [10.0, 20.0], 1.0, 1.0),  # Energy stays same
         ([10.0, 20.0], [15.0, 25.0], 1000.0, 1.0),  # Very high temperature
         ([10.0, 20.0], [15.0, 25.0], 0.001, 0.0),  # Very low temperature
+        ([10.0, 20.0], [5.0, 1e3], 1.0, 0.5),  # Each system decides on its own energy
     ],
 )
 def test_metropolis_criterion(
@@ -117,155 +113,104 @@ def test_metropolis_criterion(
     kT: float,
     expected_rate: float,
 ) -> None:
-    """Test metropolis criterion with different energy scenarios."""
-    energy_old_tensor = torch.tensor(energy_old, device=DEVICE)
-    energy_new_tensor = torch.tensor(energy_new, device=DEVICE)
+    """Acceptance is certain downhill or at high T and vanishes far uphill at low T."""
+    accepted = metropolis_criterion(
+        torch.tensor(energy_new, device=DEVICE),
+        torch.tensor(energy_old, device=DEVICE),
+        kT,
+    )
+    assert abs(accepted.float().mean().item() - expected_rate) < 0.1
 
-    if expected_rate in {0.0, 1.0}:
-        # Deterministic cases
-        accepted = metropolis_criterion(energy_new_tensor, energy_old_tensor, kT)
-        actual_rate = accepted.float().mean().item()
-        assert abs(actual_rate - expected_rate) < 0.1
-    else:
-        # Statistical test
-        rng = torch.Generator(device=DEVICE)
-        rng.manual_seed(42)
-        total_accepted = sum(
-            metropolis_criterion(energy_new_tensor, energy_old_tensor, kT, rng=rng)
-            .sum()
-            .item()
-            for _ in range(1000)
+
+def test_metropolis_criterion_statistics() -> None:
+    """Uphill moves are accepted with probability exp(-dE/kT), reproducibly per seed."""
+    energy_old = torch.zeros(20_000, device=DEVICE)
+    energy_new = torch.ones(20_000, device=DEVICE)
+    accepted = [
+        metropolis_criterion(
+            energy_new,
+            energy_old,
+            kT=2.0,
+            rng=torch.Generator(device=DEVICE).manual_seed(seed),
         )
-        actual_rate = total_accepted / (1000 * len(energy_old))
-        assert abs(actual_rate - expected_rate) < 0.15
+        for seed in (42, 42, 43)
+    ]
+    # same seed gives the same decisions, another seed different ones (equal aggregate
+    # rates across seeds are possible, so compare the decisions themselves)
+    assert torch.equal(accepted[0], accepted[1])
+    assert not torch.equal(accepted[0], accepted[2])
+    # exp(-1/2) = 0.6065 with a standard error of 0.0035
+    assert accepted[0].float().mean().item() == pytest.approx(math.exp(-0.5), abs=0.012)
 
 
-def test_metropolis_criterion_randomness() -> None:
-    """Test that different generators produce different results."""
-    energy_old = torch.tensor([10.0, 20.0], device=DEVICE)
-    energy_new = torch.tensor([11.0, 21.0], device=DEVICE)  # ~37% acceptance
+class _SpeciesFieldModel(ModelInterface):
+    """Energy sum_i Z_i * x_i per system, so swaps change the energy by a known amount.
 
-    rng1 = torch.Generator(device=DEVICE)
-    rng1.manual_seed(42)
-    rng2 = torch.Generator(device=DEVICE)
-    rng2.manual_seed(43)
+    A species-blind model like single-species LJ makes every swap a free move that is
+    always accepted.
+    """
 
-    accepted1 = metropolis_criterion(energy_new, energy_old, kT=1.0, rng=rng1)
-    accepted2 = metropolis_criterion(energy_new, energy_old, kT=1.0, rng=rng2)
-    accepted3 = metropolis_criterion(energy_new, energy_old, kT=1.0, rng=None)
+    def __init__(self) -> None:
+        super().__init__()
+        self._device, self._dtype = DEVICE, torch.float64
+        self._compute_forces, self._compute_stress = False, False
 
-    different_results = not torch.equal(accepted1, accepted2) or not torch.equal(
-        accepted1, accepted3
-    )
-    assert different_results
+    def forward(self, state: ts.SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
+        site_energies = state.atomic_numbers * state.positions[:, 0]
+        energy = torch.zeros(state.n_systems, device=DEVICE, dtype=torch.float64)
+        energy = energy.index_add(0, state.system_idx, site_energies)
+        return {"energy": energy, "energies": site_energies}
 
 
-@pytest.mark.parametrize(("kT", "n_steps"), [(0.1, 3), (1.0, 5), (10.0, 2)])
+@pytest.mark.parametrize(
+    ("kT", "accept_all", "reject_any"), [(1e-9, False, True), (1e9, True, False)]
+)
 def test_monte_carlo_integration(
-    batched_diverse_state: ts.SimState,
-    lj_model: ModelInterface,
-    *,
-    kT: float,
-    n_steps: int,
+    batched_diverse_state: ts.SimState, *, kT: float, accept_all: bool, reject_any: bool
 ) -> None:
-    """Test the complete Monte Carlo workflow."""
-    # Initialize
-    rng = torch.Generator(device=DEVICE)
-    rng.manual_seed(42)
-    mc_state = swap_mc_init(state=batched_diverse_state, model=lj_model)
+    """Swap MC permutes positions within systems and tracks the energy it accepts."""
+    model = _SpeciesFieldModel()
+    rng = torch.Generator(device=DEVICE).manual_seed(42)
+    mc_state = swap_mc_init(state=batched_diverse_state, model=model)
     assert isinstance(mc_state, SwapMCState)
-    assert mc_state.energy.shape == (batched_diverse_state.n_systems,)
-    assert mc_state.last_permutation.shape == (batched_diverse_state.n_atoms,)
-    expected_identity = torch.arange(batched_diverse_state.n_atoms, device=DEVICE)
-    assert torch.equal(mc_state.last_permutation, expected_identity)
+    n_atoms, system_idx = mc_state.n_atoms, mc_state.system_idx
+    identity = torch.arange(n_atoms, device=DEVICE)
+    assert torch.equal(mc_state.last_permutation, identity)
+    torch.testing.assert_close(mc_state.energy, model(batched_diverse_state)["energy"])
 
-    # Run steps
+    n_accepted = torch.zeros(mc_state.n_systems, dtype=torch.long, device=DEVICE)
+    n_steps = 20
     for _step in range(n_steps):
-        mc_state = swap_mc_step(state=mc_state, model=lj_model, kT=kT, rng=rng)
-        assert isinstance(mc_state, SwapMCState)
+        old_positions, old_energy = mc_state.positions.clone(), mc_state.energy.clone()
+        mc_state = swap_mc_step(state=mc_state, model=model, kT=kT, rng=rng)
+        permutation = mc_state.last_permutation
+        assert torch.equal(permutation.sort().values, identity)
+        assert torch.equal(system_idx[permutation], system_idx)
+        # accepted systems hold swapped positions, rejected ones their old positions,
+        # and the stored energy and per-atom extras are those of the positions kept
+        assert torch.equal(mc_state.positions, old_positions[permutation])
+        fresh = model(mc_state)
+        torch.testing.assert_close(mc_state.energy, fresh["energy"])
+        torch.testing.assert_close(mc_state.energies, fresh["energies"])
+        accepted = ts.math._sum_per_system(
+            (permutation != identity).long(), system_idx, mc_state.n_systems
+        )
+        assert set(accepted.tolist()) <= {0, 2}  # one pair swapped or none
+        if kT < 1:  # cold: only downhill (or level) swaps are accepted
+            assert torch.all(mc_state.energy[accepted == 2] <= old_energy[accepted == 2])
+            assert torch.equal(mc_state.energy[accepted == 0], old_energy[accepted == 0])
+        n_accepted += accepted // 2
 
-    # Verify conservation properties
-    assert mc_state.system_idx is not None
-    assert batched_diverse_state.system_idx is not None
-    assert torch.all(mc_state.system_idx == batched_diverse_state.system_idx)
-    for sys_idx in torch.unique(mc_state.system_idx):
-        orig_mask = batched_diverse_state.system_idx == sys_idx
-        result_mask = mc_state.system_idx == sys_idx
-        orig_counts = torch.bincount(batched_diverse_state.atomic_numbers[orig_mask])
-        result_counts = torch.bincount(mc_state.atomic_numbers[result_mask])
-        assert torch.all(orig_counts == result_counts)
-
-
-def test_swap_mc_state_default_last_permutation(
-    batched_diverse_state: ts.SimState,
-) -> None:
-    """Test that SwapMCState initializes last_permutation to identity if not provided."""
-    from torch_sim.monte_carlo import SwapMCState
-
-    state = SwapMCState(
-        positions=batched_diverse_state.positions,
-        masses=batched_diverse_state.masses,
-        cell=batched_diverse_state.cell,
-        pbc=batched_diverse_state.pbc,
-        atomic_numbers=batched_diverse_state.atomic_numbers,
-        system_idx=batched_diverse_state.system_idx,
-        energy=torch.zeros(batched_diverse_state.n_systems),
-    )
-    assert state.last_permutation is not None
-    expected_identity = torch.arange(batched_diverse_state.n_atoms, device=DEVICE)
-    assert torch.equal(state.last_permutation, expected_identity)
+    assert torch.all(n_accepted == n_steps) == accept_all
+    assert torch.any(n_accepted < n_steps) == reject_any
+    assert torch.all(n_accepted > 0)
+    assert torch.equal(mc_state.atomic_numbers, batched_diverse_state.atomic_numbers)
 
 
 def test_swap_mc_state_attributes() -> None:
-    """Test SwapMCState class structure and inheritance."""
-    from torch_sim.state import SimState
-
-    assert issubclass(SwapMCState, SimState)
+    """SwapMCState extends the SimState attribute scopes with its own fields."""
+    assert issubclass(SwapMCState, ts.SimState)
     assert "last_permutation" in SwapMCState._atom_attributes
     assert "energy" in SwapMCState._system_attributes
-    atom_attrs = SwapMCState._atom_attributes
-    system_attrs = SwapMCState._system_attributes
-    parent_atom_attrs = SimState._atom_attributes
-    parent_system_attrs = SimState._system_attributes
-    assert atom_attrs >= parent_atom_attrs
-    assert system_attrs >= parent_system_attrs
-
-
-def test_generate_swaps_ragged_systems() -> None:
-    """
-    Test that generate_swaps works with multiple systems with different atom counts.
-
-    This ensures that we are properly calculating the system_starts for each system.
-    """
-    s1 = Structure(np.eye(3), ["H", "He"], [[0, 0, 0], [0.5, 0.5, 0.5]])
-    # use more elements for the second system so there's a higher chance that the swap
-    # chooses an atom from the second system - and when we the actual index of that
-    # atom in the SimState, we get an out-of-bounds index if we improperly
-    # calculate the system_starts.
-    s2 = Structure(
-        np.eye(3),
-        ["Li", "Be", "B", "C", "N"],
-        [[0, 0, 0], [0.1, 0.1, 0.1], [0.2, 0.2, 0.2], [0.3, 0.3, 0.3], [0.4, 0.4, 0.4]],
-    )
-
-    # Combine into a single batched state
-    ragged_state = ts.io.structures_to_state([s1, s2], device=DEVICE, dtype=torch.float64)
-
-    rng = torch.Generator(device=DEVICE)
-    _ = rng.manual_seed(42)
-
-    # Run multiple times to ensure the RNG hits the out-of-bounds indices
-    for _ in range(10):
-        swaps = generate_swaps(ragged_state, rng=rng)
-
-        # Check that indices are within bounds
-        assert torch.all(swaps < ragged_state.n_atoms), (
-            f"Swap indices {swaps.max()} exceed total n_atoms {ragged_state.n_atoms}"
-        )
-
-        # Check that swapped atoms belong to the same system
-        sys_idx = ragged_state.system_idx
-        sys_0 = sys_idx[swaps[:, 0]]
-        sys_1 = sys_idx[swaps[:, 1]]
-
-        assert torch.all(sys_0 == sys_1), "Proposed swap crosses system boundaries!"
+    assert SwapMCState._atom_attributes >= ts.SimState._atom_attributes
+    assert SwapMCState._system_attributes >= ts.SimState._system_attributes

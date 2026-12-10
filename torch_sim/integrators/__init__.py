@@ -69,19 +69,12 @@ Example::
             state, model, dt=1e-3 * units.time, kT=300.0 * units.temperature
         )
 
-Notes:
-    All integrators support batched operations for efficient parallel simulation
-    of multiple systems.
-
-
 """
 
 # ruff: noqa: F401
 from collections.abc import Callable
 from enum import StrEnum
 from typing import Any, Final
-
-import torch_sim as ts
 
 from .md import (
     InversePressureArg,
@@ -125,11 +118,8 @@ from .nvt import (
 class Integrator(StrEnum):
     """Enumeration of available molecular dynamics (MD) integrators.
 
-    Each member represents a different simulation ensemble or thermostat/barostat
-    scheme. These values are used as keys in :data:`INTEGRATOR_REGISTRY`
-    to select the corresponding initialization and stepping functions.
+    Keys of :data:`INTEGRATOR_REGISTRY`, which maps them to init and step functions:
 
-    Available options:
         - ``nve``: Constant energy (microcanonical) ensemble.
         - ``nvt_vrescale``: Velocity rescaling thermostat for constant temperature.
         - ``nvt_langevin``: Langevin thermostat for constant temperature.
@@ -144,12 +134,6 @@ class Integrator(StrEnum):
                 (uniform volume scaling, fixed cell shape).
         - ``npt_crescale_triclinic``: Triclinic C-Rescale barostat
                 (full cell flexibility, lengths and angles).
-
-    Example:
-        >>> integrator = Integrator.nvt_langevin
-        >>> print(integrator.value)
-        nvt_langevin
-
     """
 
     nve = "nve"
@@ -163,33 +147,9 @@ class Integrator(StrEnum):
     npt_crescale_triclinic = "npt_crescale_triclinic"
 
 
-#: Integrator registry - maps integrator names to (init_fn, step_fn) pairs.
+#: Maps each :class:`Integrator` to its ``(init_fn, step_fn)`` pair::
 #:
-#: This dictionary associates each :class:`Integrator` enum value with a pair
-#: of callables:
-#:
-#: - **init_fn**: A function used to initialize the integrator state.
-#: - **step_fn**: A function that advances the state by one simulation step.
-#:
-#: Example:
-#:
-#:     >>> init_fn, step_fn = INTEGRATOR_REGISTRY[Integrator.nvt_langevin]
-#:     >>> state = init_fn(...)
-#:     >>> new_state = step_fn(state, ...)
-#:
-#: The available integrators are:
-#:
-#: - ``Integrator.nve``: Velocity Verlet (microcanonical)
-#: - ``Integrator.nvt_vrescale``: V-Rescale thermostat
-#: - ``Integrator.nvt_langevin``: Langevin thermostat
-#: - ``Integrator.nvt_nose_hoover``: Nosé-Hoover thermostat
-#: - ``Integrator.npt_langevin_isotropic``: Isotropic Langevin barostat
-#: - ``Integrator.npt_langevin_anisotropic``: Anisotropic Langevin barostat
-#: - ``Integrator.npt_nose_hoover_isotropic``: Isotropic Nosé-Hoover barostat
-#: - ``Integrator.npt_crescale_isotropic``: Isotropic C-Rescale barostat
-#: - ``Integrator.npt_crescale_triclinic``: Triclinic C-Rescale barostat
-#:
-#: :type: dict[Integrator, tuple[Callable[..., Any], Callable[..., Any]]]
+#:     init_fn, step_fn = INTEGRATOR_REGISTRY[Integrator.nvt_langevin]
 INTEGRATOR_REGISTRY: Final[
     dict[Integrator, tuple[Callable[..., Any], Callable[..., Any]]]
 ] = {

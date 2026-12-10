@@ -1,13 +1,6 @@
-"""Tests for the correlations module.
-
-Test time series correlation functionality provided by
-the correlations module. It includes tests for `CircularBuffer`
-and `CorrelationCalculator`, using idealized signals
-with known correlation properties.
-"""
+"""Tests for time correlation calculators, mostly on signals with known correlations."""
 
 import math
-from collections.abc import Callable
 from operator import itemgetter
 
 import numpy as np
@@ -29,124 +22,61 @@ from torch_sim.properties.correlations import (
 
 
 class MockState:
-    """Mock state class for testing correlation calculations.
-
-    Provides a minimal implementation of SimState interface with only
-    the components needed for correlation calculations.
-    """
+    """Minimal SimState stand-in with only what correlation calculators read."""
 
     def __init__(
-        self,
-        velocities: torch.Tensor,
-        device: torch.device,
-        masses: torch.Tensor | None = None,
+        self, velocities: torch.Tensor, masses: torch.Tensor | None = None
     ) -> None:
         """Initialize mock state with provided data."""
         self.velocities = velocities
-        self.masses = (
-            torch.ones(velocities.shape[0], device=device, dtype=velocities.dtype)
-            if masses is None
-            else masses
-        )
-        self.device = device
-        # Required for TrajectoryReporter
+        self.masses = velocities.new_ones(len(velocities)) if masses is None else masses
+        self.device = velocities.device
         self.n_systems = 1
-        self.n_atoms = velocities.shape[0]
-        self.n_atoms_per_system = torch.tensor([self.n_atoms], device=device)
-        self.system_idx = torch.zeros(
-            velocities.shape[0], device=device, dtype=torch.int64
-        )
+        self.n_atoms = len(velocities)
+        self.n_atoms_per_system = torch.tensor([self.n_atoms], device=self.device)
+        self.system_idx = torch.zeros(self.n_atoms, device=self.device, dtype=torch.int64)
         self.atomic_numbers = torch.ones_like(self.system_idx)
 
     def split(self) -> list["MockState"]:
-        """Split state into multiple systems."""
-        # Just return self since 1 system
+        """Return the single system, as TrajectoryReporter expects."""
         return [self]
 
 
-@pytest.fixture
-def buffer() -> CircularBuffer:
-    """Fixture for CircularBuffer instance."""
-    return CircularBuffer(size=10, device=DEVICE)
-
-
-@pytest.fixture
-def mock_state_factory() -> Callable[[torch.Tensor], MockState]:
-    """Factory fixture for creating mock state objects."""
-
-    def create_mock_state(velocities: torch.Tensor) -> MockState:
-        """Create mock state with given data tensor."""
-        return MockState(velocities, DEVICE)
-
-    return create_mock_state
-
-
-@pytest.fixture
-def corr_calc() -> CorrelationCalculator:
-    """Fixture for creating a CorrelationCalculator instance."""
-    window_size = 5
-
-    def velocity_getter(state: MockState) -> torch.Tensor:
-        return state.velocities
-
-    properties = {"velocity": velocity_getter}
-
+def velocity_calc(
+    window_size: int, *, normalize: bool = True, device: torch.device = DEVICE
+) -> CorrelationCalculator:
+    """CorrelationCalculator of MockState velocities."""
     return CorrelationCalculator(
         window_size=window_size,
-        properties=properties,
-        device=DEVICE,
-        normalize=True,
+        properties={"velocity": lambda state: state.velocities},
+        device=device,
+        normalize=normalize,
     )
 
 
-class TestCircularBuffer:
-    """Test suite for CircularBuffer functionality."""
+def test_circular_buffer() -> None:
+    """The buffer fills up, wraps around and returns data oldest first."""
+    buffer = CircularBuffer(size=3, device=DEVICE)
+    assert (buffer.size, buffer.head, buffer.count) == (3, 0, 0)
+    assert buffer.buffer is None
+    assert not buffer.is_full
 
-    def test_circular_buffer_operations(self) -> None:
-        """Test core buffer operations including append, retrieval,
-        and wraparound.
+    for value in (1.0, 2.0):
+        buffer.append(torch.tensor([value], device=DEVICE))
+    assert (buffer.count, buffer.head) == (2, 2)
+    expected = torch.tensor([[1.0], [2.0]], device=DEVICE)
+    assert torch.allclose(buffer.get_array(), expected)
 
-        Tests initialization, data append, retrieval and circular wrapping.
-        """
-        buffer = CircularBuffer(size=3, device=DEVICE)
-
-        # Test initialization state
-        assert buffer.size == 3
-        assert buffer.head == 0
-        assert buffer.count == 0
-        assert buffer.buffer is None
-        assert not buffer.is_full
-
-        # Test append and retrieval
-        buffer.append(torch.tensor([1.0], device=DEVICE))
-        buffer.append(torch.tensor([2.0], device=DEVICE))
-
-        assert buffer.count == 2
-        assert buffer.head == 2
-
-        result = buffer.get_array()
-        expected = torch.tensor([[1.0], [2.0]], device=DEVICE)
-        assert torch.allclose(result, expected)
-
-        # Test wraparound behavior
-        buffer.append(torch.tensor([3.0], device=DEVICE))
-        assert buffer.is_full
-
-        buffer.append(torch.tensor([4.0], device=DEVICE))
-        assert buffer.count == 3
-        assert buffer.head == 1
-
-        result = buffer.get_array()
-        expected = torch.tensor([[2.0], [3.0], [4.0]], device=DEVICE)
-        assert torch.allclose(result, expected)
+    buffer.append(torch.tensor([3.0], device=DEVICE))
+    assert buffer.is_full
+    buffer.append(torch.tensor([4.0], device=DEVICE))
+    assert (buffer.count, buffer.head) == (3, 1)
+    expected = torch.tensor([[2.0], [3.0], [4.0]], device=DEVICE)
+    assert torch.allclose(buffer.get_array(), expected)
 
 
 class TestCorrelationCalculator:
-    """Test suite for CorrelationCalculator.
-
-    Tests focus on validating the calculator's ability to compute accurate
-    autocorrelation functions for idealized signals with known properties.
-    """
+    """CorrelationCalculator on idealized signals with known correlations."""
 
     @pytest.mark.parametrize("shape", [(), (1,), (1, 1)])
     @pytest.mark.parametrize("normalize", [False, True])
@@ -186,183 +116,75 @@ class TestCorrelationCalculator:
         assert actual.shape == (4, *shape)
         torch.testing.assert_close(actual.reshape(-1), expected)
 
-    def test_initialization(self, corr_calc: CorrelationCalculator) -> None:
-        """Test that calculator is initialized with correct properties."""
-        assert corr_calc.window_size == 5
-        assert "velocity" in corr_calc.properties
-        assert corr_calc.normalize is True
+    def test_update_and_reset(self) -> None:
+        """Each update adds one sample; reset empties buffers and correlations."""
+        corr_calc = velocity_calc(window_size=5)
+        state = MockState(torch.ones((2, 3), device=DEVICE))
+        for n_updates in range(1, 4):
+            corr_calc.update(state)
+            assert corr_calc.buffers["velocity"].count == n_updates
 
-    def test_update_frequency(
-        self, corr_calc: CorrelationCalculator, mock_state_factory: Callable
-    ) -> None:
-        """Test update frequency functionality.
+        corr_calc.reset()
+        assert corr_calc.buffers["velocity"].count == 0
+        assert corr_calc.get_auto_correlations() == {}
 
-        Verify calculator processes updates when called.
-        """
-        corr_calc = CorrelationCalculator(
-            window_size=3,
-            properties={"velocity": lambda s: s.velocities},
-            device=corr_calc.device,
-        )
-
-        v1 = torch.ones((2, 3), device=corr_calc.device)
-        state1 = mock_state_factory(v1)
-
-        # First update
-        corr_calc.update(state1)
-        assert corr_calc.buffers["velocity"].count == 1
-
-        # Second update
-        corr_calc.update(state1)
-        assert corr_calc.buffers["velocity"].count == 2
-
-    def test_constant_signal(self, mock_state_factory: Callable) -> None:
+    def test_constant_signal(self) -> None:
         """A constant signal has a flat, unbiased ACF equal to its square."""
         win_size = 4
-        corr_calc = CorrelationCalculator(
-            window_size=win_size,
-            properties={"velocity": lambda s: s.velocities},
-            device=DEVICE,
-            normalize=False,
-        )
-
-        const_vel = torch.full((2, 3), 2.0, device=DEVICE)
-
-        # Identical states
+        corr_calc = velocity_calc(win_size, normalize=False)
         for _ in range(win_size):
-            state = mock_state_factory(const_vel)
-            corr_calc.update(state)
+            corr_calc.update(MockState(torch.full((2, 3), 2.0, device=DEVICE)))
 
         # a biased estimator would decay linearly with lag instead
         acf = corr_calc.get_auto_correlations()["velocity"]
         torch.testing.assert_close(acf, torch.full_like(acf, 4.0))
 
-    def test_white_noise(self, mock_state_factory: Callable) -> None:
-        """Test autocorrelation of white noise.
-
-        White noise should have a delta function as its autocorrelation.
-        """
+    def test_white_noise(self) -> None:
+        """White noise has a delta-function ACF."""
         win_size = 10
-        corr_calc = CorrelationCalculator(
-            window_size=win_size,
-            properties={"velocity": lambda s: s.velocities},
-            device=DEVICE,
-            normalize=True,
-        )
-
+        corr_calc = velocity_calc(win_size)
         torch.manual_seed(42)
-
-        # White noise
         for _ in range(win_size):
-            noise = torch.randn(4, 3, device=DEVICE)
-            state = mock_state_factory(noise)
-            corr_calc.update(state)
+            corr_calc.update(MockState(torch.randn(4, 3, device=DEVICE)))
 
-        # ACF and average over atoms/dimensions
-        acf = corr_calc.get_auto_correlations()["velocity"]
-        acf_mean = torch.mean(acf, dim=(1, 2))
-
-        # Delta function
+        # ACF averaged over atoms/dimensions
+        acf_mean = corr_calc.get_auto_correlations()["velocity"].mean(dim=(1, 2))
         assert torch.isclose(acf_mean[0], torch.tensor(1.0, device=DEVICE))
         assert torch.all(torch.abs(acf_mean[1:]) < 0.3)
 
-    def test_sinusoidal(self, mock_state_factory: Callable) -> None:
-        """Test autocorrelation of sinusoidal signals.
+    def test_sinusoidal(self) -> None:
+        """A sine wave has a cosine-like ACF."""
+        window_size, period = 32, 8
+        corr_calc = velocity_calc(window_size)
+        phases = 2 * math.pi / period * torch.arange(window_size, device=DEVICE)
+        for signal_val in torch.sin(phases):
+            corr_calc.update(MockState(signal_val.expand(2, 3)))
 
-        Sine waves should have a cosine-like acf.
-        """
-        window_size = 32
-        period = 8
-        corr_calc = CorrelationCalculator(
-            window_size=window_size,
-            properties={"velocity": lambda s: s.velocities},
-            device=DEVICE,
-            normalize=True,
-        )
-
-        t = torch.arange(window_size, device=DEVICE)
-        freq = 2 * math.pi / period
-
-        # Sine
-        for idx in range(window_size):
-            phase = freq * t[idx]
-            signal_val = torch.sin(phase)
-
-            # Expand to shape [2, 3]
-            data = signal_val.expand(2, 3)
-            state = mock_state_factory(data)
-            corr_calc.update(state)
-
-        acf = corr_calc.get_auto_correlations()["velocity"]
-        acf_mean = torch.mean(acf, dim=(1, 2))
-
+        acf_mean = corr_calc.get_auto_correlations()["velocity"].mean(dim=(1, 2))
         assert torch.isclose(acf_mean[0], torch.tensor(1.0, device=DEVICE))
-
-        half_period = period // 2
-        assert acf_mean[half_period] < 0
-
+        assert acf_mean[period // 2] < 0
         assert acf_mean[period] > 0.5
 
-    def test_reset(
-        self, corr_calc: CorrelationCalculator, mock_state_factory: Callable
-    ) -> None:
-        """Test reset functionality."""
-
-        vel = torch.ones((2, 3), device=corr_calc.device)
-        state = mock_state_factory(vel)
-
-        for _ in range(3):
-            corr_calc.update(state)
-
-        corr_calc.reset()
-
-        assert corr_calc.buffers["velocity"].count == 0
-        assert corr_calc.get_auto_correlations() == {}
-
-    def test_normalization(self, mock_state_factory: Callable) -> None:
-        """Test normalization of correlation functions.
-
-        Validates that normalized correlations have first lag = 1.0.
-        """
-        corr_calc_norm = CorrelationCalculator(
-            window_size=5,
-            properties={"velocity": lambda s: s.velocities},
-            device=DEVICE,
-            normalize=True,
-        )
-
-        corr_calc_no_norm = CorrelationCalculator(
-            window_size=5,
-            properties={"velocity": lambda s: s.velocities},
-            device=DEVICE,
-            normalize=False,
-        )
-
+    def test_normalization(self) -> None:
+        """Normalized correlations are the raw ones divided by their lag-0 value."""
+        corr_calc_norm = velocity_calc(5, normalize=True)
+        corr_calc_no_norm = velocity_calc(5, normalize=False)
         torch.manual_seed(42)
-
         for _ in range(5):
-            vel = torch.randn((2, 3), device=DEVICE)
-
-            # Reuse data
-            state = mock_state_factory(vel)
+            state = MockState(torch.randn((2, 3), device=DEVICE))
             corr_calc_norm.update(state)
             corr_calc_no_norm.update(state)
 
         corr_norm = corr_calc_norm.get_auto_correlations()["velocity"]
         corr_no_norm = corr_calc_no_norm.get_auto_correlations()["velocity"]
-
-        norm_first = torch.mean(corr_norm[0])
-        assert torch.isclose(norm_first, torch.tensor(1.0, device=DEVICE))
-
-        no_norm_first = torch.mean(corr_no_norm[0])
+        assert torch.isclose(corr_norm[0].mean(), torch.tensor(1.0, device=DEVICE))
+        no_norm_first = corr_no_norm[0].mean()
         assert not torch.allclose(no_norm_first, torch.ones_like(no_norm_first))
 
-        for a in range(corr_norm.shape[1]):
-            for d in range(corr_norm.shape[2]):
-                scale_factor = corr_no_norm[0, a, d].item()
-                if abs(scale_factor) > 1e-5:
-                    expected = corr_no_norm[:, a, d] / scale_factor
-                    assert torch.allclose(corr_norm[:, a, d], expected, atol=1e-5)
+        scale = corr_no_norm[0]  # per atom and dimension
+        nonzero = scale.abs() > 1e-5
+        expected = corr_no_norm[:, nonzero] / scale[nonzero]
+        assert torch.allclose(corr_norm[:, nonzero], expected, atol=1e-5)
 
     @pytest.mark.parametrize("normalize", [False, True])
     @pytest.mark.parametrize("n_late", [0, 10])
@@ -397,62 +219,34 @@ class TestCorrelationCalculator:
         assert ccf[: n_steps // 2].abs().argmax() == lead  # large lags are noisy
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-    def test_device_migration(self, mock_state_factory: Callable) -> None:
-        """Test migration between CPU and GPU devices.
-
-        Validate that the calculator can be moved between devices.
-        """
-        cpu_device = torch.device("cpu")
-        corr_calc = CorrelationCalculator(
-            window_size=3,
-            properties={"velocity": lambda s: s.velocities},
-            device=cpu_device,
-        )
-
-        vel = torch.ones((2, 3), device=cpu_device)
-        state = mock_state_factory(vel)
-
+    def test_device_migration(self) -> None:
+        """The calculator and its buffers move between CPU and GPU."""
+        corr_calc = velocity_calc(3, device=torch.device("cpu"))
         for _ in range(3):
-            corr_calc.update(state)
+            corr_calc.update(MockState(torch.ones((2, 3))))
 
         cuda_device = torch.device("cuda:0")
         corr_calc = corr_calc.to(cuda_device)
-
         assert corr_calc.device == cuda_device
         assert corr_calc.buffers["velocity"].device == cuda_device
-        if corr_calc.buffers["velocity"].buffer is not None:
-            assert corr_calc.buffers["velocity"].buffer.device == cuda_device
+        assert corr_calc.buffers["velocity"].get_array().device == cuda_device
 
 
-def test_velocity_autocorrelation(mock_state_factory: Callable) -> None:
+def test_velocity_autocorrelation() -> None:
     """VACF of cosine velocities follows the cosine."""
     window_size, period = 32, 8
-
     vacf_calc = VelocityAutoCorrelation(
         window_size=window_size,
         device=DEVICE,
         use_running_average=False,
         normalize=True,
     )
-
-    # Cosine velocity pattern
     t = torch.arange(window_size, device=DEVICE)
     freq = 2 * math.pi / period
-
-    velocities = []
-    for idx in range(window_size):
-        # cos(ωt) pattern
-        val = torch.cos(freq * t[idx])
-        vel = torch.tensor([[val, val, val]], device=DEVICE)
-        velocities.append(vel)
-
-    for vel in velocities:
-        state = mock_state_factory(vel)
-        vacf_calc(state)
+    for val in torch.cos(freq * t):
+        vacf_calc(MockState(val.expand(1, 3)))  # ty: ignore[invalid-argument-type]
 
     vacf = vacf_calc.vacf
-    assert vacf is not None
-
     # The unbiased estimator is exactly 1 at multiples of the period and tracks
     # cos(wt) elsewhere, up to edge terms that grow at large lags with few samples
     torch.testing.assert_close(vacf[::period], torch.ones(window_size // period))
@@ -489,7 +283,7 @@ def test_mass_weighted_velocity_autocorrelation(
     windows = [velocity_history, velocity_history**3, 2 * velocity_history]
     for velocities in torch.cat(windows):
         # MockState duck-types the MDState that __call__ is annotated with
-        vacf_calc(MockState(velocities, DEVICE, masses))  # ty: ignore[invalid-argument-type]
+        vacf_calc(MockState(velocities, masses))  # ty: ignore[invalid-argument-type]
 
     window_acfs = [
         torch.stack(
@@ -509,7 +303,6 @@ def test_mass_weighted_velocity_autocorrelation(
     if normalize:  # normalize the mass-weighted average, not each atom's ACF
         expected = expected / expected[0]
 
-    assert vacf_calc.vacf is not None
     assert torch.allclose(vacf_calc.vacf, expected, atol=1e-5)
 
 
@@ -555,7 +348,7 @@ def test_velocity_autocorrelation_is_unbiased() -> None:
     for _ in range(4 * window_size):
         noise = torch.randn(n_atoms, 3, dtype=torch.float64, generator=gen)
         velocities = phi * velocities + (1 - phi**2).sqrt() * noise
-        vacf_calc(MockState(velocities, torch.device("cpu")))  # ty: ignore[invalid-argument-type]
+        vacf_calc(MockState(velocities))  # ty: ignore[invalid-argument-type]
 
     exact = phi ** torch.arange(window_size, dtype=torch.float64)
     # sampling noise is ~0.01 here; per-window centering and the missing 1 / (N - k)
@@ -567,9 +360,7 @@ def test_velocity_autocorrelation_is_unbiased() -> None:
     )
 
 
-def test_velocity_autocorrelation_with_trajectory_reporter(
-    mock_state_factory: Callable,
-) -> None:
+def test_velocity_autocorrelation_with_trajectory_reporter() -> None:
     """Only scheduled reports advance the VACF window."""
     window_size = 4
     vacf_calc = VelocityAutoCorrelation(
@@ -585,11 +376,8 @@ def test_velocity_autocorrelation_with_trajectory_reporter(
     torch.manual_seed(42)
     n_steps = 25
     for step in range(n_steps):
-        # Mock state
-        velocities = torch.randn(4, 3, device=DEVICE)
-        state = mock_state_factory(velocities)
-
-        props = reporter.report(state, step)
+        state = MockState(torch.randn(4, 3, device=DEVICE))
+        props = reporter.report(state, step)  # ty: ignore[invalid-argument-type]
 
         if step % 5 == 0:
             assert isinstance(props[0]["vacf"], torch.Tensor)
@@ -623,14 +411,9 @@ def test_velocity_autocorrelation_batched(
         for calc, single_state in zip(single_calcs, state.split(), strict=True):
             calc(single_state)
 
-    single_vacfs = [calc.vacf for calc in single_calcs]
-    # the shape check also fails if any vacf is None
-    expected = torch.stack([vacf for vacf in single_vacfs if vacf is not None])
-    assert expected.shape == (state.n_systems, window_size)
-    batched_vacf = batched_calc.vacf
-    assert batched_vacf is not None
-    assert batched_vacf.shape == (state.n_systems, window_size)
-    torch.testing.assert_close(batched_vacf, expected)
+    expected = torch.stack([calc.vacf for calc in single_calcs])
+    assert batched_calc.vacf.shape == (state.n_systems, window_size)
+    torch.testing.assert_close(batched_calc.vacf, expected)
 
     # autobatched runs swap systems in and out, which would mix their samples
     with pytest.raises(ValueError, match=r"atoms per system \[8\] after \[8, 32\]"):
@@ -742,25 +525,20 @@ def test_heat_flux_autocorrelation(
 ) -> None:
     """HFACF preserves independent systems and runs one forward per update."""
     window_size = 4
-    hfacf_calc = HeatFluxAutoCorrelation(
-        model=per_atom_lj_model,
-        window_size=window_size,
-        device=DEVICE,
-        normalize=normalize,
-        use_running_average=use_running_average,
-    )
-    sim_state = ar_double_sim_state if n_systems == 2 else ar_double_sim_state.split()[0]
-    state = ts.nve_init(sim_state, per_atom_lj_model, kT=0.01)
-    single_calcs = [
-        HeatFluxAutoCorrelation(
+
+    def make_calc() -> HeatFluxAutoCorrelation:
+        return HeatFluxAutoCorrelation(
             model=per_atom_lj_model,
             window_size=window_size,
             device=DEVICE,
             normalize=normalize,
             use_running_average=use_running_average,
         )
-        for _ in range(n_systems)
-    ]
+
+    hfacf_calc = make_calc()
+    sim_state = ar_double_sim_state if n_systems == 2 else ar_double_sim_state.split()[0]
+    state = ts.nve_init(sim_state, per_atom_lj_model, kT=0.01)
+    single_calcs = [make_calc() for _ in range(n_systems)]
     heat_flux = hfacf_calc.corr_calc.properties["heat_flux"](state)
     assert heat_flux.shape == (state.n_systems, 3)
     assert heat_flux.abs().sum() > 0

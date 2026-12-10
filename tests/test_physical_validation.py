@@ -37,6 +37,8 @@ Clean up saved data programmatically:
 
 import shutil
 import warnings
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -46,15 +48,7 @@ from ase.build import bulk
 from numpy.typing import NDArray
 
 import torch_sim as ts
-from torch_sim.integrators.md import MDState
-from torch_sim.integrators.npt import (
-    NPTCRescaleState,
-    NPTLangevinAnisotropicState,
-    NPTLangevinIsotropicState,
-    NPTNoseHooverIsotropicState,
-    npt_crescale_triclinic_average_step,
-)
-from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
+from torch_sim.integrators.npt import npt_crescale_triclinic_average_step
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.units import MetalUnits
 
@@ -99,6 +93,15 @@ KE_SIGMA_WARNING = 2.0
 KE_SIGMA_THRESHOLD = 3.0
 ENSEMBLE_SIGMA_WARNING = 2.0
 ENSEMBLE_SIGMA_THRESHOLD = 3.0
+
+NVT_INTEGRATORS = ["nvt_langevin", "nvt_nose_hoover", "nvt_vrescale"]
+NPT_INTEGRATORS = [
+    "npt_langevin_anisotropic",
+    "npt_langevin_isotropic",
+    "npt_nose_hoover_isotropic",
+    "npt_crescale_isotropic",
+    "npt_crescale_triclinic",
+]
 
 # Data & plot directories
 DATA_DIR = Path(__file__).parent / "physical_validation_data"
@@ -196,8 +199,135 @@ def _make_ar_supercell(
 
 
 # ---------------------------------------------------------------------------
-# Generic NVT runner
+# Integrators (params matched to fast_integrator_tests_batch)
 # ---------------------------------------------------------------------------
+StepFn = Callable[..., ts.SimState]
+
+
+def _nvt_integrator(
+    integrator_name: str, model: LennardJonesModel, kT: float, dt: float
+) -> tuple[StepFn, StepFn]:
+    """Return the (init, step) functions of an NVT integrator."""
+    if integrator_name == "nvt_langevin":
+        return (
+            partial(ts.nvt_langevin_init, model=model, kT=kT),
+            partial(ts.nvt_langevin_step, model=model, dt=dt, kT=kT, gamma=1 / (50 * dt)),
+        )
+    if integrator_name == "nvt_nose_hoover":
+        return (
+            partial(ts.nvt_nose_hoover_init, model=model, kT=kT, dt=dt, tau=10 * dt),
+            partial(ts.nvt_nose_hoover_step, model=model, dt=dt, kT=kT),
+        )
+    if integrator_name == "nvt_vrescale":
+        return (
+            partial(ts.nvt_vrescale_init, model=model, kT=kT),
+            partial(ts.nvt_vrescale_step, model=model, dt=dt, kT=kT, tau=10 * dt),
+        )
+    raise ValueError(f"Unknown NVT integrator: {integrator_name}")
+
+
+def _npt_integrator(
+    integrator_name: str,
+    model: LennardJonesModel,
+    kT: float,
+    dt: torch.Tensor,
+    external_pressure: torch.Tensor,
+) -> tuple[StepFn, StepFn]:
+    """Return the (init, step) functions of an NPT integrator."""
+    step_kwargs = {
+        "model": model,
+        "dt": dt,
+        "kT": kT,
+        "external_pressure": external_pressure,
+    }
+    langevin_kwargs = {
+        "alpha": 1 / (5 * dt),
+        "cell_alpha": 1 / (30 * dt),
+        "b_tau": 300 * dt,
+    }
+    if integrator_name == "npt_langevin_anisotropic":
+        return (
+            partial(
+                ts.npt_langevin_anisotropic_init,
+                model=model,
+                kT=kT,
+                dt=dt,
+                **langevin_kwargs,
+            ),
+            partial(ts.npt_langevin_anisotropic_step, **step_kwargs),
+        )
+    if integrator_name == "npt_langevin_isotropic":
+        return (
+            partial(
+                ts.npt_langevin_isotropic_init,
+                model=model,
+                kT=kT,
+                dt=dt,
+                **langevin_kwargs,
+            ),
+            partial(ts.npt_langevin_isotropic_step, **step_kwargs),
+        )
+    if integrator_name == "npt_nose_hoover_isotropic":
+        return (
+            partial(
+                ts.npt_nose_hoover_isotropic_init,
+                model=model,
+                kT=kT,
+                dt=dt,
+                t_tau=10 * dt,
+                b_tau=100 * dt,
+            ),
+            partial(ts.npt_nose_hoover_isotropic_step, **step_kwargs),
+        )
+    crescale_steps = {
+        "npt_crescale_isotropic": ts.npt_crescale_isotropic_step,
+        "npt_crescale_triclinic": npt_crescale_triclinic_average_step,
+    }
+    if integrator_name in crescale_steps:
+        return (
+            partial(
+                ts.npt_crescale_init,
+                model=model,
+                kT=kT,
+                dt=dt,
+                tau_p=3 * dt,
+                isothermal_compressibility=1e-6 / MetalUnits.pressure,
+            ),
+            partial(crescale_steps[integrator_name], **step_kwargs, tau=1 * dt),
+        )
+    raise ValueError(f"Unknown NPT integrator: {integrator_name}")
+
+
+def _sample(
+    state: ts.SimState,
+    step_fn: StepFn,
+    n_steps: int,
+    n_equilibration: int,
+    log_every: int,
+) -> dict[str, NDArray[np.floating]]:
+    """Equilibrate, then log energies and volume every log_every production steps."""
+    for _ in range(n_equilibration):
+        state = step_fn(state=state)
+
+    samples: dict[str, list[float]] = {
+        "kinetic_energy": [],
+        "potential_energy": [],
+        "total_energy": [],
+        "volumes": [],
+    }
+    for idx in range(n_steps):
+        state = step_fn(state=state)
+        if (idx + 1) % log_every == 0:
+            ke = float(ts.calc_kinetic_energy(masses=state.masses, momenta=state.momenta))
+            pe = float(state.energy.sum())
+            cell = state.cell[0].detach().cpu().numpy()
+            samples["kinetic_energy"].append(ke)
+            samples["potential_energy"].append(pe)
+            samples["total_energy"].append(ke + pe)
+            samples["volumes"].append(float(np.abs(np.linalg.det(cell))))
+    return {key: np.array(values) for key, values in samples.items()}
+
+
 def _run_nvt(
     integrator_name: str,
     sim_state: ts.SimState,
@@ -210,76 +340,33 @@ def _run_nvt(
     seed: int = 42,
 ) -> RunData:
     """Run an NVT simulation with the specified integrator."""
-    kT = _to_kt(temperature)
     dt = _to_dt(timestep_ps)
-    natoms = int(sim_state.positions.shape[0])
-
+    init_fn, step_fn = _nvt_integrator(integrator_name, model, _to_kt(temperature), dt)
     sim_state = sim_state.clone()
     sim_state.rng = seed
-
-    # Initialize (params matched to fast_integrator_tests_batch)
-    if integrator_name == "nvt_langevin":
-        state = ts.nvt_langevin_init(sim_state, model, kT=kT)
-    elif integrator_name == "nvt_nose_hoover":
-        state = ts.nvt_nose_hoover_init(sim_state, model, kT=kT, dt=dt, tau=10 * dt)
-    elif integrator_name == "nvt_vrescale":
-        state = ts.nvt_vrescale_init(sim_state, model, kT=kT)
-    else:
-        msg = f"Unknown NVT integrator: {integrator_name}"
-        raise ValueError(msg)
-
-    def _step(s: ts.SimState) -> ts.SimState:
-        if integrator_name == "nvt_langevin":
-            assert isinstance(s, MDState)
-            return ts.nvt_langevin_step(s, model, dt=dt, kT=kT, gamma=1 / (50 * dt))
-        if integrator_name == "nvt_nose_hoover":
-            assert isinstance(s, NVTNoseHooverState)
-            return ts.nvt_nose_hoover_step(s, model, dt=dt, kT=kT)
-        assert isinstance(s, NVTVRescaleState)
-        return ts.nvt_vrescale_step(model, s, dt=dt, kT=kT, tau=10 * dt)
-
-    # Equilibration
-    for _ in range(n_equilibration):
-        state = _step(state)
-
-    # Production (subsampled every log_every steps)
-    ke_list, pe_list, total_e_list = [], [], []
-
-    for i in range(n_steps):
-        state = _step(state)
-        if (i + 1) % log_every == 0:
-            ke = float(ts.calc_kinetic_energy(masses=state.masses, momenta=state.momenta))
-            pe = float(state.energy.sum())
-            ke_list.append(ke)
-            pe_list.append(pe)
-            total_e_list.append(ke + pe)
-
+    samples = _sample(
+        init_fn(state=sim_state), step_fn, n_steps, n_equilibration, log_every
+    )
+    del samples["volumes"]  # constant, taken from the initial cell
     cell = sim_state.cell[0].detach().cpu().numpy()
-    volume = float(np.abs(np.linalg.det(cell)))
-
     return {
-        "kinetic_energy": np.array(ke_list),
-        "potential_energy": np.array(pe_list),
-        "total_energy": np.array(total_e_list),
-        "volume": volume,
+        **samples,
+        "volume": float(np.abs(np.linalg.det(cell))),
         "masses": sim_state.masses.detach().cpu().numpy(),
         "dt_internal": dt,
-        "natoms": natoms,
+        "natoms": sim_state.n_atoms,
         "target_temperature": temperature,
         "timestep_ps": timestep_ps,
         "integrator": integrator_name,
     }
 
 
-# ---------------------------------------------------------------------------
-# Generic NPT runner
-# ---------------------------------------------------------------------------
-def _run_npt(  # noqa: C901
+def _run_npt(
     integrator_name: str,
     sim_state: ts.SimState,
     model: LennardJonesModel,
     temperature: float,
-    external_pressure: float = 0.0,
+    external_pressure: float = EXTERNAL_PRESSURE,
     timestep_ps: float = TIMESTEP_PS,
     n_steps: int = N_STEPS_NPT,
     n_equilibration: int = N_EQUILIBRATION_NPT,
@@ -287,135 +374,21 @@ def _run_npt(  # noqa: C901
     seed: int = 42,
 ) -> RunData:
     """Run an NPT simulation with the specified integrator."""
-    kT = _to_kt(temperature)
     dt = torch.tensor(_to_dt(timestep_ps), device=DEVICE, dtype=DTYPE)
     ext_p = torch.tensor(external_pressure, device=DEVICE, dtype=DTYPE)
-    natoms = int(sim_state.positions.shape[0])
-
+    init_fn, step_fn = _npt_integrator(
+        integrator_name, model, _to_kt(temperature), dt, ext_p
+    )
     sim_state = sim_state.clone()
     sim_state.rng = seed
-
-    # Initialize (params matched to fast_integrator_tests_batch)
-    if integrator_name == "npt_langevin_anisotropic":
-        state = ts.npt_langevin_anisotropic_init(
-            sim_state,
-            model,
-            kT=kT,
-            dt=dt,
-            alpha=1 / (5 * dt),
-            cell_alpha=1 / (30 * dt),
-            b_tau=300 * dt,
-        )
-    elif integrator_name == "npt_langevin_isotropic":
-        state = ts.npt_langevin_isotropic_init(
-            sim_state,
-            model,
-            kT=kT,
-            dt=dt,
-            alpha=1 / (5 * dt),
-            cell_alpha=1 / (30 * dt),
-            b_tau=300 * dt,
-        )
-    elif integrator_name == "npt_nose_hoover_isotropic":
-        state = ts.npt_nose_hoover_isotropic_init(
-            sim_state,
-            model,
-            kT=kT,
-            dt=dt,
-            t_tau=10 * dt,
-            b_tau=100 * dt,
-        )
-    elif integrator_name in {
-        "npt_crescale_isotropic",
-        "npt_crescale_triclinic",
-    }:
-        state = ts.npt_crescale_init(
-            sim_state,
-            model,
-            kT=kT,
-            dt=dt,
-            tau_p=3 * dt,
-            isothermal_compressibility=1e-6 / MetalUnits.pressure,
-        )
-    else:
-        msg = f"Unknown NPT integrator: {integrator_name}"
-        raise ValueError(msg)
-
-    def _step(s: ts.SimState) -> ts.SimState:
-        if integrator_name == "npt_langevin_anisotropic":
-            assert isinstance(s, NPTLangevinAnisotropicState)
-            return ts.npt_langevin_anisotropic_step(
-                s,
-                model,
-                dt=dt,
-                kT=kT,
-                external_pressure=ext_p,
-            )
-        if integrator_name == "npt_langevin_isotropic":
-            assert isinstance(s, NPTLangevinIsotropicState)
-            return ts.npt_langevin_isotropic_step(
-                s,
-                model,
-                dt=dt,
-                kT=kT,
-                external_pressure=ext_p,
-            )
-        if integrator_name == "npt_nose_hoover_isotropic":
-            assert isinstance(s, NPTNoseHooverIsotropicState)
-            return ts.npt_nose_hoover_isotropic_step(
-                s,
-                model,
-                dt=dt,
-                kT=kT,
-                external_pressure=ext_p,
-            )
-        assert isinstance(s, NPTCRescaleState)
-        if integrator_name == "npt_crescale_triclinic":
-            return npt_crescale_triclinic_average_step(
-                s,
-                model,
-                dt=dt,
-                kT=kT,
-                external_pressure=ext_p,
-                tau=1 * dt,
-            )
-        return ts.npt_crescale_isotropic_step(
-            s,
-            model,
-            dt=dt,
-            kT=kT,
-            external_pressure=ext_p,
-            tau=1 * dt,
-        )
-
-    # Equilibration
-    for _ in range(n_equilibration):
-        state = _step(state)
-
-    # Production (subsampled every log_every steps)
-    ke_list, pe_list, total_e_list = [], [], []
-    volume_list = []
-
-    for i in range(n_steps):
-        state = _step(state)
-        if (i + 1) % log_every == 0:
-            ke = float(ts.calc_kinetic_energy(masses=state.masses, momenta=state.momenta))
-            pe = float(state.energy.sum())
-            cell = state.cell[0].detach().cpu().numpy()
-            vol = float(np.abs(np.linalg.det(cell)))
-            ke_list.append(ke)
-            pe_list.append(pe)
-            total_e_list.append(ke + pe)
-            volume_list.append(vol)
-
+    samples = _sample(
+        init_fn(state=sim_state), step_fn, n_steps, n_equilibration, log_every
+    )
     return {
-        "kinetic_energy": np.array(ke_list),
-        "potential_energy": np.array(pe_list),
-        "total_energy": np.array(total_e_list),
-        "volumes": np.array(volume_list),
+        **samples,
         "masses": sim_state.masses.detach().cpu().numpy(),
         "dt_internal": float(dt),
-        "natoms": natoms,
+        "natoms": sim_state.n_atoms,
         "target_temperature": temperature,
         "external_pressure": external_pressure,
         "timestep_ps": timestep_ps,
@@ -423,57 +396,38 @@ def _run_npt(  # noqa: C901
     }
 
 
-# ---------------------------------------------------------------------------
-# SimulationData builders
-# ---------------------------------------------------------------------------
-def _build_nvt_simulation_data(
-    run_data: RunData,
+def _run(
+    integrator_name: str,
     temperature: float,
-) -> physical_validation.data.SimulationData:
-    """Build a physical_validation SimulationData from NVT run results."""
-    units = _make_unit_data()
-
-    system = physical_validation.data.SystemData(
-        natoms=run_data["natoms"],
-        nconstraints=0,
-        ndof_reduction_tra=3,
-        ndof_reduction_rot=0,
-        mass=run_data["masses"],
-    )
-
-    ensemble_data = physical_validation.data.EnsembleData(
-        ensemble="NVT",
-        natoms=run_data["natoms"],
-        volume=run_data["volume"],
+    seed: int,
+    external_pressure: float = EXTERNAL_PRESSURE,
+) -> RunData:
+    """Run an NVT or NPT integrator on the 8x8x8 Ar supercell."""
+    sim_state = _make_ar_supercell(repeat=(8, 8, 8))
+    if integrator_name in NVT_INTEGRATORS:
+        return _run_nvt(
+            integrator_name, sim_state, _make_lj_model(), temperature, seed=seed
+        )
+    return _run_npt(
+        integrator_name,
+        sim_state,
+        _make_lj_model(compute_stress=True),
         temperature=temperature,
-    )
-
-    observables = physical_validation.data.ObservableData(
-        kinetic_energy=run_data["kinetic_energy"],
-        potential_energy=run_data["potential_energy"],
-        total_energy=run_data["total_energy"],
-    )
-
-    return physical_validation.data.SimulationData(
-        units=units,
-        dt=run_data["timestep_ps"],
-        system=system,
-        ensemble=ensemble_data,
-        observables=observables,
+        external_pressure=external_pressure,
+        seed=seed,
     )
 
 
-def _build_npt_simulation_data(
-    run_data: RunData,
-    temperature: float,
-    pressure: float,
+# ---------------------------------------------------------------------------
+# SimulationData builder
+# ---------------------------------------------------------------------------
+def _build_simulation_data(
+    run_data: RunData, temperature: float, pressure: float | None = None
 ) -> physical_validation.data.SimulationData:
-    """Build a physical_validation SimulationData from NPT run results.
+    """Build physical_validation SimulationData of an NVT run, or NPT if pressure.
 
     ``pressure`` is in eV/Ang^3, like the integrators' ``external_pressure``.
     """
-    units = _make_unit_data()
-
     system = physical_validation.data.SystemData(
         natoms=run_data["natoms"],
         nconstraints=0,
@@ -481,27 +435,73 @@ def _build_npt_simulation_data(
         ndof_reduction_rot=0,
         mass=run_data["masses"],
     )
-
-    ensemble_data = physical_validation.data.EnsembleData(
-        ensemble="NPT",
-        natoms=run_data["natoms"],
-        pressure=_pressure_to_bar(pressure),
-        temperature=temperature,
-    )
-
-    observables = physical_validation.data.ObservableData(
-        kinetic_energy=run_data["kinetic_energy"],
-        potential_energy=run_data["potential_energy"],
-        total_energy=run_data["total_energy"],
-        volume=run_data["volumes"],
-    )
-
+    energies = {
+        key: run_data[key]
+        for key in ("kinetic_energy", "potential_energy", "total_energy")
+    }
+    if pressure is None:
+        ensemble_data = physical_validation.data.EnsembleData(
+            ensemble="NVT",
+            natoms=run_data["natoms"],
+            volume=run_data["volume"],
+            temperature=temperature,
+        )
+        observables = physical_validation.data.ObservableData(**energies)
+    else:
+        ensemble_data = physical_validation.data.EnsembleData(
+            ensemble="NPT",
+            natoms=run_data["natoms"],
+            pressure=_pressure_to_bar(pressure),
+            temperature=temperature,
+        )
+        observables = physical_validation.data.ObservableData(
+            **energies, volume=run_data["volumes"]
+        )
     return physical_validation.data.SimulationData(
-        units=units,
+        units=_make_unit_data(),
         dt=run_data["timestep_ps"],
         system=system,
         ensemble=ensemble_data,
         observables=observables,
+    )
+
+
+def _check_sigmas(
+    label: str, sigmas: dict[str, float], warn_at: float, fail_at: float
+) -> None:
+    """Warn on deviations above warn_at sigma and fail above fail_at sigma."""
+    for name, sigma in sigmas.items():
+        if abs(sigma) > warn_at:
+            warnings.warn(
+                f"[{label}] {name} = {sigma:.2f} sigma exceeds {warn_at} sigma "
+                "warning threshold",
+                stacklevel=2,
+            )
+        assert abs(sigma) < fail_at, f"[{label}] {name} = {sigma:.2f} sigma"
+
+
+def _check_ensemble(
+    integrator_name: str,
+    data_low: physical_validation.data.SimulationData,
+    data_high: physical_validation.data.SimulationData,
+    plot_path: str | None,
+    label: str = "Ensemble",
+) -> None:
+    """Check the Boltzmann weight ratio of two state points within threshold sigma."""
+    kwargs = {"filename": plot_path} if plot_path else {}
+    quantiles = physical_validation.ensemble.check(
+        data_low,
+        data_high,
+        total_energy=True,
+        data_is_uncorrelated=True,
+        verbosity=0,
+        **kwargs,
+    )
+    _check_sigmas(
+        integrator_name,
+        {f"{label} quantile {idx}": quant for idx, quant in enumerate(quantiles)},
+        ENSEMBLE_SIGMA_WARNING,
+        ENSEMBLE_SIGMA_THRESHOLD,
     )
 
 
@@ -516,331 +516,78 @@ def _manage_validation_data(request: pytest.FixtureRequest) -> None:
 
 
 # ===========================================================================
-# Tests: KE distribution (Maxwell-Boltzmann)
+# Tests
 # ===========================================================================
 @pytest.mark.physical_validation
-@pytest.mark.parametrize(
-    "integrator_name",
-    ["nvt_langevin", "nvt_nose_hoover", "nvt_vrescale"],
-)
-def test_nvt_ke_distribution(
-    integrator_name: str, request: pytest.FixtureRequest
-) -> None:
-    """Test that KE follows the Maxwell-Boltzmann distribution for NVT."""
-    sim_state = _make_ar_supercell(repeat=(8, 8, 8))
-    model = _make_lj_model()
+@pytest.mark.parametrize("integrator_name", NVT_INTEGRATORS + NPT_INTEGRATORS)
+def test_ke_distribution(integrator_name: str, request: pytest.FixtureRequest) -> None:
+    """KE follows the Maxwell-Boltzmann distribution."""
     temperature = TEMPERATURES[1]
-
-    run_data = _run_nvt(
-        integrator_name,
-        sim_state,
-        model,
-        temperature=temperature,
-        seed=42,
-    )
+    run_data = _run(integrator_name, temperature, seed=42)
     _save_run_data(run_data, f"{integrator_name}_T{temperature:.1f}K_ke")
 
-    data = _build_nvt_simulation_data(run_data, temperature)
-    plot_path = _get_plot_path(request, f"{integrator_name}_nvt_ke")
+    ensemble = "npt" if integrator_name in NPT_INTEGRATORS else "nvt"
+    if ensemble == "npt":  # KE check uses the NVT builder at the mean volume
+        volumes = run_data["volumes"]
+        assert isinstance(volumes, np.ndarray)
+        run_data = {**run_data, "volume": float(np.mean(volumes))}
+    data = _build_simulation_data(run_data, temperature)
+    plot_path = _get_plot_path(request, f"{integrator_name}_{ensemble}_ke")
 
-    kwargs = {}
-    if plot_path:
-        kwargs["filename"] = plot_path
+    kwargs = {"filename": plot_path} if plot_path else {}
     d_mean, d_width = physical_validation.kinetic_energy.distribution(
-        data,
-        strict=False,
-        verbosity=0,
-        **kwargs,
+        data, strict=False, verbosity=0, **kwargs
     )
-
-    if abs(d_mean) > KE_SIGMA_WARNING:
-        warnings.warn(
-            f"[{integrator_name}] KE mean deviation {d_mean:.2f} sigma exceeds "
-            f"{KE_SIGMA_WARNING} sigma warning threshold",
-            stacklevel=1,
-        )
-    if abs(d_width) > KE_SIGMA_WARNING:
-        warnings.warn(
-            f"[{integrator_name}] KE width deviation {d_width:.2f} sigma exceeds "
-            f"{KE_SIGMA_WARNING} sigma warning threshold",
-            stacklevel=1,
-        )
-    assert abs(d_mean) < KE_SIGMA_THRESHOLD, (
-        f"[{integrator_name}] KE mean deviation {d_mean:.2f} sigma"
-    )
-    assert abs(d_width) < KE_SIGMA_THRESHOLD, (
-        f"[{integrator_name}] KE width deviation {d_width:.2f} sigma"
-    )
-
-
-@pytest.mark.physical_validation
-@pytest.mark.parametrize(
-    "integrator_name",
-    [
-        "npt_langevin_anisotropic",
-        "npt_langevin_isotropic",
-        "npt_nose_hoover_isotropic",
-        "npt_crescale_isotropic",
-        "npt_crescale_triclinic",
-    ],
-)
-def test_npt_ke_distribution(
-    integrator_name: str, request: pytest.FixtureRequest
-) -> None:
-    """Test that KE follows the Maxwell-Boltzmann distribution for NPT."""
-    sim_state = _make_ar_supercell(repeat=(8, 8, 8))
-    model = _make_lj_model(compute_stress=True)
-    temperature = TEMPERATURES[1]
-
-    run_data = _run_npt(
+    _check_sigmas(
         integrator_name,
-        sim_state,
-        model,
-        temperature=temperature,
-        external_pressure=EXTERNAL_PRESSURE,
-        seed=42,
-    )
-    _save_run_data(run_data, f"{integrator_name}_T{temperature:.1f}K_ke")
-
-    # Use NVT builder with mean volume for KE distribution check
-    volumes = run_data["volumes"]
-    assert isinstance(volumes, np.ndarray)
-    run_data_nvt = {**run_data, "volume": float(np.mean(volumes))}
-    data = _build_nvt_simulation_data(run_data_nvt, temperature)
-    plot_path = _get_plot_path(request, f"{integrator_name}_npt_ke")
-
-    kwargs = {}
-    if plot_path:
-        kwargs["filename"] = plot_path
-    d_mean, d_width = physical_validation.kinetic_energy.distribution(
-        data,
-        strict=False,
-        verbosity=0,
-        **kwargs,
-    )
-
-    if abs(d_mean) > KE_SIGMA_WARNING:
-        warnings.warn(
-            f"[{integrator_name}] KE mean deviation {d_mean:.2f} sigma exceeds "
-            f"{KE_SIGMA_WARNING} sigma warning threshold",
-            stacklevel=1,
-        )
-    if abs(d_width) > KE_SIGMA_WARNING:
-        warnings.warn(
-            f"[{integrator_name}] KE width deviation {d_width:.2f} sigma exceeds "
-            f"{KE_SIGMA_WARNING} sigma warning threshold",
-            stacklevel=1,
-        )
-    assert abs(d_mean) < KE_SIGMA_THRESHOLD, (
-        f"[{integrator_name}] KE mean deviation {d_mean:.2f} sigma"
-    )
-    assert abs(d_width) < KE_SIGMA_THRESHOLD, (
-        f"[{integrator_name}] KE width deviation {d_width:.2f} sigma"
+        {"KE mean deviation": d_mean, "KE width deviation": d_width},
+        KE_SIGMA_WARNING,
+        KE_SIGMA_THRESHOLD,
     )
 
 
-# ===========================================================================
-# Tests: ensemble validity (Boltzmann weight ratio at two temperatures)
-# ===========================================================================
 @pytest.mark.physical_validation
-@pytest.mark.parametrize(
-    "integrator_name",
-    ["nvt_langevin", "nvt_nose_hoover", "nvt_vrescale"],
-)
-def test_nvt_ensemble_check(integrator_name: str, request: pytest.FixtureRequest) -> None:
-    """Test NVT ensemble validity at two temperatures."""
-    sim_state = _make_ar_supercell(repeat=(8, 8, 8))
-    model = _make_lj_model()
-
+@pytest.mark.parametrize("integrator_name", NVT_INTEGRATORS + NPT_INTEGRATORS)
+def test_ensemble_check(integrator_name: str, request: pytest.FixtureRequest) -> None:
+    """Ensemble is valid at two temperatures, both in the solid phase."""
+    # Both temperatures sit below the LJ Ar melting point (~84 K): the solid-liquid
+    # transition gives non-overlapping NPT energy distributions
     temp_low, temp_high = TEMPERATURES
-
-    run_low = _run_nvt(
-        integrator_name,
-        sim_state,
-        model,
-        temperature=temp_low,
-        seed=42,
-    )
-    run_high = _run_nvt(
-        integrator_name,
-        sim_state,
-        model,
-        temperature=temp_high,
-        seed=123,
-    )
+    run_low = _run(integrator_name, temp_low, seed=42)
+    run_high = _run(integrator_name, temp_high, seed=123)
     _save_run_data(run_low, f"{integrator_name}_T{temp_low:.1f}K_ens")
     _save_run_data(run_high, f"{integrator_name}_T{temp_high:.1f}K_ens")
 
-    data_low = _build_nvt_simulation_data(run_low, temp_low)
-    data_high = _build_nvt_simulation_data(run_high, temp_high)
-    plot_path = _get_plot_path(request, f"{integrator_name}_nvt_ens")
-
-    kwargs = {}
-    if plot_path:
-        kwargs["filename"] = plot_path
-    quantiles = physical_validation.ensemble.check(
-        data_low,
-        data_high,
-        total_energy=True,
-        data_is_uncorrelated=True,
-        verbosity=0,
-        **kwargs,
+    is_npt = integrator_name in NPT_INTEGRATORS
+    pressure = EXTERNAL_PRESSURE if is_npt else None
+    plot_name = "npt_ens_temp" if is_npt else "nvt_ens"
+    _check_ensemble(
+        integrator_name,
+        _build_simulation_data(run_low, temp_low, pressure),
+        _build_simulation_data(run_high, temp_high, pressure),
+        _get_plot_path(request, f"{integrator_name}_{plot_name}"),
     )
-
-    for i, q in enumerate(quantiles):
-        if abs(q) > ENSEMBLE_SIGMA_WARNING:
-            warnings.warn(
-                f"[{integrator_name}] Ensemble quantile {i} = {q:.2f} sigma exceeds "
-                f"{ENSEMBLE_SIGMA_WARNING} sigma warning threshold",
-                stacklevel=1,
-            )
-        assert abs(q) < ENSEMBLE_SIGMA_THRESHOLD, (
-            f"[{integrator_name}] Ensemble quantile {i} = {q:.2f} sigma"
-        )
 
 
 @pytest.mark.physical_validation
-@pytest.mark.parametrize(
-    "integrator_name",
-    [
-        "npt_langevin_anisotropic",
-        "npt_langevin_isotropic",
-        "npt_nose_hoover_isotropic",
-        "npt_crescale_isotropic",
-        "npt_crescale_triclinic",
-    ],
-)
-def test_npt_ensemble_check(integrator_name: str, request: pytest.FixtureRequest) -> None:
-    """Test NPT ensemble validity at two temperatures.
-
-    Uses temperatures both in the solid phase (below LJ Ar melting point ~84K)
-    to avoid the solid-liquid phase transition which causes non-overlapping
-    energy distributions in the NPT ensemble.
-    """
-    sim_state = _make_ar_supercell(repeat=(8, 8, 8))
-    model = _make_lj_model(compute_stress=True)
-
-    temp_low, temp_high = TEMPERATURES
-
-    run_low = _run_npt(
-        integrator_name,
-        sim_state,
-        model,
-        temperature=temp_low,
-        external_pressure=EXTERNAL_PRESSURE,
-        seed=42,
-    )
-    run_high = _run_npt(
-        integrator_name,
-        sim_state,
-        model,
-        temperature=temp_high,
-        external_pressure=EXTERNAL_PRESSURE,
-        seed=123,
-    )
-    _save_run_data(run_low, f"{integrator_name}_T{temp_low:.1f}K_ens")
-    _save_run_data(run_high, f"{integrator_name}_T{temp_high:.1f}K_ens")
-
-    data_low = _build_npt_simulation_data(run_low, temp_low, EXTERNAL_PRESSURE)
-    data_high = _build_npt_simulation_data(run_high, temp_high, EXTERNAL_PRESSURE)
-    plot_path = _get_plot_path(request, f"{integrator_name}_npt_ens_temp")
-
-    kwargs = {}
-    if plot_path:
-        kwargs["filename"] = plot_path
-    quantiles = physical_validation.ensemble.check(
-        data_low,
-        data_high,
-        total_energy=True,
-        data_is_uncorrelated=True,
-        verbosity=0,
-        **kwargs,
-    )
-
-    for i, q in enumerate(quantiles):
-        if abs(q) > ENSEMBLE_SIGMA_WARNING:
-            warnings.warn(
-                f"[{integrator_name}] Ensemble quantile {i} = {q:.2f} sigma exceeds "
-                f"{ENSEMBLE_SIGMA_WARNING} sigma warning threshold",
-                stacklevel=1,
-            )
-        assert abs(q) < ENSEMBLE_SIGMA_THRESHOLD, (
-            f"[{integrator_name}] Ensemble quantile {i} = {q:.2f} sigma"
-        )
-
-
-# ===========================================================================
-# Tests: ensemble validity (Boltzmann weight ratio at two pressures)
-# ===========================================================================
-@pytest.mark.physical_validation
-@pytest.mark.parametrize(
-    "integrator_name",
-    [
-        "npt_langevin_anisotropic",
-        "npt_langevin_isotropic",
-        "npt_nose_hoover_isotropic",
-        "npt_crescale_isotropic",
-        "npt_crescale_triclinic",
-    ],
-)
+@pytest.mark.parametrize("integrator_name", NPT_INTEGRATORS)
 def test_npt_pressure_ensemble_check(
     integrator_name: str, request: pytest.FixtureRequest
 ) -> None:
-    """Test NPT ensemble validity at two pressures (fixed temperature)."""
-    sim_state = _make_ar_supercell(repeat=(8, 8, 8))
-    model = _make_lj_model(compute_stress=True)
-
-    p_low = EXTERNAL_PRESSURE
-    p_high = PRESSURE_SWEEP_EVA3
-
-    run_low = _run_npt(
-        integrator_name,
-        sim_state,
-        model,
-        temperature=PRESSURE_SWEEP_TEMP,
-        external_pressure=p_low,
-        seed=42,
-    )
-    run_high = _run_npt(
-        integrator_name,
-        sim_state,
-        model,
-        temperature=PRESSURE_SWEEP_TEMP,
-        external_pressure=p_high,
-        seed=123,
-    )
+    """NPT ensemble is valid at two pressures at fixed temperature."""
+    temp = PRESSURE_SWEEP_TEMP
+    p_low, p_high = EXTERNAL_PRESSURE, PRESSURE_SWEEP_EVA3
+    run_low = _run(integrator_name, temp, seed=42, external_pressure=p_low)
+    run_high = _run(integrator_name, temp, seed=123, external_pressure=p_high)
+    _save_run_data(run_low, f"{integrator_name}_T{temp:.1f}K_P0bar")
     _save_run_data(
-        run_low,
-        f"{integrator_name}_T{PRESSURE_SWEEP_TEMP:.1f}K_P0bar",
-    )
-    _save_run_data(
-        run_high,
-        f"{integrator_name}_T{PRESSURE_SWEEP_TEMP:.1f}K_P{PRESSURE_SWEEP_BAR:.0f}bar",
+        run_high, f"{integrator_name}_T{temp:.1f}K_P{PRESSURE_SWEEP_BAR:.0f}bar"
     )
 
-    data_low = _build_npt_simulation_data(run_low, PRESSURE_SWEEP_TEMP, p_low)
-    data_high = _build_npt_simulation_data(run_high, PRESSURE_SWEEP_TEMP, p_high)
-    plot_path = _get_plot_path(request, f"{integrator_name}_npt_ens_press")
-
-    kwargs = {}
-    if plot_path:
-        kwargs["filename"] = plot_path
-    quantiles = physical_validation.ensemble.check(
-        data_low,
-        data_high,
-        total_energy=True,
-        data_is_uncorrelated=True,
-        verbosity=0,
-        **kwargs,
+    _check_ensemble(
+        integrator_name,
+        _build_simulation_data(run_low, temp, p_low),
+        _build_simulation_data(run_high, temp, p_high),
+        _get_plot_path(request, f"{integrator_name}_npt_ens_press"),
+        label="Pressure ensemble",
     )
-
-    for i, q in enumerate(quantiles):
-        if abs(q) > ENSEMBLE_SIGMA_WARNING:
-            warnings.warn(
-                f"[{integrator_name}] Pressure ensemble quantile {i} = {q:.2f} sigma "
-                f"exceeds {ENSEMBLE_SIGMA_WARNING} sigma warning threshold",
-                stacklevel=1,
-            )
-        assert abs(q) < ENSEMBLE_SIGMA_THRESHOLD, (
-            f"[{integrator_name}] Pressure ensemble quantile {i} = {q:.2f} sigma"
-        )

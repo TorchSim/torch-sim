@@ -1,3 +1,4 @@
+import pickle  # noqa: S403
 import typing
 from dataclasses import asdict
 
@@ -9,7 +10,7 @@ from ase.build import graphene
 import torch_sim as ts
 from tests.conftest import DEVICE, make_left_handed
 from torch_sim.integrators import MDState
-from torch_sim.integrators.md import NoseHooverChain, NoseHooverChainFns
+from torch_sim.integrators.md import NoseHooverChain
 from torch_sim.integrators.npt import (
     NPTLangevinAnisotropicState,
     NPTNoseHooverIsotropicState,
@@ -881,16 +882,7 @@ def _make_nhc(n_systems: int = 1, chain_length: int = 3) -> NoseHooverChain:
         momenta=torch.zeros(n_systems, chain_length),
         masses=torch.ones(n_systems, chain_length),
         tau=torch.ones(n_systems),
-        kinetic_energy=torch.zeros(n_systems),
         degrees_of_freedom=torch.tensor([9.0] * n_systems),
-    )
-
-
-def _make_nhc_fns() -> NoseHooverChainFns:
-    return NoseHooverChainFns(
-        initialize=lambda *a, **kw: None,  # noqa: ARG005
-        half_step=lambda *a, **kw: None,  # noqa: ARG005
-        update_mass=lambda *a, **kw: None,  # noqa: ARG005
     )
 
 
@@ -929,7 +921,7 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
             "cell_velocities": torch.zeros(1, 3),
             "cell_masses": torch.ones(1),
         },
-        NVTNoseHooverState: md | {"chain": _make_nhc(), "_chain_fns": _make_nhc_fns()},
+        NVTNoseHooverState: md | {"chain": _make_nhc()},
         NPTNoseHooverIsotropicState: md
         | {
             "stress": torch.zeros(1, 3, 3),
@@ -938,9 +930,7 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
             "cell_momentum": torch.zeros(1),
             "cell_mass": torch.ones(1),
             "thermostat": _make_nhc(),
-            "thermostat_fns": _make_nhc_fns(),
             "barostat": _make_nhc(),
-            "barostat_fns": _make_nhc_fns(),
         },
         OptimState: optim,
         FireState: optim
@@ -995,7 +985,7 @@ def test_subclass_instantiation_coerces_pbc_and_system_idx(
     state_cls: type[SimState],
     pbc: bool | list[bool],  # noqa: FBT001
 ) -> None:
-    """Every state class accepts bool/list pbc and a None system_idx and rng."""
+    """State classes accept bool/list pbc and a None system_idx and rng, and pickle."""
     state = state_cls(
         positions=torch.randn(4, 3),
         masses=torch.ones(4),
@@ -1008,6 +998,8 @@ def test_subclass_instantiation_coerces_pbc_and_system_idx(
     assert state.pbc.dtype == torch.bool
     assert state.pbc.tolist() == [[pbc] * 3 if isinstance(pbc, bool) else pbc]
     assert state.system_idx.tolist() == [0] * 4
+    # Nose-Hoover states held closures that couldn't be pickled
+    assert type(pickle.loads(pickle.dumps(state))) is state_cls  # noqa: S301
     assert state._rng is None  # rng is created lazily, also by subclasses
     assert isinstance(state.rng, torch.Generator)
 

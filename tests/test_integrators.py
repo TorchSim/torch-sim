@@ -1,4 +1,7 @@
+import math
 from collections.abc import Callable
+from dataclasses import replace
+from typing import Any
 
 import pytest
 import torch
@@ -6,94 +9,306 @@ from ase.build import bulk
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE, make_left_handed
-from torch_sim.integrators import initialize_momenta
-from torch_sim.integrators.md import MDState, momentum_step
+from torch_sim.integrators import initialize_momenta, npt
+from torch_sim.integrators.md import (
+    SUZUKI_YOSHIDA_WEIGHTS,
+    MDState,
+    momentum_step,
+    nose_hoover_chain_half_step,
+    nose_hoover_chain_init,
+    nose_hoover_chain_update_masses,
+)
 from torch_sim.integrators.npt import _npt_langevin_anisotropic_compute_cell_force
+from torch_sim.integrators.nvt import NVTVRescaleState, _ou_step, _vrescale_update
 from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.quantities import calc_kinetic_energy
 from torch_sim.state import coerce_prng
 from torch_sim.units import MetalUnits
 
 
-def test_initialize_momenta_basic() -> None:
-    """Test basic functionality of initialize_momenta."""
-    seed = 42
+DT = torch.tensor(0.001, dtype=DTYPE)
+KT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
+MULTI_KT = torch.tensor([300, 10_000], dtype=DTYPE) * MetalUnits.temperature
+PRESSURE = torch.tensor(10.0, dtype=DTYPE) * MetalUnits.pressure
+ZERO_PRESSURE = torch.tensor(0.0, dtype=DTYPE) * MetalUnits.pressure
+LANGEVIN_KWARGS = {"alpha": 40 * DT, "cell_alpha": 40 * DT, "b_tau": 1 / (1000 * DT)}
+CRESCALE_KWARGS = {
+    "tau_p": torch.tensor(0.1, dtype=DTYPE),
+    "isothermal_compressibility": torch.tensor(1e-4, dtype=DTYPE),
+}
 
-    # Create test inputs for 3 systems with 2 atoms each
+
+def _run_md(
+    state: MDState,
+    model: LennardJonesModel,
+    step_fn: Callable[..., MDState],
+    n_steps: int,
+    invariant_fn: Callable[[Any], torch.Tensor] | None = None,
+    **step_kwargs: Any,
+) -> tuple[MDState, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Run n_steps, returning the final state and per-step energy, T (K), invariant."""
+    energies, temperatures, invariants = [], [], []
+    for _ in range(n_steps):
+        state = step_fn(state=state, model=model, **step_kwargs)
+        kT = ts.calc_kT(
+            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
+        )
+        energies.append(state.energy)
+        temperatures.append(kT / MetalUnits.temperature)
+        if invariant_fn is not None:
+            invariants.append(invariant_fn(state))
+    stacked_invariants = torch.stack(invariants) if invariants else None
+    return state, torch.stack(energies), torch.stack(temperatures), stacked_invariants
+
+
+def _assert_stable_run(
+    state: MDState,
+    energies: torch.Tensor,
+    temperatures: torch.Tensor,
+    *,
+    temp_tol: float,
+    max_energy_std: float = 1.0,
+) -> None:
+    """Mean T of each system is near 300 K, energies are stable, systems stay apart."""
+    target = KT.item() / MetalUnits.temperature
+    for mean_temp in temperatures.mean(dim=0):
+        assert abs(mean_temp - target) < temp_tol
+    for energy_std in energies.std(dim=0):
+        assert energy_std < max_energy_std
     n_atoms = 8
+    pos_diff = torch.norm(
+        state.positions[:n_atoms].mean(0) - state.positions[n_atoms:].mean(0)
+    )
+    assert pos_diff > 0.0001
+
+
+def _assert_invariant_conserved(
+    invariants: torch.Tensor | None, max_drift: float | list[float]
+) -> None:
+    """Each system's invariant stays within (its) max_drift in eV of its first value."""
+    # A relative spread can't fail for the negative invariants of bound systems
+    assert invariants is not None
+    drift = (invariants - invariants[0]).abs().max(dim=0).values
+    assert torch.all(drift < torch.tensor(max_drift, dtype=DTYPE)), drift
+
+
+@pytest.fixture
+def shell_safe_lj_model() -> LennardJonesModel:
+    """Ar LJ model whose cutoff lies between fcc neighbor shells (8.32 and 9.11 A).
+
+    The lj_model cutoff is 2% above a shell: when an NPT cell breathes, the shell's
+    384 pairs cross it together and their unshifted energies move the invariant by
+    0.07 eV, 1000x the integration error.
+    """
+    return LennardJonesModel(
+        sigma=3.405, epsilon=0.0104, cutoff=8.7, device=DEVICE, dtype=DTYPE,
+        compute_forces=True, compute_stress=True,
+    )  # fmt: skip
+
+
+def _bare_md_state[T: MDState](
+    state_cls: type[T], system_idx: torch.Tensor, momenta: torch.Tensor
+) -> T:
+    """Force-free state of unit-cell systems with random masses and given momenta."""
+    n_atoms, n_systems = len(system_idx), int(system_idx.max()) + 1
+    return state_cls(
+        positions=torch.zeros(n_atoms, 3, dtype=DTYPE),
+        masses=torch.rand(n_atoms, dtype=DTYPE) + 0.5,
+        cell=torch.eye(3, dtype=DTYPE).repeat(n_systems, 1, 1),
+        pbc=False,
+        atomic_numbers=torch.full((n_atoms,), 18),
+        system_idx=system_idx,
+        momenta=momenta,
+        forces=torch.zeros(n_atoms, 3, dtype=DTYPE),
+        energy=torch.zeros(n_systems, dtype=DTYPE),
+    )
+
+
+@pytest.mark.parametrize("friction", [0.0, 0.5, 50.0])
+def test_ou_step_fluctuation_dissipation(friction: float) -> None:
+    """The Langevin O step relaxes <p^2/m> to each system's kT by 1 - exp(-2 gamma dt)."""
+    system_idx = torch.arange(2).repeat_interleave(20_000)
+    state = _bare_md_state(
+        MDState, system_idx, torch.ones(len(system_idx), 3, dtype=DTYPE)
+    )
+    state.momenta *= state.masses.sqrt().unsqueeze(-1)  # p^2/m = 1 for every component
+    state.rng = 0
+    kT = torch.tensor([0.5, 2.0], dtype=DTYPE)
+    gamma = torch.tensor(friction, dtype=DTYPE)
+    state = _ou_step(state, torch.tensor(1.0, dtype=DTYPE), kT, gamma)
+    decay = math.exp(-2 * friction)
+    # the standard error of 60_000 components is below 0.6%
+    torch.testing.assert_close(
+        state.calc_kT(), decay + (1 - decay) * kT, rtol=0.03, atol=0
+    )
+
+
+@pytest.mark.parametrize("dt_over_tau", [0.7, 50.0])
+def test_vrescale_kinetic_energy_statistics(dt_over_tau: float) -> None:
+    """A rescale moves each KE toward Gamma(N_f/2, kT) at its system's kT (Bussi A7)."""
+    n_systems = 20_000  # of two atoms: N_f = 3 without the center-of-mass motion
+    system_idx = torch.arange(n_systems).repeat_interleave(2)
+    momenta = torch.randn(2 * n_systems, 3, dtype=DTYPE)
+    state = _bare_md_state(NVTVRescaleState, system_idx, momenta)
+    state.rng = 0
+    kT = torch.tensor([0.5, 2.0], dtype=DTYPE).repeat_interleave(n_systems // 2)
+    old_kinetic = 1.5 * state.calc_kT()
+    dt = torch.tensor(dt_over_tau, dtype=DTYPE)
+    state = _vrescale_update(state, torch.tensor(1.0, dtype=DTYPE), kT, dt)
+    kinetic, keep = 1.5 * state.calc_kT(), math.exp(-dt_over_tau)
+    for kT_half, old, new in zip(
+        (0.5, 2.0), old_kinetic.chunk(2), kinetic.chunk(2), strict=True
+    ):
+        # for dt >> tau the mean N_f kT / 2 and variance N_f kT^2 / 2 of the canonical
+        # distribution, else mixed with the old energies; standard errors are 1% and 3%
+        mean = keep * old.mean() + (1 - keep) * 1.5 * kT_half
+        var = (
+            keep**2 * old.var()
+            + (1 - keep) ** 2 * 1.5 * kT_half**2
+            + 2 * keep * (1 - keep) * kT_half * old.mean()
+        )
+        assert new.mean().item() == pytest.approx(mean.item(), rel=0.05)
+        assert new.var().item() == pytest.approx(var.item(), rel=0.1)
+
+
+@pytest.mark.parametrize(
+    ("init_fn", "step_fn", "tau_kwargs", "step_kwargs"),
+    [
+        (ts.nvt_nose_hoover_init, ts.nvt_nose_hoover_step, {"tau": 0.05}, {}),
+        (
+            ts.npt_nose_hoover_isotropic_init,
+            ts.npt_nose_hoover_isotropic_step,
+            {"t_tau": 0.05, "b_tau": 0.5},
+            {"external_pressure": PRESSURE},
+        ),
+    ],
+    ids=["nvt", "npt"],
+)
+def test_nose_hoover_chain_time_steps(
+    ar_double_sim_state: ts.SimState,
+    lj_model: LennardJonesModel,
+    init_fn: Callable[..., MDState],
+    step_fn: Callable[..., MDState],
+    tau_kwargs: dict[str, float],
+    step_kwargs: dict[str, torch.Tensor],
+) -> None:
+    """Chains span dt/2 of each step's dt, which may be per-system."""
+    for weights in SUZUKI_YOSHIDA_WEIGHTS.values():  # float32 weights summed to 1 - 1e-7
+        assert sum(weights) == pytest.approx(1, abs=1e-14)
+        assert weights == weights[::-1]  # symmetric, so time reversible
+    # 3 systems, so a (3,) dt misbroadcast over the 3 chain links would go unnoticed
+    three = ts.concatenate_states([ar_double_sim_state, ar_double_sim_state[0]])
+    dts = torch.tensor([0.001, 0.002, 0.003], dtype=DTYPE)
+    states = []
+    for init_dt in (0.01, dts):  # the chains used to keep their init dt
+        three.rng = 42
+        states.append(init_fn(three, lj_model, kT=KT, dt=init_dt, **tau_kwargs))
+    kwargs = {"model": lj_model, "kT": KT} | step_kwargs
+    singles = [states[1][idx] for idx in range(3)]
+    for _ in range(10):
+        states = [step_fn(state, dt=dts, **kwargs) for state in states]
+        singles = [
+            step_fn(sub, dt=dt, **kwargs) for sub, dt in zip(singles, dts, strict=True)
+        ]
+    for attr in ("positions", "momenta", "cell"):
+        torch.testing.assert_close(
+            getattr(states[0], attr), getattr(states[1], attr), rtol=0, atol=0
+        )
+        # each system steps as it would alone with its dt
+        for idx, single in enumerate(singles):
+            torch.testing.assert_close(
+                getattr(states[1][idx], attr), getattr(single, attr), rtol=0, atol=0
+            )
+
+
+def test_nose_hoover_chain_half_step() -> None:
+    """A half step is undone by -dt, is the identity at dt=0, and follows kT changes."""
+    n_systems, system_idx = 3, torch.tensor([0, 0, 1, 1, 2, 2])
+    gen = torch.Generator().manual_seed(0)
+    P = torch.randn(6, 3, dtype=DTYPE, generator=gen)
+    KE = calc_kinetic_energy(
+        momenta=P, masses=torch.ones(6, dtype=DTYPE), system_idx=system_idx
+    )
+    kT = torch.tensor([0.01, 0.02, 0.03], dtype=DTYPE)
+    tau = torch.tensor([0.05, 0.1, 0.2], dtype=DTYPE)
+    chain = nose_hoover_chain_init(torch.full((n_systems,), 9), kT, tau, 3)
+    # Q_j = kT·tau², with the first link also scaled by the 9 DOF
+    expected_Q = (kT * tau**2).unsqueeze(-1) * torch.tensor([9.0, 1.0, 1.0], dtype=DTYPE)
+    torch.testing.assert_close(chain.masses, expected_Q, rtol=1e-15, atol=0)
+    torch.testing.assert_close(
+        nose_hoover_chain_update_masses(chain, 2 * kT).masses,
+        2 * expected_Q,
+        rtol=1e-15,
+        atol=0,
+    )
+    dts = torch.tensor([0.01, 0.02, 0.03], dtype=DTYPE)
+    steps = {"chain_steps": 2, "sy_steps": 3}
+    # thermal chain momenta, p_xi ~ sqrt(Q·kT)
+    p_xi = torch.randn(n_systems, 3, dtype=DTYPE, generator=gen)
+    chain = replace(chain, momenta=p_xi * torch.sqrt(chain.masses * kT.unsqueeze(-1)))
+    P_fwd, chain_fwd = nose_hoover_chain_half_step(
+        P, KE, chain, kT, dts, system_idx, **steps
+    )
+    assert not torch.allclose(P_fwd, P)
+    KE_fwd = calc_kinetic_energy(
+        momenta=P_fwd, masses=torch.ones(6, dtype=DTYPE), system_idx=system_idx
+    )
+    P_back, chain_back = nose_hoover_chain_half_step(
+        P_fwd, KE_fwd, chain_fwd, kT, -dts, system_idx, **steps
+    )
+    torch.testing.assert_close(P_back, P, rtol=0, atol=1e-13)
+    for attr in ("positions", "momenta"):
+        torch.testing.assert_close(
+            getattr(chain_back, attr), getattr(chain, attr), rtol=0, atol=1e-13
+        )
+    P_same, chain_same = nose_hoover_chain_half_step(
+        P, KE, chain, kT, torch.zeros_like(dts), system_idx, **steps
+    )
+    assert torch.equal(P_same, P)
+    assert torch.equal(chain_same.momenta, chain.momenta)
+    # fewer substeps integrate the same dt less accurately, so the step counts are used
+    P_coarse, _ = nose_hoover_chain_half_step(
+        P, KE, chain, kT, dts, system_idx, chain_steps=1, sy_steps=1
+    )
+    assert not torch.equal(P_coarse, P_fwd)
+    for bad in ({"chain_steps": 0, "sy_steps": 3}, {"chain_steps": 1, "sy_steps": 2}):
+        with pytest.raises(ValueError, match="Need chain_steps >= 1 and sy_steps in"):
+            nose_hoover_chain_half_step(P, KE, chain, kT, dts, system_idx, **bad)
+
+
+@pytest.mark.parametrize(
+    "atom_systems",
+    [[0, 0, 1, 1, 2, 2, 3, 3], [0, 1, 1, 2, 3]],
+    ids=["pairs", "with_single_atoms"],
+)
+def test_initialize_momenta(atom_systems: list[int]) -> None:
+    """Sampled momenta lose their COM motion in multi-atom systems only."""
+    system_idx = torch.tensor(atom_systems, device=DEVICE)
+    n_atoms = len(system_idx)
     positions = torch.randn(n_atoms, 3, dtype=DTYPE, device=DEVICE)
     masses = torch.rand(n_atoms, dtype=DTYPE, device=DEVICE) + 0.5
-    system_idx = torch.tensor(
-        [0, 0, 1, 1, 2, 2, 3, 3], device=DEVICE
-    )  # 3 systems with 2 atoms each
     kT = torch.tensor([0.1, 0.2, 0.3, 0.4], dtype=DTYPE, device=DEVICE)
 
-    # Run the function
-    gen = coerce_prng(seed, device=DEVICE)
+    gen = coerce_prng(42, device=DEVICE)
     momenta = initialize_momenta(positions, masses, system_idx, kT, generator=gen)
-
-    # Basic checks
     assert momenta.shape == positions.shape
     assert momenta.dtype == DTYPE
     assert momenta.device == DEVICE
 
-    # Check that each system has zero center of mass momentum
-    for sys_idx in range(4):
-        system_mask = system_idx == sys_idx
-        system_momenta = momenta[system_mask]
-        com_momentum = torch.mean(system_momenta, dim=0)
-        assert torch.allclose(
-            com_momentum, torch.zeros(3, dtype=DTYPE, device=DEVICE), atol=1e-10
-        )
-
-    # Check that the center of mass velocity is removed from every atom
-    generator = torch.Generator(device=DEVICE).manual_seed(seed)
+    generator = torch.Generator(device=DEVICE).manual_seed(42)
     raw_momenta = torch.randn(
         positions.shape, device=DEVICE, dtype=DTYPE, generator=generator
     ) * torch.sqrt(masses * kT[system_idx]).unsqueeze(-1)
     for sys_idx in range(4):
-        system_mask = system_idx == sys_idx
-        system_masses = masses[system_mask].unsqueeze(-1)
-        com_velocity = raw_momenta[system_mask].sum(dim=0) / system_masses.sum()
-        expected = raw_momenta[system_mask] - system_masses * com_velocity
-        assert torch.allclose(momenta[system_mask], expected)
-
-
-def test_initialize_momenta_single_atoms() -> None:
-    """Test that initialize_momenta preserves momentum for systems with single atoms."""
-    seed = 42
-
-    # Create test inputs with some systems having single atoms
-    positions = torch.randn(5, 3, dtype=DTYPE, device=DEVICE)
-    masses = torch.rand(5, dtype=DTYPE, device=DEVICE) + 0.5
-    system_idx = torch.tensor(
-        [0, 1, 1, 2, 3], device=DEVICE
-    )  # systems 0, 2, and 3 have single atoms
-    kT = torch.tensor([0.1, 0.2, 0.3, 0.4], dtype=DTYPE, device=DEVICE)
-
-    # Generate momenta and save the raw values before COM correction
-    generator = torch.Generator(device=DEVICE).manual_seed(seed)
-    raw_momenta = torch.randn(
-        positions.shape, device=DEVICE, dtype=DTYPE, generator=generator
-    ) * torch.sqrt(masses * kT[system_idx]).unsqueeze(-1)
-
-    # Run the function
-    gen = coerce_prng(seed, device=DEVICE)
-    momenta = initialize_momenta(positions, masses, system_idx, kT, generator=gen)
-
-    # Check that single-atom systems have unchanged momenta
-    for sys_idx in (0, 2, 3):  # Single atom systems
-        system_mask = system_idx == sys_idx
-        # The momentum should be exactly the same as the raw value for single atoms
-        assert torch.allclose(momenta[system_mask], raw_momenta[system_mask])
-
-    # Check that multi-atom systems have zero COM
-    for sys_idx in (1,):  # Multi-atom systems
-        system_mask = system_idx == sys_idx
-        system_momenta = momenta[system_mask]
-        com_momentum = torch.mean(system_momenta, dim=0)
-        assert torch.allclose(
-            com_momentum, torch.zeros(3, dtype=DTYPE, device=DEVICE), atol=1e-10
-        )
+        mask = system_idx == sys_idx
+        expected = raw_momenta[mask]  # single atoms keep their momentum
+        if mask.sum() > 1:  # the COM velocity is removed from every atom
+            system_masses = masses[mask].unsqueeze(-1)
+            com_velocity = expected.sum(dim=0) / system_masses.sum()
+            expected = expected - system_masses * com_velocity
+            zeros = torch.zeros(3, dtype=DTYPE, device=DEVICE)
+            assert torch.allclose(momenta[mask].mean(dim=0), zeros, atol=1e-10)
+        assert torch.allclose(momenta[mask], expected)
 
 
 @pytest.mark.parametrize(
@@ -140,635 +355,314 @@ def test_initial_temperature_matches_target(
     assert abs(mean_ratio - 1) < 0.05  # ~3 standard errors
 
 
-def test_npt_langevin(
-    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
+@pytest.mark.parametrize(
+    (
+        "init_fn",
+        "step_fn",
+        "dt",
+        "init_kwargs",
+        "step_kwargs",
+        "n_steps",
+        "temp_tol",
+        "strain_shape",
+    ),
+    [
+        pytest.param(
+            ts.nvt_langevin_init,
+            ts.nvt_langevin_step,
+            DT,
+            {},
+            {},
+            100,
+            100,
+            None,
+            id="nvt_langevin",
+        ),
+        pytest.param(
+            ts.nvt_vrescale_init,
+            ts.nvt_vrescale_step,
+            DT,
+            {},
+            {},
+            100,
+            100,
+            None,
+            id="nvt_vrescale",
+        ),
+        pytest.param(
+            ts.npt_langevin_anisotropic_init,
+            ts.npt_langevin_anisotropic_step,
+            DT,
+            LANGEVIN_KWARGS,
+            {"external_pressure": PRESSURE},
+            200,
+            150,
+            (2, 3),
+            id="npt_langevin_anisotropic",
+        ),
+        pytest.param(
+            ts.npt_langevin_isotropic_init,
+            ts.npt_langevin_isotropic_step,
+            DT * MetalUnits.time,
+            {
+                "alpha": DT * MetalUnits.time,
+                "cell_alpha": 10 * DT * MetalUnits.time,
+                "b_tau": 30 * DT * MetalUnits.time,
+            },
+            {"external_pressure": PRESSURE},
+            200,
+            150,
+            (2,),
+            id="npt_langevin_isotropic",
+        ),
+        pytest.param(
+            ts.npt_crescale_init,
+            ts.npt_crescale_triclinic_step,
+            DT,
+            CRESCALE_KWARGS,
+            {"external_pressure": PRESSURE},
+            200,
+            150,
+            None,
+            id="npt_crescale_triclinic",
+        ),
+        pytest.param(
+            ts.npt_crescale_init,
+            ts.npt_crescale_isotropic_step,
+            DT,
+            CRESCALE_KWARGS,
+            {"external_pressure": PRESSURE},
+            200,
+            150,
+            None,
+            id="npt_crescale_isotropic",
+        ),
+    ],
+)
+def test_thermostat_holds_temperature(
+    ar_double_sim_state: ts.SimState,
+    lj_model: LennardJonesModel,
+    init_fn: Callable[..., MDState],
+    step_fn: Callable[..., MDState],
+    dt: torch.Tensor,
+    init_kwargs: dict[str, Any],
+    step_kwargs: dict[str, Any],
+    n_steps: int,
+    temp_tol: float,
+    strain_shape: tuple[int, ...] | None,
 ) -> None:
-    n_steps = 200
-    dt = torch.tensor(0.001, dtype=DTYPE)
-    kT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
-    external_pressure = torch.tensor(10.0, dtype=DTYPE) * MetalUnits.pressure
-    alpha = 40 * dt
-    cell_alpha = alpha
-    b_tau = 1 / (1000 * dt)
-
-    # Initialize integrator using new direct API
+    """Each integrator holds 300 K with stable energies and consistent strain cells."""
     ar_double_sim_state.rng = 42
-    state = ts.npt_langevin_anisotropic_init(
-        state=ar_double_sim_state,
-        model=lj_model,
-        dt=dt,
-        kT=kT,
-        alpha=alpha,
-        cell_alpha=cell_alpha,
-        b_tau=b_tau,
+    state = init_fn(
+        state=ar_double_sim_state, model=lj_model, dt=dt, kT=KT, **init_kwargs
+    )
+    if strain_shape is not None:
+        assert state.cell_positions.shape == strain_shape
+
+    state, energies, temperatures, _ = _run_md(
+        state, lj_model, step_fn, n_steps, dt=dt, kT=KT, **step_kwargs
     )
 
-    # Run dynamics for several steps
-    energies = []
-    temperatures = []
-    for _step in range(n_steps):
-        state = ts.npt_langevin_anisotropic_step(
-            state=state,
-            model=lj_model,
-            dt=dt,
-            kT=kT,
-            external_pressure=external_pressure,
-        )
-
-        # Calculate instantaneous temperature from kinetic energy
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        energies.append(state.energy)
-        temperatures.append(temp / MetalUnits.temperature)
-
-    # Convert temperatures list to tensor
-    temperatures_tensor = torch.stack(temperatures)
-    temperatures_list = [t.tolist() for t in temperatures_tensor.T]
-
-    energies_tensor = torch.stack(energies)
-    energies_list = [t.tolist() for t in energies_tensor.T]
-
-    # Basic sanity checks
-    assert len(energies_list[0]) == n_steps
-    assert len(temperatures_list[0]) == n_steps
-
-    # Check temperature is roughly maintained for each trajectory
-    mean_temps = torch.mean(temperatures_tensor, dim=0)  # Mean temp for each trajectory
-    for mean_temp in mean_temps:
-        assert (
-            abs(mean_temp - kT.item() / MetalUnits.temperature) < 150.0
-        )  # Allow for thermal fluctuations
-
-    # Check energy is stable for each trajectory
-    for traj in energies_list:
-        energy_std = torch.tensor(traj).std()
-        assert energy_std < 1.0  # Adjust threshold as needed
-
-    # Check positions and momenta have correct shapes
-    n_atoms = 8
-
-    # Verify the two systems remain distinct
-    pos_diff = torch.norm(
-        state.positions[:n_atoms].mean(0) - state.positions[n_atoms:].mean(0)
-    )
-    assert pos_diff > 0.0001  # Systems should remain separated
-
-
-def test_npt_langevin_isotropic(
-    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-) -> None:
-    n_steps = 200
-    dt = torch.tensor(0.001, dtype=DTYPE) * MetalUnits.time
-    kT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
-    external_pressure = torch.tensor(10.0, dtype=DTYPE) * MetalUnits.pressure
-    alpha = 1 * dt
-    cell_alpha = 10 * dt
-    b_tau = 30 * dt
-
-    ar_double_sim_state.rng = 42
-    state = ts.npt_langevin_isotropic_init(
-        state=ar_double_sim_state,
-        model=lj_model,
-        dt=dt,
-        kT=kT,
-        alpha=alpha,
-        cell_alpha=cell_alpha,
-        b_tau=b_tau,
-    )
-
-    # Check strain state shape
-    assert state.cell_positions.shape == (2,)  # scalar strain per system
-
-    energies = []
-    temperatures = []
-    for _step in range(n_steps):
-        state = ts.npt_langevin_isotropic_step(
-            state=state,
-            model=lj_model,
-            dt=dt,
-            kT=kT,
-            external_pressure=external_pressure,
-        )
-
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        energies.append(state.energy)
-        temperatures.append(temp / MetalUnits.temperature)
-
-    temperatures_tensor = torch.stack(temperatures)
-    energies_tensor = torch.stack(energies)
-    energies_list = [t.tolist() for t in energies_tensor.T]
-
-    assert len(energies_list[0]) == n_steps
-
-    mean_temps = torch.mean(temperatures_tensor, dim=0)
-    for mean_temp in mean_temps:
-        assert abs(mean_temp - kT.item() / MetalUnits.temperature) < 150.0
-
-    for traj in energies_list:
-        energy_std = torch.tensor(traj).std()
-        assert energy_std < 1.0
-
-    # Cell reconstruction is consistent
-    assert torch.allclose(state.cell, state.current_cell)
-
-
-def test_npt_langevin_multi_kt(
-    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-) -> None:
-    n_steps = 200
-    dt = torch.tensor(0.001, dtype=DTYPE)
-    kT = torch.tensor([300, 10_000], dtype=DTYPE) * MetalUnits.temperature
-    external_pressure = torch.tensor(0, dtype=DTYPE) * MetalUnits.pressure
-    alpha = 40 * dt
-    cell_alpha = alpha
-    b_tau = 1 / (1000 * dt)
-
-    # Initialize integrator using new direct API
-    ar_double_sim_state.rng = 42
-    state = ts.npt_langevin_anisotropic_init(
-        state=ar_double_sim_state,
-        model=lj_model,
-        dt=dt,
-        kT=kT,
-        alpha=alpha,
-        cell_alpha=cell_alpha,
-        b_tau=b_tau,
-    )
-
-    # Run dynamics for several steps
-    energies = []
-    temperatures = []
-    for _step in range(n_steps):
-        state = ts.npt_langevin_anisotropic_step(
-            state=state,
-            model=lj_model,
-            dt=dt,
-            kT=kT,
-            external_pressure=external_pressure,
-        )
-
-        # Calculate instantaneous temperature from kinetic energy
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        energies.append(state.energy)
-        temperatures.append(temp / MetalUnits.temperature)
-
-    # Convert temperatures list to tensor
-    temperatures_tensor = torch.stack(temperatures)
-    temperatures_list = [t.tolist() for t in temperatures_tensor.T]
-
-    energies_tensor = torch.stack(energies)
-    energies_list = [t.tolist() for t in energies_tensor.T]
-
-    # Basic sanity checks
-    assert len(energies_list[0]) == n_steps
-    assert len(temperatures_list[0]) == n_steps
-
-    # Check temperature is roughly maintained for each trajectory
-    mean_temps = torch.mean(temperatures_tensor, dim=0)  # Mean temp for each trajectory
-    assert torch.allclose(mean_temps, kT / MetalUnits.temperature, rtol=0.5)
-
-
-def test_nvt_langevin(
-    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-) -> None:
-    n_steps = 100
-    dt = torch.tensor(0.001, dtype=DTYPE)
-    kT = torch.tensor(300, dtype=DTYPE) * MetalUnits.temperature
-
-    # Initialize integrator
-    ar_double_sim_state.rng = 42
-    state = ts.nvt_langevin_init(state=ar_double_sim_state, model=lj_model, kT=kT)
-    energies = []
-    temperatures = []
-    for _step in range(n_steps):
-        state = ts.nvt_langevin_step(state=state, model=lj_model, dt=dt, kT=kT)
-
-        # Calculate instantaneous temperature from kinetic energy
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        energies.append(state.energy)
-        temperatures.append(temp / MetalUnits.temperature)
-
-    # Convert temperatures list to tensor
-    temperatures_tensor = torch.stack(temperatures)
-    temperatures_list = [t.tolist() for t in temperatures_tensor.T]
-
-    energies_tensor = torch.stack(energies)
-    energies_list = [t.tolist() for t in energies_tensor.T]
-
-    # Basic sanity checks
-    assert len(energies_list[0]) == n_steps
-    assert len(temperatures_list[0]) == n_steps
-
-    # Check temperature is roughly maintained for each trajectory
-    mean_temps = torch.mean(temperatures_tensor, dim=0)  # Mean temp for each trajectory
-    for mean_temp in mean_temps:
-        assert (
-            abs(mean_temp - kT.item() / MetalUnits.temperature) < 100.0
-        )  # Allow for thermal fluctuations
-
-    # Check energy is stable for each trajectory
-    for traj in energies_list:
-        energy_std = torch.tensor(traj).std()
-        assert energy_std < 1.0  # Adjust threshold as needed
-
-    # Check positions and momenta have correct shapes
-    n_atoms = 8
-
-    # Verify the two systems remain distinct
-    pos_diff = torch.norm(
-        state.positions[:n_atoms].mean(0) - state.positions[n_atoms:].mean(0)
-    )
-    assert pos_diff > 0.0001  # Systems should remain separated
-
-
-def test_nvt_langevin_multi_kt(
-    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-) -> None:
-    n_steps = 200
-    dt = torch.tensor(0.001, dtype=DTYPE)
-    kT = torch.tensor([300, 10_000], dtype=DTYPE) * MetalUnits.temperature
-
-    # Initialize integrator
-    ar_double_sim_state.rng = 42
-    state = ts.nvt_langevin_init(state=ar_double_sim_state, model=lj_model, kT=kT)
-    energies = []
-    temperatures = []
-    for _step in range(n_steps):
-        state = ts.nvt_langevin_step(state=state, model=lj_model, dt=dt, kT=kT)
-
-        # Calculate instantaneous temperature from kinetic energy
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        energies.append(state.energy)
-        temperatures.append(temp / MetalUnits.temperature)
-
-    # Convert temperatures list to tensor
-    temperatures_tensor = torch.stack(temperatures)
-    temperatures_list = [t.tolist() for t in temperatures_tensor.T]
-
-    energies_tensor = torch.stack(energies)
-    energies_list = [t.tolist() for t in energies_tensor.T]
-
-    # Basic sanity checks
-    assert len(energies_list[0]) == n_steps
-    assert len(temperatures_list[0]) == n_steps
-
-    # Check temperature is roughly maintained for each trajectory
-    mean_temps = torch.mean(temperatures_tensor, dim=0)  # Mean temp for each trajectory
-    assert torch.allclose(mean_temps, kT / MetalUnits.temperature, rtol=0.5)
+    _assert_stable_run(state, energies, temperatures, temp_tol=temp_tol)
+    if strain_shape is not None:  # cell reconstruction from strain is consistent
+        assert torch.allclose(state.cell, state.current_cell)
 
 
 def test_nvt_nose_hoover(
     ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
 ) -> None:
-    dtype = torch.float64
-    n_steps = 100
-    dt = torch.tensor(0.001, dtype=dtype)
-    kT = torch.tensor(300, dtype=dtype) * MetalUnits.temperature
-
-    # Run dynamics for several steps
+    """NVT Nose-Hoover pins final temperatures, holds 300 K, conserves invariant."""
     ar_double_sim_state.rng = 42
     state = ts.nvt_nose_hoover_init(
-        state=ar_double_sim_state, model=lj_model, dt=dt, kT=kT
+        state=ar_double_sim_state, model=lj_model, dt=DT, kT=KT
     )
-    energies = []
-    temperatures = []
-    invariants = []
-    for _step in range(n_steps):
-        state = ts.nvt_nose_hoover_step(
-            state=state,
-            model=lj_model,
-            dt=dt,
-            kT=kT,
-        )
+    state, energies, temperatures, invariants = _run_md(
+        state,
+        lj_model,
+        ts.nvt_nose_hoover_step,
+        100,
+        invariant_fn=lambda state: ts.nvt_nose_hoover_invariant(state, KT),
+        dt=DT,
+        kT=KT,
+    )
 
-        # Calculate instantaneous temperature from kinetic energy
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        energies.append(state.energy)
-        temperatures.append(temp / MetalUnits.temperature)
-        invariants.append(ts.nvt_nose_hoover_invariant(state, kT))
-
-    # Convert temperatures list to tensor
-    temperatures_tensor = torch.stack(temperatures)
-    temperatures_list = [t.tolist() for t in temperatures_tensor.T]
     assert torch.allclose(
-        temperatures_tensor[-1],
-        torch.tensor([305.6400, 305.4556], dtype=dtype),
+        temperatures[-1], torch.tensor([305.6400, 305.4556], dtype=DTYPE)
     )
-
-    energies_tensor = torch.stack(energies)
-    energies_list = [t.tolist() for t in energies_tensor.T]
-
-    invariants_tensor = torch.stack(invariants)
-
-    # Basic sanity checks
-    assert len(energies_list[0]) == n_steps
-    assert len(temperatures_list[0]) == n_steps
-
-    # Check temperature is roughly maintained for each trajectory
-    mean_temps = torch.mean(temperatures_tensor, dim=0)  # Mean temp for each trajectory
-    for mean_temp in mean_temps:
-        assert (
-            abs(mean_temp - kT.item() / MetalUnits.temperature) < 100.0
-        )  # Allow for thermal fluctuations
-
-    # Check energy is stable for each trajectory
-    for traj in energies_list:
-        energy_std = torch.tensor(traj).std()
-        assert energy_std < 1.0  # Adjust threshold as needed
-
-    # Check invariant conservation (should be roughly constant)
-    for traj_idx in range(invariants_tensor.shape[1]):
-        invariant_traj = invariants_tensor[:, traj_idx]
-        invariant_std = invariant_traj.std()
-        # Allow for some drift but should be relatively stable
-        # Less than 10% relative variation
-        assert invariant_std / invariant_traj.mean() < 0.1
-
-    # Check positions and momenta have correct shapes
-    n_atoms = 8
-
-    # Verify the two systems remain distinct
-    pos_diff = torch.norm(
-        state.positions[:n_atoms].mean(0) - state.positions[n_atoms:].mean(0)
-    )
-    assert pos_diff > 0.0001  # Systems should remain separated
+    _assert_stable_run(state, energies, temperatures, temp_tol=100.0)
+    _assert_invariant_conserved(invariants, max_drift=5e-5)  # 1e-5 here
 
 
-def test_nvt_nose_hoover_multi_equivalent_to_single(
-    mixed_double_sim_state: ts.SimState, lj_model: LennardJonesModel
+def test_npt_nose_hoover(
+    ar_double_sim_state: ts.SimState, shell_safe_lj_model: LennardJonesModel
 ) -> None:
-    """Test that nvt_nose_hoover with multiple identical kT values behaves like
-    running different single kT, assuming same initial state
-    (most importantly same momenta)."""
-    dtype = torch.float64
+    """NPT Nose-Hoover pins final temperatures, holds 300 K, conserves invariant."""
+    lj_model = shell_safe_lj_model
+    pressure = 100 * PRESSURE  # 1000 bar: P V grows by 0.01-0.02 eV with the cells
+    ar_double_sim_state.rng = 42
+    state = ts.npt_nose_hoover_isotropic_init(
+        state=ar_double_sim_state, model=lj_model, dt=DT, kT=KT
+    )
+    state, energies, temperatures, invariants = _run_md(
+        state,
+        lj_model,
+        ts.npt_nose_hoover_isotropic_step,
+        100,
+        invariant_fn=lambda state: ts.npt_nose_hoover_isotropic_invariant(
+            state, KT, pressure
+        ),
+        dt=DT,
+        kT=KT,
+        external_pressure=pressure,
+    )
+
+    assert torch.allclose(
+        temperatures[-1], torch.tensor([300.0565, 315.1339], dtype=DTYPE)
+    )
+    # NPT allows more energy and invariant fluctuation than NVT due to volume changes
+    _assert_stable_run(state, energies, temperatures, temp_tol=100.0, max_energy_std=2.0)
+    _assert_invariant_conserved(invariants, max_drift=1.5e-4)  # 3e-5 here
+
+
+@pytest.mark.parametrize(
+    ("init_fn", "step_fn", "init_kwargs", "step_kwargs", "invariant_fn", "max_drift"),
+    [
+        pytest.param(
+            ts.nvt_langevin_init,
+            ts.nvt_langevin_step,
+            {},
+            {},
+            None,
+            None,
+            id="nvt_langevin",
+        ),
+        pytest.param(
+            ts.npt_langevin_anisotropic_init,
+            ts.npt_langevin_anisotropic_step,
+            LANGEVIN_KWARGS,
+            {"external_pressure": ZERO_PRESSURE},
+            None,
+            None,
+            id="npt_langevin_anisotropic",
+        ),
+        pytest.param(
+            ts.nvt_nose_hoover_init,
+            ts.nvt_nose_hoover_step,
+            {},
+            {},
+            lambda state: ts.nvt_nose_hoover_invariant(state, MULTI_KT),
+            [1e-4, 2e-3],  # 2e-5 and 4e-4 here
+            id="nvt_nose_hoover",
+        ),
+        pytest.param(
+            ts.npt_nose_hoover_isotropic_init,
+            ts.npt_nose_hoover_isotropic_step,
+            {"external_pressure": ZERO_PRESSURE},
+            {"external_pressure": ZERO_PRESSURE},
+            lambda state: ts.npt_nose_hoover_isotropic_invariant(
+                state, MULTI_KT, ZERO_PRESSURE
+            ),
+            # 6e-5 here, and 0.16 at 10^4 K, where pairs still cross the cutoff
+            [3e-4, 0.5],
+            id="npt_nose_hoover",
+        ),
+    ],
+)
+def test_multi_kt(
+    ar_double_sim_state: ts.SimState,
+    shell_safe_lj_model: LennardJonesModel,
+    init_fn: Callable[..., MDState],
+    step_fn: Callable[..., MDState],
+    init_kwargs: dict[str, Any],
+    step_kwargs: dict[str, Any],
+    invariant_fn: Callable[[Any], torch.Tensor] | None,
+    max_drift: list[float] | None,
+) -> None:
+    """Per-system kT targets are each held, with conserved invariants if defined."""
+    lj_model = shell_safe_lj_model
+    ar_double_sim_state.rng = 42
+    state = init_fn(
+        state=ar_double_sim_state, model=lj_model, dt=DT, kT=MULTI_KT, **init_kwargs
+    )
+    _, _, temperatures, invariants = _run_md(
+        state, lj_model, step_fn, 200, invariant_fn, dt=DT, kT=MULTI_KT, **step_kwargs
+    )
+
+    mean_temps = temperatures.mean(dim=0)
+    assert torch.allclose(mean_temps, MULTI_KT / MetalUnits.temperature, rtol=0.5)
+    if max_drift is not None:
+        _assert_invariant_conserved(invariants, max_drift)
+
+
+@pytest.mark.parametrize(
+    ("init_fn", "step_fn", "pressure_kwargs", "chain_names"),
+    [
+        (ts.nvt_nose_hoover_init, ts.nvt_nose_hoover_step, {}, ("chain",)),
+        (
+            ts.npt_nose_hoover_isotropic_init,
+            ts.npt_nose_hoover_isotropic_step,
+            {"external_pressure": ZERO_PRESSURE},
+            ("thermostat", "barostat"),
+        ),
+    ],
+    ids=["nvt", "npt"],
+)
+def test_nose_hoover_multi_equivalent_to_single(
+    mixed_double_sim_state: ts.SimState,
+    lj_model: LennardJonesModel,
+    init_fn: Callable[..., MDState],
+    step_fn: Callable[..., MDState],
+    pressure_kwargs: dict[str, torch.Tensor],
+    chain_names: tuple[str, ...],
+) -> None:
+    """A batch runs like its systems run alone from the same momenta, chains intact."""
     n_steps = 100
-    dt = torch.tensor(0.001, dtype=dtype)
-    kT = torch.tensor(300, dtype=dtype) * MetalUnits.temperature
+    kwargs: dict[str, Any] = {"model": lj_model, "dt": DT, "kT": KT, **pressure_kwargs}
 
     final_temperatures = []
     initial_momenta = []
-    # Run dynamics for several steps
-    for i in range(mixed_double_sim_state.n_systems):
-        sub_state = mixed_double_sim_state[i]
+    for sys_idx in range(mixed_double_sim_state.n_systems):
+        sub_state = mixed_double_sim_state[sys_idx]
         sub_state.rng = 42
-        state = ts.nvt_nose_hoover_init(state=sub_state, model=lj_model, dt=dt, kT=kT)
+        state = init_fn(state=sub_state, **kwargs)
         initial_momenta.append(state.momenta.clone())
-        for _step in range(n_steps):
-            state = ts.nvt_nose_hoover_step(
-                state=state,
-                model=lj_model,
-                dt=dt,
-                kT=kT,
-            )
-
-            # Calculate instantaneous temperature from kinetic energy
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
+        state, _, temperatures, _ = _run_md(
+            state, step_fn=step_fn, n_steps=n_steps, **kwargs
         )
-        final_temperatures.append(temp / MetalUnits.temperature)
+        final_temperatures.append(temperatures[-1])
 
-    initial_momenta_tensor = torch.concat(initial_momenta)
-    final_temperatures = torch.concat(final_temperatures)
     mixed_double_sim_state.rng = 42
-    state = ts.nvt_nose_hoover_init(
-        state=mixed_double_sim_state,
-        model=lj_model,
-        dt=dt,
-        kT=kT,
-        momenta=initial_momenta_tensor,
+    state = init_fn(
+        state=mixed_double_sim_state, momenta=torch.concat(initial_momenta), **kwargs
     )
-    for _step in range(n_steps):
-        state = ts.nvt_nose_hoover_step(state=state, model=lj_model, dt=dt, kT=kT)
+    state, _, temperatures, _ = _run_md(state, step_fn=step_fn, n_steps=n_steps, **kwargs)
+    assert torch.allclose(torch.concat(final_temperatures), temperatures[-1])
 
-        # Calculate instantaneous temperature from kinetic energy
-    temp = ts.calc_kT(
-        masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-    )
-
-    assert torch.allclose(final_temperatures, temp / MetalUnits.temperature)
-
-    # Slicing, splitting and .to() keep each system's own chain
-    torch.testing.assert_close(state[1].chain.momenta, state.chain.momenta[1:])
-    rejoined = ts.concatenate_states(state.split())
-    torch.testing.assert_close(rejoined.chain.momenta, state.chain.momenta)
-    assert state.to(dtype=torch.float32).chain.momenta.dtype == torch.float32
-
-
-def test_nvt_nose_hoover_multi_kt(
-    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-) -> None:
-    dtype = torch.float64
-    n_steps = 200
-    dt = torch.tensor(0.001, dtype=dtype)
-    kT = torch.tensor([300, 10_000], dtype=dtype) * MetalUnits.temperature
-
-    # Run dynamics for several steps
-    ar_double_sim_state.rng = 42
-    state = ts.nvt_nose_hoover_init(
-        state=ar_double_sim_state, model=lj_model, dt=dt, kT=kT
-    )
-    energies = []
-    temperatures = []
-    invariants = []
-    for _step in range(n_steps):
-        state = ts.nvt_nose_hoover_step(state=state, model=lj_model, dt=dt, kT=kT)
-
-        # Calculate instantaneous temperature from kinetic energy
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
+    # Slicing, splitting and .to() keep each system's own chains
+    for chain_name in chain_names:
+        chain = getattr(state, chain_name)
+        torch.testing.assert_close(
+            getattr(state[1], chain_name).momenta, chain.momenta[1:]
         )
-        energies.append(state.energy)
-        temperatures.append(temp / MetalUnits.temperature)
-        invariants.append(ts.nvt_nose_hoover_invariant(state, kT))
-
-    # Convert temperatures list to tensor
-    temperatures_tensor = torch.stack(temperatures)
-    temperatures_list = [t.tolist() for t in temperatures_tensor.T]
-
-    energies_tensor = torch.stack(energies)
-    energies_list = [t.tolist() for t in energies_tensor.T]
-
-    invariants_tensor = torch.stack(invariants)
-
-    # Basic sanity checks
-    assert len(energies_list[0]) == n_steps
-    assert len(temperatures_list[0]) == n_steps
-
-    # Check temperature is roughly maintained for each trajectory
-    mean_temps = torch.mean(temperatures_tensor, dim=0)  # Mean temp for each trajectory
-    assert torch.allclose(mean_temps, kT / MetalUnits.temperature, rtol=0.5)
-
-    # Check invariant conservation for each system
-    for traj_idx in range(invariants_tensor.shape[1]):
-        invariant_traj = invariants_tensor[:, traj_idx]
-        invariant_std = invariant_traj.std()
-        # Allow for some drift but should be relatively stable
-        # Less than 10% relative variation
-        assert invariant_std / invariant_traj.mean() < 0.1
-
-
-def test_nvt_vrescale(
-    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-) -> None:
-    n_steps = 100
-    dt = torch.tensor(0.001, dtype=DTYPE)
-    kT = torch.tensor(300, dtype=DTYPE) * MetalUnits.temperature
-
-    # Initialize integrator
-    ar_double_sim_state.rng = 42
-    state = ts.nvt_vrescale_init(state=ar_double_sim_state, model=lj_model, kT=kT)
-    energies = []
-    temperatures = []
-    for _step in range(n_steps):
-        state = ts.nvt_vrescale_step(model=lj_model, state=state, dt=dt, kT=kT)
-
-        # Calculate instantaneous temperature from kinetic energy
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        energies.append(state.energy)
-        temperatures.append(temp / MetalUnits.temperature)
-
-    # Convert temperatures list to tensor
-    temperatures_tensor = torch.stack(temperatures)
-    temperatures_list = [t.tolist() for t in temperatures_tensor.T]
-
-    energies_tensor = torch.stack(energies)
-    energies_list = [t.tolist() for t in energies_tensor.T]
-
-    # Basic sanity checks
-    assert len(energies_list[0]) == n_steps
-    assert len(temperatures_list[0]) == n_steps
-
-    # Check temperature is roughly maintained for each trajectory
-    mean_temps = torch.mean(temperatures_tensor, dim=0)  # Mean temp for each trajectory
-    for mean_temp in mean_temps:
-        assert (
-            abs(mean_temp - kT.item() / MetalUnits.temperature) < 100.0
-        )  # Allow for thermal fluctuations
-
-    # Check energy is stable for each trajectory
-    for traj in energies_list:
-        energy_std = torch.tensor(traj).std()
-        assert energy_std < 1.0  # Adjust threshold as needed
-
-    # Check positions and momenta have correct shapes
-    n_atoms = 8
-
-    # Verify the two systems remain distinct
-    pos_diff = torch.norm(
-        state.positions[:n_atoms].mean(0) - state.positions[n_atoms:].mean(0)
-    )
-    assert pos_diff > 0.0001  # Systems should remain separated
-
-
-def test_npt_crescale_triclinic(
-    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-) -> None:
-    n_steps = 200
-    dt = torch.tensor(0.001, dtype=DTYPE)
-    kT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
-    external_pressure = torch.tensor(10.0, dtype=DTYPE) * MetalUnits.pressure
-    tau_p = torch.tensor(0.1, dtype=DTYPE)
-    isothermal_compressibility = torch.tensor(1e-4, dtype=DTYPE)
-
-    # Initialize integrator using new direct API
-    ar_double_sim_state.rng = 42
-    state = ts.npt_crescale_init(
-        state=ar_double_sim_state,
-        model=lj_model,
-        dt=dt,
-        kT=kT,
-        tau_p=tau_p,
-        isothermal_compressibility=isothermal_compressibility,
-    )
-
-    # Run dynamics for several steps
-    energies = []
-    temperatures = []
-    for _step in range(n_steps):
-        state = ts.npt_crescale_triclinic_step(
-            state=state,
-            model=lj_model,
-            dt=dt,
-            kT=kT,
-            external_pressure=external_pressure,
-        )
-
-        # Calculate instantaneous temperature from kinetic energy
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        energies.append(state.energy)
-        temperatures.append(temp / MetalUnits.temperature)
-
-    # Convert temperatures list to tensor
-    temperatures_tensor = torch.stack(temperatures)
-    temperatures_list = [t.tolist() for t in temperatures_tensor.T]
-
-    energies_tensor = torch.stack(energies)
-    energies_list = [t.tolist() for t in energies_tensor.T]
-
-    # Basic sanity checks
-    assert len(energies_list[0]) == n_steps
-    assert len(temperatures_list[0]) == n_steps
-
-    # Check temperature is roughly maintained for each trajectory
-    mean_temps = torch.mean(temperatures_tensor, dim=0)  # Mean temp for each trajectory
-    for mean_temp in mean_temps:
-        assert (
-            abs(mean_temp - kT.item() / MetalUnits.temperature) < 150.0
-        )  # Allow for thermal fluctuations
-
-    # Check energy is stable for each trajectory
-    for traj in energies_list:
-        energy_std = torch.tensor(traj).std()
-        assert energy_std < 1.0  # Adjust threshold as needed
-
-    # Check positions and momenta have correct shapes
-    n_atoms = 8
-
-    # Verify the two systems remain distinct
-    pos_diff = torch.norm(
-        state.positions[:n_atoms].mean(0) - state.positions[n_atoms:].mean(0)
-    )
-    assert pos_diff > 0.0001  # Systems should remain separated
+        rejoined = getattr(ts.concatenate_states(state.split()), chain_name)
+        torch.testing.assert_close(rejoined.momenta, chain.momenta)
+        float32_chain = getattr(state.to(dtype=torch.float32), chain_name)
+        assert float32_chain.momenta.dtype == torch.float32
 
 
 @pytest.mark.parametrize(
     "integrator_name", ["npt_crescale_isotropic", "npt_crescale_triclinic"]
 )
 def test_npt_crescale_default_coupling_is_stable(integrator_name: str) -> None:
-    """The barostat defaults must not blow the cell up.
-
-    Every other c-rescale test passes ``tau_p``/``isothermal_compressibility``
-    explicitly, so the *defaults* were never exercised. With ``tau_p = 3 * dt``
-    the barostat relaxes pressure on the timescale of a single step, so it
-    integrates the instantaneous virial-pressure noise of a small cell as if it
-    were signal: this equilibrated LJ solid, held at its own pressure, tripled
-    in volume within ~4 steps and then crashed the neighbour list.
-
-    Guidance puts the barostat time at 10^2-10^4 timesteps (GROMACS' default
-    tau-p is 5 ps and its first-order coupling requires >=5 steps per tau;
-    LAMMPS recommends "a Pdamp of around 1000 timesteps").
-
-    Uses a local reduced-unit LJ model rather than the ``lj_model`` fixture:
-    the fixture's argon is far softer than the default compressibility assumes
-    (1e-6 bar^-1 ~ 100 GPa), and since only the ratio beta/tau_p enters the
-    equations of motion that mismatch lengthens the effective coupling time and
-    masks the instability.
-    """
+    """The default barostat coupling keeps the cell finite and its volume stable."""
+    # With tau_p = 3 * dt the barostat relaxed pressure within a single step,
+    # integrating the virial-pressure noise of a small cell as signal: this
+    # equilibrated LJ solid tripled in volume within ~4 steps. Guidance puts the
+    # barostat time at 10^2-10^4 timesteps (GROMACS tau-p 5 ps, LAMMPS "a Pdamp of
+    # around 1000 timesteps"). The local reduced-unit LJ model is stiff enough for
+    # the default compressibility (1e-6 bar^-1 ~ 100 GPa); the softer lj_model
+    # fixture lengthens the effective coupling time (only beta/tau_p enters the
+    # equations of motion) and masks the instability.
     model = LennardJonesModel(
         sigma=1.0,
         epsilon=1.0,
@@ -808,61 +702,65 @@ def test_npt_crescale_default_coupling_is_stable(integrator_name: str) -> None:
     )
 
 
-def test_npt_crescale_init_accepts_per_system_coupling(
-    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
+@pytest.mark.parametrize(
+    ("tau_p", "compressibility"),
+    [
+        (torch.tensor([0.1, 0.05], dtype=DTYPE), torch.tensor([1e-4, 5e-5], dtype=DTYPE)),
+        (0.1, 1e-4),
+    ],
+    ids=["per_system", "scalar"],
+)
+def test_npt_crescale_init_per_system_coupling(
+    ar_double_sim_state: ts.SimState,
+    lj_model: LennardJonesModel,
+    tau_p: float | torch.Tensor,
+    compressibility: float | torch.Tensor,
 ) -> None:
-    """``tau_p``/``isothermal_compressibility`` may be given per system.
-
-    Both are declared ``float | torch.Tensor``, stored as ``[n_systems]`` and
-    consumed per system by the barostat, so a batch must be able to mix (say)
-    a soft and a stiff material. A ``x or default`` guard silently broke this:
-    a multi-element tensor raises "Boolean value of Tensor with more than one
-    value is ambiguous", and a legitimate 0.0 was replaced by the default.
-    """
-    dt = torch.tensor(0.001, dtype=DTYPE)
-    kT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
-    tau_p = torch.tensor([0.1, 0.05], dtype=DTYPE, device=DEVICE)
-    compressibility = torch.tensor([1e-4, 5e-5], dtype=DTYPE, device=DEVICE)
-
+    """tau_p and isothermal_compressibility are stored per system, scalars broadcast."""
+    # A ``x or default`` guard broke this: a multi-element tensor raises "Boolean
+    # value of Tensor with more than one value is ambiguous"
     ar_double_sim_state.rng = 42
     state = ts.npt_crescale_init(
         state=ar_double_sim_state,
         model=lj_model,
-        dt=dt,
-        kT=kT,
+        dt=DT,
+        kT=KT,
         tau_p=tau_p,
         isothermal_compressibility=compressibility,
     )
+    for value, stored in (
+        (tau_p, state.tau_p),
+        (compressibility, state.isothermal_compressibility),
+    ):
+        expected = torch.as_tensor(value, dtype=DTYPE).expand(
+            ar_double_sim_state.n_systems
+        )
+        torch.testing.assert_close(stored, expected)
 
-    assert torch.allclose(state.tau_p, tau_p)
-    assert torch.allclose(state.isothermal_compressibility, compressibility)
+    # The steps' thermostat tau had the same ``tau or default`` guard. At kT=0 the
+    # steps are noise-free, so a batched step with per-system tau matches each system
+    # stepped alone with its own tau (to ~2 ulp from batched 3x3 matrix_exp/inverse).
+    taus = torch.tensor([0.1, 0.2], dtype=DTYPE)
+    zero = torch.tensor(0.0, dtype=DTYPE)
+    kwargs = {"model": lj_model, "dt": DT, "kT": zero, "external_pressure": zero}
+    for step_name in ("triclinic", "triclinic_average", "isotropic"):
+        step_fn = getattr(npt, f"npt_crescale_{step_name}_step")
+        stepped = step_fn(state=state.clone(), tau=taus, **kwargs)
+        for idx, tau in enumerate(taus):
+            single = step_fn(state=state[idx], tau=tau, **kwargs)
+            for attr in ("positions", "momenta", "cell"):
+                torch.testing.assert_close(
+                    getattr(stepped[idx], attr),
+                    getattr(single, attr),
+                    rtol=1e-14,
+                    atol=1e-14,
+                )
 
-    # Scalars still broadcast to every system.
-    ar_double_sim_state.rng = 42
-    scalar_state = ts.npt_crescale_init(
-        state=ar_double_sim_state,
-        model=lj_model,
-        dt=dt,
-        kT=kT,
-        tau_p=0.1,
-        isothermal_compressibility=1e-4,
-    )
-    assert scalar_state.tau_p.shape == (ar_double_sim_state.n_systems,)
-    assert scalar_state.isothermal_compressibility.shape == (
-        ar_double_sim_state.n_systems,
-    )
 
-
-def test_npt_crescale_triclinic_shear(  # noqa: PLR0915
+def test_npt_crescale_triclinic_shear(
     ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
 ) -> None:
-    """Test anisotropic crescale with off-diagonal (shear) external stress."""
-    n_steps = 200
-    dt = torch.tensor(0.001, dtype=DTYPE)
-    kT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
-    tau_p = torch.tensor(0.1, dtype=DTYPE)
-    isothermal_compressibility = torch.tensor(1e-4, dtype=DTYPE)
-
+    """Triclinic crescale deforms the cell under shear stress, moving atoms along."""
     # Full 3x3 external pressure tensor with shear components
     p_hydro = 10.0 * MetalUnits.pressure
     shear = 1.0 * MetalUnits.pressure
@@ -875,51 +773,26 @@ def test_npt_crescale_triclinic_shear(  # noqa: PLR0915
         dtype=DTYPE,
     )
 
-    # Initialize integrator
     ar_double_sim_state.rng = 42
     state = ts.npt_crescale_init(
-        state=ar_double_sim_state,
-        model=lj_model,
-        dt=dt,
-        kT=kT,
-        tau_p=tau_p,
-        isothermal_compressibility=isothermal_compressibility,
+        state=ar_double_sim_state, model=lj_model, dt=DT, kT=KT, **CRESCALE_KWARGS
     )
-
-    # Verify initial cell fields are stored
     assert state.initial_cell is not None
     assert state.initial_cell_inv is not None
     assert state.initial_volume is not None
-
     initial_cell = state.cell.clone()
-
-    # Run dynamics
-    energies = []
-    temperatures = []
-    for _step in range(n_steps):
-        state = ts.npt_crescale_triclinic_step(
-            state=state,
-            model=lj_model,
-            dt=dt,
-            kT=kT,
-            external_pressure=external_pressure,
-        )
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        energies.append(state.energy)
-        temperatures.append(temp / MetalUnits.temperature)
-
-    temperatures_tensor = torch.stack(temperatures)
-    energies_tensor = torch.stack(energies)
-
-    # Basic sanity checks
-    assert len(energies[0]) == state.n_systems
-
-    # Check temperature is roughly maintained
-    mean_temps = torch.mean(temperatures_tensor, dim=0)
-    for mean_temp in mean_temps:
-        assert abs(mean_temp - kT.item() / MetalUnits.temperature) < 150.0
+    state, energies, temperatures, _ = _run_md(
+        state,
+        lj_model,
+        ts.npt_crescale_triclinic_step,
+        200,
+        dt=DT,
+        kT=KT,
+        external_pressure=external_pressure,
+    )
+    _assert_stable_run(state, energies, temperatures, temp_tol=150.0)
+    cell_change = torch.norm(state.cell - initial_cell)
+    assert cell_change > 1e-6, "Cell should have changed under shear stress"
 
     # With no forces or noise and tiny momenta, atoms must move with the cell
     free_model = LennardJonesModel(
@@ -929,9 +802,9 @@ def test_npt_crescale_triclinic_shear(  # noqa: PLR0915
     free_state = ts.npt_crescale_init(
         state=ar_double_sim_state,
         model=free_model,
-        dt=dt,
+        dt=DT,
         kT=zero_kT,
-        tau_p=10 * dt,
+        tau_p=10 * DT,
         isothermal_compressibility=torch.tensor(1.0, dtype=DTYPE),
     )
     free_state.momenta = torch.full_like(free_state.momenta, 1e-9)
@@ -944,7 +817,7 @@ def test_npt_crescale_triclinic_shear(  # noqa: PLR0915
     free_state = ts.npt_crescale_triclinic_step(
         state=free_state,
         model=free_model,
-        dt=dt,
+        dt=DT,
         kT=zero_kT,
         external_pressure=1e4 * external_pressure,
     )
@@ -973,9 +846,9 @@ def test_npt_crescale_triclinic_shear(  # noqa: PLR0915
         crystal = ts.npt_crescale_init(
             state=crystal,
             model=free_model,
-            dt=dt,
+            dt=DT,
             kT=zero_kT,
-            tau_p=10 * dt,
+            tau_p=10 * DT,
             isothermal_compressibility=torch.tensor(1e-2, dtype=DTYPE),
         )
         crystal.momenta = torch.full_like(crystal.momenta, 1e-9)
@@ -986,356 +859,29 @@ def test_npt_crescale_triclinic_shear(  # noqa: PLR0915
         crystal = ts.npt_crescale_triclinic_step(
             state=crystal,
             model=free_model,
-            dt=dt,
+            dt=DT,
             kT=zero_kT,
             external_pressure=deviatoric_pressure,
         )
         deformations.append(crystal.cell @ torch.linalg.inv(cell_before))
     torch.testing.assert_close(deformations[0], deformations[1], atol=1e-12, rtol=0)
 
-    # Check energy is stable
-    for traj in energies_tensor.T:
-        energy_std = traj.std()
-        assert energy_std < 1.0
-
-    # Verify cell has changed from initial (shear should deform the cell)
-    cell_change = torch.norm(state.cell - initial_cell)
-    assert cell_change > 1e-6, "Cell should have changed under shear stress"
-
-    # Verify the two systems remain distinct
-    n_atoms = 8
-    pos_diff = torch.norm(
-        state.positions[:n_atoms].mean(0) - state.positions[n_atoms:].mean(0)
-    )
-    assert pos_diff > 0.0001
-
-
-def test_npt_crescale_isotropic(
-    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-) -> None:
-    n_steps = 200
-    dt = torch.tensor(0.001, dtype=DTYPE)
-    kT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
-    external_pressure = torch.tensor(10.0, dtype=DTYPE) * MetalUnits.pressure
-    tau_p = torch.tensor(0.1, dtype=DTYPE)
-    isothermal_compressibility = torch.tensor(1e-4, dtype=DTYPE)
-
-    # Initialize integrator using new direct API
-    ar_double_sim_state.rng = 42
-    state = ts.npt_crescale_init(
-        state=ar_double_sim_state,
-        model=lj_model,
-        dt=dt,
-        kT=kT,
-        tau_p=tau_p,
-        isothermal_compressibility=isothermal_compressibility,
-    )
-
-    # Run dynamics for several steps
-    energies = []
-    temperatures = []
-    for _step in range(n_steps):
-        state = ts.npt_crescale_isotropic_step(
-            state=state,
-            model=lj_model,
-            dt=dt,
-            kT=kT,
-            external_pressure=external_pressure,
-        )
-
-        # Calculate instantaneous temperature from kinetic energy
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        energies.append(state.energy)
-        temperatures.append(temp / MetalUnits.temperature)
-
-    # Convert temperatures list to tensor
-    temperatures_tensor = torch.stack(temperatures)
-    temperatures_list = [t.tolist() for t in temperatures_tensor.T]
-
-    energies_tensor = torch.stack(energies)
-    energies_list = [t.tolist() for t in energies_tensor.T]
-
-    # Basic sanity checks
-    assert len(energies_list[0]) == n_steps
-    assert len(temperatures_list[0]) == n_steps
-
-    # Check temperature is roughly maintained for each trajectory
-    mean_temps = torch.mean(temperatures_tensor, dim=0)  # Mean temp for each trajectory
-    for mean_temp in mean_temps:
-        assert (
-            abs(mean_temp - kT.item() / MetalUnits.temperature) < 150.0
-        )  # Allow for thermal fluctuations
-
-    # Check energy is stable for each trajectory
-    for traj in energies_list:
-        energy_std = torch.tensor(traj).std()
-        assert energy_std < 1.0  # Adjust threshold as needed
-
-    # Check positions and momenta have correct shapes
-    n_atoms = 8
-
-    # Verify the two systems remain distinct
-    pos_diff = torch.norm(
-        state.positions[:n_atoms].mean(0) - state.positions[n_atoms:].mean(0)
-    )
-    assert pos_diff > 0.0001  # Systems should remain separated
-
-
-def test_npt_nose_hoover(
-    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-) -> None:
-    dtype = torch.float64
-    n_steps = 100
-    dt = torch.tensor(0.001, dtype=dtype)
-    kT = torch.tensor(300, dtype=dtype) * MetalUnits.temperature
-    external_pressure = torch.tensor(0.0, dtype=dtype) * MetalUnits.pressure
-
-    # Run dynamics for several steps
-    ar_double_sim_state.rng = 42
-    state = ts.npt_nose_hoover_isotropic_init(
-        state=ar_double_sim_state,
-        model=lj_model,
-        dt=dt,
-        kT=kT,
-        external_pressure=external_pressure,
-    )
-    energies = []
-    temperatures = []
-    invariants = []
-    for _step in range(n_steps):
-        state = ts.npt_nose_hoover_isotropic_step(
-            state=state,
-            model=lj_model,
-            dt=dt,
-            kT=kT,
-            external_pressure=external_pressure,
-        )
-
-        # Calculate instantaneous temperature from kinetic energy
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        energies.append(state.energy)
-        temperatures.append(temp / MetalUnits.temperature)
-        invariants.append(
-            ts.npt_nose_hoover_isotropic_invariant(state, kT, external_pressure)
-        )
-
-    # Convert temperatures list to tensor
-    temperatures_tensor = torch.stack(temperatures)
-    temperatures_list = [t.tolist() for t in temperatures_tensor.T]
-    assert torch.allclose(
-        temperatures_tensor[-1],
-        torch.tensor([283.1162, 313.1624], dtype=dtype),
-    )
-
-    energies_tensor = torch.stack(energies)
-    energies_list = [t.tolist() for t in energies_tensor.T]
-
-    invariants_tensor = torch.stack(invariants)
-
-    # Basic sanity checks
-    assert len(energies_list[0]) == n_steps
-    assert len(temperatures_list[0]) == n_steps
-
-    # Check temperature is roughly maintained for each trajectory
-    mean_temps = torch.mean(temperatures_tensor, dim=0)  # Mean temp for each trajectory
-    for mean_temp in mean_temps:
-        assert (
-            abs(mean_temp - kT.item() / MetalUnits.temperature) < 100.0
-        )  # Allow for thermal fluctuations
-
-    # Check energy is stable for each trajectory (NPT allows energy fluctuations)
-    for traj in energies_list:
-        energy_std = torch.tensor(traj).std()
-        assert energy_std < 2.0  # Allow more fluctuation than NVT due to volume changes
-
-    # Check invariant conservation (should be roughly constant)
-    for traj_idx in range(invariants_tensor.shape[1]):
-        invariant_traj = invariants_tensor[:, traj_idx]
-        invariant_std = invariant_traj.std()
-        # Allow for some drift but should be relatively stable
-        # Less than 15% relative variation (more lenient than NVT)
-        assert invariant_std / invariant_traj.mean() < 0.15
-
-    # Check positions and momenta have correct shapes
-    n_atoms = 8
-
-    # Verify the two systems remain distinct
-    pos_diff = torch.norm(
-        state.positions[:n_atoms].mean(0) - state.positions[n_atoms:].mean(0)
-    )
-    assert pos_diff > 0.0001  # Systems should remain separated
-
 
 def test_npt_nose_hoover_step_accepts_float_inputs(
     ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
 ) -> None:
-    """npt_nose_hoover_isotropic_step accepts float dt/kT/external_pressure inputs."""
-    state = ts.npt_nose_hoover_isotropic_init(
-        state=ar_double_sim_state,
-        model=lj_model,
-        dt=0.001,
-        kT=300 * MetalUnits.temperature,
-        external_pressure=0.0 * MetalUnits.pressure,
-    )
-
-    next_state = ts.npt_nose_hoover_isotropic_step(
-        state=state,
-        model=lj_model,
-        dt=0.001,
-        kT=300 * MetalUnits.temperature,
-        external_pressure=0.0 * MetalUnits.pressure,
-    )
-    assert next_state.positions.shape == state.positions.shape
-    assert next_state.momenta.shape == state.momenta.shape
-
-
-def test_npt_nose_hoover_multi_equivalent_to_single(
-    mixed_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-) -> None:
-    """Test that nvt_nose_hoover with multiple identical kT values behaves like
-    running different single kT, assuming same initial state
-    (most importantly same momenta)."""
-    dtype = torch.float64
-    n_steps = 100
-    dt = torch.tensor(0.001, dtype=dtype)
-    kT = torch.tensor(300, dtype=dtype) * MetalUnits.temperature
-    external_pressure = torch.tensor(0.0, dtype=dtype) * MetalUnits.pressure
-
-    final_temperatures = []
-    initial_momenta = []
-    # Run dynamics for several steps
-    for i in range(mixed_double_sim_state.n_systems):
-        sub_state = mixed_double_sim_state[i]
-        sub_state.rng = 42
-        state = ts.npt_nose_hoover_isotropic_init(
-            state=sub_state,
-            model=lj_model,
-            dt=dt,
-            kT=kT,
-            external_pressure=external_pressure,
-        )
-        initial_momenta.append(state.momenta.clone())
-        for _step in range(n_steps):
-            state = ts.npt_nose_hoover_isotropic_step(
-                state=state,
-                model=lj_model,
-                dt=dt,
-                kT=kT,
-                external_pressure=external_pressure,
-            )
-
-            # Calculate instantaneous temperature from kinetic energy
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        final_temperatures.append(temp / MetalUnits.temperature)
-
-    initial_momenta_tensor = torch.concat(initial_momenta)
-    final_temperatures = torch.concat(final_temperatures)
-    mixed_double_sim_state.rng = 42
-    state = ts.npt_nose_hoover_isotropic_init(
-        state=mixed_double_sim_state,
-        model=lj_model,
-        dt=dt,
-        kT=kT,
-        external_pressure=external_pressure,
-        momenta=initial_momenta_tensor,
-    )
-    for _step in range(n_steps):
+    """NPT Nose-Hoover takes float inputs and heats from a kT=0 start without NaN."""
+    # A kT=0 init gave zero cell and chain masses and a 0/0 NaN barostat KE
+    kwargs: dict[str, Any] = {"model": lj_model, "dt": 0.001, "external_pressure": 0.0}
+    state = ts.npt_nose_hoover_isotropic_init(state=ar_double_sim_state, kT=0.0, **kwargs)
+    for _ in range(3):
         state = ts.npt_nose_hoover_isotropic_step(
-            state=state,
-            model=lj_model,
-            dt=dt,
-            kT=kT,
-            external_pressure=external_pressure,
+            state=state, kT=300 * MetalUnits.temperature, **kwargs
         )
-
-        # Calculate instantaneous temperature from kinetic energy
-    temp = ts.calc_kT(
-        masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-    )
-
-    assert torch.allclose(final_temperatures, temp / MetalUnits.temperature)
-
-    # Slicing, splitting and .to() keep each system's own chains
-    for chain_name in ("thermostat", "barostat"):
-        chain = getattr(state, chain_name)
-        torch.testing.assert_close(
-            getattr(state[1], chain_name).momenta, chain.momenta[1:]
-        )
-        rejoined = getattr(ts.concatenate_states(state.split()), chain_name)
-        torch.testing.assert_close(rejoined.momenta, chain.momenta)
-    assert state.to(dtype=torch.float32).thermostat.momenta.dtype == torch.float32
-
-
-def test_npt_nose_hoover_multi_kt(
-    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-) -> None:
-    dtype = torch.float64
-    n_steps = 200
-    dt = torch.tensor(0.001, dtype=dtype)
-    kT = torch.tensor([300, 10_000], dtype=dtype) * MetalUnits.temperature
-    external_pressure = torch.tensor(0.0, dtype=dtype) * MetalUnits.pressure
-
-    # Run dynamics for several steps
-    ar_double_sim_state.rng = 42
-    state = ts.npt_nose_hoover_isotropic_init(
-        state=ar_double_sim_state,
-        model=lj_model,
-        dt=dt,
-        kT=kT,
-        external_pressure=external_pressure,
-    )
-    energies = []
-    temperatures = []
-    invariants = []
-    for _step in range(n_steps):
-        state = ts.npt_nose_hoover_isotropic_step(
-            state=state,
-            model=lj_model,
-            dt=dt,
-            kT=kT,
-            external_pressure=external_pressure,
-        )
-
-        # Calculate instantaneous temperature from kinetic energy
-        temp = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        energies.append(state.energy)
-        temperatures.append(temp / MetalUnits.temperature)
-        invariants.append(
-            ts.npt_nose_hoover_isotropic_invariant(state, kT, external_pressure)
-        )
-
-    # Convert temperatures list to tensor
-    temperatures_tensor = torch.stack(temperatures)
-    temperatures_list = [t.tolist() for t in temperatures_tensor.T]
-
-    energies_tensor = torch.stack(energies)
-    energies_list = [t.tolist() for t in energies_tensor.T]
-
-    invariants_tensor = torch.stack(invariants)
-
-    # Basic sanity checks
-    assert len(energies_list[0]) == n_steps
-    assert len(temperatures_list[0]) == n_steps
-
-    # Check temperature is roughly maintained for each trajectory
-    mean_temps = torch.mean(temperatures_tensor, dim=0)  # Mean temp for each trajectory
-    assert torch.allclose(mean_temps, kT / MetalUnits.temperature, rtol=0.5)
-
-    # Check invariant conservation for each system
-    for traj_idx in range(invariants_tensor.shape[1]):
-        invariant_traj = invariants_tensor[:, traj_idx]
-        invariant_std = invariant_traj.std()
-        # Allow for some drift but should be relatively stable
-        # Less than 15% relative variation (more lenient than NVT)
-        assert invariant_std / invariant_traj.mean() < 0.15
+    assert state.positions.shape == state.momenta.shape == (state.n_atoms, 3)
+    barostat_p = state.barostat.momenta
+    for tensor in (state.positions, state.momenta, state.cell, barostat_p):
+        assert torch.isfinite(tensor).all()
 
 
 @pytest.mark.parametrize("atoms_per_system", [(2, 2), (2, 2, 2), (1, 3), (1, 2, 3)])
@@ -1409,26 +955,12 @@ def test_momentum_step_timestep(
 
 
 def test_nve(ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel) -> None:
-    n_steps = 100
-    dt = torch.tensor(0.001, dtype=DTYPE)
-    kT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
-
-    # Initialize integrator
+    """NVE conserves the potential energy of each system to 1e-4 eV over 100 steps."""
     ar_double_sim_state.rng = 42
-    state = ts.nve_init(state=ar_double_sim_state, model=lj_model, kT=kT)
-
-    # Run dynamics for several steps
-    energies = []
-    for _step in range(n_steps):
-        state = ts.nve_step(state=state, model=lj_model, dt=dt)
-
-        energies.append(state.energy)
-
-    energies_tensor = torch.stack(energies)
-
-    # assert conservation of energy
-    assert torch.allclose(energies_tensor[:, 0], energies_tensor[0, 0], atol=1e-4)
-    assert torch.allclose(energies_tensor[:, 1], energies_tensor[0, 1], atol=1e-4)
+    state = ts.nve_init(state=ar_double_sim_state, model=lj_model, kT=KT)
+    _, energies, _, _ = _run_md(state, lj_model, ts.nve_step, 100, dt=DT)
+    for traj in energies.T:
+        assert torch.allclose(traj, traj[0], atol=1e-4)
 
 
 @pytest.mark.parametrize(
@@ -1439,58 +971,85 @@ def test_compare_single_vs_batched_integrators(
     request: pytest.FixtureRequest,
     lj_model: LennardJonesModel,
 ) -> None:
-    """Test NVE single vs batched for a tilted cell to verify PBC wrapping.
-
-    NOTE: added triclinic cell after #171.
-    Although the addition doesn't fail if we do not add the changes suggested in issue.
-    """
+    """NVE from rest gives the same trajectory alone and batched (PBC wrapping)."""
+    # casio3 has a triclinic cell, added after #171
     sim_state = request.getfixturevalue(sim_state_fixture_name)
-    n_steps = 100
-
-    initial_states = {
-        "single": sim_state,
-        "batched": ts.concatenate_states([sim_state, sim_state]),
-    }
-
-    final_states = {}
-    for state_name, init_state in initial_states.items():
-        # Initialize integrator
-        kT = torch.tensor(100.0) * MetalUnits.temperature
-        dt = torch.tensor(0.001)  # Small timestep for stability
-
-        # Initialize momenta (even if zero) and get forces
+    final_states = []
+    for init_state in (sim_state, ts.concatenate_states([sim_state, sim_state])):
         state = ts.nve_init(
-            state=init_state, model=lj_model, kT=kT
-        )  # kT is ignored if momenta are set below
-        # Ensure momenta start at zero AFTER init which might randomize them based on kT
-        state.momenta = torch.zeros_like(state.momenta)  # Start from rest
+            state=init_state,
+            model=lj_model,
+            kT=torch.tensor(100.0) * MetalUnits.temperature,
+        )
+        state.momenta = torch.zeros_like(state.momenta)  # start from rest
+        state, *_ = _run_md(state, lj_model, ts.nve_step, 100, dt=torch.tensor(0.001))
+        final_states.append(state)
 
-        for _step in range(n_steps):
-            state = ts.nve_step(state=state, model=lj_model, dt=dt)
+    single_state, batched_state = final_states
+    for final_state in (batched_state[0], batched_state[1]):
+        for attr in ("positions", "momenta", "forces", "masses", "cell", "energy"):
+            torch.testing.assert_close(
+                getattr(single_state, attr), getattr(final_state, attr)
+            )
 
-        final_states[state_name] = state
 
-    # Check energy conservation
-    single_state = final_states["single"]
-    batched_state_0 = final_states["batched"][0]
-    batched_state_1 = final_states["batched"][1]
-
-    # Compare single state results with each part of the batched state
-    for final_state in (batched_state_0, batched_state_1):
-        # Check positions first - most likely to fail with incorrect PBC
-        torch.testing.assert_close(single_state.positions, final_state.positions)
-        # Check other state components
-        torch.testing.assert_close(single_state.momenta, final_state.momenta)
-        torch.testing.assert_close(single_state.forces, final_state.forces)
-        torch.testing.assert_close(single_state.masses, final_state.masses)
-        torch.testing.assert_close(single_state.cell, final_state.cell)
-        torch.testing.assert_close(single_state.energy, final_state.energy)
+@pytest.mark.parametrize(
+    ("init_name", "step_name", "kinds", "init_kwargs", "step_kwargs"),
+    [
+        (  # zero particle and cell friction zero the GJF noise
+            "npt_langevin_{}_init",
+            "npt_langevin_{}_step",
+            ("isotropic", "anisotropic"),
+            {"alpha": 0, "cell_alpha": 0},
+            {},
+        ),
+        (  # kT = 0 zeroes the barostat noise and makes the thermostat a plain damping
+            "npt_crescale_init",
+            "npt_crescale_{}_step",
+            ("isotropic", "triclinic", "triclinic_average"),
+            CRESCALE_KWARGS,
+            {"kT": 0.0, "tau": 1.0},
+        ),
+    ],
+    ids=["langevin", "crescale"],
+)
+def test_npt_per_system_dt(
+    ar_double_sim_state: ts.SimState,
+    lj_model: LennardJonesModel,
+    init_name: str,
+    step_name: str,
+    kinds: tuple[str, ...],
+    init_kwargs: dict[str, Any],
+    step_kwargs: dict[str, Any],
+) -> None:
+    """With per-system dt each system steps exactly as it would alone with its dt."""
+    # 3 systems: a (3,) dt broadcast over the Cartesian axes instead of raising
+    three = ts.concatenate_states([ar_double_sim_state, ar_double_sim_state[0]])
+    three.rng = 42
+    dts = torch.tensor([0.001, 0.002, 0.003], dtype=DTYPE)
+    kwargs = {"model": lj_model, "kT": KT, "external_pressure": PRESSURE} | step_kwargs
+    for kind in kinds:
+        init_fn = getattr(npt, init_name.format(kind))
+        step_fn = getattr(npt, step_name.format(kind))
+        state = init_fn(three, lj_model, kT=KT, dt=dts, **init_kwargs)
+        singles = [state[idx] for idx in range(state.n_systems)]
+        for _ in range(10):
+            state = step_fn(state, dt=dts, **kwargs)
+            singles = [
+                step_fn(sub, dt=dt, **kwargs)
+                for sub, dt in zip(singles, dts, strict=True)
+            ]
+        # batched 3x3 matrix_exp and inverse differ from single ones by a few ulp
+        tol = 1e-14 if "triclinic" in kind else 0
+        for idx, single in enumerate(singles):
+            for attr in ("positions", "momenta", "cell"):
+                torch.testing.assert_close(
+                    getattr(state[idx], attr), getattr(single, attr), rtol=tol, atol=tol
+                )
 
 
 def test_compute_cell_force_atoms_per_system() -> None:
-    """Test that compute_cell_force correctly scales by number of atoms per system."""
-
-    # Setup minimal state with two systems having 8:1 atom ratio
+    """The anisotropic Langevin cell force scales with the atoms per system."""
     s1, s2 = torch.zeros(8, dtype=torch.long), torch.ones(64, dtype=torch.long)
 
     state = ts.NPTLangevinAnisotropicState(
@@ -1513,92 +1072,65 @@ def test_compute_cell_force_atoms_per_system() -> None:
         b_tau=torch.ones(2),
     )
 
-    # Get forces and compare ratio (per-dimension force)
-    P_ext = torch.zeros(2, 3)
     cell_force = _npt_langevin_anisotropic_compute_cell_force(
-        state, P_ext, torch.tensor([1.0, 1.0])
+        state, torch.zeros(2, 3), torch.tensor([1.0, 1.0])
     )
-    # Check the first dimension's force ratio
-    force_ratio = cell_force[1, 0] / cell_force[0, 0]
-
-    # Force ratio should match atom ratio (8:1) with the fix
-    assert abs(force_ratio - 8.0) / 8.0 < 0.1
+    # zero stress and target pressure leave the kinetic term V * N * kT / V = N
+    expected = torch.tensor([8.0, 64.0]).unsqueeze(-1).expand(2, 3)
+    torch.testing.assert_close(cell_force, expected)
 
 
-def test_nvt_langevin_reproducibility(
-    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
+@pytest.mark.parametrize(
+    ("init_fn", "step_fn", "n_steps", "init_kwargs", "step_kwargs", "attrs"),
+    [
+        pytest.param(
+            ts.nvt_langevin_init,
+            ts.nvt_langevin_step,
+            10,
+            {},
+            {},
+            ("positions", "momenta"),
+            id="nvt_langevin",
+        ),
+        pytest.param(
+            ts.npt_langevin_anisotropic_init,
+            ts.npt_langevin_anisotropic_step,
+            20,
+            # small b_tau to ensure the barostat is active
+            {"alpha": 40 * DT, "cell_alpha": 40 * DT, "b_tau": DT},
+            {"external_pressure": PRESSURE},
+            ("positions", "momenta", "cell"),
+            id="npt_langevin_anisotropic",
+        ),
+    ],
+)
+def test_langevin_reproducibility(
+    ar_double_sim_state: ts.SimState,
+    lj_model: LennardJonesModel,
+    init_fn: Callable[..., MDState],
+    step_fn: Callable[..., MDState],
+    n_steps: int,
+    init_kwargs: dict[str, Any],
+    step_kwargs: dict[str, Any],
+    attrs: tuple[str, ...],
 ) -> None:
-    """Two runs with the same prng seed must produce identical trajectories."""
-    n_steps = 10
-    dt = torch.tensor(0.001, dtype=DTYPE)
-    kT = torch.tensor(300, dtype=DTYPE) * MetalUnits.temperature
+    """Runs with the same seed give identical trajectories, other seeds diverge."""
 
-    def _run(seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def run(seed: int) -> list[torch.Tensor]:
+        # init clones the state, so every run starts from the same fixture
         ar_double_sim_state.rng = seed
-        state = ts.nvt_langevin_init(state=ar_double_sim_state, model=lj_model, kT=kT)
-        for _ in range(n_steps):
-            state = ts.nvt_langevin_step(state=state, model=lj_model, dt=dt, kT=kT)
-        return state.positions.clone(), state.momenta.clone()
-
-    pos_a, mom_a = _run(123)
-    pos_b, mom_b = _run(123)
-
-    torch.testing.assert_close(pos_a, pos_b)
-    torch.testing.assert_close(mom_a, mom_b)
-
-    # Different seeds should diverge
-    pos_c, mom_c = _run(456)
-    assert not torch.allclose(pos_a, pos_c)
-    assert not torch.allclose(mom_a, mom_c)
-
-
-def test_npt_langevin_reproducibility(
-    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
-) -> None:
-    """Two runs with the same seed must produce identical NPT Langevin trajectories."""
-    n_steps = 20
-    dt = torch.tensor(0.001, dtype=DTYPE)
-    kT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
-    external_pressure = torch.tensor(10, dtype=DTYPE) * MetalUnits.pressure
-    alpha = 40 * dt
-    cell_alpha = alpha
-    b_tau = dt  # make this very small to ensure the barostat is active
-
-    def _run(seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        ar_double_sim_state.rng = seed
-        # NOTE: this init function clones the state so we can use the same fixture
-        # for all the runs without concern.
-        state = ts.npt_langevin_anisotropic_init(
-            state=ar_double_sim_state,
-            model=lj_model,
-            dt=dt,
-            kT=kT,
-            alpha=alpha,
-            cell_alpha=cell_alpha,
-            b_tau=b_tau,
+        state = init_fn(
+            state=ar_double_sim_state, model=lj_model, dt=DT, kT=KT, **init_kwargs
         )
-        for _ in range(n_steps):
-            state = ts.npt_langevin_anisotropic_step(
-                state=state,
-                model=lj_model,
-                dt=dt,
-                kT=kT,
-                external_pressure=external_pressure,
-            )
-        return state.positions.clone(), state.momenta.clone(), state.cell.clone()
+        state, *_ = _run_md(
+            state, lj_model, step_fn, n_steps, dt=DT, kT=KT, **step_kwargs
+        )
+        return [getattr(state, attr).clone() for attr in attrs]
 
-    pos_a, mom_a, cell_a = _run(123)
-    pos_b, mom_b, cell_b = _run(123)
-
-    torch.testing.assert_close(pos_a, pos_b)
-    torch.testing.assert_close(mom_a, mom_b)
-    torch.testing.assert_close(cell_a, cell_b)
-
-    # Different seeds should diverge
-    pos_c, mom_c, cell_c = _run(456)
-    assert not torch.allclose(pos_a, pos_c)
-    assert not torch.allclose(mom_a, mom_c)
-    assert not torch.allclose(cell_a, cell_c)
+    run_a, run_b, run_c = run(123), run(123), run(456)
+    for tensor_a, tensor_b, tensor_c in zip(run_a, run_b, run_c, strict=True):
+        torch.testing.assert_close(tensor_a, tensor_b)
+        assert not torch.allclose(tensor_a, tensor_c)
 
 
 @pytest.mark.parametrize(
@@ -1617,31 +1149,19 @@ def test_npt_is_independent_of_cell_handedness(
     ar_double_sim_state: ts.SimState,
     lj_model: LennardJonesModel,
 ) -> None:
-    """NPT dynamics of a left-handed cell match the right-handed description.
-
-    The barostats use the cell volume (e.g. sqrt(V)), which must be |det(cell)|:
-    a signed determinant gives NaN or the wrong pressure for a left-handed cell.
-    """
-    dt = torch.tensor(0.001, dtype=DTYPE)
-    kT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
-    external_pressure = torch.tensor(10.0, dtype=DTYPE) * MetalUnits.pressure
-
+    """NPT dynamics of a left-handed cell match the right-handed description."""
+    # The barostats use the cell volume (e.g. sqrt(V)), which must be |det(cell)|:
+    # a signed determinant gives NaN or the wrong pressure for a left-handed cell.
     final = {}
     for name, start in (
         ("right", ar_double_sim_state.clone()),
         ("left", make_left_handed(ar_double_sim_state)),
     ):
         start.rng = 42
-        state = init_fn(state=start, model=lj_model, dt=dt, kT=kT)
-        for _ in range(10):
-            state = step_fn(
-                state=state,
-                model=lj_model,
-                dt=dt,
-                kT=kT,
-                external_pressure=external_pressure,
-            )
-        final[name] = state
+        state = init_fn(state=start, model=lj_model, dt=DT, kT=KT)
+        final[name], *_ = _run_md(
+            state, lj_model, step_fn, 10, dt=DT, kT=KT, external_pressure=PRESSURE
+        )
 
     assert torch.isfinite(final["left"].energy).all()
     # The triclinic barostat re-orthonormalises its random deformation, so the two
