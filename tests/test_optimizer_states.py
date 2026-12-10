@@ -45,6 +45,7 @@ FORCES = torch.tensor([[0.1, -0.2, 0.3], [-0.1, 0.2, -0.3]], dtype=F64)
                 "s_history": torch.zeros((1, 0, 2, 3), dtype=F64),  # [S, H, M, 3]
                 "y_history": torch.zeros((1, 0, 2, 3), dtype=F64),
                 "step_size": torch.tensor([1.0], dtype=F64),
+                "dynamic_h0": torch.tensor([False]),
                 "alpha": torch.tensor([70.0], dtype=F64),
                 "max_step": torch.tensor([0.2], dtype=F64),
                 "max_history": 20,

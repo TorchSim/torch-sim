@@ -98,6 +98,16 @@ def lbfgs_init(
            This matches `ase.optimize.LBFGS(alpha=70.0, damping=1.0)`.
     """
     check_filter_kwargs(cell_filter, filter_kwargs)
+    # NaN where H0 is dynamic, which doesn't use alpha
+    alpha_t = _broadcast_param(
+        torch.nan if alpha is None else alpha,
+        state.n_systems,
+        device=model.device,
+        dtype=model.dtype,
+        name="alpha",
+    )
+    if alpha is not None and not (alpha_t > 0).all():
+        raise ValueError(f"alpha must be positive, got {alpha}")
     device, dtype = model.device, model.dtype
     n_systems = state.n_systems  # S
     counts = state.n_atoms_per_system  # [S]
@@ -120,14 +130,8 @@ def lbfgs_init(
         step_size=_broadcast_param(
             step_size, n_systems, device=device, dtype=dtype, name="step_size"
         ),
-        # 0 means a dynamic H0, > 0 a fixed H0 = 1 / alpha
-        alpha=_broadcast_param(
-            0.0 if alpha is None else alpha,
-            n_systems,
-            device=device,
-            dtype=dtype,
-            name="alpha",
-        ),
+        dynamic_h0=torch.full((n_systems,), alpha is None, device=device),
+        alpha=alpha_t,
         max_step=_broadcast_param(
             max_step, n_systems, device=device, dtype=dtype, name="max_step"
         ),
@@ -166,10 +170,10 @@ def lbfgs_step(  # noqa: PLR0915
         Updated LBFGSState after one optimization step
 
     Notes:
-        - If `state.alpha > 0` (ASE mode), the initial inverse Hessian estimate is
-          fixed at $H_0 = 1/\alpha$.
-        - Otherwise (Standard mode), $H_0$ varies at each step based on the
-          curvature of the most recent history pair.
+        - Where `state.dynamic_h0` (Standard mode), $H_0$ varies at each step based
+          on the curvature of the most recent history pair.
+        - Elsewhere (ASE mode), the initial inverse Hessian estimate is fixed at
+          $H_0 = 1/\alpha$.
 
     References:
         - Nocedal & Wright, Numerical Optimization (L-BFGS two-loop recursion).
@@ -237,9 +241,8 @@ def lbfgs_step(  # noqa: PLR0915
     else:
         gamma_dynamic = torch.ones((n_systems,), device=device, dtype=dtype)  # [S]
 
-    # Fixed gamma (ASE style: 1/alpha) where state.alpha > 0, else dynamic
-    is_fixed = state.alpha > 1e-6  # [S] bool
-    gamma = torch.where(is_fixed, 1.0 / (state.alpha + eps), gamma_dynamic)  # [S]
+    # Fixed gamma (ASE style: 1/alpha) unless H0 is dynamic
+    gamma = torch.where(state.dynamic_h0, gamma_dynamic, 1.0 / state.alpha)  # [S]
     z = gamma.view(-1, 1, 1) * q  # [S, M_ext, 3]
 
     # Second loop (from oldest to newest)

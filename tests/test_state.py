@@ -966,6 +966,7 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
             "s_history": torch.zeros(1, history, n_atoms, 3),
             "y_history": torch.zeros(1, history, n_atoms, 3),
             "step_size": torch.tensor([0.1]),
+            "dynamic_h0": torch.tensor([False]),
             "alpha": torch.ones(1),
             "max_step": torch.tensor([0.2]),
             "max_history": history,

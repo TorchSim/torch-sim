@@ -1102,6 +1102,38 @@ def test_lbfgs_history_is_capped(
         ts.lbfgs_init(sim_state, lj_model, max_step=torch.ones(2, dtype=DTYPE))
 
 
+def test_lbfgs_dynamic_h0_is_a_flag_not_a_small_alpha(
+    ar_supercell_sim_state: SimState, lj_model: ModelInterface
+) -> None:
+    """Only alpha=None rescales H0 dynamically, any alpha fixes it at 1/alpha, and
+    systems of either kind batch together."""
+    sim_state = _perturbed(ar_supercell_sim_state)
+    dynamic = ts.lbfgs_init(sim_state, lj_model)
+    assert dynamic.dynamic_h0.tolist() == [True]
+    assert dynamic.alpha.isnan().all()
+    # alpha below 1e-6 used to count as dynamic: a first step along the forces, here
+    # of 0.18 A. As a fixed H0 = 1e7 A^2/eV, the step runs into the 0.2 A max_step cap.
+    soft = ts.lbfgs_init(sim_state, lj_model, alpha=1e-7)
+    assert soft.dynamic_h0.tolist() == [False]
+    with pytest.raises(ValueError, match="alpha must be positive, got 0"):
+        ts.lbfgs_init(sim_state, lj_model, alpha=0.0)
+
+    singles = [dynamic, soft]
+    batched = ts.concatenate_states([single.clone() for single in singles])
+    for n_steps in range(3):
+        singles = [ts.lbfgs_step(single, lj_model) for single in singles]
+        batched = ts.lbfgs_step(batched, lj_model)
+        if n_steps == 0:
+            dynamic_step, soft_step = (
+                (single.positions - sim_state.positions).norm(dim=1).max().item()
+                for single in singles
+            )
+            assert dynamic_step < 0.19
+            assert soft_step == pytest.approx(0.2, rel=1e-12)
+    positions = torch.cat([single.positions for single in singles])
+    torch.testing.assert_close(batched.positions, positions, rtol=0, atol=0)
+
+
 def test_lbfgs_history_gets_resynced_cell_displacement(lj_model: ModelInterface) -> None:
     """The cell rows of an L-BFGS (s, y) pair hold the displacement constraints leave."""
     atoms = bulk("Ti", "hcp", a=2.95, c=4.68).repeat([2, 2, 2])
