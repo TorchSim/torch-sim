@@ -1291,10 +1291,12 @@ def test_optimize_from_optimizer_state(
     assert (n_init_calls > 0) == reinit
     if isinstance(second, ts.optimizers.CellFireState):  # requested settings hold
         kwargs = second_init_kwargs or first_init_kwargs or {}
-        filter_funcs = ts.optimizers.cell_filters.get_cell_filter(kwargs["cell_filter"])
-        assert second.cell_filter == filter_funcs
-        assert second.hydrostatic_strain == kwargs.get("hydrostatic_strain", False)
-        assert second.constant_volume == kwargs.get("constant_volume", False)
+        is_frechet = kwargs["cell_filter"] is ts.CellFilter.frechet
+        assert second.is_frechet.tolist() == [is_frechet]
+        hydrostatic_strain = kwargs.get("hydrostatic_strain", False)
+        assert second.hydrostatic_strain.tolist() == [hydrostatic_strain]
+        constant_volume = kwargs.get("constant_volume", False)
+        assert second.constant_volume.tolist() == [constant_volume]
         pressure = kwargs.get("scalar_pressure", 0.0)
         eye = torch.eye(3, device=DEVICE, dtype=DTYPE)
         assert (second.pressure == pressure * eye).all()

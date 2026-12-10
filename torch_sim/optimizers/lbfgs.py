@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from torch_sim.optimizers.cell_filters import (
+    CellFilterArg,
     CellLBFGSState,
     _apply_cell_step,
     _broadcast_param,
@@ -30,7 +31,6 @@ from torch_sim.state import SimState
 
 if TYPE_CHECKING:
     from torch_sim.models.interface import ModelInterface
-    from torch_sim.optimizers.cell_filters import CellFilter, CellFilterFuncs
 
 
 def _per_system_vdot(
@@ -49,7 +49,7 @@ def lbfgs_init(
     max_step: PerSystemArg = 0.2,
     max_history: int = 20,
     curvature_eps: float = 1e-12,
-    cell_filter: "CellFilter | CellFilterFuncs | None" = None,
+    cell_filter: CellFilterArg | None = None,
     **filter_kwargs: Any,
 ) -> "LBFGSState | CellLBFGSState":
     r"""Create an initial LBFGSState from a SimState.
@@ -77,8 +77,10 @@ def lbfgs_init(
         curvature_eps: History pairs with curvature ⟨y, s⟩ at or below this are
             skipped, so the inverse Hessian estimate stays positive definite and
             every step points downhill.
-        cell_filter: Filter for cell optimization (None for position-only optimization)
-        **filter_kwargs: Additional arguments passed to cell filter initialization
+        cell_filter: Cell filter, or one per system (None for position-only
+            optimization)
+        **filter_kwargs: Cell filter settings, see
+            :func:`~torch_sim.optimizers.cell_filters.cell_filter_settings`
 
     Returns:
         LBFGSState with initialized optimization tensors, or CellLBFGSState if
@@ -105,7 +107,6 @@ def lbfgs_init(
 
     return _init_optim_state(
         state,
-        model,
         model_output,
         (LBFGSState, CellLBFGSState),
         cell_filter,

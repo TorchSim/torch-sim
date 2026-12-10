@@ -1,6 +1,7 @@
 import copy
 from collections.abc import Callable
 from typing import Any, get_args
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -802,35 +803,72 @@ def test_unit_cell_forces_are_projected_after_deform_grad_transform(
     torch.testing.assert_close(projected, expected, rtol=0, atol=1e-17)
 
 
-@pytest.mark.parametrize(
-    ("first_kwargs", "second_kwargs", "setting"),
-    [
-        ({"cell_filter": "unit"}, {"cell_filter": "frechet"}, "cell_filter"),
-        (
-            {"cell_filter": "unit"},
-            {"cell_filter": "unit", "hydrostatic_strain": True},
-            "hydrostatic_strain",
-        ),
-        (
-            {"cell_filter": "frechet", "constant_volume": True},
-            {"cell_filter": "frechet"},
-            "constant_volume",
-        ),
-    ],
-)
-def test_concatenate_rejects_states_with_different_cell_filter_settings(
+@pytest.mark.parametrize("optimizer", list(OPTIMIZERS))
+def test_batch_mixes_cell_filter_settings(
     ar_supercell_sim_state: SimState,
+    si_sim_state: SimState,
     lj_model: ModelInterface,
-    first_kwargs: dict[str, Any],
-    second_kwargs: dict[str, Any],
-    setting: str,
+    optimizer: str,
 ) -> None:
-    """Settings a batch shares can't differ between the states it is built from."""
-    first = ts.fire_init(ar_supercell_sim_state, lj_model, **first_kwargs)
-    second = ts.fire_init(ar_supercell_sim_state, lj_model, **second_kwargs)
-    with pytest.raises(ValueError, match=f"states with different {setting}"):
-        ts.concatenate_states([first, second])
-    assert ts.concatenate_states([first, first.clone()]).n_systems == 2
+    """Systems with different cell filters, strain flags, pressures and cell factors
+    relax in one batch like on their own, from per-system init arguments or from
+    concatenated states, and the init calls the model once."""
+    init_fn, init_kwargs, step_fn = OPTIMIZERS[optimizer]
+    systems = [_perturbed(ar_supercell_sim_state), _perturbed(si_sim_state)]
+    start = ts.concatenate_states(systems)
+    per_system: dict[str, list[Any]] = {
+        "cell_filter": ["unit", ts.CellFilter.frechet],
+        "hydrostatic_strain": [False, True],
+        "constant_volume": [True, False],
+        "scalar_pressure": [0.0, 0.01],
+        "cell_factor": [20.0, 5.0],
+    }
+    batch_kwargs: dict[str, Any] = {"cell_filter": per_system["cell_filter"]}
+    for name in ("hydrostatic_strain", "constant_volume"):
+        batch_kwargs[name] = torch.tensor(per_system[name], device=DEVICE)
+    for name in ("scalar_pressure", "cell_factor"):
+        batch_kwargs[name] = torch.tensor(per_system[name], device=DEVICE, dtype=DTYPE)
+
+    singles = [
+        init_fn(
+            system.clone(),
+            lj_model,
+            **init_kwargs,
+            **{name: values[system_idx] for name, values in per_system.items()},
+        )
+        for system_idx, system in enumerate(systems)
+    ]
+    with patch.object(lj_model, "forward", wraps=lj_model.forward) as forward:
+        batched = init_fn(start.clone(), lj_model, **init_kwargs, **batch_kwargs)
+    assert forward.call_count == 1
+    assert batched.is_frechet.tolist() == [False, True]
+    concatenated = ts.concatenate_states([single.clone() for single in singles])
+
+    for _ in range(5):
+        singles = [step_fn(single, lj_model) for single in singles]
+        batched = step_fn(batched, lj_model)
+        concatenated = step_fn(concatenated, lj_model)
+    assert (batched.positions - start.positions).abs().max() > 1e-4
+    # every cell moves, by 3e-6 A for vv_fire, whose cell DOFs carry the system mass
+    assert (batched.cell - start.cell).abs().amax(dim=(1, 2)).min() > 1e-6
+    # BFGS's batched eigh differs from the single-system one by round-off, measured
+    # at 1e-13 A after 12 steps. The other optimizers agree exactly.
+    for attr in ("positions", "cell", "cell_positions"):
+        expected = torch.cat([getattr(single, attr) for single in singles])
+        for state in (batched, concatenated):
+            torch.testing.assert_close(getattr(state, attr), expected, rtol=0, atol=1e-12)
+
+    with pytest.raises(ValueError, match="'bogus' is not a valid CellFilter"):
+        init_fn(systems[0], lj_model, cell_filter="bogus")
+    with pytest.raises(ValueError, match="cell_filter must have 1 values, got 2"):
+        init_fn(systems[0], lj_model, cell_filter=per_system["cell_filter"])
+    with pytest.raises(TypeError, match="frechet_method needs a system with a Frechet"):
+        init_fn(systems[0], lj_model, cell_filter="unit", frechet_method="SPS")
+    other_method = init_fn(
+        systems[1], lj_model, cell_filter="frechet", frechet_method="blockEnlarge"
+    )
+    with pytest.raises(ValueError, match="states with different frechet_method"):
+        ts.concatenate_states([singles[1], other_method])
 
 
 @pytest.mark.parametrize("cell_filter", list(ts.CellFilter))
@@ -1138,15 +1176,3 @@ def test_cell_optimization_is_independent_of_cell_handedness(
     torch.testing.assert_close(final["left"].volume, final["right"].volume)
     torch.testing.assert_close(final["left"].energy, final["right"].energy)
     torch.testing.assert_close(final["left"].positions, final["right"].positions)
-
-
-@pytest.mark.parametrize("cell_filter", list(ts.CellFilter))
-def test_get_cell_filter_resolves_names(cell_filter: ts.CellFilter) -> None:
-    """Cell filters resolve from the enum or its string value; unknown names raise."""
-    get_cell_filter = ts.optimizers.cell_filters.get_cell_filter
-    funcs = ts.optimizers.cell_filters.CELL_FILTER_REGISTRY[cell_filter]
-    assert get_cell_filter(cell_filter) == funcs
-    assert get_cell_filter(str(cell_filter)) == funcs
-    assert get_cell_filter(funcs) == funcs
-    with pytest.raises(ValueError, match="Unknown cell_filter='bogus'"):
-        get_cell_filter("bogus")

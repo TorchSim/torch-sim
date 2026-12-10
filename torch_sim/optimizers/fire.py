@@ -8,6 +8,7 @@ import torch_sim.math as tsm
 from torch_sim._duecredit import dcite
 from torch_sim.math import _sum_per_system
 from torch_sim.optimizers.cell_filters import (
+    CellFilterArg,
     CellFireState,
     _apply_cell_step,
     _broadcast_param,
@@ -22,7 +23,6 @@ from torch_sim.state import SimState
 if TYPE_CHECKING:
     from torch_sim.models.interface import ModelInterface
     from torch_sim.optimizers import FireFlavor
-    from torch_sim.optimizers.cell_filters import CellFilter, CellFilterFuncs
 
 
 @dcite("10.1103/PhysRevLett.97.170201")
@@ -39,7 +39,7 @@ def fire_init(
     alpha_start: PerGroupArg = 0.1,
     f_alpha: PerGroupArg = 0.99,
     max_step: PerGroupArg = 0.2,
-    cell_filter: "CellFilter | CellFilterFuncs | None" = None,
+    cell_filter: CellFilterArg | None = None,
     **filter_kwargs: Any,
 ) -> "FireState | CellFireState":
     """Initialize a FIRE optimization state.
@@ -62,8 +62,10 @@ def fire_init(
         f_alpha: Factor for mixing parameter decrease
         max_step: Cap on the norm of each optimizer group's step, over its atoms and
             cell DOFs (ase_fire only)
-        cell_filter: Filter for cell optimization (None for position-only optimization)
-        **filter_kwargs: Additional arguments passed to cell filter initialization
+        cell_filter: Cell filter, or one per system (None for position-only
+            optimization)
+        **filter_kwargs: Cell filter settings, see
+            :func:`~torch_sim.optimizers.cell_filters.cell_filter_settings`
 
     Returns:
         FireState with initialized optimization tensors
@@ -91,28 +93,27 @@ def fire_init(
         name: _broadcast_param(value, n_groups, device=device, dtype=dtype, name=name)
         for name, value in {"dt_start": dt_start, **settings}.items()
     }
-    fire_state = _init_optim_state(
+    attrs: dict[str, Any] = {
+        # NaN velocities mark groups that haven't taken a step yet
+        "velocities": torch.full_like(state.positions, torch.nan, dtype=dtype),
+        "dt": per_group.pop("dt_start"),
+        "alpha": per_group["alpha_start"].clone(),
+        "n_pos": torch.zeros((n_groups,), device=device, dtype=torch.int32),
+        "fire_flavor": fire_flavor,
+        **per_group,
+    }
+    if cell_filter is not None:
+        attrs["cell_velocities"] = torch.full(
+            (state.n_systems, 3, 3), torch.nan, device=device, dtype=dtype
+        )
+    return _init_optim_state(
         state,
-        model,
         model(state),
         (FireState, CellFireState),
         cell_filter,
         filter_kwargs,
-        # NaN velocities mark groups that haven't taken a step yet
-        velocities=torch.full(
-            state.positions.shape, torch.nan, device=device, dtype=dtype
-        ),
-        dt=per_group.pop("dt_start"),
-        alpha=per_group["alpha_start"].clone(),
-        n_pos=torch.zeros((n_groups,), device=device, dtype=torch.int32),
-        fire_flavor=fire_flavor,
-        **per_group,
+        **attrs,
     )
-    if isinstance(fire_state, CellFireState):
-        fire_state.cell_velocities = torch.full(
-            fire_state.cell_forces.shape, torch.nan, device=device, dtype=dtype
-        )
-    return fire_state
 
 
 def fire_step(

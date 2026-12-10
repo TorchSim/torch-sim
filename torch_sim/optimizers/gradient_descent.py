@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING, Any
 
 from torch_sim.optimizers.cell_filters import (
+    CellFilterArg,
     CellGradientDescentState,
     _apply_cell_step,
     _broadcast_param,
@@ -16,7 +17,6 @@ from torch_sim.state import SimState
 
 if TYPE_CHECKING:
     from torch_sim.models.interface import ModelInterface
-    from torch_sim.optimizers.cell_filters import CellFilter, CellFilterFuncs
 
 
 def gradient_descent_init(
@@ -25,7 +25,7 @@ def gradient_descent_init(
     *,
     pos_lr: PerSystemArg = 0.01,
     cell_lr: PerSystemArg | None = None,
-    cell_filter: "CellFilter | CellFilterFuncs | None" = None,
+    cell_filter: CellFilterArg | None = None,
     **filter_kwargs: Any,
 ) -> "GradientDescentState | CellGradientDescentState":
     """Initialize a gradient descent optimization state.
@@ -36,8 +36,10 @@ def gradient_descent_init(
         pos_lr: Learning rate for atomic positions, a scalar or one value per system
         cell_lr: Learning rate for the cell, a scalar or one value per system.
             Defaults to 0.1 and needs a cell filter.
-        cell_filter: Filter for cell optimization (None for position-only optimization)
-        **filter_kwargs: Additional arguments passed to cell filter initialization
+        cell_filter: Cell filter, or one per system (None for position-only
+            optimization)
+        **filter_kwargs: Cell filter settings, see
+            :func:`~torch_sim.optimizers.cell_filters.cell_filter_settings`
 
     Returns:
         Initialized state with forces, energy, learning rates and optional cell state
@@ -58,7 +60,6 @@ def gradient_descent_init(
         )
     return _init_optim_state(
         state,
-        model,
         model(state),
         (GradientDescentState, CellGradientDescentState),
         cell_filter,

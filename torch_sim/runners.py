@@ -37,11 +37,7 @@ from torch_sim.optimizers import (
     Optimizer,
     OptimState,
 )
-from torch_sim.optimizers.cell_filters import (
-    _init_cell_filter,
-    _setup_cell_factor,
-    get_cell_filter,
-)
+from torch_sim.optimizers.cell_filters import cell_filter_settings
 from torch_sim.optimizers.state import scope_from_annotation
 from torch_sim.state import _CANONICAL_MODEL_KEYS, SimState, detach_state_graph
 from torch_sim.trajectory import TrajectoryReporter
@@ -138,14 +134,7 @@ _OPTIM_STATE_TYPES: dict[Optimizer, tuple[type[OptimState], type[CellOptimState]
 }
 
 
-_FILTER_KWARGS = (
-    "cell_filter",
-    "cell_factor",
-    "scalar_pressure",
-    "hydrostatic_strain",
-    "constant_volume",
-    "frechet_method",
-)
+_FILTER_KWARGS = frozenset(inspect.signature(cell_filter_settings).parameters) - {"state"}
 
 
 def _stores_settings(state: SimState, init_kwargs: dict[str, Any]) -> bool:
@@ -182,23 +171,24 @@ def _resumes_optimizer_state(
     plain_type, cell_type = _OPTIM_STATE_TYPES[optimizer]
     if not init_kwargs:
         return type(state) in {plain_type, cell_type}
-    if (cell_filter := init_kwargs.get("cell_filter")) is None:
+    if init_kwargs.get("cell_filter") is None:
         return type(state) is plain_type and _stores_settings(state, init_kwargs)
-    if type(state) is not cell_type or state.cell_filter != get_cell_filter(cell_filter):
+    if type(state) is not cell_type or not _stores_settings(state, init_kwargs):
         return False
-    # the cell filter settings the state stores, with the filter inits' defaults
-    eye = torch.eye(3, device=state.device, dtype=state.dtype)
-    pressure = init_kwargs.get("scalar_pressure", 0.0) * eye
-    cell_factor = init_kwargs.get("cell_factor")
-    cell_factor = _setup_cell_factor(state, cell_factor, state.device, state.dtype)
-    return (
-        _stores_settings(state, init_kwargs)
-        and bool((state.pressure == pressure).all())
-        and bool((state.cell_factor == cell_factor).all())
-        and state.hydrostatic_strain == init_kwargs.get("hydrostatic_strain", False)
-        and state.constant_volume == init_kwargs.get("constant_volume", False)
-        and state.frechet_method == init_kwargs.get("frechet_method")
+    # the cell filter settings the state stores, with their defaults if not given
+    filter_kwargs = {
+        name: value for name, value in init_kwargs.items() if name in _FILTER_KWARGS
+    }
+    return all(
+        _equal(getattr(state, name), value)
+        for name, value in cell_filter_settings(state, **filter_kwargs).items()
     )
+
+
+def _equal(stored: object, value: object) -> bool:
+    if isinstance(stored, torch.Tensor) and isinstance(value, torch.Tensor):
+        return torch.equal(stored, value)
+    return stored == value
 
 
 def _unit_kwargs(func: Callable[..., Any]) -> dict[str, float]:
@@ -712,10 +702,15 @@ def _batch_init_kwargs(
     }
 
     def select(name: str, value: object) -> object:
-        scope = kwarg_scopes.get(name)
-        if scope is None or not isinstance(value, torch.Tensor) or value.ndim == 0:
+        if (scope := kwarg_scopes.get(name)) is None:
             return value
         idx, n_values = batch_idx[scope]
+        if isinstance(value, list | tuple):  # e.g. one cell filter per system
+            if len(value) != n_values:
+                raise ValueError(f"{name} must have {n_values} values, got {len(value)}")
+            return [value[value_idx] for value_idx in idx.tolist()]
+        if not isinstance(value, torch.Tensor) or value.ndim == 0:
+            return value
         if value.numel() != n_values:
             raise ValueError(f"{name} must have {n_values} values, got {value.numel()}")
         return value.reshape(n_values)[idx.to(value.device)]
@@ -751,7 +746,7 @@ def _chunked_apply[T: SimState](
     autobatcher = BinningAutoBatcher(model=model, **batcher_kwargs)
     autobatcher.load_states(states)
     # optimizer inits forward their extra kwargs to the cell filter init
-    kwarg_scopes = _kwarg_scopes(fn) | _kwarg_scopes(_init_cell_filter)
+    kwarg_scopes = _kwarg_scopes(fn) | _kwarg_scopes(cell_filter_settings)
 
     # Each initialized bin is accumulated and held until every bin is done, then
     # concatenated. Models such as UMA return a graph-carrying energy, so without

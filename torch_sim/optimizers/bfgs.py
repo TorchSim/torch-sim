@@ -18,6 +18,7 @@ import torch
 
 from torch_sim.optimizers.cell_filters import (
     CellBFGSState,
+    CellFilterArg,
     _apply_cell_step,
     _broadcast_param,
     _compute_atom_idx,
@@ -31,7 +32,6 @@ from torch_sim.state import SimState
 
 if TYPE_CHECKING:
     from torch_sim.models.interface import ModelInterface
-    from torch_sim.optimizers.cell_filters import CellFilter, CellFilterFuncs
 
 BFGS_EPS = 1e-7  # eps kept same as ASE's BFGS.
 
@@ -42,7 +42,7 @@ def bfgs_init(
     *,
     max_step: PerSystemArg = 0.2,
     alpha: PerSystemArg = 70.0,
-    cell_filter: "CellFilter | CellFilterFuncs | None" = None,
+    cell_filter: CellFilterArg | None = None,
     **filter_kwargs: Any,
 ) -> "BFGSState | CellBFGSState":
     """Create an initial BFGSState.
@@ -61,8 +61,10 @@ def bfgs_init(
         model: Model
         max_step: Maximum step size (Angstrom)
         alpha: Initial Hessian stiffness (eV/A^2)
-        cell_filter: Filter for cell optimization (None for position-only optimization)
-        **filter_kwargs: Additional arguments passed to cell filter initialization
+        cell_filter: Cell filter, or one per system (None for position-only
+            optimization)
+        **filter_kwargs: Cell filter settings, see
+            :func:`~torch_sim.optimizers.cell_filters.cell_filter_settings`
 
     Returns:
         BFGSState or CellBFGSState if cell_filter is provided
@@ -84,7 +86,6 @@ def bfgs_init(
 
     return _init_optim_state(
         state,
-        model,
         model_output,
         (BFGSState, CellBFGSState),
         cell_filter,
