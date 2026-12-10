@@ -172,6 +172,7 @@ def test_optimizer_vs_ase(
     )
 
     last_step = 0
+    settings: dict[str, Any] = {"cell_filter": cell_filter, **optimizer_kwargs}
     for checkpoint in checkpoints:
         steps = checkpoint - last_step
         state = ts.optimize(
@@ -181,8 +182,7 @@ def test_optimizer_vs_ase(
             max_steps=steps,
             convergence_fn=convergence_fn,
             steps_between_swaps=1,
-            cell_filter=cell_filter,
-            **optimizer_kwargs,
+            **(settings if last_step == 0 else {}),  # later chunks resume the state
         )
         ase_optimizer.run(fmax=force_tol, steps=steps)
 

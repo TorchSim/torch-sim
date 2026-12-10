@@ -134,61 +134,29 @@ _OPTIM_STATE_TYPES: dict[Optimizer, tuple[type[OptimState], type[CellOptimState]
 }
 
 
-_FILTER_KWARGS = frozenset(inspect.signature(cell_filter_settings).parameters) - {"state"}
-
-
-def _stores_settings(state: SimState, init_kwargs: dict[str, Any]) -> bool:
-    """Whether the optimizer settings in init_kwargs equal those ``state`` stores."""
-    for name, value in init_kwargs.items():
-        stored = getattr(state, name, None)
-        if name in _FILTER_KWARGS or stored is None or value is None:
-            continue
-        if not isinstance(stored, torch.Tensor):
-            if stored != value:
-                return False
-            continue
-        given = torch.as_tensor(value, device=stored.device, dtype=stored.dtype)
-        if given.ndim > 0 and given.numel() != stored.numel():
-            return False
-        if not bool((stored == given.reshape(-1 if given.ndim else ())).all()):
-            return False
-    return True
-
-
 def _resumes_optimizer_state(
-    state: SimState, optimizer: Optimizer, init_kwargs: dict[str, Any]
+    state: SimState, optimizer: Optimizer, optimizer_kwargs: dict[str, Any]
 ) -> bool:
-    """Whether ``optimize`` continues from ``state`` instead of re-initializing.
+    """Whether ``optimize`` continues from ``state`` instead of initializing it.
 
-    It continues only if ``state`` is what this optimizer's init would build with
-    ``init_kwargs`` (state type, cell filter and every setting the state stores), so
-    chunked runs keep their velocities/Hessians, while e.g. adding a cell filter in a
-    second relaxation stage, changing the pressure, the FIRE flavor or ``max_step``,
-    or switching optimizers re-initializes. Without ``init_kwargs`` any state of this
-    optimizer continues. Settings that are not given keep the state's values, as do
-    those the state doesn't store (FIRE's ``dt_start``, which only seeds ``dt``).
+    A state of this optimizer resumes with the settings it stores, so chunked runs keep
+    their velocities and Hessians. Settings given along with it raise instead of being
+    matched against the stored ones. Any other state, plain or another optimizer's,
+    is initialized with ``optimizer_kwargs``.
+
+    Raises:
+        ValueError: If ``state`` is this optimizer's state and settings are given
     """
-    plain_type, cell_type = _OPTIM_STATE_TYPES[optimizer]
-    if not init_kwargs:
-        return type(state) in {plain_type, cell_type}
-    if init_kwargs.get("cell_filter") is None:
-        return type(state) is plain_type and _stores_settings(state, init_kwargs)
-    if type(state) is not cell_type or not _stores_settings(state, init_kwargs):
+    if type(state) not in _OPTIM_STATE_TYPES[optimizer]:
         return False
-    # the cell filter settings the state stores, with their defaults if not given
-    filter_kwargs = {
-        name: value for name, value in init_kwargs.items() if name in _FILTER_KWARGS
-    }
-    return all(
-        _equal(getattr(state, name), value)
-        for name, value in cell_filter_settings(state, **filter_kwargs).items()
-    )
-
-
-def _equal(stored: object, value: object) -> bool:
-    if isinstance(stored, torch.Tensor) and isinstance(value, torch.Tensor):
-        return torch.equal(stored, value)
-    return stored == value
+    if optimizer_kwargs:
+        raise ValueError(
+            f"A {type(state).__name__} resumes with the settings it stores, so "
+            f"{sorted(optimizer_kwargs)} can't be applied to it. Pass no optimizer "
+            "settings to resume it, or SimState.from_state(state) to initialize it "
+            "with new ones"
+        )
+    return True
 
 
 def _unit_kwargs(func: Callable[..., Any]) -> dict[str, float]:
@@ -875,12 +843,11 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         **optimizer_kwargs: Keyword arguments for the optimizer's init function, which
             stores every setting on the state (e.g. ``cell_filter``, ``fire_flavor``,
             ``max_step``). Settings that take one value per system or optimizer group
-            may be tensors in the order of ``system``. An optimizer state ``system``
-            is not re-initialized if it's what this optimizer's init would build with
-            these kwargs: its own state type, with a cell filter only if one is given,
-            and with the same value for every given setting (any state of this
-            optimizer if no kwargs are given). Custom (init, step) tuples continue
-            from any optimizer state unless kwargs are given.
+            may be tensors in the order of ``system``. A ``system`` that is already
+            this optimizer's state resumes with its stored settings, and passing
+            settings with it raises: initialize ``SimState.from_state(system)``
+            instead. Custom (init, step) tuples continue from any optimizer state
+            unless kwargs are given.
 
     Returns:
         T: Optimized system state
