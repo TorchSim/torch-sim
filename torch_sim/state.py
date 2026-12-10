@@ -1449,6 +1449,22 @@ def _pad_optimizer_tensors(
     return tensors
 
 
+def _shared_setting(attr_name: str, values: Sequence[Any]) -> Any:
+    """The setting all states to concatenate share, raising if they disagree on it."""
+    for value in values[1:]:
+        same = (
+            torch.equal(value, values[0])
+            if isinstance(value, torch.Tensor) and isinstance(values[0], torch.Tensor)
+            else value == values[0]
+        )
+        if not same:
+            raise ValueError(
+                f"Cannot concatenate states with different {attr_name}: "
+                f"{values[0]!r} != {value!r}"
+            )
+    return values[0]
+
+
 def concatenate_states[T: SimState](  # noqa: C901
     states: Sequence[T], device: torch.device | None = None
 ) -> T:
@@ -1479,8 +1495,13 @@ def concatenate_states[T: SimState](  # noqa: C901
         raise TypeError("All states must be of the same type")
     target_device = device or first_state.device
 
-    # Global properties come from the first state
-    concatenated = dict(get_attrs_for_scope(first_state, "global"))
+    # Global properties come from the first state, so they must agree across states
+    concatenated = {
+        attr_name: value
+        if attr_name == "_rng"
+        else _shared_setting(attr_name, [getattr(state, attr_name) for state in states])
+        for attr_name, value in get_attrs_for_scope(first_state, "global")
+    }
 
     per_atom_tensors = defaultdict(list)
     per_system_tensors = defaultdict(list)
@@ -1542,14 +1563,14 @@ def concatenate_states[T: SimState](  # noqa: C901
                     and val.ndim
                 },
             )
-        else:  # Non-tensor attributes, take first one (they should all be identical)
-            concatenated[prop] = tensors[0]
+        else:  # Non-tensor attributes such as the cell filter are shared settings
+            concatenated[prop] = _shared_setting(prop, tensors)
 
     for prop, tensors in per_group_tensors.items():
         concatenated[prop] = (
             torch.cat(tensors, dim=0)
             if isinstance(tensors[0], torch.Tensor)
-            else tensors[0]
+            else _shared_setting(prop, tensors)
         )
 
     # Concatenate system indices

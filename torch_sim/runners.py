@@ -630,6 +630,29 @@ def _configure_in_flight_autobatcher(
     return autobatcher
 
 
+def _batch_init_kwargs(
+    init_kwargs: dict[str, Any], states: SimState, system_indices: list[int]
+) -> dict[str, Any]:
+    """Select a batch's entries of the per-system and per-group tensors in init_kwargs.
+
+    Batches hold whole optimizer groups, in an order of their own, so a tensor with one
+    value per system or group of ``states`` has to follow its systems into the batch.
+    """
+    system_idx = torch.as_tensor(system_indices, device=states.device)
+    group_idx = torch.unique_consecutive(states.group_idx[system_idx])
+
+    def select(value: object) -> object:
+        if not isinstance(value, torch.Tensor) or value.ndim == 0:
+            return value
+        if len(value) == states.n_systems:
+            return value[system_idx.to(value.device)]
+        if len(value) == states.n_groups:
+            return value[group_idx.to(value.device)]
+        return value
+
+    return {key: select(value) for key, value in init_kwargs.items()}
+
+
 def _chunked_apply[T: SimState](
     fn: Callable[..., T],
     states: SimState,
@@ -665,8 +688,14 @@ def _chunked_apply[T: SimState](
     # The initialized states are only read for their values downstream, so
     # dropping the graph is safe. Mirrors the InFlightAutoBatcher fix.
     initialized_states = [
-        detach_state_graph(fn(model=model, state=system, **init_kwargs))
-        for system, _indices in autobatcher
+        detach_state_graph(
+            fn(
+                model=model,
+                state=system,
+                **_batch_init_kwargs(init_kwargs, states, system_indices),
+            )
+        )
+        for system, system_indices in autobatcher
     ]
 
     ordered_states = autobatcher.restore_original_order(initialized_states)

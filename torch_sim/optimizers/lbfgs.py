@@ -15,14 +15,15 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-import torch_sim as ts
 from torch_sim.optimizers.cell_filters import (
     CellLBFGSState,
-    _clamp_deform_grad_log,
+    _apply_cell_step,
+    _broadcast_param,
+    _compute_atom_idx,
+    _init_optim_state,
+    _init_prev_frame,
+    _update_from_model,
     check_filter_kwargs,
-    compute_cell_forces,
-    deform_grad,
-    frechet_cell_filter_init,
 )
 from torch_sim.optimizers.state import LBFGSState
 from torch_sim.state import SimState
@@ -33,83 +34,11 @@ if TYPE_CHECKING:
     from torch_sim.optimizers.cell_filters import CellFilter, CellFilterFuncs
 
 
-def _compute_atom_idx(system_idx: torch.Tensor, n_systems: int) -> torch.Tensor:
-    """Compute per-system atom indices, vectorized.
-
-    Args:
-        system_idx: System index for each atom [N]
-        n_systems: Number of systems S
-
-    Returns:
-        Tensor [N] with per-system atom indices
-    """
-    device = system_idx.device
-    counts = torch.bincount(system_idx, minlength=n_systems)
-    offsets = torch.zeros(n_systems, device=device, dtype=torch.long)
-    if n_systems > 1:
-        offsets[1:] = counts[:-1].cumsum(0)
-    return torch.arange(len(system_idx), device=device) - offsets[system_idx]
-
-
-def _atoms_to_padded(
-    x: torch.Tensor,
-    system_idx: torch.Tensor,
-    n_systems: int,
-    max_atoms: int,
-) -> torch.Tensor:
-    """Convert atom-indexed [N, 3] to padded per-system [S, M, 3].
-
-    Args:
-        x: Tensor of shape [N, 3] where N = total atoms
-        system_idx: System index for each atom [N]
-        n_systems: Number of systems S
-        max_atoms: Maximum atoms per system M
-
-    Returns:
-        Tensor of shape [S, M, 3] with zeros for padding
-    """
-    device, dtype = x.device, x.dtype
-    out = torch.zeros((n_systems, max_atoms, 3), device=device, dtype=dtype)
-    atom_idx = _compute_atom_idx(system_idx, n_systems)
-    out[system_idx, atom_idx] = x
-    return out
-
-
-def _padded_to_atoms(
-    x: torch.Tensor,
-    system_idx: torch.Tensor,
-) -> torch.Tensor:
-    """Convert padded per-system [S, M, 3] to atom-indexed [N, 3].
-
-    Args:
-        x: Tensor of shape [S, M, 3]
-        system_idx: System index for each atom [N]
-
-    Returns:
-        Tensor of shape [N, 3]
-    """
-    n_systems = x.shape[0]
-    atom_idx = _compute_atom_idx(system_idx, n_systems)
-    return x[system_idx, atom_idx]  # [N, 3]
-
-
 def _per_system_vdot(
     a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor
 ) -> torch.Tensor:
-    """Compute per-system dot product with padding mask.
-
-    Args:
-        a: Tensor of shape [S, M, 3]
-        b: Tensor of shape [S, M, 3]
-        mask: Boolean mask [S, M] where True = valid atom
-
-    Returns:
-        Tensor of shape [S] with per-system dot products
-    """
-    # Element-wise product then sum over atoms and coordinates
-    prod = (a * b).sum(dim=-1)  # [S, M]
-    prod = prod * mask.float()  # Zero out padded atoms
-    return prod.sum(dim=-1)  # [S]
+    """Per-system dot product of [S, M, 3] tensors over the valid [S, M] mask."""
+    return ((a * b).sum(dim=-1) * mask.float()).sum(dim=-1)
 
 
 def lbfgs_init(
@@ -121,7 +50,7 @@ def lbfgs_init(
     cell_filter: "CellFilter | CellFilterFuncs | None" = None,
     **filter_kwargs: Any,
 ) -> "LBFGSState | CellLBFGSState":
-    r"""Create an initial LBFGSState from a SimState or state dict.
+    r"""Create an initial LBFGSState from a SimState.
 
     Initializes forces/energy, clears the (s, y) memory, and broadcasts the
     fixed step size to all systems.
@@ -160,108 +89,46 @@ def lbfgs_init(
     """
     check_filter_kwargs(cell_filter, filter_kwargs)
     device, dtype = model.device, model.dtype
-
     n_systems = state.n_systems  # S
-
-    # Compute max atoms per system for per-system history storage
     counts = state.n_atoms_per_system  # [S]
-    global_max_atoms = int(counts.max().item()) if len(counts) > 0 else 0  # M
-    max_atoms = counts.clone()  # [S] - each system's atom count
-
-    # Get initial forces and energy from model
     model_output = model(state)
-    energy = model_output["energy"]  # [S]
-    forces = model_output["forces"]  # [N, 3]
-    stress = model_output.get("stress")  # [S, 3, 3] or None
+    # Per-system history, cell DOFs extend it by 3 "virtual atoms" per system
+    history_size = int(counts.max().item()) + (3 if cell_filter is not None else 0)
 
-    # Initialize empty per-system history tensors
-    # History shape: [S, H, M, 3] where H=0 at start, M = global_max_atoms
-    s_history = torch.zeros(
-        (n_systems, 0, global_max_atoms, 3), device=device, dtype=dtype
-    )  # [S, 0, M, 3]
-    y_history = torch.zeros(
-        (n_systems, 0, global_max_atoms, 3), device=device, dtype=dtype
-    )  # [S, 0, M, 3]
-
-    # Alpha tensor: 0.0 means dynamic, >0 means fixed
-    alpha_tensor = torch.as_tensor(alpha or 0.0, device=device, dtype=dtype)
-    if alpha_tensor.ndim == 0:
-        alpha_tensor = alpha_tensor.expand(n_systems)
-
-    step_size_tensor = torch.as_tensor(step_size, device=device, dtype=dtype)
-    if step_size_tensor.ndim == 0:
-        step_size_tensor = step_size_tensor.expand(n_systems)
-
-    lbfgs_attrs = {
-        "forces": forces,  # [N, 3]
-        "energy": energy,  # [S]
-        "stress": stress,  # [S, 3, 3] or None
-        "prev_forces": forces.clone(),  # [N, 3]
-        "prev_positions": state.positions.clone(),  # [N, 3]
-        "s_history": s_history,  # [S, 0, M, 3]
-        "y_history": y_history,  # [S, 0, M, 3]
-        "step_size": step_size_tensor,  # [S]
-        "alpha": alpha_tensor,  # [S]
-        "n_iter": torch.zeros((n_systems,), device=model.device, dtype=torch.int32),
-        "max_atoms": max_atoms,  # [S] atoms per system for padding
-    }
-
-    if cell_filter is not None:
-        cell_filter_funcs = init_fn, _step_fn = ts.get_cell_filter(cell_filter)
-
-        # At initialization, deform_grad is identity since reference_cell = current_cell
-        # Store prev_positions as fractional (same as Cartesian for identity deform_grad)
-        # Store prev_forces as scaled (same as Cartesian for identity deform_grad)
-        reference_cell = state.cell.clone()  # [S, 3, 3]
-        cur_deform_grad = deform_grad(reference_cell.mT, state.cell.mT)  # [S, 3, 3]
-
-        frac_positions = torch.linalg.solve(
-            cur_deform_grad[state.system_idx],  # [N, 3, 3]
-            state.positions.unsqueeze(-1),  # [N, 3, 1]
-        ).squeeze(-1)  # [N, 3]
-
-        scaled_forces = torch.bmm(
-            forces.unsqueeze(1),  # [N, 1, 3]
-            cur_deform_grad[state.system_idx],  # [N, 3, 3]
-        ).squeeze(1)  # [N, 3]
-
-        lbfgs_attrs["reference_cell"] = reference_cell  # [S, 3, 3]
-        lbfgs_attrs["cell_filter"] = cell_filter_funcs
-        lbfgs_attrs["prev_positions"] = frac_positions  # [N, 3] (fractional)
-        lbfgs_attrs["prev_forces"] = scaled_forces  # [N, 3] (scaled)
-
-        # Extended per-system history includes cell DOFs (3 "virtual atoms" per system)
-        extended_size_per_system = global_max_atoms + 3  # M_ext = M + 3
-        lbfgs_attrs["s_history"] = torch.zeros(
-            (n_systems, 0, extended_size_per_system, 3),
+    lbfgs_state = _init_optim_state(
+        state,
+        model,
+        model_output,
+        (LBFGSState, CellLBFGSState),
+        cell_filter,
+        filter_kwargs,
+        prev_forces=model_output["forces"].clone(),  # [N, 3]
+        prev_positions=state.positions.clone(),  # [N, 3]
+        s_history=torch.zeros(
+            (n_systems, 0, history_size, 3), device=device, dtype=dtype
+        ),
+        y_history=torch.zeros(
+            (n_systems, 0, history_size, 3), device=device, dtype=dtype
+        ),
+        step_size=_broadcast_param(
+            step_size, n_systems, device=device, dtype=dtype, name="step_size"
+        ),
+        # 0 means a dynamic H0, > 0 a fixed H0 = 1 / alpha
+        alpha=_broadcast_param(
+            0.0 if alpha is None else alpha,
+            n_systems,
             device=device,
             dtype=dtype,
-        )  # [S, 0, M_ext, 3]
-        lbfgs_attrs["y_history"] = torch.zeros(
-            (n_systems, 0, extended_size_per_system, 3),
-            device=device,
-            dtype=dtype,
-        )  # [S, 0, M_ext, 3]
-
-        cell_state = CellLBFGSState.from_state(state, **lbfgs_attrs)
-
-        # Initialize cell-specific attributes
-        # After init: cell_positions [S, 3, 3], cell_forces [S, 3, 3], cell_factor [S]
-        init_fn(cell_state, model, **filter_kwargs)
-
-        # Store prev_cell_positions and prev_cell_forces for history update
-        cell_state.prev_cell_positions = cell_state.cell_positions.clone()  # [S, 3, 3]
-        cell_state.prev_cell_forces = cell_state.cell_forces.clone()  # [S, 3, 3]
-
-        cell_state.store_model_extras(model_output)
-        return cell_state
-
-    lbfgs_state = LBFGSState.from_state(state, **lbfgs_attrs)
-    lbfgs_state.store_model_extras(model_output)
+            name="alpha",
+        ),
+        n_iter=torch.zeros((n_systems,), device=device, dtype=torch.int32),
+        max_atoms=counts.clone(),  # [S] atoms per system for padding
+    )
+    _init_prev_frame(lbfgs_state)
     return lbfgs_state
 
 
-def lbfgs_step(  # noqa: PLR0915, C901
+def lbfgs_step(  # noqa: PLR0915
     state: "LBFGSState | CellLBFGSState",
     model: "ModelInterface",
     *,
@@ -311,66 +178,48 @@ def lbfgs_step(  # noqa: PLR0915, C901
     device, dtype = model.device, model.dtype
     eps = 1e-8 if dtype == torch.float32 else 1e-16
     n_systems = state.n_systems  # S
+    is_cell_state = isinstance(state, CellLBFGSState)
 
     # Derive max_atoms from history shape: [S, H, M, 3] or [S, H, M_ext, 3]
-    history_dim = state.s_history.shape[2]  # M or M_ext
-    if isinstance(state, CellLBFGSState):
-        max_atoms_ext = history_dim  # M_ext = M + 3
-        max_atoms = max_atoms_ext - 3  # M
-    else:
-        max_atoms = history_dim  # M
-        max_atoms_ext = max_atoms
+    max_atoms = state.s_history.shape[2] - (3 if is_cell_state else 0)  # M
 
-    # Create valid atom mask for per-system operations: [S, M]
-    atom_mask = torch.arange(max_atoms, device=device)[None] < state.max_atoms[:, None]
+    atom_idx = _compute_atom_idx(state.system_idx, n_systems)  # [N]
 
-    # Extended mask including cell DOFs: [S, M_ext]
-    if isinstance(state, CellLBFGSState):
-        ext_mask = torch.cat(
-            [
-                atom_mask,
-                torch.ones((n_systems, 3), device=device, dtype=torch.bool),
-            ],
-            dim=1,
-        )  # [S, M_ext]
-    else:
-        ext_mask = atom_mask  # [S, M]
+    def pad(atom_values: torch.Tensor) -> torch.Tensor:
+        """Convert atom-indexed [N, 3] to zero-padded per-system [S, M, 3]."""
+        padded = atom_values.new_zeros((n_systems, max_atoms, 3))
+        padded[state.system_idx, atom_idx] = atom_values
+        return padded
 
-    if isinstance(state, CellLBFGSState):
+    # Valid atom mask for per-system operations, extended by the cell DOFs: [S, M_ext]
+    ext_mask = torch.arange(max_atoms, device=device)[None] < state.max_atoms[:, None]
+    if is_cell_state:
+        cell_mask = torch.ones((n_systems, 3), device=device, dtype=torch.bool)
+        ext_mask = torch.cat([ext_mask, cell_mask], dim=1)
+
+    # Gradient (= -forces) in the extended per-system format [S, M_ext, 3]
+    if is_cell_state:
         forces_scaled = state.deform_grad_forces()  # [N, 3]
         frac_positions = state.frac_positions()  # [N, 3]
-
-        # Convert to padded per-system format: [S, M, 3]
-        g_atoms = _atoms_to_padded(-forces_scaled, state.system_idx, n_systems, max_atoms)
-        # Cell forces: [S, 3, 3] -> [S, 3, 3]
-        g_cell = -state.cell_forces  # [S, 3, 3]
-        # Extended gradient: [S, M_ext, 3] = [S, M+3, 3]
-        g = torch.cat([g_atoms, g_cell], dim=1)  # [S, M_ext, 3]
+        g = torch.cat([pad(-forces_scaled), -state.cell_forces], dim=1)
     else:
-        # Convert to padded per-system format: [S, M, 3]
-        g = _atoms_to_padded(-state.forces, state.system_idx, n_systems, max_atoms)
+        g = pad(-state.forces)
 
     # Two-loop recursion to compute search direction d = -H_k g_k
-    # History shape: [S, H, M_ext, 3] or [S, H, M, 3]
     cur_history_len = state.s_history.shape[1]  # H
-    q = g.clone()  # [S, M_ext, 3] or [S, M, 3]
+    q = g.clone()  # [S, M_ext, 3]
     alphas: list[torch.Tensor] = []  # list of [S] tensors
     rhos: list[torch.Tensor] = []  # list of [S] tensors, 0 for skipped pairs
 
     # First loop (from newest to oldest)
     for i in range(cur_history_len - 1, -1, -1):
-        s_i = state.s_history[:, i]  # [S, M_ext, 3] or [S, M, 3]
-        y_i = state.y_history[:, i]  # [S, M_ext, 3] or [S, M, 3]
-
-        # ys = y^T s per system: [S]
+        s_i = state.s_history[:, i]  # [S, M_ext, 3]
+        y_i = state.y_history[:, i]  # [S, M_ext, 3]
         ys = _per_system_vdot(y_i, s_i, ext_mask)  # [S]
         rho = torch.where(ys > curvature_eps, 1.0 / ys, torch.zeros_like(ys))  # [S]
-        sq = _per_system_vdot(s_i, q, ext_mask)  # [S]
-        alpha = rho * sq  # [S]
+        alpha = rho * _per_system_vdot(s_i, q, ext_mask)  # [S]
         alphas.append(alpha)
         rhos.append(rho)
-
-        # q <- q - alpha * y_i (broadcast alpha to [S, 1, 1])
         q = q - alpha.view(-1, 1, 1) * y_i  # [S, M_ext, 3]
 
     # Initial H0 scaling: gamma = (s^T y)/(y^T y) from the last pair, if its
@@ -385,120 +234,49 @@ def lbfgs_step(  # noqa: PLR0915, C901
     else:
         gamma_dynamic = torch.ones((n_systems,), device=device, dtype=dtype)  # [S]
 
-    # Fixed gamma (ASE style: 1/alpha)
-    # If state.alpha > 0, use that. Else use dynamic.
+    # Fixed gamma (ASE style: 1/alpha) where state.alpha > 0, else dynamic
     is_fixed = state.alpha > 1e-6  # [S] bool
-    gamma_fixed = 1.0 / (state.alpha + eps)  # [S]
-    gamma = torch.where(is_fixed, gamma_fixed, gamma_dynamic)  # [S]
-
-    # z = gamma * q (broadcast gamma to [S, 1, 1])
+    gamma = torch.where(is_fixed, 1.0 / (state.alpha + eps), gamma_dynamic)  # [S]
     z = gamma.view(-1, 1, 1) * q  # [S, M_ext, 3]
 
     # Second loop (from oldest to newest)
     for i in range(cur_history_len):
         s_i = state.s_history[:, i]  # [S, M_ext, 3]
         y_i = state.y_history[:, i]  # [S, M_ext, 3]
-
-        yz = _per_system_vdot(y_i, z, ext_mask)  # [S]
-        beta = rhos[cur_history_len - 1 - i] * yz  # [S]
-
-        alpha_i = alphas[cur_history_len - 1 - i]  # [S]
-        coeff = (alpha_i - beta).view(-1, 1, 1)  # [S, 1, 1]
+        beta = rhos[cur_history_len - 1 - i] * _per_system_vdot(y_i, z, ext_mask)
+        coeff = (alphas[cur_history_len - 1 - i] - beta).view(-1, 1, 1)  # [S, 1, 1]
         z = z + s_i * coeff  # [S, M_ext, 3]
 
-    d = -z  # search direction: [S, M_ext, 3]
-
-    # Apply step_size scaling per system: [S, 1, 1]
-    step = state.step_size.view(-1, 1, 1) * d  # [S, M_ext, 3]
-
-    # Per-system max norm (only over valid atoms/DOFs)
-    step_norms = torch.linalg.norm(step, dim=-1)  # [S, M_ext]
-    step_norms = step_norms * ext_mask.float()  # Zero out padded
+    # Step along the search direction d = -z, scaled by step_size and capped at
+    # max_step over each system's valid atoms/DOFs
+    step = state.step_size.view(-1, 1, 1) * -z  # [S, M_ext, 3]
+    max_step = _broadcast_param(
+        max_step, n_systems, device=device, dtype=dtype, name="max_step"
+    )  # [S]
+    step_norms = torch.linalg.norm(step, dim=-1) * ext_mask.float()  # [S, M_ext]
     sys_max = step_norms.max(dim=1).values  # [S]
-
-    # Scaling factors per system: <= 1.0
     scale = torch.where(
         sys_max > max_step,
         max_step / (sys_max + eps),
         torch.ones_like(sys_max),
     )  # [S]
     step = scale.view(-1, 1, 1) * step  # [S, M_ext, 3]
+    step_positions = step[:, :max_atoms][state.system_idx, atom_idx]  # [N, 3]
 
-    # Split step into position and cell components
-    if isinstance(state, CellLBFGSState):
-        step_padded = step[:, :max_atoms]  # [S, M, 3]
-        step_cell = step[:, max_atoms:]  # [S, 3, 3]
-        # Convert padded step to atom-level
-        step_positions = _padded_to_atoms(step_padded, state.system_idx)
-    else:
-        step_padded = step  # [S, M, 3]
-        step_positions = _padded_to_atoms(step_padded, state.system_idx)
-
-    # Save previous state for history update
-    # For cell state: store fractional positions and scaled forces (ASE convention)
-    if isinstance(state, CellLBFGSState):
-        # Store cell prev state BEFORE the cell step so that the history
-        # update computes s_new_cell = resynced_current - start_of_step,
-        # correctly capturing the actual cell displacement.
+    if is_cell_state:
+        # Store prev_cell_positions BEFORE the cell step so that the history update
+        # computes s_new_cell = resynced_current - start_of_step, correctly capturing
+        # the actual cell displacement. prev_cell_forces comes from
+        # compute_cell_forces which already uses the adjusted cell.
         state.prev_cell_positions = state.cell_positions.clone()  # [S, 3, 3]
-        # prev_cell_forces comes from compute_cell_forces which already uses
-        # the adjusted cell, so it's in the correct frame.
         state.prev_cell_forces = state.cell_forces.clone()  # [S, 3, 3]
+        _apply_cell_step(state, step[:, max_atoms:])
 
-        # Apply cell step
-        dr_cell = step_cell  # [S, 3, 3]
-        cell_positions_new = state.cell_positions + dr_cell  # [S, 3, 3]
-
-        # Determine if Frechet filter
-        init_fn, _step_fn = state.cell_filter
-        is_frechet = init_fn is frechet_cell_filter_init
-
-        if is_frechet:
-            # For Frechet, deform_grad is exp(cell_positions / cell_factor)
-            cell_factor_reshaped = state.cell_factor.view(n_systems, 1, 1)
-            deform_grad_log_new = cell_positions_new / cell_factor_reshaped  # [S, 3, 3]
-            deform_grad_log_new, cell_positions_new = _clamp_deform_grad_log(
-                deform_grad_log_new, cell_positions_new, cell_factor_reshaped
-            )
-            deform_grad_new = torch.matrix_exp(deform_grad_log_new)  # [S, 3, 3]
-        else:
-            # For UnitCell, deform_grad is cell_positions / cell_factor
-            cell_factor_expanded = state.cell_factor.expand(n_systems, 3, 1)
-            deform_grad_new = cell_positions_new / cell_factor_expanded  # [S, 3, 3]
-
-        state.cell_positions = cell_positions_new  # [S, 3, 3]
-
-        # Update cell: new_cell = reference_cell @ deform_grad^T
-        # Use set_constrained_cell to apply cell constraints (e.g. FixSymmetry)
-        new_col_vector_cell = torch.bmm(
-            deform_grad_new, state.reference_cell
-        )  # [S, 3, 3]
-        state.set_constrained_cell(new_col_vector_cell, scale_atoms=True)
-
-        # Resync cell_positions to match the (possibly adjusted) cell so
-        # the next step builds on the correct base instead of the
-        # pre-adjustment value.  Without this, any constraint that
-        # modifies the cell (e.g. FixSymmetry) causes a zigzag where the
-        # optimizer repeatedly proposes from a stale cell_positions.
-        adjusted_deform_grad = state.deform_grad()  # [S, 3, 3]
-        if is_frechet:
-            cell_factor_reshaped = state.cell_factor.view(n_systems, 1, 1)
-            state.cell_positions = (
-                ts.math.matrix_log_33(adjusted_deform_grad, sim_dtype=state.dtype)
-                * cell_factor_reshaped
-            )
-        else:
-            cell_factor_expanded = state.cell_factor.expand(n_systems, 3, 1)
-            state.cell_positions = (
-                adjusted_deform_grad.reshape(n_systems, 3, 3) * cell_factor_expanded
-            )
-
-        # Store prev_positions/prev_forces in the ADJUSTED cell's frame so
-        # they are consistent with the next step's start-of-step deformation
-        # gradient.  Without this, the LBFGS history vectors (s, y) mix two
-        # different coordinate frames, corrupting the Hessian estimate.
+        # As ASE's pos0 and forces0: the reference-frame positions, which the cell
+        # step leaves unchanged, and the gradient at the start of the step, i.e. the
+        # old forces under the old deformation gradient
         state.prev_positions = state.frac_positions()  # [N, 3]
-        state.prev_forces = state.deform_grad_forces()  # [N, 3]
+        state.prev_forces = forces_scaled  # [N, 3]
 
         # Apply position step in fractional space, then convert to Cartesian
         new_frac = frac_positions + step_positions  # [N, 3]
@@ -508,87 +286,35 @@ def lbfgs_step(  # noqa: PLR0915, C901
         state.prev_forces = state.forces.clone()  # [N, 3]
         state.set_constrained_positions(state.positions + step_positions)  # [N, 3]
 
-    # Evaluate new forces/energy
-    model_output = model(state)
-    new_forces = model_output["forces"]  # [N, 3]
-    new_energy = model_output["energy"]  # [S]
-    new_stress = model_output.get("stress")  # [S, 3, 3] or None
-    state.store_model_extras(model_output)
+    _update_from_model(state, model)
 
-    # Update cell forces for next step: [S, 3, 3]
-    if isinstance(state, CellLBFGSState):
-        compute_cell_forces(model_output, state)
-
-    # Update state
-    state.set_constrained_forces(new_forces)  # [N, 3]
-    state.energy = new_energy  # [S]
-    state.stress = new_stress  # [S, 3, 3] or None
-
-    # Build new (s, y) for history in per-system format [S, M_ext, 3] or [S, M, 3]
-    # s = position difference, y = gradient difference
-    if isinstance(state, CellLBFGSState):
-        # Get new scaled forces and fractional positions for history
-        new_forces_scaled = state.deform_grad_forces()  # [N, 3]
-        new_frac_positions = state.frac_positions()  # [N, 3]
-
-        # s_new_pos = frac_pos_new - frac_pos_old: [N, 3] -> [S, M, 3]
-        s_new_pos_atoms = new_frac_positions - state.prev_positions  # [N, 3]
-        s_new_pos = _atoms_to_padded(
-            s_new_pos_atoms, state.system_idx, n_systems, max_atoms
-        )  # [S, M, 3]
-        # s_new_cell = cell_pos_new - cell_pos_old: [S, 3, 3]
+    # New (s, y) pair: s = position difference, y = gradient difference
+    # = forces_old - forces_new, in per-system format [S, M_ext, 3]
+    if is_cell_state:
+        new_positions = state.frac_positions()  # [N, 3]
+        new_forces = state.deform_grad_forces()  # [N, 3]
         s_new_cell = state.cell_positions - state.prev_cell_positions  # [S, 3, 3]
-        # Concatenate to extended format: [S, M_ext, 3]
-        s_new = torch.cat([s_new_pos, s_new_cell], dim=1)  # [S, M_ext, 3]
-
-        # y_new = grad_diff for positions and cell (gradient = -forces)
-        # y = grad_new - grad_old = -forces_new - (-forces_old) = forces_old - forces_new
-        y_new_pos_atoms = -new_forces_scaled - (-state.prev_forces)  # [N, 3]
-        y_new_pos = _atoms_to_padded(
-            y_new_pos_atoms, state.system_idx, n_systems, max_atoms
-        )  # [S, M, 3]
-        y_new_cell = -state.cell_forces - (-state.prev_cell_forces)  # [S, 3, 3]
-        y_new = torch.cat([y_new_pos, y_new_cell], dim=1)  # [S, M_ext, 3]
+        y_new_cell = state.prev_cell_forces - state.cell_forces  # [S, 3, 3]
     else:
-        # s_new = pos_new - pos_old: [N, 3] -> [S, M, 3]
-        s_new_atoms = state.positions - state.prev_positions  # [N, 3]
-        s_new = _atoms_to_padded(
-            s_new_atoms, state.system_idx, n_systems, max_atoms
-        )  # [S, M, 3]
-        # y_new = grad_diff: [N, 3] -> [S, M, 3]
-        y_new_atoms = -new_forces - (-state.prev_forces)  # [N, 3]
-        y_new = _atoms_to_padded(
-            y_new_atoms, state.system_idx, n_systems, max_atoms
-        )  # [S, M, 3]
+        new_positions = state.positions  # [N, 3]
+        new_forces = state.forces  # [N, 3]
+    s_new = pad(new_positions - state.prev_positions)  # [S, M, 3]
+    y_new = pad(state.prev_forces - new_forces)  # [S, M, 3]
+    if is_cell_state:
+        s_new = torch.cat([s_new, s_new_cell], dim=1)  # [S, M_ext, 3]
+        y_new = torch.cat([y_new, y_new_cell], dim=1)  # [S, M_ext, 3]
 
-    # Append history and trim if needed
     # Like ASE, every pair enters the history. Pairs without positive curvature
     # are skipped in the two-loop recursion by zeroing rho.
-    # History tensors: [S, H, M_ext, 3] or [S, H, M, 3]
-    cur_history_len = state.s_history.shape[1]  # H
-    if cur_history_len == 0:
-        # First entry: [S, 1, M_ext, 3] or [S, 1, M, 3]
-        s_hist = s_new.unsqueeze(1)  # [S, 1, M_ext, 3]
-        y_hist = y_new.unsqueeze(1)  # [S, 1, M_ext, 3]
-    else:
-        # Append new entry: [S, H, ...] cat [S, 1, ...] -> [S, H+1, ...]
-        s_hist = torch.cat([state.s_history, s_new.unsqueeze(1)], dim=1)
-        y_hist = torch.cat([state.y_history, y_new.unsqueeze(1)], dim=1)
-    # Trim to max_history
-    if s_hist.shape[1] > max_history:
-        s_hist = s_hist[:, -max_history:]  # [S, max_history, ...]
-        y_hist = y_hist[:, -max_history:]
-
-    if isinstance(state, CellLBFGSState):
-        # Store fractional/scaled for next iteration
-        state.prev_positions = new_frac_positions.clone()  # [N, 3] (fractional)
-        state.prev_forces = new_forces_scaled.clone()  # [N, 3] (scaled)
-    else:
-        state.prev_forces = new_forces.clone()  # [N, 3]
-        state.prev_positions = state.positions.clone()  # [N, 3]
-
-    state.s_history = s_hist.detach()  # [S, H, M_ext, 3] or [S, H, M, 3]
-    state.y_history = y_hist.detach()  # [S, H, M_ext, 3] or [S, H, M, 3]
+    n_drop = max(cur_history_len + 1 - max_history, 0)  # oldest pairs beyond the limit
+    state.s_history = torch.cat([state.s_history, s_new.unsqueeze(1)], dim=1)[
+        :, n_drop:
+    ].detach()  # [S, H, M_ext, 3]
+    state.y_history = torch.cat([state.y_history, y_new.unsqueeze(1)], dim=1)[
+        :, n_drop:
+    ].detach()
+    state.prev_positions = new_positions.clone()  # [N, 3] (fractional for cells)
+    state.prev_forces = new_forces.clone()  # [N, 3] (scaled for cells)
     state.n_iter = state.n_iter + 1  # [S]
 
     return state

@@ -639,39 +639,25 @@ def constrained_atoms() -> list[Atoms]:
 
 
 @pytest.mark.parametrize(
-    ("initial", "model", "kwargs", "match"),
+    ("kwargs", "match"),
     [
-        (None, None, {"optimizer": ts.Optimizer.lbfgs}, "FIRE and gradient descent"),
-        (
-            None,
-            None,
-            {"init_kwargs": {"cell_filter": ts.CellFilter.frechet}},
-            "cell filters",
-        ),
-        (None, None, {"convergence_fn": lambda *_: None}, "set fmax instead"),
-        (None, forceless_model(), {}, "model that computes forces"),
-        (constrained_atoms(), None, {}, "constraints are dropped"),
-        (None, None, {"spring_constant": -1.0}, "spring_constant must be finite"),
-        (None, None, {"spring_constant": float("nan")}, "spring_constant must be finite"),
-        (None, None, {"fmax": 0.0}, "fmax must be finite and positive"),
-        (None, None, {"fmax": float("nan")}, "fmax must be finite and positive"),
-        (None, None, {"fmax": float("inf")}, "fmax must be finite and positive"),
+        ({"optimizer": ts.Optimizer.lbfgs}, "FIRE and gradient descent"),
+        ({"init_kwargs": {"cell_filter": ts.CellFilter.frechet}}, "cell filters"),
+        ({"convergence_fn": lambda *_: None}, "set fmax instead"),
+        ({"model": forceless_model()}, "model that computes forces"),
+        ({"initial": constrained_atoms()}, "constraints are dropped"),
+        ({"spring_constant": -1.0}, "spring_constant must be finite"),
+        ({"spring_constant": float("nan")}, "spring_constant must be finite"),
+        ({"fmax": 0.0}, "fmax must be finite and positive"),
+        ({"fmax": float("nan")}, "fmax must be finite and positive"),
+        ({"fmax": float("inf")}, "fmax must be finite and positive"),
     ],
 )
-def test_run_neb_rejects_unsupported_settings(
-    initial: list[Atoms] | None,
-    model: ModelInterface | None,
-    kwargs: dict,
-    match: str,
-) -> None:
+def test_run_neb_rejects_unsupported_settings(kwargs: dict, match: str) -> None:
     """Quasi-Newton optimizers, cell filters, custom convergence, models without
     forces and ASE constraints fail fast."""
-    default_initial, final = endpoints(10)
+    initial, final = endpoints(10)
+    defaults: dict[str, Any] = {"initial": initial, "final": final}
+    defaults["model"] = DoubleWellModel()
     with pytest.raises(ValueError, match=match):
-        run_neb(
-            default_initial if initial is None else initial,
-            final,
-            model or DoubleWellModel(),
-            n_images=1,
-            **kwargs,
-        )
+        run_neb(**(defaults | kwargs), n_images=1)
