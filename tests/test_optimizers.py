@@ -833,14 +833,20 @@ def test_lbfgs_cell_history_takes_each_gradient_at_its_own_deform_grad(
     for _ in range(2):  # the second step starts from a deformed cell
         assert isinstance(state, CellLBFGSState)
         old_gradient = -state.deform_grad_forces()
+        old_cell_gradient = -state.cell_forces[0]
         old_cell = state.cell.clone()
         state = ts.lbfgs_step(state, lj_model)
         assert isinstance(state, CellLBFGSState)
         assert not torch.allclose(state.cell, old_cell)
-        # one subtraction of 1e-2 eV/A gradients
+        # one subtraction of 1e-2 eV/A gradients, atom rows then cell rows
         torch.testing.assert_close(
-            state.y_history[0, -1, : state.n_atoms],
-            -state.deform_grad_forces() - old_gradient,
+            state.y_history[0, -1],
+            torch.cat(
+                [
+                    -state.deform_grad_forces() - old_gradient,
+                    -state.cell_forces[0] - old_cell_gradient,
+                ]
+            ),
             rtol=0,
             atol=1e-16,
         )
