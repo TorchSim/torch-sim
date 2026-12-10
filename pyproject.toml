@@ -32,7 +32,7 @@ dependencies = [
     "numpy>=1.26,<3; python_version < '3.13'",
     "numpy>=2.3.2,<3; python_version >= '3.13'",
     "nvalchemi-toolkit-ops[torch]>=0.4.0",
-    "torch>=2",
+    "torch>=2.13",
     "tqdm>=4.67",
 ]
 
@@ -60,7 +60,7 @@ sevenn = ["sevenn[torchsim]>=0.12.1"]
 nequip = ["nequip>=0.17.1"]
 # Since 0.8.1, openequivariance fails to build without CUDA, HIP or SYCL.
 nequix = ["nequix[torch-sim]>=0.4.5", "openequivariance==0.8.0; sys_platform == 'darwin'"]
-fairchem = ["fairchem-core>=2.20.0"]
+fairchem = ["fairchem-core>=2.22.0"]  # 2.22+ pins torch~=2.13.0
 docs = [
     "autodoc_pydantic==2.2.0",
     "duecredit>=0.11",

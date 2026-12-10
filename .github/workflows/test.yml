@@ -63,7 +63,7 @@ jobs:
 
       - name: Install torch_sim
         run: |
-          uv pip install "torch>2" --index-url https://download.pytorch.org/whl/cpu --system
+          uv pip install "torch>=2.13" --index-url https://download.pytorch.org/whl/cpu --system
           uv pip install -e ".[test]" --resolution=${{ matrix.version.resolution }} --system
 
       - name: Run core tests
