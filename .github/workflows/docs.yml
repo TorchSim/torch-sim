@@ -23,7 +23,11 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Install pandoc
-        run: sudo apt-get install pandoc
+        # from GitHub releases: the runner's apt mirror at times serves it at ~100 kB/s
+        run: |
+          curl -fsSL -o pandoc.tar.gz https://github.com/jgm/pandoc/releases/download/3.7.0.2/pandoc-3.7.0.2-linux-amd64.tar.gz
+          echo "8f8f67fdd540b6519326b0ac49d5c55c5d5d15e43920e80a086e02c8aff83268  pandoc.tar.gz" | sha256sum -c -
+          sudo tar xzf pandoc.tar.gz --strip-components 1 -C /usr/local && rm pandoc.tar.gz
 
       - uses: actions/setup-python@v6
         with:
@@ -44,6 +48,9 @@ jobs:
           cp -r examples/tutorials docs/
           jupytext --set-formats "py:percent,ipynb" docs/tutorials/*.py
           jupytext --set-kernel python3 docs/tutorials/*.py
+          # mace writes checkpoints straight to their cache path, so parallel notebooks
+          # could load a partial download: fetch the ones the tutorials use first
+          python -c "from mace.calculators.foundations_models import download_mace_mp_checkpoint as dl; dl('small'); dl('medium-mpa-0')"
           # 4 notebooks at a time (one per vCPU), logging each one's run time
           printf '%s\0' docs/tutorials/*.py | OMP_NUM_THREADS=1 xargs -0 -P 4 -n 1 bash -c \
             'start=$SECONDS; jupytext --to notebook --execute "$1" > /dev/null && echo "$((SECONDS - start))s $1"' _

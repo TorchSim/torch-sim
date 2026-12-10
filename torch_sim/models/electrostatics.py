@@ -52,7 +52,6 @@ def _direct_coulomb_result(
     mapping = torch.stack([i, j])[:, i != j]
     edge_index, neighbor_ptr, unit_shifts = transforms.build_csr_neighbor_list(
         mapping,
-        state.system_idx[mapping[0]],
         mapping.new_zeros(mapping.shape[1], 3),
         state.n_atoms,
     )
@@ -178,7 +177,7 @@ class DSFCoulombModel(ModelInterface):
             raise ValueError("Partial charges are required for DSF Coulomb summation.")
 
         charges = state.partial_charges
-        edge_index, system_mapping, unit_shifts = self.neighbor_list_fn(
+        edge_index, _system_mapping, unit_shifts = self.neighbor_list_fn(
             state.positions,
             state.row_vector_cell,
             state.pbc,
@@ -187,7 +186,6 @@ class DSFCoulombModel(ModelInterface):
         )
         edge_index, neighbor_ptr, unit_shifts = transforms.build_csr_neighbor_list(
             edge_index,
-            system_mapping,
             unit_shifts,
             state.positions.shape[0],
         )
@@ -302,7 +300,7 @@ class EwaldModel(ModelInterface):
         if not state.pbc.all():
             _check_nonperiodic_cell_vectors(state)
         charges = state.partial_charges
-        edge_index, system_mapping, unit_shifts = self.neighbor_list_fn(
+        edge_index, _system_mapping, unit_shifts = self.neighbor_list_fn(
             state.positions,
             state.row_vector_cell,
             state.pbc,
@@ -311,7 +309,6 @@ class EwaldModel(ModelInterface):
         )
         edge_index, neighbor_ptr, unit_shifts = transforms.build_csr_neighbor_list(
             edge_index,
-            system_mapping,
             unit_shifts,
             state.positions.shape[0],
         )
@@ -448,7 +445,7 @@ class PMEModel(ModelInterface):
         if not state.pbc.all():
             _check_nonperiodic_cell_vectors(state)
         charges = state.partial_charges
-        edge_index, system_mapping, unit_shifts = self.neighbor_list_fn(
+        edge_index, _system_mapping, unit_shifts = self.neighbor_list_fn(
             state.positions,
             state.row_vector_cell,
             state.pbc,
@@ -457,7 +454,6 @@ class PMEModel(ModelInterface):
         )
         edge_index, neighbor_ptr, unit_shifts = transforms.build_csr_neighbor_list(
             edge_index,
-            system_mapping,
             unit_shifts,
             state.positions.shape[0],
         )

@@ -27,7 +27,7 @@ Example usage in another repo::
 
 from collections.abc import Callable
 from enum import Enum
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import torch
 
@@ -72,24 +72,62 @@ class ModelTolerance(float, Enum):
         return self.__repr__()
 
 
+def _bulk_state(
+    device: torch.device | None,
+    dtype: torch.dtype | None,
+    *args: Any,
+    repeat: tuple[int, int, int] = (1, 1, 1),
+    **kwargs: Any,
+) -> ts.SimState:
+    """State of an ``ase.build.bulk`` crystal, optionally repeated into a supercell."""
+    from ase.build import bulk
+
+    return ts.io.atoms_to_state(bulk(*args, **kwargs).repeat(repeat), device, dtype)
+
+
+def _crystal_state(
+    device: torch.device | None,
+    dtype: torch.dtype | None,
+    basis: list[tuple[str, float, float, float]],
+    spacegroup: int,
+    cellpar: list[float],
+) -> ts.SimState:
+    """State of an ``ase.spacegroup.crystal`` from (symbol, x, y, z) basis sites."""
+    from ase.spacegroup import crystal
+
+    atoms = crystal(
+        symbols=[site[0] for site in basis],
+        basis=[site[1:] for site in basis],
+        spacegroup=spacegroup,
+        cellpar=cellpar,
+    )
+    return ts.io.atoms_to_state(atoms, device, dtype)
+
+
+def _molecule_state(
+    device: torch.device | None,
+    dtype: torch.dtype | None,
+    xyz: tuple[tuple[str, float, float, float], ...],
+) -> ts.SimState:
+    """State of a non-periodic molecule from (symbol, x, y, z) rows."""
+    from ase import Atoms
+
+    atoms = Atoms(symbols=[row[0] for row in xyz], positions=[row[1:] for row in xyz])
+    return ts.io.atoms_to_state(atoms, device, dtype)
+
+
 def make_cu_sim_state(
     device: torch.device | None = None, dtype: torch.dtype | None = None
 ) -> ts.SimState:
     """Create crystalline copper (FCC)."""
-    from ase.build import bulk
-
-    atoms = bulk("Cu", "fcc", a=3.58, cubic=True)
-    return ts.io.atoms_to_state(atoms, device, dtype)
+    return _bulk_state(device, dtype, "Cu", "fcc", a=3.58, cubic=True)
 
 
 def make_mg_sim_state(
     device: torch.device | None = None, dtype: torch.dtype | None = None
 ) -> ts.SimState:
     """Create crystalline magnesium (HCP)."""
-    from ase.build import bulk
-
-    atoms = bulk("Mg", "hcp", a=3.17, c=5.14)
-    return ts.io.atoms_to_state(atoms, device, dtype)
+    return _bulk_state(device, dtype, "Mg", "hcp", a=3.17, c=5.14)
 
 
 def make_sb_sim_state(
@@ -108,126 +146,75 @@ def make_ti_sim_state(
     device: torch.device | None = None, dtype: torch.dtype | None = None
 ) -> ts.SimState:
     """Create crystalline titanium (HCP)."""
-    from ase.build import bulk
-
-    atoms = bulk("Ti", "hcp", a=2.94, c=4.64)
-    return ts.io.atoms_to_state(atoms, device, dtype)
+    return _bulk_state(device, dtype, "Ti", "hcp", a=2.94, c=4.64)
 
 
 def make_tio2_sim_state(
     device: torch.device | None = None, dtype: torch.dtype | None = None
 ) -> ts.SimState:
     """Create crystalline TiO2 (rutile)."""
-    from ase.spacegroup import crystal
-
     a, c = 4.60, 2.96
     basis = [("Ti", 0.5, 0.5, 0), ("O", 0.695679, 0.695679, 0.5)]
-    atoms = crystal(
-        symbols=[b[0] for b in basis],
-        basis=[b[1:] for b in basis],
-        spacegroup=136,
-        cellpar=[a, a, c, 90, 90, 90],
-    )
-    return ts.io.atoms_to_state(atoms, device, dtype)
+    return _crystal_state(device, dtype, basis, 136, [a, a, c, 90, 90, 90])
 
 
 def make_ga_sim_state(
     device: torch.device | None = None, dtype: torch.dtype | None = None
 ) -> ts.SimState:
     """Create crystalline Ga (Cmce)."""
-    from ase.spacegroup import crystal
-
     a, b, c = 4.43, 7.60, 4.56
     basis = [("Ga", 0, 0.344304, 0.415401)]
-    atoms = crystal(
-        symbols=[ba[0] for ba in basis],
-        basis=[ba[1:] for ba in basis],
-        spacegroup=64,
-        cellpar=[a, b, c, 90, 90, 90],
-    )
-    return ts.io.atoms_to_state(atoms, device, dtype)
+    return _crystal_state(device, dtype, basis, 64, [a, b, c, 90, 90, 90])
 
 
 def make_niti_sim_state(
     device: torch.device | None = None, dtype: torch.dtype | None = None
 ) -> ts.SimState:
     """Create crystalline NiTi (monoclinic)."""
-    from ase.spacegroup import crystal
-
     a, b, c = 2.89, 3.97, 4.83
     alpha, beta, gamma = 90.00, 105.23, 90.00
     basis = [
         ("Ni", 0.369548, 0.25, 0.217074),
         ("Ti", 0.076622, 0.25, 0.671102),
     ]
-    atoms = crystal(
-        symbols=[ba[0] for ba in basis],
-        basis=[ba[1:] for ba in basis],
-        spacegroup=11,
-        cellpar=[a, b, c, alpha, beta, gamma],
-    )
-    return ts.io.atoms_to_state(atoms, device, dtype)
+    return _crystal_state(device, dtype, basis, 11, [a, b, c, alpha, beta, gamma])
 
 
 def make_si_sim_state(
     device: torch.device | None = None, dtype: torch.dtype | None = None
 ) -> ts.SimState:
     """Create crystalline silicon (diamond)."""
-    from ase.build import bulk
-
-    atoms = bulk("Si", "diamond", a=5.43, cubic=True)
-    return ts.io.atoms_to_state(atoms, device, dtype)
+    return _bulk_state(device, dtype, "Si", "diamond", a=5.43, cubic=True)
 
 
 def make_sio2_sim_state(
     device: torch.device | None = None, dtype: torch.dtype | None = None
 ) -> ts.SimState:
     """Create alpha-quartz SiO2."""
-    from ase.spacegroup import crystal
-
-    atoms = crystal(
-        symbols=["O", "Si"],
-        basis=[[0.413, 0.2711, 0.2172], [0.4673, 0, 0.3333]],
-        spacegroup=152,
-        cellpar=[4.9019, 4.9019, 5.3988, 90, 90, 120],
+    basis = [("O", 0.413, 0.2711, 0.2172), ("Si", 0.4673, 0, 0.3333)]
+    return _crystal_state(
+        device, dtype, basis, 152, [4.9019, 4.9019, 5.3988, 90, 90, 120]
     )
-    return ts.io.atoms_to_state(atoms, device, dtype)
 
 
 def _rattle_sim_state(
-    sim_state: ts.SimState,
-    seed: int | None = None,
-    scale: float = 0.1,
-    concentration: float = 1.0,
+    sim_state: ts.SimState, scale: float = 0.1, concentration: float = 1.0
 ) -> ts.SimState:
-    """Apply Weibull-distributed random displacements to positions.
+    """Displace atoms in random directions by Weibull-distributed distances.
 
-    Uses the state's ``rng`` (seeded with *seed*) so no global RNG state is touched.
+    Large displacements are rare. The displacements are seeded, so the rattled
+    generators return the same state on every call, whatever torch's global seed.
     """
     sim_state = sim_state.clone()
-    if seed is not None:
-        sim_state.rng = seed
-    rng = sim_state.rng
-
-    # Sample Directions on the unit sphere to displace atoms
-    rnd = torch.randn(
-        sim_state.positions.shape,
-        device=sim_state.device,
-        dtype=sim_state.dtype,
-        generator=rng,
-    )
-    rnd = rnd / torch.norm(rnd, dim=-1, keepdim=True)
-
-    # Sample magnitudes from Weibull distribution so large displacements are less likely
+    device, dtype = sim_state.device, sim_state.dtype
+    rng = torch.Generator(device=device).manual_seed(0)
+    shape = sim_state.positions.shape
+    directions = torch.randn(shape, device=device, dtype=dtype, generator=rng)
+    directions = directions / torch.norm(directions, dim=-1, keepdim=True)
     # Weibull via inverse CDF: X = scale * (-ln(U))^(1/concentration)
-    u = torch.rand(
-        rnd.shape[0],
-        device=sim_state.device,
-        dtype=sim_state.dtype,
-        generator=rng,
-    )
-    weibull_samples = scale * (-torch.log(u)) ** (1.0 / concentration)
-    sim_state.positions = sim_state.positions + weibull_samples.unsqueeze(-1) * rnd
+    uniform = torch.rand(shape[0], device=device, dtype=dtype, generator=rng)
+    magnitudes = scale * (-torch.log(uniform)) ** (1.0 / concentration)
+    sim_state.positions = sim_state.positions + magnitudes.unsqueeze(-1) * directions
     return sim_state
 
 
@@ -249,10 +236,7 @@ def make_ar_supercell_sim_state(
     device: torch.device | None = None, dtype: torch.dtype | None = None
 ) -> ts.SimState:
     """Create FCC Argon 2x2x2 supercell."""
-    from ase.build import bulk
-
-    atoms = bulk("Ar", "fcc", a=5.26, cubic=True).repeat([2, 2, 2])
-    return ts.io.atoms_to_state(atoms, device, dtype)
+    return _bulk_state(device, dtype, "Ar", "fcc", a=5.26, cubic=True, repeat=(2, 2, 2))
 
 
 def make_rattled_ar_supercell_stretched_sim_state(
@@ -270,18 +254,13 @@ def make_fe_supercell_sim_state(
     device: torch.device | None = None, dtype: torch.dtype | None = None
 ) -> ts.SimState:
     """Create FCC iron 4x4x4 supercell."""
-    from ase.build import bulk
-
-    atoms = bulk("Fe", "fcc", a=5.26, cubic=True).repeat([4, 4, 4])
-    return ts.io.atoms_to_state(atoms, device, dtype)
+    return _bulk_state(device, dtype, "Fe", "fcc", a=5.26, cubic=True, repeat=(4, 4, 4))
 
 
 def make_casio3_sim_state(
     device: torch.device | None = None, dtype: torch.dtype | None = None
 ) -> ts.SimState:
     """Create CaSiO3 (wollastonite)."""
-    from ase.spacegroup import crystal
-
     a, b, c = 7.9258, 7.3202, 7.0653
     alpha, beta, gamma = 90.055, 95.217, 103.426
     basis = [
@@ -301,13 +280,7 @@ def make_casio3_sim_state(
         ("O", 0.2713, 0.8704, 0.0938),
         ("O", 0.2735, 0.5126, 0.0931),
     ]
-    atoms = crystal(
-        symbols=[ba[0] for ba in basis],
-        basis=[ba[1:] for ba in basis],
-        spacegroup=2,
-        cellpar=[a, b, c, alpha, beta, gamma],
-    )
-    return ts.io.atoms_to_state(atoms, device, dtype)
+    return _crystal_state(device, dtype, basis, 2, [a, b, c, alpha, beta, gamma])
 
 
 def make_benzene_sim_state(
@@ -316,8 +289,7 @@ def make_benzene_sim_state(
     """Create benzene molecule (non-periodic)."""
     from ase.build import molecule
 
-    atoms = molecule("C6H6")
-    return ts.io.atoms_to_state(atoms, device, dtype)
+    return ts.io.atoms_to_state(molecule("C6H6"), device, dtype)
 
 
 def make_pentacene_sim_state(
@@ -384,12 +356,7 @@ def make_aspirin_sim_state(
     device: torch.device | None = None, dtype: torch.dtype | None = None
 ) -> ts.SimState:
     """Create aspirin (acetylsalicylic acid, C9H8O4) molecule (non-periodic)."""
-    from ase import Atoms
-
-    symbols = [row[0] for row in _ASPIRIN_XYZ]
-    positions = [row[1:] for row in _ASPIRIN_XYZ]
-    atoms = Atoms(symbols=symbols, positions=positions)
-    return ts.io.atoms_to_state(atoms, device, dtype)
+    return _molecule_state(device, dtype, _ASPIRIN_XYZ)
 
 
 # Alanine dipeptide (Ac-Ala-NMe, C6H12N2O2): smallest peptide surrogate used as
@@ -429,12 +396,7 @@ def make_alanine_dipeptide_sim_state(
     Smallest commonly used protein surrogate for testing biomolecular force
     fields; contains two peptide bonds and a chiral alpha-carbon.
     """
-    from ase import Atoms
-
-    symbols = [row[0] for row in _ALANINE_DIPEPTIDE_XYZ]
-    positions = [row[1:] for row in _ALANINE_DIPEPTIDE_XYZ]
-    atoms = Atoms(symbols=symbols, positions=positions)
-    return ts.io.atoms_to_state(atoms, device, dtype)
+    return _molecule_state(device, dtype, _ALANINE_DIPEPTIDE_XYZ)
 
 
 def make_osn2_sim_state(
@@ -462,25 +424,16 @@ def make_distorted_fcc_al_conventional_sim_state(
     import numpy as np
     from ase.build import bulk
 
-    atoms_fcc = bulk("Al", crystalstructure="fcc", a=4.05, cubic=True)
-
-    strain_matrix = np.array([[1.0, 0.05, -0.03], [0.04, 1.0, 0.06], [-0.02, 0.03, 1.0]])
-    original_cell = atoms_fcc.get_cell()
-    new_cell = original_cell @ strain_matrix.T
-    atoms_fcc.set_cell(new_cell, scale_atoms=True)
-
-    positions = atoms_fcc.get_positions()
+    atoms = bulk("Al", crystalstructure="fcc", a=4.05, cubic=True)
+    strain = np.array([[1.0, 0.05, -0.03], [0.04, 1.0, 0.06], [-0.02, 0.03, 1.0]])
+    atoms.set_cell(atoms.get_cell() @ strain.T, scale_atoms=True)
     np_rng = np.random.default_rng(seed=42)
-    positions += np_rng.normal(scale=0.01, size=positions.shape)
-    atoms_fcc.positions = positions
-
-    return ts.io.atoms_to_state(atoms_fcc, device=device, dtype=dtype)
+    atoms.positions += np_rng.normal(scale=0.01, size=atoms.positions.shape)
+    return ts.io.atoms_to_state(atoms, device=device, dtype=dtype)
 
 
-# Generator type alias
 SimStateGenerator = Callable[[torch.device, torch.dtype], ts.SimState]
 
-# Dict mapping names to generator functions
 SIMSTATE_BULK_GENERATORS: Final[dict[str, SimStateGenerator]] = {
     "cu_sim_state": make_cu_sim_state,
     "mg_sim_state": make_mg_sim_state,
@@ -505,22 +458,19 @@ SIMSTATE_BULK_GENERATORS: Final[dict[str, SimStateGenerator]] = {
     ),
 }
 
-SIMSTATE_MOLECULE_GENERATORS: Final[
-    dict[str, Callable[[torch.device, torch.dtype], ts.SimState]]
-] = {
+SIMSTATE_MOLECULE_GENERATORS: Final[dict[str, SimStateGenerator]] = {
     "benzene_sim_state": make_benzene_sim_state,
     "pentacene_sim_state": make_pentacene_sim_state,
     "aspirin_sim_state": make_aspirin_sim_state,
     "alanine_dipeptide_sim_state": make_alanine_dipeptide_sim_state,
 }
 
-
 SIMSTATE_GENERATORS: Final[dict[str, SimStateGenerator]] = {
     **SIMSTATE_BULK_GENERATORS,
     **SIMSTATE_MOLECULE_GENERATORS,
 }
 
-# Tuple of names for backward compat / parametrize usage
+# Generator names, e.g. for pytest.mark.parametrize
 CONSISTENCY_SIMSTATES: Final[tuple[str, ...]] = tuple(SIMSTATE_GENERATORS.keys())
 
 

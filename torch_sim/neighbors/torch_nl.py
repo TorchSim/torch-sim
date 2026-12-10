@@ -16,6 +16,8 @@ References:
     - https://github.com/venkatkapil24/batch_nl
 """
 
+from collections.abc import Callable
+
 import torch
 
 from torch_sim import transforms
@@ -30,65 +32,65 @@ def strict_nl(
     system_mapping: torch.Tensor,
     shifts_idx: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Apply a strict cutoff to the neighbor list defined in the mapping.
+    """Keep only the pairs of a neighbor list that lie strictly within ``cutoff``.
 
-    This function filters the neighbor list based on a specified cutoff distance.
-    It computes the squared distances between pairs of positions and retains only
-    those pairs that are within the cutoff distance. The function also accounts
-    for periodic boundary conditions by applying cell shifts when necessary.
+    Compares squared distances, including the periodic shifts, to ``cutoff**2``.
 
     Args:
-        cutoff (float):
-            The maximum distance for considering two atoms as neighbors. This value
-            is used to filter the neighbor pairs based on their distances.
-        positions (torch.Tensor): A tensor of shape (n_atoms, 3) representing
-            the positions of the atoms.
-        cell (torch.Tensor): Unit cell vectors according to the row vector convention,
-            i.e. `[[a1, a2, a3], [b1, b2, b3], [c1, c2, c3]]`.
-        mapping (torch.Tensor):
-            A tensor of shape (2, n_pairs) that specifies pairs of indices in `positions`
-            for which to compute distances.
-        system_mapping (torch.Tensor):
-            A tensor that maps the shifts to the corresponding cells, used in conjunction
-            with `shifts_idx` to compute the correct periodic shifts.
-        shifts_idx (torch.Tensor):
-            A tensor of shape (n_shifts, 3) representing the indices for shifts to apply
-            to the distances for periodic boundary conditions.
+        cutoff (float): Maximum distance between two neighbors.
+        positions (torch.Tensor): Atomic positions [n_atoms, 3].
+        cell (torch.Tensor | None): Row-vector cells [n_systems, 3, 3], or None to
+            ignore the shifts.
+        mapping (torch.Tensor): Atom index pairs [2, n_pairs].
+        system_mapping (torch.Tensor): System index of each pair [n_pairs].
+        shifts_idx (torch.Tensor): Integer lattice shift of each pair [n_pairs, 3].
 
     Returns:
-        tuple:
-            A tuple containing:
-                - mapping (torch.Tensor): A filtered tensor of shape (2, n_filtered_pairs)
-                  with pairs of indices that are within the cutoff distance.
-                - mapping_system (torch.Tensor): A tensor of shape (n_filtered_pairs,)
-                  that maps the filtered pairs to their corresponding systems.
-                - shifts_idx (torch.Tensor): A tensor of shape (n_filtered_pairs, 3)
-                  containing the periodic shift indices for the filtered pairs.
-
-    Notes:
-        - The function computes the squared distances to avoid the computational cost
-          of taking square roots, which is unnecessary for comparison.
-        - If no cell shifts are needed (i.e., for non-periodic systems), the function
-          directly computes the squared distances between the positions.
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ``mapping``,
+            ``system_mapping`` and ``shifts_idx`` filtered to the pairs within
+            ``cutoff``.
 
     References:
         - https://github.com/felixmusil/torch_nl
     """
     cell_shifts = transforms.compute_cell_shifts(cell, shifts_idx, system_mapping)
-    if cell_shifts is None:
-        d2 = (positions[mapping[0]] - positions[mapping[1]]).square().sum(dim=1)
-    else:
-        d2 = (
-            (positions[mapping[0]] - positions[mapping[1]] - cell_shifts)
-            .square()
-            .sum(dim=1)
-        )
+    dr = positions[mapping[0]] - positions[mapping[1]]
+    if cell_shifts is not None:  # None for cell=None
+        dr = dr - cell_shifts
+    mask = dr.square().sum(dim=1) < cutoff * cutoff
+    return mapping[:, mask], system_mapping[mask], shifts_idx[mask]
 
-    mask = d2 < cutoff * cutoff
-    mapping = mapping[:, mask]
-    mapping_system = system_mapping[mask]
-    shifts_idx = shifts_idx[mask]
-    return mapping, mapping_system, shifts_idx
+
+def _torch_nl(
+    build_neighborhood: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    positions: torch.Tensor,
+    cell: torch.Tensor,
+    pbc: torch.Tensor,
+    cutoff: float,
+    system_idx: torch.Tensor,
+    *,
+    self_interaction: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Search wrapped positions with ``build_neighborhood``, then apply ``cutoff``."""
+    n_systems = int(system_idx.max().item()) + 1
+    cell, pbc = normalize_inputs(cell, pbc, n_systems)
+    wrapped, wrap_shifts = transforms.pbc_wrap_batched_and_get_lattice_shifts(
+        positions, cell, system_idx, pbc
+    )
+    mapping, system_mapping, shifts_idx = build_neighborhood(
+        wrapped,
+        cell,
+        pbc,
+        cutoff,
+        torch.bincount(system_idx),
+        self_interaction=self_interaction,
+    )
+    mapping, system_mapping, shifts_idx = strict_nl(
+        cutoff, wrapped, cell, mapping, system_mapping, shifts_idx
+    )
+    # make the shifts valid for the unwrapped input positions
+    shifts_idx = shifts_idx + wrap_shifts[mapping[0]] - wrap_shifts[mapping[1]]
+    return mapping, system_mapping, shifts_idx
 
 
 def torch_nl_n2(
@@ -111,16 +113,12 @@ def torch_nl_n2(
 
     Args:
         positions (torch.Tensor [n_atom, 3]): Cartesian positions (may be unwrapped).
-        cell (torch.Tensor [n_systems, 3, 3]): Unit cell vectors.
-        pbc (torch.Tensor [n_systems, 3] bool):
-            A tensor indicating the periodic boundary conditions to apply.
-        cutoff (float):
-            The cutoff radius used for the neighbor search.
-        system_idx (torch.Tensor [n_atom,] torch.long):
-            A tensor containing the index of the structure to which each atom belongs.
-        self_interaction (bool, optional):
-            A flag to indicate whether to keep the center atoms as their own neighbors.
-            Default is False.
+        cell (torch.Tensor [n_systems, 3, 3]): Row-vector cells.
+        pbc (torch.Tensor [n_systems, 3] bool): Periodic boundary conditions.
+        cutoff (float): The cutoff radius used for the neighbor search.
+        system_idx (torch.Tensor [n_atom,] torch.long): System index of each atom.
+        self_interaction (bool, optional): Whether to keep each atom as its own
+            neighbor. Default is False.
 
     Returns:
         tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -136,21 +134,15 @@ def torch_nl_n2(
         - https://github.com/felixmusil/torch_nl
         - https://github.com/venkatkapil24/batch_nl
     """
-    n_systems = int(system_idx.max().item()) + 1
-    cell, pbc = normalize_inputs(cell, pbc, n_systems)
-    wrapped, wrap_shifts = transforms.pbc_wrap_batched_and_get_lattice_shifts(
-        positions, cell, system_idx, pbc
+    return _torch_nl(
+        transforms.build_naive_neighborhood,
+        positions,
+        cell,
+        pbc,
+        cutoff,
+        system_idx,
+        self_interaction=self_interaction,
     )
-
-    n_atoms = torch.bincount(system_idx)
-    mapping, system_mapping, shifts_idx = transforms.build_naive_neighborhood(
-        wrapped, cell, pbc, cutoff, n_atoms, self_interaction=self_interaction
-    )
-    mapping, mapping_system, shifts_idx = strict_nl(
-        cutoff, wrapped, cell, mapping, system_mapping, shifts_idx
-    )
-    shifts_idx = shifts_idx + wrap_shifts[mapping[0]] - wrap_shifts[mapping[1]]
-    return mapping, mapping_system, shifts_idx
 
 
 def torch_nl_linked_cell(
@@ -164,52 +156,19 @@ def torch_nl_linked_cell(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute neighbor lists via the linked cell algorithm, then apply a strict `cutoff`.
 
-    Positions are wrapped into the primary cell internally for the search; the
-    returned ``shifts_idx`` are corrected so they remain valid for the **original**
-    (unwrapped) input positions. The input tensor is never modified.
-
-    This is the recommended default for batched neighbor list calculations as it
-    provides good performance for systems of various sizes using the linked cell
-    algorithm which has O(N) complexity.
-
-    Args:
-        positions (torch.Tensor [n_atom, 3]): Cartesian positions (may be unwrapped).
-        cell (torch.Tensor [n_systems, 3, 3]): Unit cell vectors.
-        pbc (torch.Tensor [n_systems, 3] bool):
-            A tensor indicating the periodic boundary conditions to apply.
-        cutoff (float):
-            The cutoff radius used for the neighbor search.
-        system_idx (torch.Tensor [n_atom,] torch.long):
-            A tensor containing the index of the structure to which each atom belongs.
-        self_interaction (bool, optional):
-            A flag to indicate whether to keep the center atoms as their own neighbors.
-            Default is False.
-
-    Returns:
-        tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            mapping (torch.Tensor [2, n_neighbors]):
-                Pairs of atom indices; ``mapping[0]`` are central atoms,
-                ``mapping[1]`` are neighbors.
-            system_mapping (torch.Tensor [n_neighbors]):
-                System assignment for each pair.
-            shifts_idx (torch.Tensor [n_neighbors, 3]):
-                Cell shift indices valid for the **original** input positions.
+    This is the recommended pure-PyTorch neighbor list: the linked cell algorithm
+    scales as O(N) and performs well for systems of all sizes. Arguments and return
+    values are the same as for :func:`torch_nl_n2`.
 
     References:
         - https://github.com/felixmusil/torch_nl
     """
-    n_systems = int(system_idx.max().item()) + 1
-    cell, pbc = normalize_inputs(cell, pbc, n_systems)
-    wrapped, wrap_shifts = transforms.pbc_wrap_batched_and_get_lattice_shifts(
-        positions, cell, system_idx, pbc
+    return _torch_nl(
+        transforms.build_linked_cell_neighborhood,
+        positions,
+        cell,
+        pbc,
+        cutoff,
+        system_idx,
+        self_interaction=self_interaction,
     )
-
-    n_atoms = torch.bincount(system_idx)
-    mapping, system_mapping, shifts_idx = transforms.build_linked_cell_neighborhood(
-        wrapped, cell, pbc, cutoff, n_atoms, self_interaction=self_interaction
-    )
-    mapping, mapping_system, shifts_idx = strict_nl(
-        cutoff, wrapped, cell, mapping, system_mapping, shifts_idx
-    )
-    shifts_idx = shifts_idx + wrap_shifts[mapping[0]] - wrap_shifts[mapping[1]]
-    return mapping, mapping_system, shifts_idx

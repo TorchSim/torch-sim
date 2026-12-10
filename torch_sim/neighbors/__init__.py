@@ -84,8 +84,6 @@ def torchsim_nl(
             - shifts_idx: Tensor [num_neighbors, 3] - periodic shift indices
 
     Notes:
-        - Automatically uses best available implementation
-        - Priority: Alchemiops > Vesin > torch_nl_linked_cell
         - Fallback works on NVIDIA CUDA, AMD ROCm, and CPU
         - For non-periodic systems (pbc=False), shifts will be zero vectors
         - The neighbor list includes both (i,j) and (j,i) pairs
@@ -101,18 +99,13 @@ def torchsim_nl(
             self_interaction=self_interaction,
             max_neighbors=max_neighbors,
         )
-
     if VESIN_TORCHSCRIPT_AVAILABLE:
-        return vesin_nl_ts(
-            positions, cell, pbc, cutoff, system_idx, self_interaction=self_interaction
-        )
-
-    if VESIN_AVAILABLE:
-        return vesin_nl(
-            positions, cell, pbc, cutoff, system_idx, self_interaction=self_interaction
-        )
-
-    return torch_nl_linked_cell(
+        nl_fn = vesin_nl_ts
+    elif VESIN_AVAILABLE:
+        nl_fn = vesin_nl
+    else:
+        nl_fn = torch_nl_linked_cell
+    return nl_fn(
         positions, cell, pbc, cutoff, system_idx, self_interaction=self_interaction
     )
 

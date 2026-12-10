@@ -32,7 +32,7 @@ dependencies = [
     "numpy>=1.26,<3; python_version < '3.13'",
     "numpy>=2.3.2,<3; python_version >= '3.13'",
     "nvalchemi-toolkit-ops[torch]>=0.4.0",
-    "torch>=2",
+    "torch>=2.13",
     "tqdm>=4.67",
 ]
 
@@ -43,12 +43,13 @@ test = [
     "platformdirs>=4.0.0",
     "psutil>=7.0.0",
     "pytest-cov>=6",
+    "pytest-xdist>=3.6",
     "pytest>=8",
     "spglib>=2.6",
 ]
 vesin = ["vesin[torch]>=0.5.8"]
 io = ["ase>=3.26", "phonopy>=3.0.0", "pymatgen>=2026.3.23"]
-symmetry = ["moyopy>=0.7.9"]  # 0.7.8 has no abi3 wheels, so it builds from source
+symmetry = ["moyopy>=0.22.3"]
 mace = ["mace-torch>=0.3.16"]
 # phono3py>=4.0.0: some older 3.x sdists (e.g. 3.2.0) fail to build and break uv resolution.
 # python-dateutil<3: with 3.x, uv backtracks to an old maggma whose pyzmq no longer builds.
@@ -59,7 +60,7 @@ sevenn = ["sevenn[torchsim]>=0.12.1"]
 nequip = ["nequip>=0.17.1"]
 # Since 0.8.1, openequivariance fails to build without CUDA, HIP or SYCL.
 nequix = ["nequix[torch-sim]>=0.4.5", "openequivariance==0.8.0; sys_platform == 'darwin'"]
-fairchem = ["fairchem-core>=2.20.0"]
+fairchem = ["fairchem-core>=2.22.0"]  # 2.22+ pins torch~=2.13.0
 docs = [
     "autodoc_pydantic==2.2.0",
     "duecredit>=0.11",
@@ -189,6 +190,9 @@ filterwarnings = [
     "ignore:warp.config.quiet is deprecated:DeprecationWarning",  # set by nvalchemiops
     "ignore:`torch.jit.",  # torch.jit on Python 3.14, a FutureWarning in newer torch
     "ignore:record_context_cpp is not support:UserWarning",  # torch.compile on macOS arm64
+    # raised inside torch.compile on torch 2.13+ (nequip, orb), not by the model code
+    'ignore:`isinstance\(treespec, LeafSpec\)` is deprecated:FutureWarning',
+    "ignore:The .grad attribute of a Tensor that is not a leaf Tensor:UserWarning",
 ]
 testpaths = ["tests", "torch_sim"]
 markers = [

@@ -6,23 +6,29 @@ from torch_sim.state import get_attrs_for_scope
 from torch_sim.units import BaseConstant, UnitConversion
 
 
-def _make_state_with_extras(n_atoms: int = 4, n_systems: int = 2) -> ts.SimState:
-    """Helper: build a minimal multi-system state with both extras dicts populated."""
-    system_idx = torch.cat(
-        [
-            torch.zeros(n_atoms // n_systems, dtype=torch.long),
-            torch.ones(n_atoms // n_systems, dtype=torch.long),
-        ]
-    )
+def _make_state_with_extras() -> ts.SimState:
+    """Build a 2-system, 4-atom state with both extras dicts populated."""
     return ts.SimState(
-        positions=torch.randn(n_atoms, 3),
-        masses=torch.ones(n_atoms),
-        cell=torch.eye(3).unsqueeze(0).expand(n_systems, 3, 3).clone(),
+        positions=torch.randn(4, 3),
+        masses=torch.ones(4),
+        cell=torch.eye(3).repeat(2, 1, 1),
         pbc=True,
-        atomic_numbers=torch.ones(n_atoms, dtype=torch.int),
-        system_idx=system_idx,
+        atomic_numbers=torch.ones(4, dtype=torch.int),
+        system_idx=torch.tensor([0, 0, 1, 1]),
         _system_extras={"charge": torch.tensor([1.0, 2.0])},
         _atom_extras={"tags": torch.tensor([10.0, 20.0, 30.0, 40.0])},
+    )
+
+
+def _two_atom_state(**kwargs: object) -> ts.SimState:
+    """Build a single-system two-atom state, passing extras through kwargs."""
+    return ts.SimState(
+        positions=torch.zeros(2, 3),
+        masses=torch.ones(2),
+        cell=torch.eye(3).unsqueeze(0),
+        pbc=True,
+        atomic_numbers=torch.tensor([1, 1], dtype=torch.int),
+        **kwargs,  # ty: ignore[invalid-argument-type]
     )
 
 
@@ -30,27 +36,13 @@ class TestExtras:
     def test_system_extras_construction(self) -> None:
         """Extras can be passed at construction time."""
         field = torch.randn(1, 3)
-        state = ts.SimState(
-            positions=torch.zeros(2, 3),
-            masses=torch.ones(2),
-            cell=torch.eye(3).unsqueeze(0),
-            pbc=True,
-            atomic_numbers=torch.tensor([1, 1], dtype=torch.int),
-            external_E_field=field,
-        )
+        state = _two_atom_state(external_E_field=field)
         assert torch.equal(state.external_E_field, field)
 
     def test_atom_extras_construction(self) -> None:
         """Per-atom extras work at construction time."""
         tags = torch.tensor([1.0, 2.0])
-        state = ts.SimState(
-            positions=torch.zeros(2, 3),
-            masses=torch.ones(2),
-            cell=torch.eye(3).unsqueeze(0),
-            pbc=True,
-            atomic_numbers=torch.tensor([1, 1], dtype=torch.int),
-            _atom_extras={"tags": tags},
-        )
+        state = _two_atom_state(_atom_extras={"tags": tags})
         assert torch.equal(state.tags, tags)
 
     def test_getattr_missing_raises_attribute_error(
@@ -59,27 +51,47 @@ class TestExtras:
         with pytest.raises(AttributeError, match="nonexistent_key"):
             _ = cu_sim_state.nonexistent_key
 
-    def test_post_init_validation_rejects_bad_shape(self) -> None:
-        with pytest.raises(ValueError, match="leading dim must be n_systems"):
-            ts.SimState(
-                positions=torch.zeros(2, 3),
-                masses=torch.ones(2),
-                cell=torch.eye(3).unsqueeze(0),
-                pbc=True,
-                atomic_numbers=torch.tensor([1, 1], dtype=torch.int),
-                _system_extras={"bad": torch.randn(5, 3)},
-            )
-
-    def test_construction_extras_cannot_shadow(self) -> None:
-        with pytest.raises(ValueError, match="shadows an existing attribute"):
-            ts.SimState(
-                positions=torch.zeros(2, 3),
-                masses=torch.ones(2),
-                cell=torch.eye(3).unsqueeze(0),
-                pbc=True,
-                atomic_numbers=torch.tensor([1, 1], dtype=torch.int),
-                _system_extras={"cell": torch.zeros(1, 3)},
-            )
+    @pytest.mark.parametrize(
+        ("extras", "error", "match"),
+        [
+            (
+                {"_system_extras": {"bad": torch.randn(5, 3)}},
+                ValueError,
+                "leading dim must be n_systems",
+            ),
+            (
+                {"_system_extras": {"bad": torch.tensor(1.0)}},  # 0-dim
+                ValueError,
+                r"leading dim must be n_systems=1, got shape \(\)",
+            ),
+            (
+                {"_atom_extras": {"bad": torch.randn(999)}},
+                ValueError,
+                "leading dim must be n_atoms",
+            ),
+            (
+                {"_system_extras": {"bad": "string"}},
+                TypeError,
+                r"must be a torch\.Tensor",
+            ),
+            (
+                {"_system_extras": {"cell": torch.zeros(1, 3)}},
+                ValueError,
+                "shadows an existing attribute",
+            ),
+            (
+                {"_atom_extras": {"positions": torch.randn(2, 3)}},
+                ValueError,
+                "shadows an existing attribute",
+            ),
+        ],
+    )
+    def test_construction_rejects_invalid_extras(
+        self, extras: dict[str, dict[str, object]], error: type[Exception], match: str
+    ) -> None:
+        """Wrongly shaped, non-tensor or shadowing extras are rejected."""
+        with pytest.raises(error, match=match):
+            _two_atom_state(**extras)
 
     def test_store_model_extras_canonical_keys_not_stored(
         self, si_double_sim_state: ts.SimState
@@ -165,13 +177,25 @@ class TestExtrasStateOps:
         assert torch.equal(merged.charge, s1.charge)
         assert torch.equal(merged.tags, s1.tags)
 
-    def test_filter_by_index_preserves_extras(self) -> None:
+    @pytest.mark.parametrize(
+        ("index", "charge", "tags"),
+        [
+            (0, [1.0], [10.0, 20.0]),
+            (1, [2.0], [30.0, 40.0]),
+            ([1, 0], [2.0, 1.0], [30.0, 40.0, 10.0, 20.0]),  # reordered systems
+        ],
+    )
+    def test_filter_by_index_preserves_extras(
+        self, index: int | list[int], charge: list[float], tags: list[float]
+    ) -> None:
+        """Indexing and popping reorder extras along with their systems and atoms."""
         state = _make_state_with_extras()
-        sliced = state[0]
-        assert sliced.charge.shape == (1,)
-        assert sliced.charge.item() == 1.0
-        assert sliced.tags.shape == (2,)
-        assert torch.equal(sliced.tags, torch.tensor([10.0, 20.0]))
+        sliced = state[index]
+        assert sliced.charge.tolist() == charge
+        assert sliced.tags.tolist() == tags
+        popped = state.pop(index)
+        assert [p.charge.item() for p in popped] == charge
+        assert [tag for p in popped for tag in p.tags.tolist()] == tags
 
     def test_to_dtype_converts_extras(self) -> None:
         state = _make_state_with_extras()
@@ -180,13 +204,8 @@ class TestExtrasStateOps:
         assert converted.tags.dtype == torch.float64
 
     def test_to_dtype_preserves_int_extras(self) -> None:
-        state = ts.SimState(
-            positions=torch.zeros(2, 3),
-            masses=torch.ones(2),
-            cell=torch.eye(3).unsqueeze(0),
-            pbc=True,
-            atomic_numbers=torch.tensor([1, 1], dtype=torch.int),
-            _atom_extras={"int_tags": torch.tensor([1, 2], dtype=torch.int)},
+        state = _two_atom_state(
+            _atom_extras={"int_tags": torch.tensor([1, 2], dtype=torch.int)}
         )
         converted = state.to(dtype=torch.float64)
         assert converted._atom_extras["int_tags"].dtype == torch.int
@@ -195,17 +214,15 @@ class TestExtrasStateOps:
 class TestExtrasSetattr:
     """Tests for __setattr__ routing writes into extras dicts."""
 
-    def test_write_existing_system_extra(self) -> None:
+    @pytest.mark.parametrize(
+        ("key", "new_val"),
+        [("charge", torch.tensor([99.0, 100.0])), ("tags", torch.tensor([5.0, 6, 7, 8]))],
+    )
+    def test_write_existing_extra(self, key: str, new_val: torch.Tensor) -> None:
+        """Assigning to a per-system or per-atom extra replaces its value."""
         state = _make_state_with_extras()
-        new_val = torch.tensor([99.0, 100.0])
-        state.charge = new_val
-        assert torch.equal(state.charge, new_val)
-
-    def test_write_existing_atom_extra(self) -> None:
-        state = _make_state_with_extras()
-        new_val = torch.tensor([5.0, 6.0, 7.0, 8.0])
-        state.tags = new_val
-        assert torch.equal(state.tags, new_val)
+        setattr(state, key, new_val)
+        assert torch.equal(getattr(state, key), new_val)
 
     def test_delete_extra_by_setting_none(self) -> None:
         state = _make_state_with_extras()
@@ -237,14 +254,7 @@ class TestExtrasInitRouting:
         assert torch.equal(state.partial_charges, charges)
 
     def test_none_kwarg_skipped(self) -> None:
-        state = ts.SimState(
-            positions=torch.zeros(2, 3),
-            masses=torch.ones(2),
-            cell=torch.eye(3).unsqueeze(0),
-            pbc=True,
-            atomic_numbers=torch.tensor([1, 1], dtype=torch.int),
-            extra_key=None,
-        )
+        state = _two_atom_state(extra_key=None)
         assert not state.has_extras("extra_key")
 
 
@@ -280,84 +290,30 @@ class TestExtrasFromState:
 class TestExtrasScope:
     """Test that get_attrs_for_scope yields extras."""
 
-    def test_system_extras_in_per_system_scope(self) -> None:
+    def test_extras_follow_their_scope(self) -> None:
         state = _make_state_with_extras()
-        attrs = dict(get_attrs_for_scope(state, "per-system"))
-        assert "charge" in attrs
-        assert torch.equal(attrs["charge"], state.charge)
-
-    def test_atom_extras_in_per_atom_scope(self) -> None:
-        state = _make_state_with_extras()
-        attrs = dict(get_attrs_for_scope(state, "per-atom"))
-        assert "tags" in attrs
-        assert torch.equal(attrs["tags"], state.tags)
-
-    def test_extras_not_in_global_scope(self) -> None:
-        state = _make_state_with_extras()
-        attrs = dict(get_attrs_for_scope(state, "global"))
-        assert "charge" not in attrs
-        assert "tags" not in attrs
-
-
-class TestExtrasValidation:
-    """Validation edge cases for extras at construction time."""
-
-    def test_atom_extra_wrong_shape_rejected(self) -> None:
-        with pytest.raises(ValueError, match="leading dim must be n_atoms"):
-            ts.SimState(
-                positions=torch.zeros(2, 3),
-                masses=torch.ones(2),
-                cell=torch.eye(3).unsqueeze(0),
-                pbc=True,
-                atomic_numbers=torch.tensor([1, 1], dtype=torch.int),
-                _atom_extras={"bad": torch.randn(999)},
-            )
-
-    def test_non_tensor_extra_rejected(self) -> None:
-        with pytest.raises(TypeError, match=r"must be a torch\.Tensor"):
-            ts.SimState(
-                positions=torch.zeros(2, 3),
-                masses=torch.ones(2),
-                cell=torch.eye(3).unsqueeze(0),
-                pbc=True,
-                atomic_numbers=torch.tensor([1, 1], dtype=torch.int),
-                _system_extras={"bad": "string"},
-            )
-
-    def test_atom_extra_shadowing_rejected(self) -> None:
-        with pytest.raises(ValueError, match="shadows an existing attribute"):
-            ts.SimState(
-                positions=torch.zeros(2, 3),
-                masses=torch.ones(2),
-                cell=torch.eye(3).unsqueeze(0),
-                pbc=True,
-                atomic_numbers=torch.tensor([1, 1], dtype=torch.int),
-                _atom_extras={"positions": torch.randn(2, 3)},
-            )
+        per_system = dict(get_attrs_for_scope(state, "per-system"))
+        per_atom = dict(get_attrs_for_scope(state, "per-atom"))
+        global_attrs = dict(get_attrs_for_scope(state, "global"))
+        assert torch.equal(per_system["charge"], state.charge)
+        assert torch.equal(per_atom["tags"], state.tags)
+        assert "charge" not in global_attrs
+        assert "tags" not in global_attrs
 
 
 class TestExtrasProperties:
     """Direct tests for system_extras/atom_extras properties and has_extras."""
 
-    def test_system_extras_property(self) -> None:
+    def test_extras_properties_and_has_extras(self) -> None:
         state = _make_state_with_extras()
         assert isinstance(state.system_extras, dict)
-        assert "charge" in state.system_extras
-        assert state.system_extras is state._system_extras
-
-    def test_atom_extras_property(self) -> None:
-        state = _make_state_with_extras()
         assert isinstance(state.atom_extras, dict)
-        assert "tags" in state.atom_extras
+        assert state.system_extras is state._system_extras
         assert state.atom_extras is state._atom_extras
-
-    def test_has_extras_positive(self) -> None:
-        state = _make_state_with_extras()
+        assert "charge" in state.system_extras
+        assert "tags" in state.atom_extras
         assert state.has_extras("charge")
         assert state.has_extras("tags")
-
-    def test_has_extras_negative(self) -> None:
-        state = _make_state_with_extras()
         assert not state.has_extras("nonexistent")
 
 
@@ -370,11 +326,8 @@ class TestUnitsEnum:
         assert isinstance(BaseConstant.e, float)
 
     def test_unit_conversion_arithmetic(self) -> None:
-        result = UnitConversion.Ang_to_met * 1e10
-        assert result == pytest.approx(1.0)
-        assert isinstance(UnitConversion.eV_per_Ang3_to_GPa, float)
-
-    def test_unit_conversion_in_expressions(self) -> None:
+        assert UnitConversion.Ang_to_met * 1e10 == pytest.approx(1.0)
         gpa = UnitConversion.eV_per_Ang3_to_GPa
+        assert isinstance(gpa, float)
         assert gpa > 100  # ~160.2
         assert isinstance(gpa + 0.0, float)

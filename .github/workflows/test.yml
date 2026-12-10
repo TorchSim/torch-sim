@@ -63,12 +63,13 @@ jobs:
 
       - name: Install torch_sim
         run: |
-          uv pip install "torch>2" --index-url https://download.pytorch.org/whl/cpu --system
+          uv pip install "torch>=2.13" --index-url https://download.pytorch.org/whl/cpu --system
           uv pip install -e ".[test]" --resolution=${{ matrix.version.resolution }} --system
 
       - name: Run core tests
+        # tests/conftest.py gives each xdist worker one torch thread
         run: |
-          pytest --cov=torch_sim --cov-branch --cov-report=xml --cov-fail-under=83
+          pytest -n 4 --cov=torch_sim --cov-branch --cov-report=xml --cov-fail-under=83
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7

@@ -64,14 +64,9 @@ class SystemExtras(StrEnum):
 
 
 class BravaisType(StrEnum):
-    """Enumeration of the seven Bravais lattice types in 3D crystals.
+    """The seven 3D Bravais lattice types, from highest to lowest symmetry.
 
-    These lattice types represent the distinct crystal systems classified
-    by their symmetry properties, from highest symmetry (cubic) to lowest
-    symmetry (triclinic).
-
-    Each type has specific constraints on lattice parameters and angles,
-    which determine the number of independent elastic constants.
+    Each type fixes the number of independent elastic constants.
     """
 
     CUBIC = "cubic"
