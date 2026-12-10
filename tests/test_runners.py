@@ -1210,47 +1210,30 @@ FIRE_OPT = ts.Optimizer.fire
 
 @pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")
 @pytest.mark.parametrize(
-    (
-        "first_init_kwargs",
-        "second_optimizer",
-        "second_init_kwargs",
-        "expected_type",
-        "reinit",
-    ),
+    ("first_kwargs", "second_optimizer", "second_kwargs", "expected_type", "reinit"),
     [
         pytest.param(None, FIRE_OPT, None, FIRE, False, id="resume-fire"),
-        pytest.param(FRECHET, FIRE_OPT, FRECHET, CELL_FIRE, False, id="resume-cell"),
-        pytest.param(FRECHET, FIRE_OPT, None, CELL_FIRE, False, id="resume-no-kwargs"),
-        pytest.param(
-            None, FIRE_OPT, {"dt_start": 0.05}, FIRE, False, id="keep-initial-values"
-        ),
-        pytest.param(
-            None, FIRE_OPT, {"fire_flavor": "ase_fire"}, FIRE, False, id="same-setting"
-        ),
-        pytest.param(None, FIRE_OPT, {"max_step": 0.1}, FIRE, True, id="change-setting"),
-        pytest.param(
-            None, FIRE_OPT, {"fire_flavor": "vv_fire"}, FIRE, True, id="change-flavor"
-        ),
-        pytest.param(None, FIRE_OPT, FRECHET, CELL_FIRE, True, id="add-cell-filter"),
-        pytest.param(UNIT, FIRE_OPT, FRECHET, CELL_FIRE, True, id="switch-cell-filter"),
-        *(
-            pytest.param(
-                FRECHET, FIRE_OPT, FRECHET | change, CELL_FIRE, True, id=f"change-{key}"
-            )
-            for change in (
-                {"scalar_pressure": 0.1},
-                {"hydrostatic_strain": True},
-                {"constant_volume": True},
-                {"cell_factor": 5.0},
-                {"frechet_method": "BE"},
-            )
-            for key in change
-        ),
-        pytest.param(
-            FRECHET, FIRE_OPT, {"cell_filter": None}, FIRE, True, id="drop-cell-filter"
-        ),
+        pytest.param(FRECHET, FIRE_OPT, None, CELL_FIRE, False, id="resume-cell"),
         pytest.param(
             None, ts.Optimizer.bfgs, None, ts.optimizers.BFGSState, True, id="to-bfgs"
+        ),
+        pytest.param(
+            None,
+            ts.Optimizer.bfgs,
+            FRECHET,
+            ts.optimizers.CellBFGSState,
+            True,
+            id="to-cell-bfgs",
+        ),
+        *(  # settings for a state of the same optimizer are ambiguous, so they raise
+            pytest.param(first, FIRE_OPT, second, ValueError, False, id=name)
+            for name, first, second in (
+                ("same-filter", FRECHET, FRECHET),
+                ("add-filter", None, FRECHET),
+                ("drop-filter", FRECHET, {"cell_filter": None}),
+                ("change-setting", None, {"max_step": 0.1}),
+                ("seed-dt", None, {"dt_start": 0.05}),
+            )
         ),
     ],
 )
@@ -1259,22 +1242,18 @@ def test_optimize_from_optimizer_state(
     lj_model: LennardJonesModel,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    first_init_kwargs: dict | None,
+    first_kwargs: dict | None,
     second_optimizer: ts.Optimizer,
-    second_init_kwargs: dict | None,
+    second_kwargs: dict | None,
     expected_type: type,
     reinit: bool,
 ) -> None:
-    """optimize continues an optimizer state unless the requested init differs."""
+    """optimize resumes its own optimizer's states, rejects settings for them and
+    initializes other states, also after SimState.from_state."""
     expanded = ar_supercell_sim_state.clone()
     expanded.set_cell(1.05 * expanded.cell, scale_atoms=True)
-    first = ts.optimize(
-        expanded,
-        lj_model,
-        optimizer=ts.Optimizer.fire,
-        max_steps=20,
-        **(first_init_kwargs or {}),
-    )
+    run = functools.partial(ts.optimize, model=lj_model, max_steps=20)
+    first = run(expanded, optimizer=FIRE_OPT, **(first_kwargs or {}))
     init_fn, step_fn = ts.optimizers.OPTIM_REGISTRY[second_optimizer]
     n_init_calls = 0
 
@@ -1286,28 +1265,25 @@ def test_optimize_from_optimizer_state(
     monkeypatch.setitem(
         ts.optimizers.OPTIM_REGISTRY, second_optimizer, (counting_init, step_fn)
     )
-    second = ts.optimize(
-        first,
-        lj_model,
-        optimizer=second_optimizer,
-        max_steps=20,
-        **(second_init_kwargs or {}),
-    )
+    if expected_type is ValueError:
+        with pytest.raises(ValueError, match="resumes with the settings it stores"):
+            run(first, optimizer=second_optimizer, **(second_kwargs or {}))
+        assert n_init_calls == 0
+        # starting over from a plain state applies the settings
+        restarted = run(
+            SimState.from_state(first),
+            optimizer=second_optimizer,
+            **(second_kwargs or {}),
+        )
+        assert n_init_calls > 0
+        assert isinstance(restarted, ts.optimizers.FireState)
+        return
+    second = run(first, optimizer=second_optimizer, **(second_kwargs or {}))
     assert type(second) is expected_type
     assert (n_init_calls > 0) == reinit
-    if isinstance(second, ts.optimizers.CellFireState):  # requested settings hold
-        kwargs = second_init_kwargs or first_init_kwargs or {}
+    if isinstance(second, ts.optimizers.CellOptimState):  # the filter it was run with
+        kwargs = second_kwargs or first_kwargs or {}
         assert second.cell_filter.tolist() == [kwargs["cell_filter"]]
-        hydrostatic_strain = kwargs.get("hydrostatic_strain", False)
-        assert second.hydrostatic_strain.tolist() == [hydrostatic_strain]
-        constant_volume = kwargs.get("constant_volume", False)
-        assert second.constant_volume.tolist() == [constant_volume]
-        pressure = kwargs.get("scalar_pressure", 0.0)
-        eye = torch.eye(3, device=DEVICE, dtype=DTYPE)
-        assert (second.pressure == pressure * eye).all()
-        cell_factor = kwargs.get("cell_factor", ar_supercell_sim_state.n_atoms)
-        assert second.cell_factor.flatten().tolist() == [cell_factor]
-        assert second.frechet_method == kwargs.get("frechet_method")
 
 
 def test_static_after_optimize(lj_model: LennardJonesModel) -> None:
