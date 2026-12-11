@@ -312,11 +312,9 @@ class PairPotentialModel(ModelInterface):
             results["energies"] = atom_energies
 
         if need_grad:
+            # create_graph keeps forces and stress differentiable, not just attached
             (dv_dr,) = torch.autograd.grad(
-                pair_energies.sum(),
-                dist_for_grad,
-                create_graph=False,
-                retain_graph=self.retain_graph,
+                pair_energies.sum(), dist_for_grad, create_graph=self.retain_graph
             )
             safe_dist = torch.where(distances > 0, distances, torch.ones_like(distances))
             # force_vectors = -dV/dr * r̂_ij: positive (repulsive) pushes j away from i.

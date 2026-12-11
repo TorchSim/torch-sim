@@ -48,11 +48,13 @@ def test_lennard_jones_pair_repulsive_core() -> None:
 
 
 def test_lennard_jones_pair_zero_distance() -> None:
-    """Energy and force are finite at zero distance."""
-    dr = torch.zeros(2)
+    """Energy, its gradient and the force are finite at zero distance."""
+    dr = torch.zeros(2, requires_grad=True)
     z = dummy_z(2)
-    assert torch.isfinite(lennard_jones_pair(dr, z, z)).all()
-    assert torch.isfinite(lennard_jones_pair_force(dr, z, z)).all()
+    energy = lennard_jones_pair(dr, z, z)
+    assert torch.isfinite(energy).all()
+    assert torch.isfinite(torch.autograd.grad(energy.sum(), dr)[0]).all()
+    assert torch.isfinite(lennard_jones_pair_force(dr.detach(), z, z)).all()
 
 
 def test_lennard_jones_force_energy_consistency() -> None:

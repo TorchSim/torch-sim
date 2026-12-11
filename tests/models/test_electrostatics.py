@@ -177,13 +177,31 @@ def test_electrostatics_forces_and_stress_match_energy_derivatives(
     )
 
     out = model(state)
+    # stresses of ~1e-2 eV/A^3 agree to ~2e-8, or 1e-5 relative
     torch.testing.assert_close(
-        out["stress"][0], finite_strain_stress(model, state), rtol=5e-3, atol=5e-7
+        out["stress"][0], finite_strain_stress(model, state), rtol=1e-4, atol=1e-7
     )
     # forces of ~1 eV/A agree to ~2e-6, limited by nvalchemiops' approximate erfc
     torch.testing.assert_close(
         out["forces"], finite_difference_forces(model, state), rtol=0, atol=5e-6
     )
+
+    # the stress doesn't depend on the forces being asked for
+    stress_only = make_model(
+        device=DEVICE, dtype=DTYPE, compute_forces=False, compute_stress=True
+    )(state)
+    assert set(stress_only) == {"energy", "stress"}
+    assert torch.equal(stress_only["stress"], out["stress"])
+
+    # outputs are detached and in the model's dtype, whatever the state's graph
+    attached = ts.SimState.from_state(state, positions=positions.clone().requires_grad_())
+    assert not any(value.requires_grad for value in model(attached).values())
+    out_32 = make_model(
+        device=DEVICE, dtype=torch.float32, compute_forces=True, compute_stress=True
+    )(state.to(dtype=torch.float32))
+    for key, value in out.items():
+        assert out_32[key].dtype == torch.float32
+        torch.testing.assert_close(out_32[key].to(DTYPE), value, rtol=1e-4, atol=1e-4)
 
 
 def test_ewald_pme_energy_agreement(ewald_model: EwaldModel, pme_model: PMEModel) -> None:

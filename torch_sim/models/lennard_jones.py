@@ -32,7 +32,8 @@ def lennard_jones_pair(
     Returns:
         Pair energies, shape [n_pairs].
     """
-    idr6 = (sigma / dr).pow(6)
+    # coincident atoms get zero energy, computed at dr=1 to keep its gradient finite
+    idr6 = (sigma / torch.where(dr > 0, dr, torch.ones_like(dr))).pow(6)
     idr12 = idr6 * idr6
     energy = 4.0 * epsilon * (idr12 - idr6)
     return torch.where(dr > 0, energy, torch.zeros_like(energy))

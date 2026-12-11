@@ -254,9 +254,11 @@ class SumModel(ModelInterface):
     def _set_on_children(self, attr: str, value: bool) -> None:  # noqa: FBT001
         """Set ``attr`` on all children, ignoring those that can't turn it off."""
         for m in self._children():
+            if getattr(m, attr) == value:
+                continue
             try:
                 setattr(m, attr, value)
-            except NotImplementedError:
+            except (NotImplementedError, AttributeError):  # no setter, or read-only
                 if value:
                     raise
         setattr(self, f"_{attr}", value)
@@ -409,7 +411,7 @@ def _check_output_detached(
             )
 
 
-def validate_model_outputs(  # noqa: C901, PLR0915
+def validate_model_outputs(
     model: ModelInterface,
     device: torch.device,
     dtype: torch.dtype,
@@ -449,8 +451,47 @@ def validate_model_outputs(  # noqa: C901, PLR0915
     Notes:
         This validator creates small test systems (rattled diamond silicon and HCP
         magnesium, and primitive BCC iron) for validation. It tests both single and
-        multi-batch processing capabilities.
+        multi-batch processing capabilities. ``compute_stress`` and
+        ``compute_forces`` are switched on where the model allows it, and back off
+        afterwards.
     """
+    for attr in ("dtype", "device", "compute_stress", "compute_forces"):
+        if not hasattr(model, attr):
+            raise ValueError(f"model.{attr} is not set")
+
+    output_keys, switched_on = ["energy"], []
+    for key, attr in (("forces", "compute_forces"), ("stress", "compute_stress")):
+        try:
+            if not getattr(model, attr):
+                setattr(model, attr, True)
+                switched_on.append(attr)
+            output_keys.append(key)
+        except (NotImplementedError, AttributeError):  # no setter, or read-only
+            pass
+    try:
+        _validate_outputs(
+            model,
+            device,
+            dtype,
+            output_keys,
+            check_detached=check_detached,
+            state_modifier=state_modifier,
+        )
+    finally:
+        for attr in switched_on:
+            setattr(model, attr, False)
+
+
+def _validate_outputs(  # noqa: C901, PLR0915
+    model: ModelInterface,
+    device: torch.device,
+    dtype: torch.dtype,
+    output_keys: list[str],
+    *,
+    check_detached: bool,
+    state_modifier: Callable[[SimState], SimState] | None,
+) -> None:
+    """The checks of :func:`validate_model_outputs` on the model's ``output_keys``."""
     from ase.build import bulk, molecule
 
     def _modify(state: SimState) -> SimState:
@@ -472,24 +513,6 @@ def validate_model_outputs(  # noqa: C901, PLR0915
             if (shape := tuple(output[key].shape)) != expected[key]:
                 raise ValueError(f"{label} {key} shape {shape} != {expected[key]}")
 
-    for attr in ("dtype", "device", "compute_stress", "compute_forces"):
-        if not hasattr(model, attr):
-            raise ValueError(f"model.{attr} is not set")
-
-    try:
-        if not model.compute_stress:
-            model.compute_stress = True
-        stress_computed = True
-    except NotImplementedError:
-        stress_computed = False
-
-    try:
-        if not model.compute_forces:
-            model.compute_forces = True
-        force_computed = True
-    except NotImplementedError:
-        force_computed = False
-
     si_atoms = bulk("Si", "diamond", a=5.43, cubic=True)
     mg_atoms = bulk("Mg", "hcp", a=3.21, c=5.21).repeat([3, 2, 1])
     fe_atoms = bulk("Fe", "bcc", a=2.87)
@@ -501,7 +524,10 @@ def validate_model_outputs(  # noqa: C901, PLR0915
     input_attrs = ("positions", "cell", "system_idx", "atomic_numbers")
     og_inputs = {attr: getattr(sim_state, attr).clone() for attr in input_attrs}
 
-    if check_detached and hasattr(model, "retain_graph"):
+    # A model that computes no derivative has no graph to keep, so it is only checked
+    # for detached outputs
+    keeps_graph = len(output_keys) > 1
+    if check_detached and keeps_graph and hasattr(model, "retain_graph"):
         # sets plain retain_graph attributes (properties ignore it), then restores them
         og_retain_graph = model.__dict__.get("retain_graph")
         model.__dict__["retain_graph"] = True
@@ -515,18 +541,13 @@ def validate_model_outputs(  # noqa: C901, PLR0915
 
     model_output = model.forward(sim_state)
 
-    if check_detached:
+    if check_detached and (keeps_graph or not getattr(model, "retain_graph", False)):
         _check_output_detached(model_output, model)
 
     for attr, og_value in og_inputs.items():
         if not torch.allclose(og_value, value := getattr(sim_state, attr)):
             raise ValueError(f"model mutated state.{attr}: {og_value=} != {value=}")
 
-    output_keys = ["energy"]
-    if force_computed:
-        output_keys.append("forces")
-    if stress_computed:
-        output_keys.append("stress")
     for key in output_keys:
         if key not in model_output:
             raise ValueError(f"{key} not in model output")

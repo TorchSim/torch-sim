@@ -146,10 +146,17 @@ def test_multi_soft_sphere_species_lookup() -> None:
         torch.tensor([0.5, 0.5]), torch.tensor([18, 18]), torch.tensor([18, 36])
     )
     assert e_cross > e_same > 0
+    # species without parameters raise instead of borrowing another species' row
+    for unknown in (10, 54):
+        with pytest.raises(ValueError, match=rf"atomic numbers \[{unknown}\]"):
+            fn(torch.tensor([0.5]), torch.tensor([18]), torch.tensor([unknown]))
 
 
 def test_multi_soft_sphere_alpha_matrix_default() -> None:
-    """Omitting alpha_matrix defaults to 2.0 for all pairs."""
+    """Omitting alpha_matrix defaults to 2.0 for all pairs, in sigma's dtype."""
+    ones_64 = torch.ones(2, 2, dtype=torch.float64)
+    fn_64 = MultiSoftSpherePairFn(torch.tensor([18, 36]), ones_64, ones_64)
+    assert fn_64.alpha_matrix.dtype == torch.float64
     fn_default = MultiSoftSpherePairFn(
         atomic_numbers=torch.tensor([18, 36]),
         sigma_matrix=torch.full((2, 2), 1.0),
@@ -162,14 +169,15 @@ def test_multi_soft_sphere_alpha_matrix_default() -> None:
 
 
 def test_multispecies_initialization_defaults() -> None:
-    """Multi-species model initializes with default parameters."""
-    model = SoftSphereMultiModel(atomic_numbers=torch.tensor([0, 1]), dtype=torch.float32)
-    for matrix, value in (
-        (model.sigma_matrix, 1.0),
-        (model.epsilon_matrix, 1.0),
-        (model.alpha_matrix, 2.0),
-    ):
-        torch.testing.assert_close(matrix, torch.full((2, 2), value))
+    """Multi-species model initializes with default parameters in its dtype."""
+    for dtype in (torch.float32, torch.float64):
+        model = SoftSphereMultiModel(atomic_numbers=torch.tensor([0, 1]), dtype=dtype)
+        for matrix, value in (
+            (model.sigma_matrix, 1.0),
+            (model.epsilon_matrix, 1.0),
+            (model.alpha_matrix, 2.0),
+        ):
+            torch.testing.assert_close(matrix, torch.full((2, 2), value, dtype=dtype))
 
 
 def test_multispecies_initialization_custom() -> None:
@@ -187,10 +195,30 @@ def test_multispecies_initialization_custom() -> None:
         dtype=torch.float64,
     )
 
-    assert torch.allclose(model.sigma_matrix, sigma_matrix)
+    assert model.sigma_matrix is sigma_matrix  # kept as is, e.g. to stay a graph leaf
     assert torch.allclose(model.epsilon_matrix, epsilon_matrix)
     assert torch.allclose(model.alpha_matrix, alpha_matrix)
     assert model.cutoff == 3.0
+
+    # matrices of another dtype are cast to the model's, so that it can evaluate
+    model_32 = SoftSphereMultiModel(
+        atomic_numbers=torch.tensor([0, 1]),
+        sigma_matrix=sigma_matrix,
+        epsilon_matrix=epsilon_matrix,
+        dtype=torch.float32,
+    )
+    assert model_32.sigma_matrix.dtype == model_32.alpha_matrix.dtype == torch.float32
+    state = ts.SimState(
+        positions=torch.tensor([[0.0, 0.0, 0.0], [0.7, 0.0, 0.0]]),
+        cell=torch.eye(3) * 5.0,
+        pbc=True,
+        masses=torch.ones(2),
+        atomic_numbers=torch.tensor([0, 1]),
+    )
+    energy = model_32(state)["energy"]
+    assert energy.dtype == torch.float32
+    # epsilon / alpha * (1 - r / sigma)^alpha for the 0-1 pair
+    torch.testing.assert_close(energy, torch.tensor([0.5 / 2 * (1 - 0.7 / 1.5) ** 2]))
 
 
 def test_multispecies_matrix_validation() -> None:
@@ -244,10 +272,12 @@ def test_multispecies_evaluation() -> None:
     """Energy and forces match an explicit sum over same- and cross-species pairs."""
     sigma_matrix = torch.tensor([[1.0, 0.8], [0.8, 0.6]], dtype=torch.float64)
     epsilon_matrix = torch.tensor([[1.0, 0.5], [0.5, 2.0]], dtype=torch.float64)
+    alpha_matrix = torch.tensor([[2.0, 1.5], [1.5, 2.5]], dtype=torch.float64)
     model = SoftSphereMultiModel(
         atomic_numbers=torch.tensor([0, 1]),
         sigma_matrix=sigma_matrix,
         epsilon_matrix=epsilon_matrix,
+        alpha_matrix=alpha_matrix,
         dtype=torch.float64,
         compute_forces=True,
     )
@@ -275,6 +305,7 @@ def test_multispecies_evaluation() -> None:
         species_j,
         sigma=sigma_matrix[species_i, species_j],
         epsilon=epsilon_matrix[species_i, species_j],
+        alpha=alpha_matrix[species_i, species_j],
     ).sum()
     (grad,) = torch.autograd.grad(energy, positions)
     assert energy > 0.1

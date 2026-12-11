@@ -135,8 +135,21 @@ def test_polarization_model_applies_linear_response_corrections(
         correction_output["total_polarization"], expected_polarization
     )
 
+    # outputs keep the graph only with retain_graph, and compute_forces=False drops
+    # the force correction
+    serialized_state._system_extras["total_polarization"].requires_grad_()
+    for retain_graph in (False, True):
+        output = UniformPolarizationModel(
+            device=DEVICE, dtype=DTYPE, retain_graph=retain_graph, compute_forces=False
+        )(serialized_state)
+        assert "forces" not in output
+        assert output["energy"].requires_grad is retain_graph
+        assert output["total_polarization"].requires_grad is retain_graph
 
-@pytest.mark.parametrize("missing", ["born_effective_charges", "total_polarization"])
+
+@pytest.mark.parametrize(
+    "missing", ["born_effective_charges", "total_polarization", "polarizability"]
+)
 def test_polarization_model_requires_response_extras(
     si_double_sim_state: ts.SimState, missing: str
 ) -> None:

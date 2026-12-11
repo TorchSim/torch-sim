@@ -104,16 +104,16 @@ class MultiSoftSpherePairFn(torch.nn.Module):
         if alpha_matrix is not None and alpha_matrix.shape != (n, n):
             raise ValueError(f"alpha_matrix must have shape ({n}, {n})")
 
+        self.atomic_numbers: torch.Tensor
         self.register_buffer("atomic_numbers", atomic_numbers)
         self.sigma_matrix = sigma_matrix
         self.epsilon_matrix = epsilon_matrix
         self.alpha_matrix = (
-            alpha_matrix if alpha_matrix is not None else torch.full((n, n), 2.0)
+            alpha_matrix if alpha_matrix is not None else torch.full_like(sigma_matrix, 2)
         )
         max_z = int(atomic_numbers.max().item()) + 1
-        z_to_idx = torch.full((max_z,), -1, dtype=torch.long)
-        for idx, z in enumerate(atomic_numbers.tolist()):
-            z_to_idx[int(z)] = idx
+        z_to_idx = torch.zeros(max_z, dtype=torch.long, device=atomic_numbers.device)
+        z_to_idx[atomic_numbers.long()] = torch.arange(n, device=atomic_numbers.device)
         self.z_to_idx: torch.Tensor
         self.register_buffer("z_to_idx", z_to_idx)
 
@@ -130,6 +130,13 @@ class MultiSoftSpherePairFn(torch.nn.Module):
         Returns:
             Pair energies, shape [n_pairs].
         """
+        for z in (zi, zj):
+            if not (known := torch.isin(z, self.atomic_numbers)).all():
+                raise ValueError(
+                    f"No soft-sphere parameters for atomic numbers "
+                    f"{z[~known].unique().tolist()}, only for "
+                    f"{self.atomic_numbers.tolist()}"
+                )
         idx_i, idx_j = self.z_to_idx[zi], self.z_to_idx[zj]
         return soft_sphere_pair(
             dr,
@@ -277,7 +284,7 @@ class SoftSphereMultiModel(PairPotentialModel):
 
         def as_matrix(value: torch.Tensor | float) -> torch.Tensor:
             if isinstance(value, torch.Tensor):
-                return value
+                return value.to(dtype=dtype, device=model_device)
             shape = (n_species, n_species)
             return torch.full(shape, value, dtype=dtype, device=model_device)
 

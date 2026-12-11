@@ -237,7 +237,8 @@ class DSFCoulombModel(ModelInterface):
             unit_shifts=unit_shifts,
             cell=state.row_vector_cell.contiguous(),
             batch_idx=state.system_idx.to(torch.int32),
-            compute_forces=self._compute_forces,
+            # the kernel only returns the virial together with the forces
+            compute_forces=self._compute_forces or self._compute_stress,
             compute_virial=self._compute_stress,
             num_systems=state.n_systems,
         )

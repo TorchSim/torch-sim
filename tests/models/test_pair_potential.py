@@ -293,7 +293,8 @@ def test_autograd_force_fn_matches_potential_model(
     out_pp = model_pp(sim_state)
     out_pf = model_pf(sim_state)
 
-    assert out_pp["forces"].any(), "all forces are zero, no gradient propagated"
+    if "rattled" in sim_state_name:  # else the forces vanish by symmetry
+        assert out_pp["forces"].abs().max() > 1e-4  # 100x the atol below
 
     for key in ("forces", "stress", "stresses"):
         torch.testing.assert_close(out_pp[key], out_pf[key], rtol=1e-5, atol=1e-6)
@@ -418,22 +419,39 @@ def test_unwrapped_positions_consistency(lj_model: LennardJonesModel) -> None:
 def test_retain_graph_controls_param_grad(
     nacl_sim_state: ts.SimState, *, retain_graph: bool
 ) -> None:
-    """Energy stays differentiable w.r.t. pair parameters after the force pass only
-    with retain_graph=True; otherwise the freed graph makes autograd raise."""
-    A = torch.tensor(BMHTF_A, dtype=nacl_sim_state.dtype, requires_grad=True)
-    model = PairPotentialModel(
-        pair_fn=_bmhtf_nacl(A),
-        cutoff=BMHTF_CUTOFF,
-        dtype=nacl_sim_state.dtype,
-        compute_forces=True,
-        neighbor_list_fn=torch_nl_n2,
-        retain_graph=retain_graph,
+    """Energy, forces and stress stay differentiable w.r.t. pair parameters after the
+    force pass only with retain_graph=True; otherwise the freed graph makes autograd
+    raise."""
+    state = nacl_sim_state.clone()
+    generator = torch.Generator(device=state.device).manual_seed(0)
+    state.positions += 0.1 * torch.randn(
+        state.positions.shape, generator=generator, dtype=state.dtype
     )
-    out = model(nacl_sim_state)
+
+    def outputs(A: torch.Tensor) -> dict[str, torch.Tensor]:
+        model = PairPotentialModel(
+            pair_fn=_bmhtf_nacl(A),
+            cutoff=BMHTF_CUTOFF,
+            dtype=state.dtype,
+            compute_forces=True,
+            compute_stress=True,
+            neighbor_list_fn=torch_nl_n2,
+            retain_graph=retain_graph,
+        )
+        return model(state)
+
+    A = torch.tensor(BMHTF_A, dtype=state.dtype, requires_grad=True)
+    out = outputs(A)
     if retain_graph:
-        (grad,) = torch.autograd.grad(out["energy"].sum(), A)
-        assert grad.shape == A.shape
-        assert grad.abs() > 0
+        step = 1e-4
+        plus, minus = outputs(A.detach() + step), outputs(A.detach() - step)
+        for key in ("energy", "forces", "stress"):  # forces are a second derivative
+            (grad,) = torch.autograd.grad(out[key].square().sum(), A, retain_graph=True)
+            finite_diff = (plus[key].square().sum() - minus[key].square().sum()) / (
+                2 * step
+            )
+            assert finite_diff.abs() > 1e-6, key
+            torch.testing.assert_close(grad, finite_diff, rtol=1e-6, atol=0, msg=key)
     else:
         with pytest.raises(RuntimeError, match="does not require grad"):
             torch.autograd.grad(out["energy"].sum(), A)
