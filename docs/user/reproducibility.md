@@ -50,9 +50,7 @@ sim_state.rng = 42  # fixes the stream, whatever else uses the global generator
 
 ### Deterministic vs stochastic integrators in TorchSim
 
-- `ts.Integrator.nvt_langevin` and `ts.Integrator.npt_langevin_anisotropic` include stochastic
-  terms by design. When seeded via `state.rng`, they produce identical trajectories.
-  The `rng` generator controls **both** the initial momenta sampling **and** all per-step stochastic noise (Langevin OU noise, V-Rescale draws, C-Rescale barostat noise, etc.). It is stored on the state and automatically advances on every step, so running the same seed twice produces identical trajectories.
+- `ts.Integrator.nvt_langevin` and `ts.Integrator.npt_langevin_anisotropic` include stochastic terms by design. The `rng` generator controls **both** the initial momenta sampling **and** all per-step stochastic noise (Langevin OU noise, V-Rescale draws, C-Rescale barostat noise, etc.). It is stored on the state and automatically advances on every step, so running the same seed twice produces identical trajectories.
 - `ts.Integrator.nvt_nose_hoover` and `ts.Integrator.nve` are deterministic at the
   algorithmic level, but they still draw their starting momenta from `state.rng`.
 
@@ -81,8 +79,6 @@ Because TorchSim runs batched simulations, all systems in a batch share a single
 
 A `BinningAutoBatcher` gives each batch after the first its own seed drawn from the state's generator, so replicas in different batches get independent noise.
 
-If strict reproducibility is required, keep your batching setup fixed.
-
 ### Serialising state for reproducible restarts
 
 To resume a simulation and ensure determinism you need to persist and reload the complete state, including the `torch.Generator` RNG state. The simplest approach is to pickle the whole state with `torch.save()`, which keeps its class and the fields specific to its integrator, such as the Nosé-Hoover `chain`:
@@ -97,7 +93,7 @@ restored = torch.load("checkpoint.pt", weights_only=False)
 
 This captures positions, momenta, forces, energy, cell, thermostat variables and the `torch.Generator` in a single file.
 
-`ts.integrate` initializes its integrator on every call. That keeps the positions, momenta and generator of a restored state but starts the Nosé-Hoover chain afresh, so a Nosé-Hoover run continued with a second `ts.integrate` call is not the run it would have been without the restart. Langevin runs continue bit-identically, NVE and V-Rescale runs to floating-point round-off. To continue a Nosé-Hoover run exactly, step the restored state with `ts.nvt_nose_hoover_step`.
+`ts.integrate` initializes its integrator on every call. That keeps the positions, momenta and generator of a restored state but restarts the integrator's own variables: the Nosé-Hoover chains and, for every NPT integrator, the state of the barostat. A Nosé-Hoover or NPT run continued with a second `ts.integrate` call is therefore not the run it would have been without the restart. NVT Langevin runs continue bit-identically, NVE and V-Rescale runs to floating-point round-off. To continue any run exactly, step the restored state with the integrator's step function, e.g. `ts.nvt_nose_hoover_step`. The step functions take `dt` and `kT` in internal units, so multiply the picoseconds and kelvin that `ts.integrate` takes by `ts.units.MetalUnits.time` and `ts.units.MetalUnits.temperature`.
 
 > **Pickle caveat**: The pickled state requires `weights_only=False` and may not unpickle across PyTorch or TorchSim versions. For portable checkpoints, save the tensors normally and extract the RNG state as a plain `uint8` tensor via `get_state()` — this loads with `weights_only=True` and is version-safe:
 

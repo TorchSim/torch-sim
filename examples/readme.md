@@ -44,8 +44,9 @@ CI=1 uv run --with-editable . examples/tutorials/dynamics_tutorial.py  # fewer s
 The `examples/benchmarking/` folder contains standalone benchmark scripts. They
 declare their own dependencies via [PEP 723 inline script metadata](https://peps.python.org/pep-0723/)
 and run in an isolated environment, so install the local `torch-sim` package into it
-with `--with .` (`--with ".[mace]"` for the scripts that need MACE), or with
-`--with-editable .` for an editable install:
+with `--with-editable .` (`--with-editable ".[mace]"` for the scripts that need MACE).
+Plain `--with .` installs a cached build that uv does not refresh when the source
+changes:
 
 ```sh
 # Neighbor-list backend benchmark on WBM or MP structures
@@ -53,12 +54,12 @@ uv run --with-editable . examples/benchmarking/neighborlists.py \
     --source wbm --n-structures 100 --device cpu
 
 # Scaling benchmark: static, relax, NVE, NVT
-uv run --with ".[mace]" examples/benchmarking/scaling.py
+uv run --with-editable ".[mace]" examples/benchmarking/scaling.py
 
 # MD throughput: ASE Langevin vs torch-sim batched NVT-Langevin
-uv run --with ".[mace]" examples/benchmarking/md-throughput.py
+uv run --with-editable ".[mace]" examples/benchmarking/md-throughput.py
 
 # Optimization throughput: ASE vs torch-sim LBFGS/FIRE on WBM structures
-uv run --with ".[mace]" examples/benchmarking/opt-throughput.py \
+uv run --with-editable ".[mace]" examples/benchmarking/opt-throughput.py \
     --optimizer lbfgs --n-structures 50
 ```
