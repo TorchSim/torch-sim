@@ -31,6 +31,7 @@ import inspect
 import json
 import logging
 import math
+import os
 import pathlib
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Self
@@ -207,7 +208,7 @@ class TrajectoryReporter:
             frequency: {name: _with_model_arg(fn) for name, fn in calculators.items()}
             for frequency, calculators in (prop_calculators or {}).items()
         }
-        self.state_kwargs = state_kwargs or {}
+        self.state_kwargs = dict(state_kwargs or {})
         self.metadata = metadata
 
         self.trajectories = []
@@ -254,7 +255,9 @@ class TrajectoryReporter:
         filenames = (
             [filenames] if isinstance(filenames, (str, pathlib.Path)) else list(filenames)
         )
-        if len({pathlib.Path(filename) for filename in filenames}) != len(filenames):
+        # resolved, so one file can't slip through as a relative and an absolute path,
+        # with ".." segments or behind a symlink
+        if len({os.path.realpath(filename) for filename in filenames}) != len(filenames):
             raise ValueError("All filenames must be unique.")
         kwargs: dict[str, Any] = {**self.trajectory_kwargs, "mode": mode}
         self.trajectories = [

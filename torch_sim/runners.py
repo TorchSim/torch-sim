@@ -1,7 +1,6 @@
 """High level runners: molecular dynamics, optimization and static calculations."""
 
 import contextlib
-import copy
 import inspect
 import logging
 import sys
@@ -46,14 +45,13 @@ logger = logging.getLogger(__name__)
 
 
 def _configure_reporter(
-    trajectory_reporter: TrajectoryReporter | dict,
+    trajectory_reporter: dict[str, Any],
     *,
     properties: list[str] | None = None,
     prop_frequency: int = 10,
     state_frequency: int = 100,
 ) -> TrajectoryReporter:
-    if isinstance(trajectory_reporter, TrajectoryReporter):
-        return trajectory_reporter
+    """Open the reporter a runner's ``trajectory_reporter`` dict describes."""
     possible_properties = {
         "potential_energy": lambda state: state.energy,
         "forces": lambda state: state.forces,
@@ -74,8 +72,9 @@ def _configure_reporter(
         if prop in (properties or ())
     }
 
-    # ordering is important to ensure we can override defaults
-    trajectory_reporter = copy.deepcopy(trajectory_reporter)
+    # a shallow copy, so the caller's dict keeps its keys and stateful calculators
+    # (e.g. VelocityAutoCorrelation) stay the caller's objects
+    trajectory_reporter = dict(trajectory_reporter)
     return TrajectoryReporter(
         prop_calculators=trajectory_reporter.pop(
             "prop_calculators", {prop_frequency: prop_calculators}
@@ -179,12 +178,12 @@ def _unit_kwargs(func: Callable[..., Any]) -> dict[str, float]:
 
 
 def _resumed_steps(trajectory_reporter: TrajectoryReporter | None) -> list[int]:
-    """Last step written to each file of a reporter appending to them, else []."""
-    if (
-        trajectory_reporter is None
-        or trajectory_reporter.filenames is None  # reporters may have no files
-        or trajectory_reporter.mode != "a"
-    ):
+    """Last step each file of a reporter holds (0 if empty), [] without files.
+
+    Read from the files rather than the reporter's mode: a reporter the caller
+    reopened or already wrote to holds steps too, and new ones must follow them.
+    """
+    if trajectory_reporter is None:
         return []
     return [step or 0 for step in trajectory_reporter.last_written_steps]
 
@@ -224,6 +223,11 @@ def _normalize_temperature_tensor(
     )
     if temps.ndim > 2:
         raise ValueError(f"Temperature tensor must be 1D or 2D, got shape {temps.shape}.")
+    if temps.numel() == 0:
+        raise ValueError(
+            "Temperature must not be empty: the state is initialized at a "
+            "temperature even when n_steps=0."
+        )
 
     if temps.numel() == 1:
         # A single value
@@ -366,25 +370,22 @@ def integrate[T: SimState](  # noqa: C901
     Returns:
         T: Final state after integration
     """
-    if n_steps < 0:
-        raise ValueError(f"n_steps must be non-negative, got {n_steps}")
-    unit_system = UnitSystem.metal
-
-    initial_state: SimState = ts.initialize_state(system, model.device, model.dtype)
-    logger.info(
-        "integrate: n_systems=%d, n_steps=%d, integrator=%s",
-        initial_state.n_systems,
-        n_steps,
-        integrator,
-    )
-    dtype, device = initial_state.dtype, initial_state.device
-    if trajectory_reporter is not None:
-        trajectory_reporter = _configure_reporter(
-            trajectory_reporter,
-            properties=["kinetic_energy", "potential_energy", "temperature"],
-        )
     # close the trajectory files however the run ends, so a failed run can be retried
-    with trajectory_reporter or contextlib.nullcontext():
+    with contextlib.ExitStack() as stack:
+        if isinstance(trajectory_reporter, TrajectoryReporter):
+            stack.enter_context(trajectory_reporter)
+        if n_steps < 0:
+            raise ValueError(f"n_steps must be non-negative, got {n_steps}")
+        unit_system = UnitSystem.metal
+
+        initial_state: SimState = ts.initialize_state(system, model.device, model.dtype)
+        logger.info(
+            "integrate: n_systems=%d, n_steps=%d, integrator=%s",
+            initial_state.n_systems,
+            n_steps,
+            integrator,
+        )
+        dtype, device = initial_state.dtype, initial_state.device
         # at least one step's temperature, so n_steps=0 can still initialize the state
         kTs = _normalize_temperature_tensor(temperature, max(n_steps, 1), initial_state)
         kTs = kTs * unit_system.temperature
@@ -415,6 +416,15 @@ def integrate[T: SimState](  # noqa: C901
             initial_state, model, autobatcher=autobatcher
         )
 
+        # a reporter dict opens its files only now: in the default "w" mode that wipes
+        # them, which a call rejected above must not do
+        if isinstance(trajectory_reporter, dict):
+            trajectory_reporter = stack.enter_context(
+                _configure_reporter(
+                    trajectory_reporter,
+                    properties=["kinetic_energy", "potential_energy", "temperature"],
+                )
+            )
         initial_step = _determine_initial_step_for_integrate(trajectory_reporter)
 
         final_states: list[T] = []
@@ -641,7 +651,9 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             available and batch accordingly. If a InFlightAutoBatcher, the system
             will use the provided autobatcher, but will reset the max_iterations to
             max_steps // steps_between_swaps.
-        max_steps (int): Maximum number of total optimization steps
+        max_steps (int): Maximum number of total optimization steps. When resuming
+            from trajectory files, it counts from the first run's start, so systems
+            already at the limit (or ``max_steps=0``) take no step.
         steps_between_swaps: Number of steps to take before checking convergence
             and swapping out states.
         pbar (bool | dict[str, Any], optional): Show a progress bar over the systems,
@@ -666,19 +678,17 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     if convergence_fn is None:
         convergence_fn = generate_energy_convergence_fn(energy_tol=1e-3)
 
-    initial_state = ts.initialize_state(system, model.device, model.dtype)
-    logger.info(
-        "optimize: n_systems=%d, max_steps=%d, optimizer=%s",
-        initial_state.n_systems,
-        max_steps,
-        optimizer,
-    )
-    if trajectory_reporter is not None:
-        trajectory_reporter = _configure_reporter(
-            trajectory_reporter, properties=["potential_energy"]
-        )
     # close the trajectory files however the run ends, so a failed run can be retried
-    with trajectory_reporter or contextlib.nullcontext():
+    with contextlib.ExitStack() as stack:
+        if isinstance(trajectory_reporter, TrajectoryReporter):
+            stack.enter_context(trajectory_reporter)
+        initial_state = ts.initialize_state(system, model.device, model.dtype)
+        logger.info(
+            "optimize: n_systems=%d, max_steps=%d, optimizer=%s",
+            initial_state.n_systems,
+            max_steps,
+            optimizer,
+        )
         if isinstance(optimizer, Optimizer):
             init_fn, step_fn = OPTIM_REGISTRY[optimizer]
         elif (
@@ -730,6 +740,13 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             )
         autobatcher.load_states(state)
 
+        # a reporter dict opens its files only now: in the default "w" mode that wipes
+        # them, which a call rejected above must not do
+        if isinstance(trajectory_reporter, dict):
+            trajectory_reporter = stack.enter_context(
+                _configure_reporter(trajectory_reporter, properties=["potential_energy"])
+            )
+
         # Per-system next step, continuing the steps already on file when resuming
         step = torch.ones(state.n_systems, dtype=torch.long, device=state.device)
         if resumed_steps := _resumed_steps(trajectory_reporter):
@@ -778,27 +795,33 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                 if trajectory_reporter.filenames != active_filenames:
                     trajectory_reporter.reopen_trajectories(filenames=active_filenames)
 
+            stepped = False
             for _step in range(steps_between_swaps):
+                # systems outside the batch never step, so only the batch decides.
+                # Checked before stepping, so a batch that starts with no steps left
+                # (max_steps=0, or resumed at the limit) retires without taking one
+                if (step[active_og_sys_idx] > step_limit).all():
+                    break
                 if hasattr(state, "energy"):
                     last_energy = state.energy
                 state = step_fn(state=state, model=model, **optimizer_kwargs)
+                stepped = True
 
                 if trajectory_reporter:
                     trajectory_reporter.report(
                         state, step[active_og_sys_idx].tolist(), model=model
                     )
                 step[active_og_sys_idx] += 1
-                exceeded_max_steps = step > step_limit
-                # systems outside the batch never step, so only the batch decides
-                if exceeded_max_steps[active_og_sys_idx].all():
-                    break
 
-            if last_energy is None:
+            exceeded = step[active_og_sys_idx] > step_limit
+            if not stepped:  # convergence can't be judged without a step
+                convergence_tensor = torch.zeros_like(exceeded)
+            elif last_energy is None:
                 raise ValueError("last_energy cannot be None")
-            convergence_tensor = convergence_fn(state, last_energy)
+            else:
+                convergence_tensor = convergence_fn(state, last_energy)
             # Retire systems that exceeded max steps from the batch, counting the
             # groups that retire unconverged
-            exceeded = exceeded_max_steps[active_og_sys_idx]
             unconverged = _sum_per_system(
                 (exceeded & ~convergence_tensor).long(), state.group_idx, state.n_groups
             )
@@ -873,32 +896,6 @@ def static(
     Returns:
         list[dict[str, torch.Tensor]]: Maps of property names to tensors for all batches
     """
-    state: SimState = ts.initialize_state(system, model.device, model.dtype)
-    logger.info("static: n_systems=%d", state.n_systems)
-
-    properties = ["potential_energy"]
-    if model.compute_forces:
-        properties.append("forces")
-    if model.compute_stress:
-        properties.append("stress")
-    from_dict = isinstance(trajectory_reporter, dict)
-    if from_dict:
-        traj_dict = dict(copy.deepcopy(trajectory_reporter))
-        traj_dict["state_kwargs"] = {
-            "variable_atomic_numbers": True,
-            "variable_masses": True,
-            "save_forces": model.compute_forces,
-            **(traj_dict.get("state_kwargs") or {}),
-        }
-        trajectory_reporter = traj_dict
-    trajectory_reporter = _configure_reporter(
-        trajectory_reporter or {"filenames": None},
-        properties=properties,
-    )
-    # If forces are also a property, write them only from the property calculator
-    calculators = trajectory_reporter.prop_calculators.values()
-    if from_dict and any("forces" in calcs for calcs in calculators):
-        trajectory_reporter.state_kwargs["save_forces"] = False
 
     @dataclass(kw_only=True)
     class StaticState(SimState):
@@ -909,17 +906,45 @@ def static(
         _atom_attributes: ClassVar[set[str]] = {"forces"}
         _system_attributes: ClassVar[set[str]] = {"energy", "stress"}
 
-    all_props: list[dict[str, torch.Tensor]] = []
-    og_filenames = trajectory_reporter.filenames
-
-    tqdm_pbar = (
-        _progress_bar(pbar, total=state.n_systems, desc="Static") if autobatcher else None
-    )
-
     # close the trajectory files however the run ends, so a failed run can be retried
-    with trajectory_reporter:
+    with contextlib.ExitStack() as stack:
+        if isinstance(trajectory_reporter, TrajectoryReporter):
+            stack.enter_context(trajectory_reporter)
+        state: SimState = ts.initialize_state(system, model.device, model.dtype)
+        logger.info("static: n_systems=%d", state.n_systems)
         batch_iterator = _configure_batches_iterator(
             state, model, autobatcher=autobatcher
+        )
+
+        if not isinstance(trajectory_reporter, TrajectoryReporter):
+            properties = ["potential_energy"]
+            if model.compute_forces:
+                properties.append("forces")
+            if model.compute_stress:
+                properties.append("stress")
+            reporter_dict = dict(trajectory_reporter or {"filenames": None})
+            reporter_dict["state_kwargs"] = {
+                "variable_atomic_numbers": True,
+                "variable_masses": True,
+                "save_forces": model.compute_forces,
+                **(reporter_dict.get("state_kwargs") or {}),
+            }
+            # a reporter dict opens its files only now: in the default "w" mode that
+            # wipes them, which a call rejected above must not do
+            trajectory_reporter = stack.enter_context(
+                _configure_reporter(reporter_dict, properties=properties)
+            )
+            # If forces are also a property, write them only from the property calculator
+            calculators = trajectory_reporter.prop_calculators.values()
+            if any("forces" in calcs for calcs in calculators):
+                trajectory_reporter.state_kwargs["save_forces"] = False
+
+        all_props: list[dict[str, torch.Tensor]] = []
+        og_filenames = trajectory_reporter.filenames
+        tqdm_pbar = (
+            _progress_bar(pbar, total=state.n_systems, desc="Static")
+            if autobatcher
+            else None
         )
         original_indices: list[int] = []
         for sub_state, system_indices in batch_iterator:

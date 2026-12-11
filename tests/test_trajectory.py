@@ -574,10 +574,20 @@ def test_multi_batch_reporter(
 
     reporter.close()
     assert calls == [2] * 5
-    # systems can't share a file, whether named at init or when reopening
+    # systems can't share a file, whether named at init or when reopening, as a str
+    # or a Path, with ".." segments or as a relative and an absolute path
+    batch0 = tmp_path / "batch0.hdf5"
+    spellings = (
+        str(batch0),
+        tmp_path / "sub" / ".." / batch0.name,
+        os.path.relpath(batch0),
+    )
     for open_duplicates in (TrajectoryReporter, reporter.reopen_trajectories):
-        with pytest.raises(ValueError, match="All filenames must be unique"):
-            open_duplicates([tmp_path / "batch0.hdf5", str(tmp_path / "batch0.hdf5")])
+        for spelling in spellings:
+            with pytest.raises(ValueError, match="All filenames must be unique"):
+                open_duplicates([batch0, spelling])
+    with TorchSimTrajectory(batch0) as traj:  # rejected before any file was opened
+        assert len(traj) == 5
     # one step per system, also when no files are written
     in_memory = TrajectoryReporter(None, prop_calculators=prop_calculators)
     with pytest.raises(ValueError, match=r"Number of steps \(1\) doesn't match"):
@@ -848,6 +858,12 @@ def test_integrate_append_to_trajectory(
     assert_positions_steps(traj_files, range(6))
     _run_integrate(state, lj_model, traj_files, n_steps=7, mode="a")
     assert_positions_steps(traj_files, range(13))  # 5 + 7 steps
+    # a "w" reporter starts over, and continues once the caller reopened its files
+    reporter = ts.TrajectoryReporter(traj_files, state_frequency=1)
+    state = _integrate(si_double_sim_state, lj_model, reporter, 3)
+    reporter.reopen_trajectories(traj_files)
+    _integrate(state, lj_model, reporter, 4)
+    assert_positions_steps(traj_files, range(8))  # 3 + 4 steps
 
 
 @pytest.fixture

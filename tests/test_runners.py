@@ -17,6 +17,7 @@ from tests.conftest import DEVICE, DTYPE
 from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
 from torch_sim.integrators.md import MDState, TimeArg
 from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.properties.correlations import VelocityAutoCorrelation
 from torch_sim.runners import _unit_kwargs
 from torch_sim.state import SimState
 from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
@@ -196,6 +197,9 @@ def test_integrate_double_nvt_multiple_temperatures(
     # (n_systems, n_steps) is the wrong way around
     with pytest.raises(ValueError, match="first dimension must be n_steps"):
         integrate(temperature=temperatures.T, autobatcher=batcher)
+    # even without steps, the state is initialized at a temperature
+    with pytest.raises(ValueError, match="Temperature must not be empty"):
+        integrate(temperature=temperatures[:0], n_steps=0)
 
     # n_steps == n_systems: 1D temperatures are per system, 2D are (n_steps, n_systems)
     init, real_step = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator.nvt_langevin]
@@ -769,53 +773,88 @@ def test_failed_runs_close_trajectory_files(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A run failing in setup or midway closes its trajectory files and rejects
-    negative n_steps."""
+    """A run failing in setup or midway closes the caller's reporter. A reporter dict
+    opens its files after setup, so a rejected call leaves an earlier run's files
+    intact, and its stateful calculators stay the caller's objects.
+    """
 
     def out_of_memory(*_args: object, **_kwargs: object) -> NoReturn:
         raise RuntimeError("out of memory")
 
-    md_init, _ = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator.nve]
+    nve = ts.Integrator.nve
+    md_init, _ = ts.integrators.INTEGRATOR_REGISTRY[nve]
     opt_init, opt_step = ts.optimizers.OPTIM_REGISTRY[ts.Optimizer.fire]
     md_kwargs = {"n_steps": 2, "temperature": 300.0, "timestep": 0.001}
-    runs: dict[str, tuple[Callable[..., object], str]] = {
+    integrate = functools.partial(ts.integrate, **md_kwargs)
+    # run, error message, whether it fails in setup (before a reporter dict is opened)
+    runs: dict[str, tuple[Callable[..., object], str, bool]] = {
+        "integrate_negative_steps": (
+            functools.partial(integrate, integrator=nve, n_steps=-1),
+            "n_steps must be non-negative, got -1",
+            True,
+        ),
         "integrate_setup": (
-            functools.partial(ts.integrate, integrator=(md_init,), **md_kwargs),
+            functools.partial(integrate, integrator=(md_init,)),
             "integrator must be key from Integrator",
+            True,
         ),
         "integrate_step": (
-            functools.partial(
-                ts.integrate, integrator=(md_init, out_of_memory), **md_kwargs
-            ),
+            functools.partial(integrate, integrator=(md_init, out_of_memory)),
             "out of memory",
+            False,
         ),
         "optimize_init": (  # runs before the first step, during setup
             functools.partial(ts.optimize, optimizer=(out_of_memory, opt_step)),
             "out of memory",
+            True,
         ),
         "optimize_step": (
             functools.partial(ts.optimize, optimizer=(opt_init, out_of_memory)),
             "out of memory",
+            False,
         ),
-        "static": (ts.static, "out of memory"),
+        "static_setup": (  # the state exceeds the memory limit
+            functools.partial(
+                ts.static,
+                autobatcher=BinningAutoBatcher(
+                    lj_model, memory_scales_with="n_atoms", max_memory_scaler=1.0
+                ),
+            ),
+            "is greater than max_metric",
+            True,
+        ),
+        "static_forward": (ts.static, "out of memory", False),
     }
-    for name, (run, match) in runs.items():
-        if name == "static":
+    errors = (RuntimeError, ValueError)
+    for name, (run, match, in_setup) in runs.items():
+        if name == "static_forward":
             monkeypatch.setattr(lj_model, "forward", out_of_memory)
         reporter = TrajectoryReporter(tmp_path / f"{name}.h5", state_frequency=1)
-        with pytest.raises((RuntimeError, ValueError), match=match):
+        with pytest.raises(errors, match=match):
             run(ar_supercell_sim_state, lj_model, trajectory_reporter=reporter)
         assert not any(traj.is_open for traj in reporter.trajectories), name
+        if not in_setup:
+            continue
 
-    with pytest.raises(ValueError, match="n_steps must be non-negative, got -1"):
-        ts.integrate(
+        vacf = VelocityAutoCorrelation(window_size=2, device=DEVICE)
+        reporter_dict = {
+            "filenames": tmp_path / f"{name}_earlier.h5",
+            "state_frequency": 1,
+            "prop_calculators": {1: {"vacf": vacf}},
+        }
+        reporter_keys = set(reporter_dict)
+        integrate(
             ar_supercell_sim_state,
             lj_model,
-            integrator=ts.Integrator.nve,
-            n_steps=-1,
-            temperature=300.0,
-            timestep=0.001,
+            integrator=nve,
+            trajectory_reporter=reporter_dict,
         )
+        assert vacf.window_count == 1, name  # sampled at steps 0, 1 and 2
+        with pytest.raises(errors, match=match):
+            run(ar_supercell_sim_state, lj_model, trajectory_reporter=reporter_dict)
+        assert set(reporter_dict) == reporter_keys
+        with TorchSimTrajectory(reporter_dict["filenames"]) as traj:
+            assert traj.get_steps("positions").tolist() == [0, 1, 2], name
 
 
 @pytest.mark.parametrize("mode", ["w", "a"])
@@ -872,7 +911,8 @@ def test_optimize_resumes_with_partial_batch(
     unconverged: str,
 ) -> None:
     """Resuming with only some systems in flight reports to just their files, and
-    warns how many systems or groups ran out of steps.
+    warns how many systems or groups ran out of steps. max_steps counts from the
+    first run, so max_steps=0 and a run resumed at the limit take no step.
     """
     n_systems = 4
     systems = ts.concatenate_states([ar_supercell_sim_state] * n_systems)
@@ -889,7 +929,8 @@ def test_optimize_resumes_with_partial_batch(
     never_converged = lambda state, _energy: torch.zeros(  # noqa: E731
         state.n_systems, dtype=torch.bool, device=state.device
     )
-    for max_steps, mode in ((10, "w"), (20, "a")):  # the second call resumes
+    # the last two calls resume, the last one already at the limit
+    for max_steps, mode in ((0, "w"), (10, "w"), (20, "a"), (20, "a")):
         autobatcher = InFlightAutoBatcher(  # 2 of 4 systems fit
             lj_model,
             memory_scales_with="n_atoms",
@@ -897,7 +938,7 @@ def test_optimize_resumes_with_partial_batch(
         )
         match = rf"{unconverged} reached the maximum number of steps \({max_steps}\)"
         with pytest.warns(UserWarning, match=match):
-            ts.optimize(
+            final_state = ts.optimize(
                 systems,
                 lj_model,
                 optimizer=ts.Optimizer.fire,
@@ -912,9 +953,12 @@ def test_optimize_resumes_with_partial_batch(
                 },
             )
 
-    for filename in filenames:
-        with TorchSimTrajectory(filename, mode="r") as traj:
-            assert traj.get_steps("positions").tolist() == list(range(21))
+        if max_steps == 0:
+            assert torch.equal(final_state.positions, systems.positions)
+        for filename in filenames:
+            with TorchSimTrajectory(filename, mode="r") as traj:
+                steps = traj.get_steps("positions").tolist()
+            assert steps == list(range(max_steps + 1))
 
 
 FRECHET = {"cell_filter": ts.CellFilter.frechet}
