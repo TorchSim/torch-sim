@@ -651,10 +651,10 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             available and batch accordingly. If a InFlightAutoBatcher, the system
             will use the provided autobatcher, but will clear its max_iterations,
             since max_steps alone caps the steps.
-        max_steps (int): Maximum number of total optimization steps, rounded down to
-            a multiple of steps_between_swaps (but not to 0). When resuming from
-            trajectory files, it counts from the first run's start, so systems
-            already at the limit (or ``max_steps=0``) take no step.
+        max_steps (int): Maximum number of total optimization steps per system. The
+            last swap is cut short to stop there. When resuming from trajectory
+            files, it counts from the first run's start, so systems already at the
+            limit (or ``max_steps=0``) take no step.
         steps_between_swaps: Number of steps to take before checking convergence
             and swapping out states.
         pbar (bool | dict[str, Any], optional): Show a progress bar over the systems,
@@ -705,10 +705,6 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                 f"(init_func, step_func), got {optimizer_type}"
             )
 
-        # systems run whole swaps, so the limit is max_steps rounded down to a multiple
-        # of steps_between_swaps, unless that leaves no step at all
-        whole_swaps = max(max_steps // steps_between_swaps, 1) * steps_between_swaps
-        step_limit = min(max_steps, whole_swaps)
         autobatcher = _configure_in_flight_autobatcher(
             initial_state, model, autobatcher=autobatcher
         )
@@ -801,7 +797,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                 # Checked before stepping, so no system steps past the limit: the
                 # batch stops for the swap that retires a system out of steps, also one
                 # that starts with none left (max_steps=0, or resumed at the limit)
-                if (step[active_og_sys_idx] > step_limit).any():
+                if (step[active_og_sys_idx] > max_steps).any():
                     break
                 if hasattr(state, "energy"):
                     last_energy = state.energy
@@ -816,7 +812,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
 
             # a group steps as one, so it is out of steps once any of its systems is
             out_of_steps = _sum_per_system(
-                (step[active_og_sys_idx] > step_limit).long(),
+                (step[active_og_sys_idx] > max_steps).long(),
                 state.group_idx,
                 state.n_groups,
             )
