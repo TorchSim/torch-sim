@@ -13,6 +13,7 @@ from torch_sim.integrators.md import (
     NoseHooverChain,
     TimeArg,
     _chain_energy,
+    _continue_chain,
     _init_md_state,
     _kinetic_energy,
     _per_atom,
@@ -203,7 +204,10 @@ def nvt_nose_hoover_init(
     coupling the system to a chain of thermostats. The integration scheme is
     time-reversible and conserves an extended energy quantity.
 
-    To seed the RNG set ``state.rng = seed`` before calling.
+    A ``state`` that is already an ``NVTNoseHooverState``, e.g. the result of an
+    earlier run, keeps the positions and momenta of its chain, so the run continues
+    as if it had not been interrupted. To seed the RNG set ``state.rng = seed``
+    before calling.
 
     Args:
         state: Initial system state as SimState
@@ -233,6 +237,8 @@ def nvt_nose_hoover_init(
     chain = nose_hoover_chain_init(
         momentum_conserving_dof(state), kT_tensor, tau_tensor, chain_length
     )
+    if isinstance(state, NVTNoseHooverState):
+        chain = _continue_chain(chain, state.chain)
     nh_state = NVTNoseHooverState.from_state(
         state,
         momenta=momenta,

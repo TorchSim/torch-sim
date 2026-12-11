@@ -342,6 +342,12 @@ def integrate[T: SimState](  # noqa: C901
 ) -> T:
     """Simulate a system using a model and integrator.
 
+    A state returned by an earlier call with the same integrator continues that run:
+    its momenta, thermostat and barostat variables and random stream carry over,
+    while ``temperature``, ``timestep`` and the kwargs are those of the new call.
+    With an autobatcher, batches after the first get new random seeds on each call,
+    so a stochastic integrator then continues with different noise.
+
     Args:
         system (StateLike): Input system to simulate
         model (ModelInterface): Neural network model module
