@@ -14,34 +14,22 @@ References:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
+from nvalchemiops.neighbors.neighbor_utils import estimate_max_neighbors
+from nvalchemiops.torch.interactions.dispersion import D3Parameters
+from nvalchemiops.torch.interactions.dispersion import dftd3 as nvalchemiops_dftd3
 
 from torch_sim import transforms
 from torch_sim._duecredit import dcite
-from torch_sim.models.interface import ModelInterface, _warn_import_failure
+from torch_sim.models.interface import ModelInterface
 from torch_sim.neighbors import torchsim_nl
 from torch_sim.units import UnitConversion
 
 
-try:
-    from nvalchemiops.neighbors.neighbor_utils import estimate_max_neighbors
-    from nvalchemiops.torch.interactions.dispersion import dftd3 as nvalchemiops_dftd3
-except ImportError as exc:
-    _warn_import_failure("nvalchemiops")
-
-    def _raise_import_error(*_a: Any, _err: ImportError = exc, **_kw: Any) -> Any:
-        """Raise the nvalchemiops import error when any of its names is used."""
-        raise _err
-
-    nvalchemiops_dftd3 = estimate_max_neighbors = _raise_import_error
-
-
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from nvalchemiops.torch.interactions.dispersion import D3Parameters
 
     from torch_sim.state import SimState
 
@@ -55,6 +43,10 @@ class D3DispersionModel(ModelInterface):
     ``nvalchemiops`` Warp GPU/CPU kernels.  All user-facing quantities are in
     metal units (Angstrom / eV); unit conversion to and from atomic units
     (Bohr / Hartree) is handled internally.
+
+    The kernels accumulate energy, forces and virial in single precision whatever
+    the dtype of the positions, so results are accurate to about 1e-7 relative
+    also when ``dtype`` is ``torch.float64``.
 
     Functional-dependent BJ damping parameters (``a1``, ``a2``, ``s8``, ``s6``)
     can be looked up from the canonical parameter table:
@@ -130,8 +122,8 @@ class D3DispersionModel(ModelInterface):
             **_kwargs: Unused; accepted for interface compatibility.
 
         Returns:
-            dict with ``"energy"`` [n_systems], ``"forces"`` [n_atoms, 3],
-            and (if ``compute_stress``) ``"stress"`` [n_systems, 3, 3].
+            dict with ``"energy"`` [n_systems], (if ``compute_forces``) ``"forces"``
+            [n_atoms, 3], and (if ``compute_stress``) ``"stress"`` [n_systems, 3, 3].
         """
         nl_kwargs = {}
         if self.neighbor_list_fn is torchsim_nl and not bool(state.pbc.any()):
@@ -172,9 +164,10 @@ class D3DispersionModel(ModelInterface):
         )
 
         results: dict[str, torch.Tensor] = {
-            "energy": (d3_out[0] * UnitConversion.Hartree_to_eV).to(self._dtype).detach(),
-            "forces": (d3_out[1] * _FORCE_CONV).to(self._dtype).detach(),
+            "energy": (d3_out[0] * UnitConversion.Hartree_to_eV).to(self._dtype).detach()
         }
+        if self._compute_forces:  # the kernel always computes them
+            results["forces"] = (d3_out[1] * _FORCE_CONV).to(self._dtype).detach()
         if self._compute_stress:
             # d3_out[-1] is the virial, only returned with compute_virial=True.
             volumes = state.volume[:, None, None]

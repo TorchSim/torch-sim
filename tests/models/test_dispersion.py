@@ -20,9 +20,7 @@ if TYPE_CHECKING:
 
 
 try:
-    from nvalchemiops.torch.interactions.dispersion import D3Parameters
-
-    from torch_sim.models.dispersion import D3DispersionModel
+    from torch_sim.models.dispersion import D3DispersionModel, D3Parameters
 except (ImportError, OSError, RuntimeError) as exc:
     pytest.skip(f"nvalchemiops not installed: {exc}", allow_module_level=True)
 
@@ -118,15 +116,15 @@ def test_d3_forces_and_stress_match_energy_derivatives() -> None:
     cn_ref = 4.0 * torch.rand(shape, generator=gen, device=DEVICE)
     cn_ref = 0.5 * (cn_ref + cn_ref.permute(1, 0, 3, 2))
 
-    model = D3DispersionModel(
+    make_model = functools.partial(
+        D3DispersionModel,
         **PBE_BJ,
         d3_params=D3Parameters(rcov=rcov, r4r2=r4r2, c6ab=c6ab, cn_ref=cn_ref),
         cutoff=6.0,
         device=DEVICE,
         dtype=DTYPE,
-        compute_forces=True,
-        compute_stress=True,
     )
+    model = make_model(compute_forces=True, compute_stress=True)
 
     out = model(state)
     torch.testing.assert_close(
@@ -136,6 +134,13 @@ def test_d3_forces_and_stress_match_energy_derivatives() -> None:
     # the ~0.015 eV/A forces to ~5e-7
     forces = finite_difference_forces(model, state, step=1e-2)
     torch.testing.assert_close(out["forces"], forces, rtol=0, atol=2e-6)
+
+    # each output can be switched off on its own
+    for flags in ((False, True), (True, False), (False, False)):
+        part = make_model(compute_forces=flags[0], compute_stress=flags[1])(state)
+        assert ("forces" in part, "stress" in part) == flags
+        for key, value in part.items():
+            assert torch.equal(value, out[key])
 
 
 def test_d3_outputs(d3_model: D3DispersionModel) -> None:
