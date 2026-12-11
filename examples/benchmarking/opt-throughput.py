@@ -14,11 +14,11 @@ Relaxes a random sample of WBM structures using torch-sim's LBFGS or FIRE
 optimizer with a batched MACE model and reports throughput
 in structures per minute.
 
-Results are saved to benchmark_results/opt-<model>-<optimizer>-<timestamp>.csv.
+Results are saved to benchmark_results/opt-mace-<optimizer>_<timestamp>.csv.
 
 Example:
     uv run --with ".[mace]" examples/benchmarking/opt-throughput.py \
-        --model mace --optimizer lbfgs --n-structures 50
+        --optimizer lbfgs --n-structures 50
 """
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ import gc
 import json
 import os
 import time
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -41,23 +40,14 @@ import torch_sim as ts
 if TYPE_CHECKING:
     from ase import Atoms
 
-    from torch_sim.typing import MemoryScaling
 
-
-TEMPERATURE = 300.0
-MAX_ATOMS = {"mace": 5000}
+MODEL_NAME = "mace"
 
 
 def parse_args() -> argparse.Namespace:
     """Parse CLI arguments."""
     parser = argparse.ArgumentParser(
         description="Optimization throughput benchmark on WBM structures."
-    )
-    parser.add_argument(
-        "--model",
-        choices=["mace"],
-        default="mace",
-        help="Model to use.",
     )
     parser.add_argument(
         "--model-path",
@@ -96,7 +86,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--cell-filter",
-        choices=["frechet", "exp", "none"],
+        choices=["frechet", "unit", "none"],
         default="frechet",
         help="Cell filter for variable-cell relaxation. Use 'none' for fixed cell.",
     )
@@ -114,8 +104,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-atoms",
         type=int,
-        default=None,
-        help="Max atoms per batch (overrides per-model default).",
+        default=5000,
+        help="Max atoms per batch.",
     )
     parser.add_argument(
         "--skip-ase",
@@ -174,13 +164,13 @@ def run_ase_optimization(
     f_max: float,
 ) -> dict[str, Any]:
     """Run sequential ASE relaxation. Returns timing + convergence metrics."""
-    from ase.filters import ExpCellFilter, FrechetCellFilter
+    from ase.filters import FrechetCellFilter, UnitCellFilter
     from ase.optimize import FIRE, LBFGS
 
     ase_optimizer_cls = LBFGS if optimizer_name == "lbfgs" else FIRE
     cell_filter_cls = {
         "frechet": FrechetCellFilter,
-        "exp": ExpCellFilter,
+        "unit": UnitCellFilter,
         "none": None,
     }[cell_filter_name]
 
@@ -191,50 +181,32 @@ def run_ase_optimization(
         atoms.calc = calculator
         system: Any = cell_filter_cls(atoms) if cell_filter_cls is not None else atoms
         opt = ase_optimizer_cls(system, logfile=os.devnull)
-        opt.run(fmax=f_max, steps=max_steps)
-        if opt.get_number_of_steps() < max_steps:
-            converged += 1
+        converged += bool(opt.run(fmax=f_max, steps=max_steps))
     return _throughput_metrics(len(structures), converged, time.perf_counter() - t0)
 
 
 def load_model(
-    model_type: str,
-    model_path: str | None,
-    device: torch.device,
-    dtype: torch.dtype,
-) -> tuple[Any, Any, MemoryScaling]:
-    """Return (torchsim_model, ase_calculator, memory_scales_with).
+    model_path: str | None, device: torch.device, dtype: torch.dtype
+) -> tuple[Any, Any]:
+    """Return (torchsim_model, ase_calculator)."""
+    from mace.calculators.foundations_models import download_mace_mp_checkpoint, mace_mp
 
-    memory_scales_with is model-dependent: MACE uses a radial cutoff, so
-    n_atoms_x_density is the right proxy.
-    """
-    dtype_str = str(dtype).split(".")[-1]
-    if model_type == "mace":
-        from mace.calculators.foundations_models import (
-            download_mace_mp_checkpoint,
-            mace_mp,
-        )
+    from torch_sim.models.mace import MaceModel
 
-        from torch_sim.models.mace import MaceModel
-
-        path = model_path or "small-0b"  # MACE-MP-0b small
-        local_path = download_mace_mp_checkpoint(path)
-        model = MaceModel(model=local_path, device=device, dtype=dtype, enable_cueq=False)
-        calculator = mace_mp(
-            model=local_path,
-            device=str(device),
-            default_dtype=dtype_str,
-            dispersion=False,
-        )
-        return model, calculator, "n_atoms_x_density"
-
-    raise ValueError(f"Unknown model type: {model_type}")
+    local_path = model_path or download_mace_mp_checkpoint("small-0b")  # MACE-MP-0b small
+    model = MaceModel(model=local_path, device=device, dtype=dtype, enable_cueq=False)
+    calculator = mace_mp(
+        model=local_path,
+        device=str(device),
+        default_dtype=str(dtype).removeprefix("torch."),
+        dispersion=False,
+    )
+    return model, calculator
 
 
 def run_torchsim_optimization(
     sim_state: Any,
     model: Any,
-    memory_scales_with: MemoryScaling,
     optimizer_name: str,
     cell_filter_name: str,
     max_steps: int,
@@ -243,14 +215,14 @@ def run_torchsim_optimization(
 ) -> dict[str, Any]:
     """Run batched optimization and return timing + convergence metrics."""
     autobatcher = ts.InFlightAutoBatcher(
-        model=model,
-        memory_scales_with=memory_scales_with,
-        max_memory_scaler=max_atoms,
+        model=model, memory_scales_with="n_atoms", max_memory_scaler=max_atoms
     )
-
-    init_kwargs: dict[str, Any] = {}
-    if cell_filter_name != "none":
-        init_kwargs["cell_filter"] = ts.CellFilter[cell_filter_name]
+    relax_cell = cell_filter_name != "none"
+    init_kwargs = {"cell_filter": ts.CellFilter[cell_filter_name]} if relax_cell else None
+    # same stopping criterion as ASE, whose cell filters also converge the cell forces
+    convergence_fn = ts.generate_force_convergence_fn(
+        force_tol=f_max, include_cell_forces=relax_cell
+    )
 
     t0 = time.perf_counter()
     final_state = ts.optimize(
@@ -258,19 +230,17 @@ def run_torchsim_optimization(
         model=model,
         optimizer=ts.Optimizer[optimizer_name],
         max_steps=max_steps,
-        convergence_fn=ts.generate_force_convergence_fn(force_tol=f_max),
+        convergence_fn=convergence_fn,
         steps_between_swaps=5,
         autobatcher=autobatcher,
-        init_kwargs=init_kwargs or None,
+        init_kwargs=init_kwargs,
     )
+    if model.device.type == "cuda":
+        torch.cuda.synchronize()
     elapsed = time.perf_counter() - t0
 
-    final_states = final_state.split()
-    converged = sum(
-        float(torch.linalg.norm(model(state)["forces"], dim=1).max()) <= f_max
-        for state in final_states
-    )
-    return _throughput_metrics(len(final_states), converged, elapsed)
+    n_converged = int(convergence_fn(final_state).sum())
+    return _throughput_metrics(final_state.n_systems, n_converged, elapsed)
 
 
 def _save_and_print(results: list[dict[str, Any]], tag: str) -> None:
@@ -278,7 +248,7 @@ def _save_and_print(results: list[dict[str, Any]], tag: str) -> None:
     df = pd.DataFrame(results)
     os.makedirs("benchmark_results", exist_ok=True)
     timestamp = time.strftime("%Y%m%d-%H%M%S")
-    csv_path = Path(f"benchmark_results/{tag}_{timestamp}.csv")
+    csv_path = f"benchmark_results/{tag}_{timestamp}.csv"
     df.to_csv(csv_path, index=False)
     print(f"\nResults saved to {csv_path}")
     print(df.to_string(index=False))
@@ -289,11 +259,10 @@ def main() -> None:
     """Entry point."""
     args = parse_args()
     device = torch.device(args.device)
-    dtype = torch.float64 if args.dtype == "float64" else torch.float32
-    max_atoms = args.max_atoms or MAX_ATOMS.get(args.model, 3000)
+    dtype = getattr(torch, args.dtype)
 
     print(
-        f"Optimization throughput: {args.model} / {args.optimizer} "
+        f"Optimization throughput: {MODEL_NAME} / {args.optimizer} "
         f"on {args.n_structures} WBM structures ({device}, {args.dtype})"
     )
 
@@ -313,10 +282,8 @@ def main() -> None:
 
     ase_metrics: dict[str, Any] = {}
     clear_gpu_memory()
-    print(f"Loading {args.model} model...")
-    model, calculator, memory_scales_with = load_model(
-        args.model, args.model_path, device, dtype
-    )
+    print(f"Loading {MODEL_NAME} model...")
+    model, calculator = load_model(args.model_path, device, dtype)
 
     if not args.skip_ase:
         n_ase = min(args.ase_n_structures, len(structures))
@@ -345,12 +312,11 @@ def main() -> None:
     ts_metrics = run_torchsim_optimization(
         sim_state=sim_state,
         model=model,
-        memory_scales_with=memory_scales_with,
         optimizer_name=args.optimizer,
         cell_filter_name=args.cell_filter,
         max_steps=args.max_steps,
         f_max=args.f_max,
-        max_atoms=max_atoms,
+        max_atoms=args.max_atoms,
     )
     print(
         f"  torch-sim: {ts_metrics['n_converged']}/{ts_metrics['n_relaxed']} converged "
@@ -363,7 +329,7 @@ def main() -> None:
         print(f"  Speedup vs ASE: {speedup}x")
 
     row = {
-        "model": args.model,
+        "model": MODEL_NAME,
         "optimizer": args.optimizer,
         "cell_filter": args.cell_filter,
         "dtype": args.dtype,
@@ -383,7 +349,7 @@ def main() -> None:
     del model
     clear_gpu_memory()
 
-    _save_and_print([row], f"opt-{args.model}-{args.optimizer}")
+    _save_and_print([row], f"opt-{MODEL_NAME}-{args.optimizer}")
 
 
 if __name__ == "__main__":

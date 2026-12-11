@@ -1,6 +1,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
+#   "ase",
 #   "matbench-discovery",
 #   "mp-api",
 #   "numpy",
@@ -21,7 +22,6 @@ Example:
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import os
 import random
@@ -34,13 +34,12 @@ import torch
 import torch_sim as ts
 
 
-# backend name -> (module, function), imported lazily since some need optional deps
 NL_BACKENDS = {
-    "torch_linked_cell": ("torch_sim.neighbors.torch_nl", "torch_nl_linked_cell"),
-    "torch_n2": ("torch_sim.neighbors.torch_nl", "torch_nl_n2"),
-    "vesin": ("torch_sim.neighbors.vesin", "vesin_nl_ts"),
-    "alchemi_n2": ("torch_sim.neighbors.alchemiops", "alchemiops_nl_n2"),
-    "alchemi_cell": ("torch_sim.neighbors.alchemiops", "alchemiops_nl_cell_list"),
+    "torch_linked_cell": ts.neighbors.torch_nl_linked_cell,
+    "torch_n2": ts.neighbors.torch_nl_n2,
+    "vesin": ts.neighbors.vesin_nl_ts,
+    "alchemi_n2": ts.neighbors.alchemiops_nl_n2,
+    "alchemi_cell": ts.neighbors.alchemiops_nl_cell_list,
 }
 DEFAULT_CUTOFF = 5.0
 
@@ -105,6 +104,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--n-structures must be > 0")
     if parsed_args.cutoff <= 0:
         parser.error("--cutoff must be > 0")
+    if parsed_args.n_repeats < 1:
+        parser.error("--n-repeats must be >= 1")
     return parsed_args
 
 
@@ -170,19 +171,6 @@ def _sample_wbm_structures(n_structures: int, seed: int) -> list[Any]:
     return [all_atoms[int(idx)] for idx in sampled_indices.tolist()]
 
 
-def load_public_structures(
-    source: str,
-    n_structures: int,
-    seed: int,
-) -> list[Any]:
-    """Load random structures from the requested public source."""
-    if source == "mp":
-        return _sample_mp_structures(n_structures=n_structures, seed=seed)
-    if source == "wbm":
-        return _sample_wbm_structures(n_structures=n_structures, seed=seed)
-    raise ValueError(f"Unsupported source: {source}")
-
-
 def _benchmark_backend(
     backend: str,
     positions: torch.Tensor,
@@ -194,11 +182,10 @@ def _benchmark_backend(
     device: str,
 ) -> dict[str, Any]:
     """Time one backend, or record why it was skipped if it is unavailable."""
-    module_name, fn_name = NL_BACKENDS[backend]
+    nl_fn = NL_BACKENDS[backend]
     n_atoms = positions.shape[0]
     is_cuda = device.startswith("cuda")
-    try:  # optional backends raise on import or on the first (warm-up) call
-        nl_fn = getattr(importlib.import_module(module_name), fn_name)
+    try:  # warm-up call, raises ImportError if the backend's optional package is missing
         nl_fn(positions, cell, pbc, cutoff, system_idx)
     except ImportError as exc:
         return {"nl_backend": backend, "skipped": str(exc)}
@@ -220,25 +207,20 @@ def _benchmark_backend(
         "nl_backend": backend,
         "n_pairs": int(mapping.shape[1]),
         "trimmed_mean_nl_s": round(trimmed_mean_s, 6),
-        "timings_s": [round(t, 6) for t in timings],
+        "timings_s": [round(timing, 6) for timing in timings],
         "atoms_per_s": round(n_atoms / trimmed_mean_s, 1) if trimmed_mean_s > 0 else 0,
     }
 
 
 def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     """Run benchmarks for all requested backends and return compact metrics."""
-    torch_dtype = torch.float64 if args.dtype == "float64" else torch.float32
-
+    sample = _sample_mp_structures if args.source == "mp" else _sample_wbm_structures
     wall_start = time.perf_counter()
-    structures = load_public_structures(
-        source=args.source,
-        n_structures=args.n_structures,
-        seed=args.seed,
-    )
+    structures = sample(n_structures=args.n_structures, seed=args.seed)
     load_s = time.perf_counter() - wall_start
 
     state = ts.initialize_state(
-        structures, device=torch.device(args.device), dtype=torch_dtype
+        structures, device=torch.device(args.device), dtype=getattr(torch, args.dtype)
     )
     results = [
         _benchmark_backend(

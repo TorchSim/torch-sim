@@ -2,7 +2,6 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #   "ase",
-#   "pymatgen",
 # ]
 # ///
 """Scaling benchmarks for static, relax, NVE, and NVT.
@@ -10,8 +9,6 @@
 Example:
     uv run --with ".[mace]" examples/benchmarking/scaling.py
 """
-
-# %%
 
 import os
 import time
@@ -21,15 +18,14 @@ from typing import Any
 import torch
 from ase.build import bulk
 from mace.calculators.foundations_models import mace_mp
-from pymatgen.io.ase import AseAtomsAdaptor
 
 import torch_sim as ts
 from torch_sim.models.mace import MaceModel
 from torch_sim.telemetry import configure_logging, get_logger
 
 
-configure_logging(log_file="8_benchmarking.log")
-log = get_logger(name="8_benchmarking")
+configure_logging(log_file="scaling.log")
+log = get_logger(name="scaling")
 
 SMOKE_TEST = os.getenv("CI") is not None
 
@@ -75,11 +71,10 @@ def load_mace_model(device: torch.device) -> MaceModel:
 
 def time_runs(
     label: str, n_structures_list: list[int], run: Callable[[list[Any]], object]
-) -> list[float]:
-    """Time run() on n copies of the base structure for each n; return timings."""
-    times: list[float] = []
-    for n in n_structures_list:
-        structures = [base_structure] * n
+) -> None:
+    """Time run() on n copies of the base structure for each n and log the timings."""
+    for n_structures in n_structures_list:
+        structures = [mgo_atoms] * n_structures
         if device.type == "cuda":
             torch.cuda.synchronize()
         t0 = time.perf_counter()
@@ -87,9 +82,7 @@ def time_runs(
         if device.type == "cuda":
             torch.cuda.synchronize()
         elapsed = time.perf_counter() - t0
-        times.append(elapsed)
-        log.info(f"  n={n} {label}_time={elapsed:.6f}s")
-    return times
+        log.info(f"  n={n_structures} {label}_time={elapsed:.6f}s")
 
 
 def md_run(integrator: ts.Integrator) -> Callable[[list[Any]], object]:
@@ -106,8 +99,7 @@ def md_run(integrator: ts.Integrator) -> Callable[[list[Any]], object]:
 
 
 # Setup
-mgo_ase = bulk(name="MgO", crystalstructure="rocksalt", a=4.21, cubic=True)
-base_structure = AseAtomsAdaptor.get_structure(atoms=mgo_ase)
+mgo_atoms = bulk(name="MgO", crystalstructure="rocksalt", a=4.21, cubic=True)
 
 # Load model once
 model = load_mace_model(device)
@@ -120,7 +112,7 @@ batcher_kwargs: dict[str, Any] = {
 # Run all benchmarks
 log.info("=== Static benchmark ===")
 static_batcher = ts.BinningAutoBatcher(**batcher_kwargs)
-static_times = time_runs(
+time_runs(
     "static",
     N_STRUCTURES_STATIC,
     lambda structures: ts.static(structures, model, autobatcher=static_batcher),
@@ -128,7 +120,7 @@ static_times = time_runs(
 
 log.info("=== Relax benchmark ===")
 relax_batcher = ts.InFlightAutoBatcher(**batcher_kwargs)
-relax_times = time_runs(
+time_runs(
     f"relax_{RELAX_STEPS}",
     N_STRUCTURES_RELAX,
     lambda structures: ts.optimize(
@@ -150,7 +142,7 @@ relax_times = time_runs(
 )
 
 log.info("=== NVE benchmark ===")
-nve_times = time_runs("nve", N_STRUCTURES_NVE, md_run(ts.Integrator.nve))
+time_runs("nve", N_STRUCTURES_NVE, md_run(ts.Integrator.nve))
 
 log.info("=== NVT benchmark ===")
-nvt_times = time_runs("nvt", N_STRUCTURES_NVT, md_run(ts.Integrator.nvt_nose_hoover))
+time_runs("nvt", N_STRUCTURES_NVT, md_run(ts.Integrator.nvt_nose_hoover))

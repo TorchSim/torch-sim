@@ -14,10 +14,10 @@ Benchmarks three approaches on FCC copper systems of varying size:
   2. torch-sim integrate (batched, GPU-accelerated)
   3. Direct model forward passes (raw throughput)
 
-Results are saved to benchmark_results/<model>_<timestamp>.csv.
+Results are saved to benchmark_results/mace_<timestamp>.csv.
 
 Example:
-    uv run --with ".[mace]" examples/benchmarking/md-throughput.py --model mace
+    uv run --with ".[mace]" examples/benchmarking/md-throughput.py
 """
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ import gc
 import json
 import os
 import time
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -38,8 +37,6 @@ from ase.lattice.cubic import FaceCenteredCubic
 from ase.md.langevin import Langevin
 
 import torch_sim as ts
-from torch_sim.integrators import Integrator
-from torch_sim.io import atoms_to_state
 
 
 SIZES = range(2, 8)
@@ -47,18 +44,12 @@ N_STEPS = 100
 TEMPERATURE = 300.0
 TIMESTEP = 0.001
 N_FORWARD_CALLS = 100
-MAX_ATOMS = {"mace": 7000}
+MODEL_NAME = "mace"
 
 
 def parse_args() -> argparse.Namespace:
     """Parse CLI arguments."""
     parser = argparse.ArgumentParser(description="Benchmark ASE vs torch-sim MD")
-    parser.add_argument(
-        "--model",
-        choices=["mace"],
-        default="mace",
-        help="Model to benchmark.",
-    )
     parser.add_argument(
         "--model-path",
         default=None,
@@ -98,13 +89,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-atoms",
         type=int,
-        default=None,
-        help="Max atoms per batch (overrides per-model default).",
+        default=7000,
+        help="Max atoms per batch.",
     )
     parser.add_argument(
         "--skip-ase",
         action="store_true",
-        help="Skip the ASE baseline (useful when no ASE calculator is available).",
+        help="Skip the sequential ASE baseline.",
     )
     return parser.parse_args()
 
@@ -136,19 +127,14 @@ def create_fcc_copper(size: int) -> Any:
 
 
 def load_model(
-    model_type: str,
-    model_path: str | None,
-    device: torch.device,
-    dtype: torch.dtype,
+    model_path: str | None, device: torch.device, dtype: torch.dtype
 ) -> tuple[Any, Any]:
     """Return (torchsim_model, ase_calculator)."""
-    if model_type != "mace":
-        raise ValueError(f"Unknown model type: {model_type}")
     from mace.calculators.foundations_models import download_mace_mp_checkpoint, mace_mp
 
     from torch_sim.models.mace import MaceModel
 
-    local_path = download_mace_mp_checkpoint(model_path or "small-0b")  # MACE-MP-0b small
+    local_path = model_path or download_mace_mp_checkpoint("small-0b")  # MACE-MP-0b small
     model = MaceModel(model=local_path, device=device, dtype=dtype, enable_cueq=False)
     calculator = mace_mp(
         model=local_path,
@@ -172,10 +158,7 @@ def run_ase_md(atoms: Any, calculator: Any, n_steps: int) -> float:
     atoms = atoms.copy()
     atoms.calc = calculator
     dyn = Langevin(
-        atoms,
-        TIMESTEP * 1000 * units.fs,
-        TEMPERATURE * units.kB,
-        friction=0.002,
+        atoms, TIMESTEP * 1000 * units.fs, temperature_K=TEMPERATURE, friction=0.002
     )
     t0 = time.perf_counter()
     dyn.run(n_steps)
@@ -195,11 +178,13 @@ def run_torchsim_md(
     ts.integrate(
         system=[atoms] * batch_size,
         model=model,
-        integrator=Integrator.nvt_langevin,
+        integrator=ts.Integrator.nvt_langevin,
         n_steps=n_steps,
         temperature=TEMPERATURE,
         timestep=TIMESTEP,
     )
+    if model.device.type == "cuda":
+        torch.cuda.synchronize()
     elapsed = time.perf_counter() - t0
     return elapsed / batch_size
 
@@ -213,9 +198,11 @@ def run_forward_passes(
     """Time raw model forward passes. Returns wall time per (system * call)."""
     batch_size = batch_size_for(atoms, max_atoms)
 
-    state = atoms_to_state([atoms] * batch_size, device=model.device, dtype=model.dtype)
+    state = ts.io.atoms_to_state(
+        [atoms] * batch_size, device=model.device, dtype=model.dtype
+    )
 
-    is_cuda = str(model.device).startswith("cuda")
+    is_cuda = model.device.type == "cuda"
     # warmup
     model(state)
     if is_cuda:
@@ -238,7 +225,6 @@ def _benchmark_size(
     calculator: Any,
     dtype_str: str,
     size: int,
-    max_atoms: int,
 ) -> dict[str, Any]:
     """Run all benchmarks for one (dtype, size) combination."""
     atoms = create_fcc_copper(size)
@@ -246,7 +232,7 @@ def _benchmark_size(
     print(f"\n  {size}x{size}x{size} FCC Cu — {n_atoms} atoms")
 
     row: dict[str, Any] = {
-        "model": args.model,
+        "model": MODEL_NAME,
         "dtype": dtype_str,
         "size": size,
         "n_atoms": n_atoms,
@@ -266,7 +252,7 @@ def _benchmark_size(
     report_gpu_memory("pre-torchsim")
 
     print("  torch-sim NVT-Langevin...")
-    ts_time = run_torchsim_md(atoms, model, args.n_steps, max_atoms)
+    ts_time = run_torchsim_md(atoms, model, args.n_steps, args.max_atoms)
     row["ts_s_per_system"] = round(ts_time, 6)
     row["ts_s_per_step"] = round(ts_time / args.n_steps, 8)
     print(f"    {ts_time:.4f}s/system, {ts_time / args.n_steps:.6f}s/step")
@@ -275,7 +261,7 @@ def _benchmark_size(
     report_gpu_memory("pre-forward")
 
     print(f"  Direct forward ({args.n_forward_calls} calls)...")
-    fwd_time = run_forward_passes(atoms, model, args.n_forward_calls, max_atoms)
+    fwd_time = run_forward_passes(atoms, model, args.n_forward_calls, args.max_atoms)
     row["fwd_median_s_per_system"] = round(fwd_time, 8)
     print(f"    {fwd_time * 1000:.3f}ms/system (median)")
 
@@ -285,12 +271,12 @@ def _benchmark_size(
     return row
 
 
-def _save_and_print(all_results: list[dict[str, Any]], model_name: str) -> None:
+def _save_and_print(all_results: list[dict[str, Any]]) -> None:
     """Persist results to CSV and print a summary table."""
     results_df = pd.DataFrame(all_results)
     os.makedirs("benchmark_results", exist_ok=True)
     timestamp = time.strftime("%Y%m%d-%H%M%S")
-    csv_path = Path(f"benchmark_results/{model_name}_{timestamp}.csv")
+    csv_path = f"benchmark_results/{MODEL_NAME}_{timestamp}.csv"
     results_df.to_csv(csv_path, index=False)
     print(f"\nResults saved to {csv_path}")
 
@@ -304,7 +290,7 @@ def _save_and_print(all_results: list[dict[str, Any]], model_name: str) -> None:
         "fwd_median_s_per_system",
         "ts_speedup_vs_ase",
     ]
-    summary_cols = [c for c in candidate_cols if c in results_df.columns]
+    summary_cols = [col for col in candidate_cols if col in results_df.columns]
     print("\nSummary:")
     print(results_df[summary_cols].to_string(index=False))
     print(json.dumps(all_results, indent=2, default=str))
@@ -314,9 +300,8 @@ def main() -> None:
     """Entry point."""
     args = parse_args()
     device = torch.device(args.device)
-    max_atoms = args.max_atoms or MAX_ATOMS.get(args.model, 3000)
 
-    print(f"Benchmarking {args.model} on {device}")
+    print(f"Benchmarking {MODEL_NAME} on {device}")
     print(f"Sizes: {args.sizes}, dtypes: {args.dtypes}, steps: {args.n_steps}")
 
     clear_gpu_memory()
@@ -329,19 +314,19 @@ def main() -> None:
         print(f"\n=== dtype={dtype_str} ===")
         clear_gpu_memory()
 
-        print(f"Loading {args.model}...")
-        model, calculator = load_model(args.model, args.model_path, device, dtype)
+        print(f"Loading {MODEL_NAME}...")
+        model, calculator = load_model(args.model_path, device, dtype)
         report_gpu_memory("model loaded")
 
         for size in args.sizes:
-            row = _benchmark_size(args, model, calculator, dtype_str, size, max_atoms)
+            row = _benchmark_size(args, model, calculator, dtype_str, size)
             all_results.append(row)
             clear_gpu_memory()
 
         del model, calculator
         clear_gpu_memory()
 
-    _save_and_print(all_results, args.model)
+    _save_and_print(all_results)
 
 
 if __name__ == "__main__":
