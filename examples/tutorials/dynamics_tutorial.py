@@ -207,7 +207,7 @@ print(f"Final temperature: {final_temp.item():.4f} K")
 
 Constant-pressure dynamics lets the cell fluctuate, so the model must also compute
 stress. The isotropic Nosé-Hoover barostat scales the cell uniformly to reach the target
-pressure. We first equilibrate for a while, then re-initialize the integrator and
+pressure. We first equilibrate for a while, then keep stepping the same state and
 monitor temperature, pressure and cell lengths during the production run.
 """
 
