@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.12"
 # dependencies = [
 #   "ase",
 #   "matbench-discovery",
@@ -18,8 +18,6 @@ Example:
     uv run --with-editable . examples/benchmarking/neighborlists.py \
         --source wbm --n-structures 100 --device cpu
 """
-
-from __future__ import annotations
 
 import argparse
 import json
@@ -41,7 +39,6 @@ NL_BACKENDS = {
     "alchemi_n2": ts.neighbors.alchemiops_nl_n2,
     "alchemi_cell": ts.neighbors.alchemiops_nl_cell_list,
 }
-DEFAULT_CUTOFF = 5.0
 
 
 def parse_args() -> argparse.Namespace:
@@ -64,10 +61,7 @@ def parse_args() -> argparse.Namespace:
         help="How many random structures to benchmark.",
     )
     parser.add_argument(
-        "--seed",
-        type=int,
-        default=0,
-        help="Random seed for reproducible sampling.",
+        "--seed", type=int, default=0, help="Random seed for reproducible sampling."
     )
     parser.add_argument(
         "--nl-backend",
@@ -79,13 +73,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cutoff",
         type=float,
-        default=DEFAULT_CUTOFF,
+        default=5.0,
         help="Neighbor-list cutoff radius in Angstrom.",
     )
     parser.add_argument(
-        "--device",
-        default="cpu",
-        help='Torch device, e.g. "cuda" or "cpu".',
+        "--device", default="cpu", help='Torch device, e.g. "cuda" or "cpu".'
     )
     parser.add_argument(
         "--dtype",
@@ -97,7 +89,7 @@ def parse_args() -> argparse.Namespace:
         "--n-repeats",
         type=int,
         default=7,
-        help="Number of timed repetitions (trimmed mean excluding min/max is reported).",
+        help="Timed repetitions (the mean, without min and max if more than 2).",
     )
     parsed_args = parser.parse_args()
     if parsed_args.n_structures <= 0:
@@ -161,54 +153,40 @@ def _sample_wbm_structures(n_structures: int, seed: int) -> list[Any]:
     from matbench_discovery.data import DataFiles, ase_atoms_from_zip
 
     all_atoms = ase_atoms_from_zip(DataFiles.wbm_initial_atoms.path)
-    if n_structures > len(all_atoms):
-        raise RuntimeError(
-            f"Requested {n_structures} structures, but WBM has {len(all_atoms)}"
-        )
-
     np_rng = np.random.default_rng(seed=seed)
     sampled_indices = np_rng.choice(len(all_atoms), size=n_structures, replace=False)
-    return [all_atoms[int(idx)] for idx in sampled_indices.tolist()]
+    return [all_atoms[idx] for idx in sampled_indices.tolist()]
 
 
 def _benchmark_backend(
-    backend: str,
-    positions: torch.Tensor,
-    cell: torch.Tensor,
-    pbc: torch.Tensor,
-    cutoff: float,
-    system_idx: torch.Tensor,
-    n_repeats: int,
-    device: str,
+    backend: str, state: ts.SimState, cutoff: float, n_repeats: int
 ) -> dict[str, Any]:
     """Time one backend, or record why it was skipped if it is unavailable."""
     nl_fn = NL_BACKENDS[backend]
-    n_atoms = positions.shape[0]
-    is_cuda = device.startswith("cuda")
+    inputs = (state.positions, state.row_vector_cell, state.pbc, cutoff, state.system_idx)
     try:  # warm-up call, raises ImportError if the backend's optional package is missing
-        nl_fn(positions, cell, pbc, cutoff, system_idx)
+        nl_fn(*inputs)
     except ImportError as exc:
         return {"nl_backend": backend, "skipped": str(exc)}
-    if is_cuda:
+    if state.device.type == "cuda":
         torch.cuda.synchronize()
 
     timings: list[float] = []
     for _ in range(n_repeats):
         t0 = time.perf_counter()
-        mapping, _, _ = nl_fn(positions, cell, pbc, cutoff, system_idx)
-        if is_cuda:
+        mapping, _, _ = nl_fn(*inputs)
+        if state.device.type == "cuda":
             torch.cuda.synchronize()
         timings.append(time.perf_counter() - t0)
 
-    sorted_timings = sorted(timings)
-    trimmed = sorted_timings[1:-1] if len(sorted_timings) > 2 else sorted_timings
+    trimmed = sorted(timings)[1:-1] if n_repeats > 2 else timings
     trimmed_mean_s = float(np.mean(trimmed))
     return {
         "nl_backend": backend,
         "n_pairs": int(mapping.shape[1]),
         "trimmed_mean_nl_s": round(trimmed_mean_s, 6),
         "timings_s": [round(timing, 6) for timing in timings],
-        "atoms_per_s": round(n_atoms / trimmed_mean_s, 1) if trimmed_mean_s > 0 else 0,
+        "atoms_per_s": round(state.n_atoms / trimmed_mean_s, 1),
     }
 
 
@@ -222,20 +200,6 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     state = ts.initialize_state(
         structures, device=torch.device(args.device), dtype=getattr(torch, args.dtype)
     )
-    results = [
-        _benchmark_backend(
-            backend=backend,
-            positions=state.positions,
-            cell=state.row_vector_cell,
-            pbc=state.pbc,
-            cutoff=args.cutoff,
-            system_idx=state.system_idx,
-            n_repeats=args.n_repeats,
-            device=args.device,
-        )
-        for backend in args.nl_backend
-    ]
-
     return {
         "source": args.source,
         "n_structures": len(structures),
@@ -246,7 +210,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "dtype": args.dtype,
         "n_repeats": args.n_repeats,
         "load_s": round(load_s, 3),
-        "backends": results,
+        "backends": [
+            _benchmark_backend(backend, state, args.cutoff, args.n_repeats)
+            for backend in args.nl_backend
+        ],
     }
 
 

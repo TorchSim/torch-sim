@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.12"
 # dependencies = [
 #   "ase",
 # ]
@@ -7,7 +7,7 @@
 """Scaling benchmarks for static, relax, NVE, and NVT.
 
 Example:
-    uv run --with ".[mace]" examples/benchmarking/scaling.py
+    uv run --with-editable ".[mace]" examples/benchmarking/scaling.py
 """
 
 import os
@@ -28,45 +28,16 @@ configure_logging(log_file="scaling.log")
 log = get_logger(name="scaling")
 
 SMOKE_TEST = os.getenv("CI") is not None
+device = torch.device("cuda" if torch.cuda.is_available() and not SMOKE_TEST else "cpu")
 
-device = torch.device(
-    "cpu" if SMOKE_TEST else ("cuda" if torch.cuda.is_available() else "cpu")
-)
-
-# Shared constants
 if SMOKE_TEST:
     N_STRUCTURES_STATIC = [1, 1, 1, 1, 10, 100]
-    N_STRUCTURES_RELAX = [1, 10]
-    N_STRUCTURES_NVE = [1, 10]
-    N_STRUCTURES_NVT = [1, 10]
+    N_STRUCTURES_DYNAMIC = [1, 10]  # relax, NVE and NVT
 else:
     N_STRUCTURES_STATIC = [1, 1, 1, 1, 10, 100, 500, 1000, 2500, 5000]
-    N_STRUCTURES_RELAX = [1, 10, 100, 500]
-    N_STRUCTURES_NVE = [1, 10, 100, 500]
-    N_STRUCTURES_NVT = [1, 10, 100, 500]
-
+    N_STRUCTURES_DYNAMIC = [1, 10, 100, 500]
 RELAX_STEPS = 10
 MD_STEPS = 10
-MAX_MEMORY_SCALER = 400_000
-MEMORY_SCALES_WITH = "n_atoms_x_density"
-
-
-def load_mace_model(device: torch.device) -> MaceModel:
-    """Load MACE model for benchmarking."""
-    loaded_model = mace_mp(
-        model="medium-mpa-0",
-        return_raw_model=True,
-        default_dtype="float64",
-        device=str(device),
-    )
-    return MaceModel(
-        model=loaded_model,
-        device=device,
-        compute_forces=True,
-        compute_stress=True,
-        dtype=torch.float64,
-        enable_cueq=False,
-    )
 
 
 def time_runs(
@@ -98,18 +69,26 @@ def md_run(integrator: ts.Integrator) -> Callable[[list[Any]], object]:
     )
 
 
-# Setup
 mgo_atoms = bulk(name="MgO", crystalstructure="rocksalt", a=4.21, cubic=True)
-
-# Load model once
-model = load_mace_model(device)
+model = MaceModel(
+    model=mace_mp(
+        model="medium-mpa-0",
+        return_raw_model=True,
+        default_dtype="float64",
+        device=str(device),
+    ),
+    device=device,
+    compute_forces=True,
+    compute_stress=True,
+    dtype=torch.float64,
+    enable_cueq=False,
+)
 batcher_kwargs: dict[str, Any] = {
     "model": model,
-    "max_memory_scaler": MAX_MEMORY_SCALER,
-    "memory_scales_with": MEMORY_SCALES_WITH,
+    "max_memory_scaler": 400_000,
+    "memory_scales_with": "n_atoms_x_density",
 }
 
-# Run all benchmarks
 log.info("=== Static benchmark ===")
 static_batcher = ts.BinningAutoBatcher(**batcher_kwargs)
 time_runs(
@@ -122,27 +101,22 @@ log.info("=== Relax benchmark ===")
 relax_batcher = ts.InFlightAutoBatcher(**batcher_kwargs)
 time_runs(
     f"relax_{RELAX_STEPS}",
-    N_STRUCTURES_RELAX,
+    N_STRUCTURES_DYNAMIC,
     lambda structures: ts.optimize(
         system=structures,
         model=model,
-        optimizer=ts.optimizers.Optimizer.fire,
-        init_kwargs={
-            "cell_filter": ts.optimizers.cell_filters.CellFilter.frechet,
-            "constant_volume": False,
-            "hydrostatic_strain": True,
-        },
+        optimizer=ts.Optimizer.fire,
+        init_kwargs={"cell_filter": ts.CellFilter.frechet, "hydrostatic_strain": True},
         max_steps=RELAX_STEPS,
-        convergence_fn=ts.runners.generate_force_convergence_fn(
-            force_tol=1e-3,
-            include_cell_forces=True,
+        convergence_fn=ts.generate_force_convergence_fn(
+            force_tol=1e-3, include_cell_forces=True
         ),
         autobatcher=relax_batcher,
     ),
 )
 
 log.info("=== NVE benchmark ===")
-time_runs("nve", N_STRUCTURES_NVE, md_run(ts.Integrator.nve))
+time_runs("nve", N_STRUCTURES_DYNAMIC, md_run(ts.Integrator.nve))
 
 log.info("=== NVT benchmark ===")
-time_runs("nvt", N_STRUCTURES_NVT, md_run(ts.Integrator.nvt_nose_hoover))
+time_runs("nvt", N_STRUCTURES_DYNAMIC, md_run(ts.Integrator.nvt_nose_hoover))

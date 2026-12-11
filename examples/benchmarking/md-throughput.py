@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.12"
 # dependencies = [
 #   "ase",
 #   "numpy",
@@ -17,10 +17,8 @@ Benchmarks three approaches on FCC copper systems of varying size:
 Results are saved to benchmark_results/mace_<timestamp>.csv.
 
 Example:
-    uv run --with ".[mace]" examples/benchmarking/md-throughput.py
+    uv run --with-editable ".[mace]" examples/benchmarking/md-throughput.py
 """
-
-from __future__ import annotations
 
 import argparse
 import gc
@@ -35,24 +33,23 @@ import torch
 from ase import units
 from ase.lattice.cubic import FaceCenteredCubic
 from ase.md.langevin import Langevin
+from ase.md.velocitydistribution import MaxwellBoltzmannDistribution
 
 import torch_sim as ts
 
 
-SIZES = range(2, 8)
-N_STEPS = 100
 TEMPERATURE = 300.0
 TIMESTEP = 0.001
-N_FORWARD_CALLS = 100
 MODEL_NAME = "mace"
 
 
 def parse_args() -> argparse.Namespace:
     """Parse CLI arguments."""
-    parser = argparse.ArgumentParser(description="Benchmark ASE vs torch-sim MD")
+    parser = argparse.ArgumentParser(
+        description="Benchmark ASE vs torch-sim MD", allow_abbrev=False
+    )
     parser.add_argument(
         "--model-path",
-        default=None,
         help="Path to model checkpoint. Downloads MACE-MP-0b small if omitted.",
     )
     parser.add_argument(
@@ -64,7 +61,7 @@ def parse_args() -> argparse.Namespace:
         "--sizes",
         nargs="+",
         type=int,
-        default=list(SIZES),
+        default=list(range(2, 8)),
         help="FCC supercell sizes to benchmark (repeats along each axis).",
     )
     parser.add_argument(
@@ -75,27 +72,19 @@ def parse_args() -> argparse.Namespace:
         help="Precisions to benchmark.",
     )
     parser.add_argument(
-        "--n-steps",
-        type=int,
-        default=N_STEPS,
-        help="MD steps per benchmark.",
+        "--n-steps", type=int, default=100, help="MD steps per benchmark."
     )
     parser.add_argument(
         "--n-forward-calls",
         type=int,
-        default=N_FORWARD_CALLS,
+        default=100,
         help="Forward-pass repetitions for raw throughput benchmark.",
     )
     parser.add_argument(
-        "--max-atoms",
-        type=int,
-        default=7000,
-        help="Max atoms per batch.",
+        "--max-atoms", type=int, default=7000, help="Max atoms per batch."
     )
     parser.add_argument(
-        "--skip-ase",
-        action="store_true",
-        help="Skip the sequential ASE baseline.",
+        "--skip-ase", action="store_true", help="Skip the sequential ASE baseline."
     )
     return parser.parse_args()
 
@@ -108,22 +97,12 @@ def clear_gpu_memory() -> None:
         torch.cuda.synchronize()
 
 
-def report_gpu_memory(label: str = "") -> None:
+def report_gpu_memory(label: str) -> None:
     """Print current CUDA memory allocation."""
     if torch.cuda.is_available():
         allocated = torch.cuda.memory_allocated() / 1024**2
         reserved = torch.cuda.memory_reserved() / 1024**2
         print(f"  GPU ({label}): {allocated:.1f}MB alloc, {reserved:.1f}MB reserved")
-
-
-def create_fcc_copper(size: int) -> Any:
-    """Create a periodic FCC copper supercell."""
-    return FaceCenteredCubic(
-        directions=[[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-        symbol="Cu",
-        size=(size, size, size),
-        pbc=True,
-    )
 
 
 def load_model(
@@ -145,35 +124,22 @@ def load_model(
     return model, calculator
 
 
-def batch_size_for(atoms: Any, max_atoms: int) -> int:
-    """Number of copies of atoms that fit in max_atoms (at least 1)."""
-    n_atoms = len(atoms)
-    batch_size = max(1, max_atoms // n_atoms)
-    print(f"    batch_size={batch_size} ({batch_size * n_atoms} total atoms)")
-    return batch_size
-
-
 def run_ase_md(atoms: Any, calculator: Any, n_steps: int) -> float:
     """Run ASE Langevin dynamics. Returns wall time in seconds."""
     atoms = atoms.copy()
     atoms.calc = calculator
-    dyn = Langevin(
-        atoms, TIMESTEP * 1000 * units.fs, temperature_K=TEMPERATURE, friction=0.002
-    )
+    # start and couple like torch-sim's nvt_langevin: momenta at the target temperature
+    # and a friction of 1 / (100 dt)
+    MaxwellBoltzmannDistribution(atoms, temperature_K=TEMPERATURE)
+    dt = TIMESTEP * 1000 * units.fs
+    dyn = Langevin(atoms, dt, temperature_K=TEMPERATURE, friction=1 / (100 * dt))
     t0 = time.perf_counter()
     dyn.run(n_steps)
     return time.perf_counter() - t0
 
 
-def run_torchsim_md(
-    atoms: Any,
-    model: Any,
-    n_steps: int,
-    max_atoms: int,
-) -> float:
+def run_torchsim_md(atoms: Any, model: Any, n_steps: int, batch_size: int) -> float:
     """Run torch-sim batched NVT-Langevin. Returns wall time per system in seconds."""
-    batch_size = batch_size_for(atoms, max_atoms)
-
     t0 = time.perf_counter()
     ts.integrate(
         system=[atoms] * batch_size,
@@ -185,51 +151,33 @@ def run_torchsim_md(
     )
     if model.device.type == "cuda":
         torch.cuda.synchronize()
-    elapsed = time.perf_counter() - t0
-    return elapsed / batch_size
+    return (time.perf_counter() - t0) / batch_size
 
 
-def run_forward_passes(
-    atoms: Any,
-    model: Any,
-    n_calls: int,
-    max_atoms: int,
-) -> float:
-    """Time raw model forward passes. Returns wall time per (system * call)."""
-    batch_size = batch_size_for(atoms, max_atoms)
-
+def run_forward_passes(atoms: Any, model: Any, n_calls: int, batch_size: int) -> float:
+    """Time raw model forward passes. Returns median wall time per system in seconds."""
     state = ts.io.atoms_to_state(
         [atoms] * batch_size, device=model.device, dtype=model.dtype
     )
-
-    is_cuda = model.device.type == "cuda"
-    # warmup
-    model(state)
-    if is_cuda:
-        torch.cuda.synchronize()
-
     timings = []
-    for _ in range(n_calls):
+    for _ in range(n_calls + 1):
         t0 = time.perf_counter()
         model(state)
-        if is_cuda:
+        if model.device.type == "cuda":
             torch.cuda.synchronize()
         timings.append(time.perf_counter() - t0)
-
-    return float(np.median(timings)) / batch_size
+    return float(np.median(timings[1:])) / batch_size  # the first call is a warm-up
 
 
 def _benchmark_size(
-    args: argparse.Namespace,
-    model: Any,
-    calculator: Any,
-    dtype_str: str,
-    size: int,
+    args: argparse.Namespace, model: Any, calculator: Any, dtype_str: str, size: int
 ) -> dict[str, Any]:
     """Run all benchmarks for one (dtype, size) combination."""
-    atoms = create_fcc_copper(size)
+    atoms = FaceCenteredCubic(symbol="Cu", size=(size, size, size), pbc=True)
     n_atoms = len(atoms)
+    batch_size = max(1, args.max_atoms // n_atoms)
     print(f"\n  {size}x{size}x{size} FCC Cu — {n_atoms} atoms")
+    print(f"  batch_size={batch_size} ({batch_size * n_atoms} total atoms)")
 
     row: dict[str, Any] = {
         "model": MODEL_NAME,
@@ -252,7 +200,7 @@ def _benchmark_size(
     report_gpu_memory("pre-torchsim")
 
     print("  torch-sim NVT-Langevin...")
-    ts_time = run_torchsim_md(atoms, model, args.n_steps, args.max_atoms)
+    ts_time = run_torchsim_md(atoms, model, args.n_steps, batch_size)
     row["ts_s_per_system"] = round(ts_time, 6)
     row["ts_s_per_step"] = round(ts_time / args.n_steps, 8)
     print(f"    {ts_time:.4f}s/system, {ts_time / args.n_steps:.6f}s/step")
@@ -261,39 +209,14 @@ def _benchmark_size(
     report_gpu_memory("pre-forward")
 
     print(f"  Direct forward ({args.n_forward_calls} calls)...")
-    fwd_time = run_forward_passes(atoms, model, args.n_forward_calls, args.max_atoms)
+    fwd_time = run_forward_passes(atoms, model, args.n_forward_calls, batch_size)
     row["fwd_median_s_per_system"] = round(fwd_time, 8)
     print(f"    {fwd_time * 1000:.3f}ms/system (median)")
 
-    if row["ase_total_s"] is not None:
-        row["ts_speedup_vs_ase"] = round(row["ase_total_s"] / ts_time, 2)
-
+    row["ts_speedup_vs_ase"] = (
+        None if row["ase_total_s"] is None else round(row["ase_total_s"] / ts_time, 2)
+    )
     return row
-
-
-def _save_and_print(all_results: list[dict[str, Any]]) -> None:
-    """Persist results to CSV and print a summary table."""
-    results_df = pd.DataFrame(all_results)
-    os.makedirs("benchmark_results", exist_ok=True)
-    timestamp = time.strftime("%Y%m%d-%H%M%S")
-    csv_path = f"benchmark_results/{MODEL_NAME}_{timestamp}.csv"
-    results_df.to_csv(csv_path, index=False)
-    print(f"\nResults saved to {csv_path}")
-
-    candidate_cols = [
-        "model",
-        "dtype",
-        "size",
-        "n_atoms",
-        "ase_s_per_step",
-        "ts_s_per_step",
-        "fwd_median_s_per_system",
-        "ts_speedup_vs_ase",
-    ]
-    summary_cols = [col for col in candidate_cols if col in results_df.columns]
-    print("\nSummary:")
-    print(results_df[summary_cols].to_string(index=False))
-    print(json.dumps(all_results, indent=2, default=str))
 
 
 def main() -> None:
@@ -303,30 +226,37 @@ def main() -> None:
 
     print(f"Benchmarking {MODEL_NAME} on {device}")
     print(f"Sizes: {args.sizes}, dtypes: {args.dtypes}, steps: {args.n_steps}")
-
-    clear_gpu_memory()
     report_gpu_memory("start")
 
     all_results: list[dict[str, Any]] = []
-
     for dtype_str in args.dtypes:
-        dtype = getattr(torch, dtype_str)
         print(f"\n=== dtype={dtype_str} ===")
-        clear_gpu_memory()
-
         print(f"Loading {MODEL_NAME}...")
-        model, calculator = load_model(args.model_path, device, dtype)
+        model, calculator = load_model(args.model_path, device, getattr(torch, dtype_str))
         report_gpu_memory("model loaded")
+        # untimed first calls, which carry one-off costs on both sides
+        warmup_atoms = FaceCenteredCubic(symbol="Cu", pbc=True)
+        if not args.skip_ase:
+            run_ase_md(warmup_atoms, calculator, 1)
+        run_torchsim_md(warmup_atoms, model, 1, 1)
 
         for size in args.sizes:
-            row = _benchmark_size(args, model, calculator, dtype_str, size)
-            all_results.append(row)
+            all_results.append(_benchmark_size(args, model, calculator, dtype_str, size))
             clear_gpu_memory()
 
         del model, calculator
         clear_gpu_memory()
 
-    _save_and_print(all_results)
+    results_df = pd.DataFrame(all_results)
+    os.makedirs("benchmark_results", exist_ok=True)
+    csv_path = f"benchmark_results/{MODEL_NAME}_{time.strftime('%Y%m%d-%H%M%S')}.csv"
+    results_df.to_csv(csv_path, index=False)
+    print(f"\nResults saved to {csv_path}")
+
+    summary_df = results_df.drop(columns=["n_steps", "ase_total_s", "ts_s_per_system"])
+    print("\nSummary:")
+    print(summary_df.to_string(index=False))
+    print(json.dumps(all_results, indent=2))
 
 
 if __name__ == "__main__":
