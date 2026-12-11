@@ -575,12 +575,11 @@ def test_optimize_counts_groups_and_systems_that_ran_out_of_steps() -> None:
     initial, _ = endpoints(5, 20, 8)
     initial.positions[:2] += 0.1  # the third system already sits at its minimum
     init_fn, fire_step = ts.OPTIM_REGISTRY[ts.Optimizer.fire]
-    # max_steps not a multiple of steps_between_swaps retires systems after 9 steps,
-    # and a max_steps below steps_between_swaps still stops them at max_steps, also
-    # when the systems run one at a time
+    # systems stop at max_steps exactly, also when it isn't a multiple of
+    # steps_between_swaps or lies below it, and when the systems run one at a time
     for max_steps, steps_between_swaps, per_batch, n_steps in (
         (3, 1, 3, 3),
-        (10, 3, 3, 9),
+        (10, 3, 3, 10),
         (3, 100, 3, 3),
         (3, 100, 1, 3 * 3),
     ):

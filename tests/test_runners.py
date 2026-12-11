@@ -1,9 +1,11 @@
 import functools
+import io
 import sys
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import numpy as np
 import pytest
@@ -15,6 +17,7 @@ from tests.conftest import DEVICE, DTYPE
 from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
 from torch_sim.integrators.md import MDState, TimeArg
 from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.properties.correlations import VelocityAutoCorrelation
 from torch_sim.runners import _unit_kwargs
 from torch_sim.state import SimState
 from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
@@ -25,13 +28,10 @@ if TYPE_CHECKING:
     from torch_sim.models.interface import ModelInterface  # noqa: TC004
 
 
-def test_integrate_nve(
-    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
-) -> None:
-    """Test NVE integration with LJ potential."""
-    traj_file = tmp_path / "nve.h5md"
-    reporter = TrajectoryReporter(
-        filenames=traj_file,
+def ke_reporter(filenames: list[Path]) -> TrajectoryReporter:
+    """Reporter writing each state and its kinetic energy, one file per system."""
+    return TrajectoryReporter(
+        filenames=filenames,
         state_frequency=1,
         prop_calculators={
             1: {
@@ -44,96 +44,51 @@ def test_integrate_nve(
         },
     )
 
-    final_state = ts.integrate(
-        system=ar_supercell_sim_state,
-        model=lj_model,
-        integrator=ts.Integrator.nve,
-        n_steps=10,
-        temperature=100.0,  # K
-        timestep=0.001,  # ps
-        trajectory_reporter=reporter,
-    )
 
-    assert isinstance(final_state, SimState)
-    assert traj_file.is_file()
-
-    # Check energy conservation
-    with TorchSimTrajectory(traj_file) as traj:
-        energies = traj.get_array("ke")
-        std_energy = np.std(energies)
-        assert std_energy / np.mean(energies) < 0.1  # 10% tolerance
-
-
-def test_integrate_single_nvt(
-    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
+@pytest.mark.parametrize(
+    ("state_name", "integrator", "max_rel_std"),
+    [
+        ("ar_supercell_sim_state", ts.Integrator.nve, 0.1),
+        ("ar_supercell_sim_state", ts.Integrator.nvt_langevin, 0.2),
+        ("ar_double_sim_state", ts.Integrator.nvt_langevin, 0.2),
+    ],
+    ids=["nve", "nvt", "nvt-double"],
+)
+def test_integrate_kinetic_energy_fluctuations(
+    request: pytest.FixtureRequest,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
+    state_name: str,
+    integrator: ts.Integrator,
+    max_rel_std: float,
 ) -> None:
-    """Test NVT integration with LJ potential."""
-    traj_file = tmp_path / "nvt.h5md"
-    reporter = TrajectoryReporter(
-        filenames=traj_file,
-        state_frequency=1,
-        prop_calculators={
-            1: {
-                "ke": lambda state: ts.calc_kinetic_energy(
-                    momenta=state.momenta,
-                    masses=state.masses,
-                    system_idx=state.system_idx,
-                )
-            }
-        },
-    )
-
+    """Each system's kinetic energy fluctuates within 10% in NVE and 20% in NVT."""
+    state = request.getfixturevalue(state_name)
+    traj_files = [tmp_path / f"md_{idx}.h5md" for idx in range(state.n_systems)]
     final_state = ts.integrate(
-        system=ar_supercell_sim_state,
+        system=state,
         model=lj_model,
-        integrator=ts.Integrator.nvt_langevin,
+        integrator=integrator,
         n_steps=10,
         temperature=100.0,  # K
         timestep=0.001,  # ps
-        trajectory_reporter=reporter,
+        trajectory_reporter=ke_reporter(traj_files),
     )
 
     assert isinstance(final_state, SimState)
-    assert traj_file.is_file()
-
-    # Check energy fluctuations
-    with TorchSimTrajectory(traj_file) as traj:
-        energies = traj.get_array("ke")
-        std_energy = np.std(energies)
-        assert std_energy / np.mean(energies) < 0.2  # 20% tolerance for NVT
-
-
-def test_integrate_double_nvt(
-    ar_double_sim_state: SimState, lj_model: LennardJonesModel
-) -> None:
-    """Test NVT integration with LJ potential."""
-    final_state = ts.integrate(
-        system=ar_double_sim_state,
-        model=lj_model,
-        integrator=ts.Integrator.nvt_langevin,
-        n_steps=10,
-        temperature=100.0,  # K
-        timestep=0.001,  # ps
-        init_kwargs={},
-    )
-
-    assert isinstance(final_state, SimState)
-    assert final_state.n_atoms == 64
+    assert final_state.n_atoms == state.n_atoms
     assert not torch.isnan(final_state.energy).any()
+    for traj_file in traj_files:
+        with TorchSimTrajectory(traj_file) as traj:
+            energies = traj.get_array("ke")
+        assert np.std(energies) / np.mean(energies) < max_rel_std
 
 
 @pytest.mark.parametrize("as_tuple", [False, True])
 def test_integrate_converts_init_kwarg(
     ar_supercell_sim_state: SimState, lj_model: LennardJonesModel, *, as_tuple: bool
 ) -> None:
-    """integrate scales Nose-Hoover `tau` to internal units like `timestep`.
-
-    Otherwise `tau` is ~98x too small for metal units, giving an over-stiff
-    thermostat that diverges on force spikes. Passing the (init, step) functions
-    instead of the Integrator key converts the same way.
-
-    See https://github.com/TorchSim/torch-sim/issues/579 for more info
-    """
+    """integrate converts Nose-Hoover `tau` like `timestep`, also for tuples (#579)."""
     tau = 0.1  # ps, same convention as `timestep`
     integrator = ts.Integrator.nvt_nose_hoover
     final = ts.integrate(
@@ -190,17 +145,10 @@ def test_unit_kwargs_read_from_annotations() -> None:
 def test_integrate_converts_step_kwarg(
     ar_supercell_sim_state: SimState, lj_model: LennardJonesModel
 ) -> None:
-    """integrate divides inverse-time kwargs (e.g. Langevin `gamma`) by the unit factor.
-
-    The opposite direction from relaxation times: `gamma` is a rate, so it scales as
-    1/time, not time. It is a step kwarg, so it travels through `**integrator_kwargs`
-    to the step function (issue #579 / InverseTimeArg).
-    """
+    """integrate divides inverse-time step kwargs like Langevin `gamma` by time."""
     gamma = 10.0  # 1/ps, same time convention as `timestep`
-    # gamma is consumed inside the step function and never stored on the state, so
-    # unlike the tau test in test_integrate_converts_init_kwarg, we must spy on the
-    # step call to see the converted value. The spy keeps the step's annotations,
-    # which integrate reads the units from.
+    # gamma never reaches the state, so spy on the step call. The spy keeps the
+    # step's annotations, which integrate reads the units from.
     received: dict[str, object] = {}
     init, real_step = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator.nvt_langevin]
 
@@ -222,133 +170,80 @@ def test_integrate_converts_step_kwarg(
 
 
 def test_integrate_double_nvt_multiple_temperatures(
-    ar_double_sim_state: SimState, lj_model: LennardJonesModel
+    ar_double_sim_state: SimState,
+    mixed_double_sim_state: SimState,
+    lj_model: LennardJonesModel,
 ) -> None:
-    """Test NVT integration with LJ potential."""
+    """Per-system temperatures as lists or (n_steps, n_systems) tensors."""
     n_steps = 5
-    _ = ts.integrate(
+    integrate = functools.partial(
+        ts.integrate,
         system=ar_double_sim_state,
         model=lj_model,
         integrator=ts.Integrator.nvt_langevin,
         n_steps=n_steps,
-        temperature=[100.0, 200.0],  # K
         timestep=0.001,  # ps
         init_kwargs={},
     )
-
     batcher = ts.autobatching.BinningAutoBatcher(
         model=lj_model,
         memory_scales_with="n_atoms",
         max_memory_scaler=ar_double_sim_state[0].n_atoms,
     )
-    _ = ts.integrate(
-        system=ar_double_sim_state,
-        model=lj_model,
-        integrator=ts.Integrator.nvt_langevin,
-        n_steps=n_steps,
-        temperature=[100.0, 200.0],  # K
-        timestep=0.001,  # ps
-        autobatcher=batcher,
-        init_kwargs={},
-    )
-
-    # Temperature tensor with correct shape (n_steps, n_systems)
-    _ = ts.integrate(
-        system=ar_double_sim_state,
-        model=lj_model,
-        integrator=ts.Integrator.nvt_langevin,
-        n_steps=n_steps,
-        temperature=torch.tensor([100.0, 200.0])[None, :].repeat(n_steps, 1),
-        timestep=0.001,  # ps
-        autobatcher=batcher,
-        init_kwargs={},
-    )
-
-    # Temperature tensor with incorrect shape (n_systems, n_steps)
+    integrate(temperature=[100.0, 200.0])  # K
+    integrate(temperature=[100.0, 200.0], autobatcher=batcher)
+    temperatures = torch.tensor([100.0, 200.0])[None, :].repeat(n_steps, 1)
+    integrate(temperature=temperatures, autobatcher=batcher)
+    # (n_systems, n_steps) is the wrong way around
     with pytest.raises(ValueError, match="first dimension must be n_steps"):
-        _ = ts.integrate(
-            system=ar_double_sim_state,
-            model=lj_model,
-            integrator=ts.Integrator.nvt_langevin,
-            n_steps=n_steps,
-            temperature=torch.tensor([100.0, 200.0])[None, :].repeat(n_steps, 1).T,  # K
-            timestep=0.001,  # ps
-            autobatcher=batcher,
-            init_kwargs={},
-        )
+        integrate(temperature=temperatures.T, autobatcher=batcher)
+    # even without steps, the state is initialized at a temperature
+    with pytest.raises(ValueError, match="Temperature must not be empty"):
+        integrate(temperature=temperatures[:0], n_steps=0)
 
     # n_steps == n_systems: 1D temperatures are per system, 2D are (n_steps, n_systems)
     init, real_step = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator.nvt_langevin]
-    step_kTs: list[torch.Tensor] = []
+    step_kTs: list[tuple[int, list[float]]] = []  # (n_atoms, temperatures in K)
 
-    def spy_step(**kwargs: object) -> MDState:
-        kT = kwargs["kT"]
-        assert isinstance(kT, torch.Tensor)
-        step_kTs.append(kT)
+    def spy_step(**kwargs: Any) -> MDState:
+        kelvin = kwargs["kT"] / ts.units.MetalUnits.temperature
+        step_kTs.append((kwargs["state"].n_atoms, kelvin.round().tolist()))
         return real_step(**kwargs)
 
     temps = torch.tensor([100.0, 200.0], dtype=DTYPE, device=DEVICE)
-    for temperature in (temps, temps.expand(2, 2)):
+    schedule = torch.tensor([[100.0, 200.0], [300.0, 400.0]], dtype=DTYPE, device=DEVICE)
+    n_ar, n_si = mixed_double_sim_state.n_atoms_per_system.tolist()
+    one_per_batch = BinningAutoBatcher(
+        model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=n_ar
+    )
+    per_system = [(n_ar + n_si, [100.0, 200.0])] * 2
+    for temperature, autobatcher, expected in (
+        (temps, False, per_system),
+        (temps.expand(2, 2), False, per_system),
+        (schedule, False, [(n_ar + n_si, row) for row in schedule.tolist()]),
+        # each batch steps through its own system's column of the schedule
+        (
+            schedule,
+            one_per_batch,
+            [(n_ar, [100.0]), (n_ar, [300.0]), (n_si, [200.0]), (n_si, [400.0])],
+        ),
+    ):
         step_kTs.clear()
-        ambiguous = temperature.ndim == 1
         with (
             pytest.warns(UserWarning, match="n_systems is equal to n_steps")
-            if ambiguous
+            if temperature.ndim == 1
             else nullcontext()
         ):
             ts.integrate(
-                system=ar_double_sim_state,
+                system=mixed_double_sim_state,
                 model=lj_model,
                 integrator=(init, spy_step),
                 n_steps=2,
                 temperature=temperature,
                 timestep=0.001,
+                autobatcher=autobatcher,
             )
-        assert len(step_kTs) == 2
-        for kT in step_kTs:
-            torch.testing.assert_close(kT, temps * ts.units.MetalUnits.temperature)
-
-
-def test_integrate_double_nvt_with_reporter(
-    ar_double_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
-) -> None:
-    """Test NVT integration with LJ potential."""
-    trajectory_files = [tmp_path / "nvt_0.h5md", tmp_path / "nvt_1.h5md"]
-    reporter = TrajectoryReporter(
-        filenames=trajectory_files,
-        state_frequency=1,
-        prop_calculators={
-            1: {
-                "ke": lambda state: ts.calc_kinetic_energy(
-                    momenta=state.momenta,
-                    masses=state.masses,
-                    system_idx=state.system_idx,
-                )
-            }
-        },
-    )
-
-    final_state = ts.integrate(
-        system=ar_double_sim_state,
-        model=lj_model,
-        integrator=ts.Integrator.nvt_langevin,
-        n_steps=10,
-        temperature=100.0,  # K
-        timestep=0.001,  # ps
-        trajectory_reporter=reporter,
-    )
-
-    assert isinstance(final_state, SimState)
-    assert final_state.n_atoms == 64
-    assert all(traj_file.is_file() for traj_file in trajectory_files)
-
-    # Check energy fluctuations
-    for traj_file in trajectory_files:
-        with TorchSimTrajectory(traj_file) as traj:
-            energies = traj.get_array("ke")
-        std_energy = np.std(energies)
-        assert (std_energy / np.mean(energies) < 0.2).all()  # 20% tolerance for NVT
-    assert not torch.isnan(final_state.energy).any()
+        assert step_kTs == expected
 
 
 def test_integrate_many_nvt(
@@ -357,7 +252,7 @@ def test_integrate_many_nvt(
     lj_model: LennardJonesModel,
     tmp_path: Path,
 ) -> None:
-    """Test NVT integration with LJ potential."""
+    """Identical systems in a batch end with the same energy, different ones don't."""
     triple_state = ts.initialize_state(
         [ar_supercell_sim_state, ar_supercell_sim_state, fe_supercell_sim_state],
         lj_model.device,
@@ -366,19 +261,6 @@ def test_integrate_many_nvt(
     trajectory_files = [
         tmp_path / f"nvt_{sys_idx}.h5md" for sys_idx in range(triple_state.n_systems)
     ]
-    reporter = TrajectoryReporter(
-        filenames=trajectory_files,
-        state_frequency=1,
-        prop_calculators={
-            1: {
-                "ke": lambda state: ts.calc_kinetic_energy(
-                    momenta=state.momenta,
-                    masses=state.masses,
-                    system_idx=state.system_idx,
-                )
-            }
-        },
-    )
 
     final_state = ts.integrate(
         system=triple_state,
@@ -387,7 +269,7 @@ def test_integrate_many_nvt(
         n_steps=10,
         temperature=300.0,  # K
         timestep=0.001,  # ps
-        trajectory_reporter=reporter,
+        trajectory_reporter=ke_reporter(trajectory_files),
     )
 
     assert isinstance(final_state, SimState)
@@ -400,37 +282,69 @@ def test_integrate_many_nvt(
     assert not torch.allclose(final_state.energy[0], final_state.energy[2], atol=1e-2)
 
 
-def test_integrate_with_autobatcher(
-    ar_supercell_sim_state: SimState,
-    fe_supercell_sim_state: SimState,
-    lj_model: LennardJonesModel,
-) -> None:
-    """Test integration with autobatcher."""
-    states = [ar_supercell_sim_state, fe_supercell_sim_state, ar_supercell_sim_state]
-    triple_state = ts.initialize_state(
-        states,
-        lj_model.device,
-        lj_model.dtype,
-    )
-    autobatcher = BinningAutoBatcher(
-        model=lj_model,
-        memory_scales_with="n_atoms",
-        max_memory_scaler=260,
-    )
-    final_states = ts.integrate(
-        system=triple_state,
-        model=lj_model,
-        integrator=ts.Integrator.nve,
-        n_steps=10,
-        temperature=300.0,
-        timestep=0.001,
-        autobatcher=autobatcher,
-    )
+@pytest.fixture
+def ar_fe_ar_states(
+    ar_supercell_sim_state: SimState, fe_supercell_sim_state: SimState
+) -> list[SimState]:
+    """Ar, Fe and Ar supercells, to batch together."""
+    return [ar_supercell_sim_state, fe_supercell_sim_state, ar_supercell_sim_state]
 
+
+def assert_moved_in_order(final_states: SimState, states: list[SimState]) -> None:
+    """Each final system keeps the atoms of its initial state but has moved them."""
     assert isinstance(final_states, SimState)
     for init_state, final_state in zip(states, final_states.split(), strict=True):
         assert torch.all(final_state.atomic_numbers == init_state.atomic_numbers)
         assert torch.any(final_state.positions != init_state.positions)
+
+
+def read_trajectory_energies(
+    final_states: SimState, states: list[SimState], traj_files: list[Path]
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Check each system's trajectory ends in its final state, return its pe and steps."""
+    energies_and_steps = []
+    for init_state, final_state, traj_file in zip(
+        states, final_states.split(), traj_files, strict=True
+    ):
+        assert traj_file.is_file()
+        with TorchSimTrajectory(traj_file) as traj:
+            traj_state = traj.get_state(
+                -1, device=init_state.device, dtype=init_state.dtype
+            )
+            energies_and_steps.append((traj.get_array("pe"), traj.get_steps("pe")))
+        # trajectories store float32: a few ulp of 10 A coordinates
+        torch.testing.assert_close(
+            traj_state.positions, final_state.positions, rtol=0, atol=1e-5
+        )
+        assert torch.any(traj_state.positions != init_state.positions)
+    return energies_and_steps
+
+
+def test_integrate_with_autobatcher(
+    ar_supercell_sim_state: SimState,
+    ar_fe_ar_states: list[SimState],
+    lj_model: LennardJonesModel,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """integrate batches with a given autobatcher or, if True, an estimated limit."""
+    monkeypatch.setattr(
+        "torch_sim.autobatching.estimate_max_memory_scaler", lambda *_a, **_k: 10_000.0
+    )
+    triple_state = ts.initialize_state(ar_fe_ar_states, lj_model.device, lj_model.dtype)
+    given = BinningAutoBatcher(
+        model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=260
+    )
+    for autobatcher in (given, True):
+        final_states = ts.integrate(
+            system=triple_state,
+            model=lj_model,
+            integrator=ts.Integrator.nve,
+            n_steps=10,
+            temperature=300.0,
+            timestep=0.001,
+            autobatcher=autobatcher,
+        )
+        assert_moved_in_order(final_states, ar_fe_ar_states)
 
     # Replicas in different batches get different noise, reproducibly for a seed
     replicas = ts.initialize_state(
@@ -459,20 +373,13 @@ def test_integrate_with_autobatcher(
 
 @pytest.mark.parametrize("group_idx", [None, [0, 1, 1]])
 def test_integrate_with_autobatcher_and_reporting(
-    ar_supercell_sim_state: SimState,
-    fe_supercell_sim_state: SimState,
+    ar_fe_ar_states: list[SimState],
     lj_model: LennardJonesModel,
     tmp_path: Path,
     group_idx: list[int] | None,
 ) -> None:
-    """Each system's trajectory ends in its final state, also when optimizer groups
-    span several systems."""
-    states = [ar_supercell_sim_state, fe_supercell_sim_state, ar_supercell_sim_state]
-    triple_state = ts.initialize_state(
-        states,
-        lj_model.device,
-        lj_model.dtype,
-    )
+    """Each system's trajectory ends in its final state, also in multi-system groups."""
+    triple_state = ts.initialize_state(ar_fe_ar_states, lj_model.device, lj_model.dtype)
     if group_idx is not None:
         triple_state.group_idx = torch.tensor(group_idx, device=triple_state.device)
     autobatcher = BinningAutoBatcher(
@@ -499,110 +406,49 @@ def test_integrate_with_autobatcher_and_reporting(
         autobatcher=autobatcher,
     )
 
-    assert all(traj_file.is_file() for traj_file in trajectory_files)
-
-    assert isinstance(final_states, SimState)
-    for init_state, final_state in zip(states, final_states.split(), strict=True):
-        assert torch.all(final_state.atomic_numbers == init_state.atomic_numbers)
-        assert torch.any(final_state.positions != init_state.positions)
-
-    for init_state, final_state, traj_file in zip(
-        states, final_states.split(), trajectory_files, strict=True
+    assert_moved_in_order(final_states, ar_fe_ar_states)
+    for energies, energy_steps in read_trajectory_energies(
+        final_states, ar_fe_ar_states, trajectory_files
     ):
-        with TorchSimTrajectory(traj_file) as traj:
-            traj_state = traj.get_state(
-                -1, device=init_state.device, dtype=init_state.dtype
-            )
-            energies = traj.get_array("pe")
-            energy_steps = traj.get_steps("pe")
-            assert len(energies) == 11  # includes initial state at step 0, hence 10 + 1
-            assert len(energy_steps) == 11
-
-        # trajectories store float32: a few ulp of 10 A coordinates
-        torch.testing.assert_close(
-            traj_state.positions, final_state.positions, rtol=0, atol=1e-5
-        )
-        assert torch.any(traj_state.positions != init_state.positions)
+        # includes initial state at step 0, hence 10 + 1
+        assert len(energies) == len(energy_steps) == 11
 
 
+@pytest.mark.parametrize(
+    "convergence_fn",
+    [ts.generate_force_convergence_fn(force_tol=1e-1), None],
+    ids=["force", "default"],
+)
 def test_optimize_fire(
-    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
+    ar_supercell_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
+    convergence_fn: Callable | None,
 ) -> None:
-    """Test FIRE optimization with LJ potential."""
-    trajectory_files = [tmp_path / "opt.h5md"]
-    reporter = TrajectoryReporter(
-        filenames=[tmp_path / "opt.h5md"],
-        prop_calculators={1: {"energy": lambda state: state.energy}},
-    )
-    ar_supercell_sim_state.positions += (
-        torch.randn_like(ar_supercell_sim_state.positions) * 0.1
-    )
-
-    original_state = ar_supercell_sim_state.clone()
-
-    final_state = ts.optimize(
-        system=ar_supercell_sim_state,
-        model=lj_model,
-        optimizer=ts.Optimizer.fire,
-        convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
-        trajectory_reporter=reporter,
-        init_kwargs={"cell_filter": ts.CellFilter.unit},
-    )
-
-    with TorchSimTrajectory(trajectory_files[0]) as traj:
-        energies = traj.get_array("energy")
-
-    # Check force convergence
-    assert torch.all(final_state.forces < 3e-1)
-    assert energies.shape[0] >= 11
-    assert energies[0] > energies[-1]
-    assert not torch.allclose(original_state.positions, final_state.positions)
-
-
-def test_force_convergence_fn_w_cell_filter(lj_model: LennardJonesModel) -> None:
-    """Tests that we can calculate static properties after an optimize run."""
-    atoms = bulk("Si", "diamond", a=5.43, cubic=True)
-    initial_state = ts.io.atoms_to_state(
-        atoms, device=lj_model.device, dtype=lj_model.dtype
-    )
-
-    ts.optimize(
-        system=initial_state,
-        model=lj_model,
-        optimizer=ts.Optimizer.fire,
-        convergence_fn=ts.generate_force_convergence_fn(),
-        max_steps=100,
-    )
-
-
-def test_default_converged_fn(
-    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
-) -> None:
-    """Test default converged function."""
-    ar_supercell_sim_state.positions += (
-        torch.randn_like(ar_supercell_sim_state.positions) * 0.1
-    )
-
+    """FIRE lowers forces and energy, with force or the default energy convergence."""
     traj_file = tmp_path / "opt.h5md"
     reporter = TrajectoryReporter(
         filenames=traj_file,
         prop_calculators={1: {"energy": lambda state: state.energy}},
     )
-
+    ar_supercell_sim_state.positions += (
+        torch.randn_like(ar_supercell_sim_state.positions) * 0.1
+    )
     original_state = ar_supercell_sim_state.clone()
 
     final_state = ts.optimize(
         system=ar_supercell_sim_state,
         model=lj_model,
         optimizer=ts.Optimizer.fire,
+        convergence_fn=convergence_fn,
         trajectory_reporter=reporter,
         init_kwargs={"cell_filter": ts.CellFilter.unit},
     )
 
     with TorchSimTrajectory(traj_file) as traj:
         energies = traj.get_array("energy")
-
-    # Check that overall energy decreases (first to last)
+    assert torch.all(final_state.forces.abs() < 3e-1)
+    assert energies.shape[0] >= 11
     assert energies[0] > energies[-1]
     assert not torch.allclose(original_state.positions, final_state.positions)
 
@@ -640,7 +486,7 @@ def test_batched_optimize_fire(
         init_kwargs={"cell_filter": ts.CellFilter.unit},
     )
 
-    assert torch.all(final_state.forces < 1e-4)
+    assert torch.all(final_state.forces.abs() < 1e-4)
 
 
 @pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")
@@ -674,61 +520,46 @@ def test_optimize_per_system_init_kwargs_follow_their_systems(
 
 
 def test_optimize_with_autobatcher(
-    ar_supercell_sim_state: SimState,
-    fe_supercell_sim_state: SimState,
+    ar_fe_ar_states: list[SimState],
     lj_model: LennardJonesModel,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Test optimize with autobatcher."""
-    states = [ar_supercell_sim_state, fe_supercell_sim_state, ar_supercell_sim_state]
-    triple_state = ts.initialize_state(
-        states,
-        lj_model.device,
-        lj_model.dtype,
+    """optimize batches with a given autobatcher or, if True, an estimated limit."""
+    monkeypatch.setattr(
+        "torch_sim.autobatching.determine_max_batch_size", lambda *_a, **_k: 200
     )
-    autobatcher = InFlightAutoBatcher(
+    triple_state = ts.initialize_state(ar_fe_ar_states, lj_model.device, lj_model.dtype)
+    given = InFlightAutoBatcher(
         model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=260
     )
-    final_states = ts.optimize(
-        system=triple_state,
-        model=lj_model,
-        optimizer=ts.Optimizer.fire,
-        convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
-        autobatcher=autobatcher,
-        init_kwargs={"cell_filter": ts.CellFilter.unit},
-    )
-
-    assert isinstance(final_states, SimState)
-    for init_state, final_state in zip(states, final_states.split(), strict=True):
-        assert torch.all(final_state.atomic_numbers == init_state.atomic_numbers)
-        assert torch.any(final_state.positions != init_state.positions)
+    for autobatcher in (given, True):
+        final_states = ts.optimize(
+            system=triple_state,
+            model=lj_model,
+            optimizer=ts.Optimizer.fire,
+            convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
+            autobatcher=autobatcher,
+            init_kwargs={"cell_filter": ts.CellFilter.unit},
+        )
+        assert_moved_in_order(final_states, ar_fe_ar_states)
 
 
 @pytest.mark.parametrize("group_idx", [None, [0, 1, 1]])
 def test_optimize_with_autobatcher_and_reporting(
-    ar_supercell_sim_state: SimState,
-    fe_supercell_sim_state: SimState,
+    ar_fe_ar_states: list[SimState],
     lj_model: LennardJonesModel,
     tmp_path: Path,
     group_idx: list[int] | None,
 ) -> None:
-    """Each system's trajectory ends in its converged state, also when optimizer
-    groups span several systems."""
-    states = [ar_supercell_sim_state, fe_supercell_sim_state, ar_supercell_sim_state]
-    triple_state = ts.initialize_state(
-        states,
-        lj_model.device,
-        lj_model.dtype,
-    )
+    """Each trajectory ends in its converged state, also in multi-system groups."""
+    triple_state = ts.initialize_state(ar_fe_ar_states, lj_model.device, lj_model.dtype)
     triple_state.positions += torch.randn_like(triple_state.positions) * 0.1
     if group_idx is not None:
         triple_state.group_idx = torch.tensor(group_idx, device=triple_state.device)
 
     autobatcher = InFlightAutoBatcher(
-        model=lj_model,
-        memory_scales_with="n_atoms",
-        max_memory_scaler=300,
+        model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=300
     )
-
     trajectory_files = [
         tmp_path / f"opt_{sys_idx}.h5md" for sys_idx in range(triple_state.n_systems)
     ]
@@ -739,183 +570,68 @@ def test_optimize_with_autobatcher_and_reporting(
         prop_calculators={1: {"pe": lambda state: state.energy}},
     )
 
-    final_states = ts.optimize(
-        system=triple_state,
+    optimize = functools.partial(
+        ts.optimize,
         model=lj_model,
         optimizer=ts.Optimizer.fire,
         convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
-        trajectory_reporter=reporter,
-        autobatcher=autobatcher,
         init_kwargs={"cell_filter": ts.CellFilter.unit},
     )
+    final_states = optimize(
+        triple_state.clone(), trajectory_reporter=reporter, autobatcher=autobatcher
+    )
 
-    assert all(traj_file.is_file() for traj_file in trajectory_files)
-
-    assert isinstance(final_states, SimState)
-    for init_state, final_state in zip(states, final_states.split(), strict=True):
-        assert torch.all(final_state.atomic_numbers == init_state.atomic_numbers)
-        assert torch.any(final_state.positions != init_state.positions)
-        assert torch.all(final_state.forces < 1e-1)
-
-    for init_state, final_state, traj_file in zip(
-        states, final_states.split(), trajectory_files, strict=True
-    ):
-        with TorchSimTrajectory(traj_file) as traj:
-            traj_state = traj.get_state(
-                -1, device=init_state.device, dtype=init_state.dtype
-            )
-            energies = traj.get_array("pe")
-            energy_steps = traj.get_steps("pe")
-            assert len(energies) > 0
-            assert len(energy_steps) > 0
-            # Check that energy decreases during optimization
-            assert energies[0] > energies[-1]
-
-        # trajectories store float32: a few ulp of 10 A coordinates
+    assert_moved_in_order(final_states, ar_fe_ar_states)
+    assert torch.all(final_states.forces.abs() < 1e-1)
+    # Swapping systems in and out changes neither their results nor their order:
+    # measured bit-identical to the unbatched run, where swapping the two (differently
+    # rattled) Ar supercells would be off by 0.3 A
+    unbatched = optimize(triple_state.clone())
+    for name in ("positions", "cell", "energy"):
         torch.testing.assert_close(
-            traj_state.positions, final_state.positions, rtol=0, atol=1e-5
+            getattr(final_states, name), getattr(unbatched, name), rtol=0, atol=1e-10
         )
-        assert torch.any(traj_state.positions != init_state.positions)
+    for energies, energy_steps in read_trajectory_energies(
+        final_states, ar_fe_ar_states, trajectory_files
+    ):
+        assert len(energy_steps) > 0
+        assert len(energies) > 0
+        assert energies[0] > energies[-1]  # optimization lowers the energy
 
 
-def test_integrate_with_default_autobatcher(
-    ar_supercell_sim_state: SimState,
-    fe_supercell_sim_state: SimState,
+@pytest.mark.parametrize("state_name", ["ar_supercell_sim_state", "ar_double_sim_state"])
+def test_static(
+    request: pytest.FixtureRequest,
     lj_model: LennardJonesModel,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    state_name: str,
 ) -> None:
-    """Test integration with autobatcher."""
-
-    def mock_estimate(*_args: object, **_kwargs: object) -> float:
-        return 10_000.0
-
-    monkeypatch.setattr(
-        "torch_sim.autobatching.estimate_max_memory_scaler", mock_estimate
-    )
-
-    states = [ar_supercell_sim_state, fe_supercell_sim_state, ar_supercell_sim_state]
-    triple_state = ts.initialize_state(states, lj_model.device, lj_model.dtype)
-
-    final_states = ts.integrate(
-        system=triple_state,
-        model=lj_model,
-        integrator=ts.Integrator.nve,
-        n_steps=10,
-        temperature=300.0,
-        timestep=0.001,
-        autobatcher=True,
-    )
-
-    assert isinstance(final_states, SimState)
-    for init_state, final_state in zip(states, final_states.split(), strict=True):
-        assert torch.all(final_state.atomic_numbers == init_state.atomic_numbers)
-        assert torch.any(final_state.positions != init_state.positions)
-
-
-def test_optimize_with_default_autobatcher(
-    ar_supercell_sim_state: SimState,
-    fe_supercell_sim_state: SimState,
-    lj_model: LennardJonesModel,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Test optimize with autobatcher."""
-
-    def mock_estimate(*_args: object, **_kwargs: object) -> float:
-        return 200
-
-    monkeypatch.setattr("torch_sim.autobatching.determine_max_batch_size", mock_estimate)
-
-    states = [ar_supercell_sim_state, fe_supercell_sim_state, ar_supercell_sim_state]
-    triple_state = ts.initialize_state(
-        states,
-        lj_model.device,
-        lj_model.dtype,
-    )
-
-    final_states = ts.optimize(
-        system=triple_state,
-        model=lj_model,
-        optimizer=ts.Optimizer.fire,
-        convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
-        autobatcher=True,
-        init_kwargs={"cell_filter": ts.CellFilter.unit},
-    )
-
-    assert isinstance(final_states, SimState)
-    for init_state, final_state in zip(states, final_states.split(), strict=True):
-        assert torch.all(final_state.atomic_numbers == init_state.atomic_numbers)
-        assert torch.any(final_state.positions != init_state.positions)
-
-
-def test_static_single(
-    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
-) -> None:
-    """Test static calculation with LJ potential."""
-    traj_file = tmp_path / "static.h5md"
-    reporter = TrajectoryReporter(
-        filenames=traj_file,
-        state_frequency=1,
-        prop_calculators={1: {"potential_energy": lambda state: state.energy}},
-        state_kwargs={"save_forces": True},  # Enable force saving
-    )
-
-    props = ts.static(
-        system=ar_supercell_sim_state,
-        model=lj_model,
-        trajectory_reporter=reporter,
-    )
-
-    assert isinstance(props, list)
-    assert len(props) == 1  # Single system = single props dict
-    assert "potential_energy" in props[0]
-    assert traj_file.is_file()
-
-    # Check that energy was computed and saved correctly
-    with TorchSimTrajectory(traj_file) as traj:
-        saved_energy = traj.get_array("potential_energy")
-        assert len(saved_energy) == 1  # Static calc = single frame
-        np.testing.assert_allclose(saved_energy[0], props[0]["potential_energy"].numpy())
-
-        # Verify state_kwargs were applied correctly
-        assert traj.get_array("atomic_numbers").shape == (
-            1,
-            ar_supercell_sim_state.n_atoms,
-        )
-        assert traj.get_array("masses").shape == (1, ar_supercell_sim_state.n_atoms)
-        if lj_model.compute_forces:
-            assert "forces" in traj.array_registry
-
-
-def test_static_double(
-    ar_double_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
-) -> None:
-    """Test static calculation with multiple systems."""
-    trajectory_files = [tmp_path / "static_0.h5md", tmp_path / "static_1.h5md"]
+    """static returns a prop dict per system and writes it as one frame per file."""
+    state = request.getfixturevalue(state_name)
+    trajectory_files = [tmp_path / f"static_{idx}.h5md" for idx in range(state.n_systems)]
     reporter = TrajectoryReporter(
         filenames=trajectory_files,
         state_frequency=1,
         prop_calculators={1: {"potential_energy": lambda state: state.energy}},
+        state_kwargs={"save_forces": True},
     )
 
-    props = ts.static(
-        system=ar_double_sim_state,
-        model=lj_model,
-        trajectory_reporter=reporter,
-    )
+    props = ts.static(system=state, model=lj_model, trajectory_reporter=reporter)
 
     assert isinstance(props, list)
-    assert len(props) == 2  # Two systems = two prop dicts
-    assert all("potential_energy" in p for p in props)
-    assert all(f.is_file() for f in trajectory_files)
-
-    # Check energies were saved correctly
-    for idx, traj_file in enumerate(trajectory_files):
+    assert len(props) == state.n_systems
+    for system_props, traj_file, n_atoms in zip(
+        props, trajectory_files, state.n_atoms_per_system.tolist(), strict=True
+    ):
         with TorchSimTrajectory(traj_file) as traj:
             saved_energy = traj.get_array("potential_energy")
-            assert len(saved_energy) == 1
+            assert len(saved_energy) == 1  # static calc = single frame
             np.testing.assert_allclose(
-                saved_energy[0], props[idx]["potential_energy"].numpy()
+                saved_energy[0], system_props["potential_energy"].numpy()
             )
+            assert traj.get_array("atomic_numbers").shape == (1, n_atoms)
+            assert traj.get_array("masses").shape == (1, n_atoms)
+            assert "forces" in traj.array_registry
 
 
 @pytest.mark.parametrize(
@@ -959,39 +675,6 @@ def test_static_dict_reporter_forces(
             )
 
 
-def test_static_with_autobatcher(
-    ar_supercell_sim_state: SimState,
-    fe_supercell_sim_state: SimState,
-    lj_model: LennardJonesModel,
-) -> None:
-    """Test static calculation with autobatcher."""
-    states = [ar_supercell_sim_state, fe_supercell_sim_state, ar_supercell_sim_state]
-    triple_state = ts.initialize_state(
-        states,
-        lj_model.device,
-        lj_model.dtype,
-    )
-    autobatcher = BinningAutoBatcher(
-        model=lj_model,
-        memory_scales_with="n_atoms",
-        max_memory_scaler=260,
-    )
-
-    props = ts.static(
-        system=triple_state,
-        model=lj_model,
-        autobatcher=autobatcher,
-    )
-
-    assert isinstance(props, list)
-    assert len(props) == 3  # Three systems = three prop dicts
-
-    # Check that identical systems have identical energies
-    assert torch.allclose(props[0]["potential_energy"], props[2]["potential_energy"])
-    # Check that different systems have different energies
-    assert not torch.allclose(props[0]["potential_energy"], props[1]["potential_energy"])
-
-
 @pytest.mark.parametrize(
     ("group_idx", "max_memory_scaler"), [(None, 10), ([0, 1, 2, 2], 12)]
 )
@@ -1001,24 +684,20 @@ def test_static_with_autobatcher_and_reporting(
     group_idx: list[int] | None,
     max_memory_scaler: float,
 ) -> None:
-    """Test static calculation with autobatcher, trajectory reporting, and robust
-    reordering, also of multi-system optimizer groups."""
-    from ase.build import bulk
-
-    # 1. Create diverse SimState objects for robust binning test
+    """Autobatched static returns and writes props in input order, also of groups."""
     # Atom counts: Ar(4), Fe(8), Cu(8), Ar(4, different lattice)
-    s0_atoms = bulk("Ar", "fcc", a=5.2, cubic=True)
-    s1_atoms = bulk("Fe", "bcc", a=2.8, cubic=True).repeat((2, 2, 1))
-    s2_atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 1, 1))
-    s3_atoms = bulk("Ar", "fcc", a=5.3, cubic=True)  # Different params from s0_atoms
-
+    all_atoms = (
+        bulk("Ar", "fcc", a=5.2, cubic=True),
+        bulk("Fe", "bcc", a=2.8, cubic=True).repeat((2, 2, 1)),
+        bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 1, 1)),
+        bulk("Ar", "fcc", a=5.3, cubic=True),
+    )
     initial_sim_states: list[SimState] = []
-    for idx, atoms_obj in enumerate((s0_atoms, s1_atoms, s2_atoms, s3_atoms)):
-        sim_state_batched = ts.initialize_state(
-            atoms_obj, device=lj_model.device, dtype=lj_model.dtype
+    for idx, atoms in enumerate(all_atoms):
+        sim_state = ts.initialize_state(
+            atoms, device=lj_model.device, dtype=lj_model.dtype
         )
-        sim_state = sim_state_batched.split()[0]
-        torch.manual_seed(idx)  # Ensure different perturbations for each state
+        torch.manual_seed(idx)  # different perturbations for each state
         sim_state.positions += torch.randn_like(sim_state.positions) * 0.05
         initial_sim_states.append(sim_state)
 
@@ -1031,17 +710,13 @@ def test_static_with_autobatcher_and_reporting(
         )
     split_initial_states = batched_initial_state.split()
 
-    # 2. Pre-calculate expected potential energies
     expected_energies = [
         lj_model(state)["energy"].item() for state in split_initial_states
     ]
-
-    uniq_energies = set(expected_energies)
-    assert len(uniq_energies) == len(expected_energies), (
+    assert len(set(expected_energies)) == len(expected_energies), (
         f"Need unique energies for robust ordering test. Got: {expected_energies}"
     )
 
-    # 3. Configure BinningAutoBatcher to force multiple batches
     # Atom counts: 4, 8, 8, 4, so systems are batched like [4,4], [8], [8] and the
     # groups of 4, 8 and 12 atoms like [12], [8, 4], a bin that reverses their order
     autobatcher = BinningAutoBatcher(
@@ -1050,7 +725,6 @@ def test_static_with_autobatcher_and_reporting(
         max_memory_scaler=max_memory_scaler,
     )
 
-    # 4. Call ts.static with trajectory reporting
     trajectory_files = [
         tmp_path / f"static_merged_reorder_{idx}.h5md"
         for idx in range(len(split_initial_states))
@@ -1068,43 +742,156 @@ def test_static_with_autobatcher_and_reporting(
         trajectory_reporter=reporter,
     )
 
-    # 5. Assertions
-    assert len(returned_props) == len(expected_energies), (
-        f"Expected {len(expected_energies)} prop dicts, got {len(returned_props)}"
-    )
-    assert all(traj_file.is_file() for traj_file in trajectory_files), (
-        "Not all trajectory files were created."
-    )
-
-    for idx in range(len(expected_energies)):
-        # Check returned properties list order
-        actual_energy = returned_props[idx]["potential_energy"].cpu()
-        err_msg = f"Energy mismatch in returned props for original state {idx}"
+    assert len(returned_props) == len(expected_energies)
+    for idx, traj_file in enumerate(trajectory_files):
+        err_msg = f"mismatch for original state {idx} in {traj_file.name}"
         np.testing.assert_allclose(
-            actual_energy, expected_energies[idx], rtol=1e-5, err_msg=err_msg
+            returned_props[idx]["potential_energy"].cpu(),
+            expected_energies[idx],
+            rtol=1e-5,
+            err_msg=err_msg,
         )
-
-        # Check trajectory file content and order
-        with TorchSimTrajectory(trajectory_files[idx]) as traj:
+        assert traj_file.is_file()
+        with TorchSimTrajectory(traj_file) as traj:
             saved_energies = traj.get_array("potential_energy")
             assert len(saved_energies) == 1
-            saved_energy_traj = saved_energies[0]
-
-            file_name = trajectory_files[idx].name
-            err_msg = (
-                f"Trajectory energy mismatch for original state={idx} in {file_name=}"
-            )
             np.testing.assert_allclose(
-                saved_energy_traj, expected_energies[idx], rtol=1e-5, err_msg=err_msg
+                saved_energies[0], expected_energies[idx], rtol=1e-5, err_msg=err_msg
             )
-
-            original_state_for_traj = split_initial_states[idx]
-            saved_atomic_numbers = traj.get_array("atomic_numbers")[0]
             np.testing.assert_equal(
-                saved_atomic_numbers,
-                original_state_for_traj.atomic_numbers[0].cpu(),
-                err_msg=f"Atomic numbers mismatch for state {idx} in {file_name=}",
+                traj.get_array("atomic_numbers")[0],
+                split_initial_states[idx].atomic_numbers[0].cpu(),
+                err_msg=err_msg,
             )
+    # without a reporter, the same props come back in the same order
+    unreported = ts.static(batched_initial_state, lj_model, autobatcher=autobatcher)
+    for props, reported in zip(unreported, returned_props, strict=True):
+        assert torch.equal(props["potential_energy"], reported["potential_energy"])
+
+
+def test_runners_progress_bars(
+    si_double_sim_state: SimState, lj_model: LennardJonesModel
+) -> None:
+    """Autobatched runners count finished systems; `pbar` kwargs override defaults."""
+    n_atoms = si_double_sim_state.n_atoms
+    binning = BinningAutoBatcher(
+        lj_model, memory_scales_with="n_atoms", max_memory_scaler=n_atoms
+    )
+    in_flight = InFlightAutoBatcher(
+        lj_model, memory_scales_with="n_atoms", max_memory_scaler=n_atoms
+    )
+    runs: dict[str, Callable[..., object]] = {
+        "Static": functools.partial(ts.static, autobatcher=binning),
+        "Optimize": functools.partial(
+            ts.optimize, optimizer=ts.Optimizer.fire, max_steps=5, autobatcher=in_flight
+        ),
+    }
+    for default_desc, run in runs.items():
+        for desc in (default_desc, "custom"):
+            stream = io.StringIO()
+            pbar = {"file": stream, "disable": False}
+            if desc == "custom":
+                pbar["desc"] = desc
+            run(si_double_sim_state.clone(), lj_model, pbar=pbar)
+            assert f"{desc}: 100%" in stream.getvalue()
+            assert "2/2" in stream.getvalue()
+
+
+def test_failed_runs_close_trajectory_files(
+    ar_supercell_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run failing in setup or midway closes the caller's reporter. A reporter dict
+    opens its files after setup, so a rejected call leaves an earlier run's files
+    intact, and its stateful calculators stay the caller's objects.
+    """
+
+    def out_of_memory(*_args: object, **_kwargs: object) -> NoReturn:
+        raise RuntimeError("out of memory")
+
+    nve = ts.Integrator.nve
+    md_init, _ = ts.integrators.INTEGRATOR_REGISTRY[nve]
+    opt_init, opt_step = ts.optimizers.OPTIM_REGISTRY[ts.Optimizer.fire]
+    md_kwargs = {"n_steps": 2, "temperature": 300.0, "timestep": 0.001}
+    integrate = functools.partial(ts.integrate, **md_kwargs)
+    # run, error message, whether it fails in setup (before a reporter dict is opened)
+    runs: dict[str, tuple[Callable[..., object], str, bool]] = {
+        "integrate_negative_steps": (
+            functools.partial(integrate, integrator=nve, n_steps=-1),
+            "n_steps must be non-negative, got -1",
+            True,
+        ),
+        "integrate_setup": (
+            functools.partial(integrate, integrator=(md_init,)),
+            "integrator must be key from Integrator",
+            True,
+        ),
+        "integrate_step": (
+            functools.partial(integrate, integrator=(md_init, out_of_memory)),
+            "out of memory",
+            False,
+        ),
+        "optimize_no_steps_per_swap": (
+            functools.partial(
+                ts.optimize, optimizer=ts.Optimizer.fire, steps_between_swaps=0
+            ),
+            "steps_between_swaps must be positive, got 0",
+            True,
+        ),
+        "optimize_init": (  # runs before the first step, during setup
+            functools.partial(ts.optimize, optimizer=(out_of_memory, opt_step)),
+            "out of memory",
+            True,
+        ),
+        "optimize_step": (
+            functools.partial(ts.optimize, optimizer=(opt_init, out_of_memory)),
+            "out of memory",
+            False,
+        ),
+        "static_setup": (  # the state exceeds the memory limit
+            functools.partial(
+                ts.static,
+                autobatcher=BinningAutoBatcher(
+                    lj_model, memory_scales_with="n_atoms", max_memory_scaler=1.0
+                ),
+            ),
+            "is greater than max_metric",
+            True,
+        ),
+        "static_forward": (ts.static, "out of memory", False),
+    }
+    errors = (RuntimeError, ValueError)
+    for name, (run, match, in_setup) in runs.items():
+        if name == "static_forward":
+            monkeypatch.setattr(lj_model, "forward", out_of_memory)
+        reporter = TrajectoryReporter(tmp_path / f"{name}.h5", state_frequency=1)
+        with pytest.raises(errors, match=match):
+            run(ar_supercell_sim_state, lj_model, trajectory_reporter=reporter)
+        assert not any(traj.is_open for traj in reporter.trajectories), name
+        if not in_setup:
+            continue
+
+        vacf = VelocityAutoCorrelation(window_size=2, device=DEVICE)
+        reporter_dict = {
+            "filenames": tmp_path / f"{name}_earlier.h5",
+            "state_frequency": 1,
+            "prop_calculators": {1: {"vacf": vacf}},
+        }
+        reporter_keys = set(reporter_dict)
+        integrate(
+            ar_supercell_sim_state,
+            lj_model,
+            integrator=nve,
+            trajectory_reporter=reporter_dict,
+        )
+        assert vacf.window_count == 1, name  # sampled at steps 0, 1 and 2
+        with pytest.raises(errors, match=match):
+            run(ar_supercell_sim_state, lj_model, trajectory_reporter=reporter_dict)
+        assert set(reporter_dict) == reporter_keys
+        with TorchSimTrajectory(reporter_dict["filenames"]) as traj:
+            assert traj.get_steps("positions").tolist() == [0, 1, 2], name
 
 
 @pytest.mark.parametrize("mode", ["w", "a"])
@@ -1149,13 +936,26 @@ def test_runners_with_reporter_without_filenames(
     assert isinstance(opt_state, ts.optimizers.FireState)
 
 
-@pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")
+@pytest.mark.parametrize(
+    ("group_idx", "unconverged"),
+    [(None, "4 of 4 systems"), ([0, 0, 1, 1], "2 of 2 optimizer groups")],
+)
 def test_optimize_resumes_with_partial_batch(
-    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
+    ar_supercell_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
+    group_idx: list[int] | None,
+    unconverged: str,
 ) -> None:
-    """Resuming with only some systems in flight reports to just their files."""
+    """Resuming with only some systems in flight reports to just their files, and
+    warns how many systems or groups ran out of steps. max_steps counts from the
+    first run and is the only limit, so max_steps=0 and systems resumed at the limit
+    take no step, also when their batch mates still have some.
+    """
     n_systems = 4
     systems = ts.concatenate_states([ar_supercell_sim_state] * n_systems)
+    if group_idx is not None:
+        systems.group_idx = torch.tensor(group_idx, device=systems.device)
     generator = torch.Generator(device=systems.device).manual_seed(0)
     systems.positions += 0.05 * torch.randn(
         systems.positions.shape,
@@ -1167,30 +967,55 @@ def test_optimize_resumes_with_partial_batch(
     never_converged = lambda state, _energy: torch.zeros(  # noqa: E731
         state.n_systems, dtype=torch.bool, device=state.device
     )
-    for max_steps, mode in ((10, "w"), (20, "a")):  # the second call resumes
+
+    def optimize(max_steps: int, mode: str) -> SimState:
         autobatcher = InFlightAutoBatcher(  # 2 of 4 systems fit
             lj_model,
             memory_scales_with="n_atoms",
             max_memory_scaler=2 * ar_supercell_sim_state.n_atoms,
+            max_iterations=1,  # cleared: it would retire systems after one swap
         )
-        ts.optimize(
-            systems,
-            lj_model,
-            optimizer=ts.Optimizer.fire,
-            convergence_fn=never_converged,
-            max_steps=max_steps,
-            steps_between_swaps=5,
-            autobatcher=autobatcher,
-            trajectory_reporter={
-                "filenames": filenames,
-                "state_frequency": 1,
-                "trajectory_kwargs": {"mode": mode},
-            },
-        )
+        match = rf"{unconverged} reached the maximum number of steps \({max_steps}\)"
+        with pytest.warns(UserWarning, match=match):
+            final_state = ts.optimize(
+                systems,
+                lj_model,
+                optimizer=ts.Optimizer.fire,
+                convergence_fn=never_converged,
+                max_steps=max_steps,
+                steps_between_swaps=5,
+                autobatcher=autobatcher,
+                trajectory_reporter={
+                    "filenames": filenames,
+                    "state_frequency": 1,
+                    "trajectory_kwargs": {"mode": mode},
+                },
+            )
+        assert autobatcher.max_iterations is None
+        return final_state
 
-    for filename in filenames:
-        with TorchSimTrajectory(filename, mode="r") as traj:
-            assert traj.get_steps("positions").tolist() == list(range(21))
+    def last_steps() -> list[int]:
+        steps = []
+        for filename in filenames:
+            with TorchSimTrajectory(filename, mode="r") as traj:
+                file_steps = traj.get_steps("positions").tolist()
+            assert file_steps == list(range(len(file_steps)))  # no step skipped
+            steps.append(file_steps[-1])
+        return steps
+
+    # the last two calls resume, the last one already at the limit
+    for max_steps, mode in ((0, "w"), (10, "w"), (20, "a"), (20, "a")):
+        final_state = optimize(max_steps, mode)
+        if max_steps == 0:
+            assert torch.equal(final_state.positions, systems.positions)
+        assert last_steps() == [max_steps] * n_systems
+
+    # one system falls behind its batch mate, which is at the limit and must not step.
+    # On its own it catches up, but in a group, which steps as one, it can't
+    with TorchSimTrajectory(filenames[0], mode="a") as traj:
+        traj.truncate_to_step(10)
+    optimize(20, "a")
+    assert last_steps() == [10 if group_idx else 20, 20, 20, 20]
 
 
 FRECHET = {"cell_filter": ts.CellFilter.frechet}
@@ -1293,35 +1118,32 @@ def test_optimize_from_optimizer_state(
         assert second.frechet_method == kwargs.get("frechet_method")
 
 
-def test_static_after_optimize(lj_model: LennardJonesModel) -> None:
+@pytest.mark.parametrize(
+    "convergence_fn", [None, ts.generate_force_convergence_fn()], ids=["default", "force"]
+)
+def test_static_after_optimize(
+    si_sim_state: SimState, lj_model: LennardJonesModel, convergence_fn: Callable | None
+) -> None:
     """Tests that we can calculate static properties after an optimize run."""
-    atoms = bulk("Si", "diamond", a=5.43, cubic=True)
-    initial_state = ts.io.atoms_to_state(
-        atoms, device=lj_model.device, dtype=lj_model.dtype
-    )
-
     final_state = ts.optimize(
-        system=initial_state,
+        system=si_sim_state,
         model=lj_model,
         optimizer=ts.Optimizer.fire,
+        convergence_fn=convergence_fn,
         max_steps=100,
     )
 
-    results = ts.static(
-        system=final_state,
-        model=lj_model,
-    )
+    results = ts.static(system=final_state, model=lj_model)
     assert results[0]["potential_energy"] == final_state.energy
 
 
 def test_readme_example(lj_model: LennardJonesModel, tmp_path: Path) -> None:
-    # this tests the example from the readme, update as needed
-
-    from ase.build import bulk
-
+    """The README example runs, with LJ in place of MACE: update both together."""
     cu_atoms = bulk("Cu", "fcc", a=3.58, cubic=True).repeat((2, 2, 2))
     many_cu_atoms = [cu_atoms] * 5
-    trajectory_files = [tmp_path / f"Cu_traj_{i}.h5md" for i in range(len(many_cu_atoms))]
+    trajectory_files = [
+        tmp_path / f"Cu_traj_{idx}.h5md" for idx in range(len(many_cu_atoms))
+    ]
 
     # run them all simultaneously with batching
     final_state = ts.integrate(
@@ -1354,116 +1176,41 @@ def test_readme_example(lj_model: LennardJonesModel, tmp_path: Path) -> None:
     assert relaxed_state.energy.shape == (final_state.n_systems,)
 
 
-@pytest.fixture
-def mock_state() -> Callable:
-    """Create a mock state for testing convergence functions."""
-    n_systems, n_atoms = 2, 8
-    torch.manual_seed(0)  # deterministic forces
-
-    class MockState:
-        def __init__(self, *, include_cell_forces: bool = True) -> None:
-            self.forces = torch.randn(n_atoms, 3, device=DEVICE, dtype=DTYPE)
-            self.system_idx = torch.repeat_interleave(
-                torch.arange(n_systems), n_atoms // n_systems
-            )
-            self.device = DEVICE
-            self.dtype = DTYPE
-            self.n_systems = n_systems
-            if include_cell_forces:
-                self.cell_forces = torch.randn(
-                    n_systems, 3, 3, device=DEVICE, dtype=DTYPE
-                )
-
-    return MockState
-
-
 @pytest.mark.parametrize(
-    ("force_tol", "include_cell_forces", "has_cell_forces", "should_error"),
-    [
-        (1e-2, True, True, False),  # Standard case with cell forces
-        (1e-2, False, False, False),  # Standard case without cell forces
-        (1e2, True, True, False),  # High tolerance - should converge
-        (1e-6, True, True, False),  # Low tolerance - may not converge
-        (1e-2, True, False, True),  # Error case - cell forces required but missing
-    ],
+    ("include_cell_forces", "has_cell_forces"),
+    [(True, True), (False, False), (True, False)],
 )
 def test_generate_force_convergence_fn(
     *,
     ar_supercell_sim_state: SimState,
     lj_model: LennardJonesModel,
-    mock_state: Callable,
-    force_tol: float,
     include_cell_forces: bool,
     has_cell_forces: bool,
-    should_error: bool,
 ) -> None:
-    """Test generate_force_convergence_fn with various parameter combinations."""
-    # Use mock state for error case, real state otherwise
-    if should_error:
-        state = mock_state(include_cell_forces=False)
-    else:
-        # Create a proper state with forces from the model output
-        model_output = lj_model(ar_supercell_sim_state)
-
-        state = MDState.from_state(
-            ar_supercell_sim_state,
-            energy=model_output["energy"],
-            forces=model_output["forces"],
-            momenta=torch.zeros_like(ar_supercell_sim_state.positions),
-        )
-
-        if has_cell_forces:
-            state.cell_forces = torch.randn(
-                *(ar_supercell_sim_state.n_systems, 3, 3),
-                device=ar_supercell_sim_state.device,
-                dtype=ar_supercell_sim_state.dtype,
-            )
-
-    convergence_fn = ts.generate_force_convergence_fn(
-        force_tol=force_tol, include_cell_forces=include_cell_forces
-    )
-
-    if should_error:
-        with pytest.raises(ValueError, match="cell_forces not found in state"):
-            convergence_fn(state)
-    else:
-        result = convergence_fn(state)
-        assert isinstance(result, torch.Tensor)
-        assert result.dtype == torch.bool
-        assert result.shape == (state.n_systems,)
-
-
-def test_generate_force_convergence_fn_tolerance_ordering(
-    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel
-) -> None:
-    """Test that higher tolerances are less restrictive than lower ones."""
+    """A bool per system, ignoring last_energy, or an error without needed cell forces."""
     model_output = lj_model(ar_supercell_sim_state)
-
-    test_state = MDState.from_state(
+    ar_md_state = MDState.from_state(
         ar_supercell_sim_state,
         energy=model_output["energy"],
         forces=model_output["forces"],
         momenta=torch.zeros_like(ar_supercell_sim_state.positions),
     )
-    test_state.cell_forces = torch.randn(
-        ar_supercell_sim_state.n_systems,
-        3,
-        3,
-        device=ar_supercell_sim_state.device,
-        dtype=ar_supercell_sim_state.dtype,
+    if has_cell_forces:
+        ar_md_state.cell_forces = torch.randn(1, 3, 3, device=DEVICE, dtype=DTYPE)
+    convergence_fn = ts.generate_force_convergence_fn(
+        force_tol=1e-2, include_cell_forces=include_cell_forces
     )
 
-    tolerances = [1e-4, 1e-2, 1e0, 1e2]
-    results = [
-        ts.generate_force_convergence_fn(force_tol=tol)(test_state) for tol in tolerances
-    ]
-
-    # If converged at lower tolerance, must be converged at higher tolerance
-    for idx in range(len(tolerances) - 1):
-        # Logical implication: results[idx] → results[idx + 1]
-        # Equivalent to: ~results[idx] | results[idx + 1]
-        implication = torch.logical_or(torch.logical_not(results[idx]), results[idx + 1])
-        assert implication.all()
+    if include_cell_forces and not has_cell_forces:
+        with pytest.raises(ValueError, match="cell_forces not found in state"):
+            convergence_fn(ar_md_state)
+        return
+    result = convergence_fn(ar_md_state)
+    assert isinstance(result, torch.Tensor)
+    assert result.dtype == torch.bool
+    assert result.shape == (ar_md_state.n_systems,)
+    for last_energy in (None, torch.tensor([1.0])):
+        assert torch.equal(convergence_fn(ar_md_state, last_energy=last_energy), result)
 
 
 @pytest.mark.parametrize(
@@ -1481,82 +1228,26 @@ def test_generate_force_convergence_fn_logic(
     force_tol: float,
     expected_convergence: list[bool],
 ) -> None:
-    """Test convergence logic with controlled force values."""
-    device, dtype = torch.device("cpu"), torch.float64
+    """Systems converge when atom and, if included, cell forces are below force_tol."""
     n_systems, n_atoms = len(atomic_forces), 8
+    system_idx = torch.repeat_interleave(torch.arange(n_systems), n_atoms // n_systems)
+    forces = torch.zeros(n_atoms, 3, device=DEVICE, dtype=DTYPE)
+    forces[:, 0] = torch.tensor(atomic_forces, device=DEVICE, dtype=DTYPE)[system_idx]
+    cell_forces_tensor = torch.zeros(n_systems, 3, 3, device=DEVICE, dtype=DTYPE)
+    cell_forces_tensor[:, 0, 0] = torch.tensor(cell_forces, device=DEVICE, dtype=DTYPE)
+    state = SimpleNamespace(
+        forces=forces,
+        cell_forces=cell_forces_tensor,
+        system_idx=system_idx,
+        n_systems=n_systems,
+        device=DEVICE,
+        dtype=DTYPE,
+    )
 
-    class ControlledMockState:
-        def __init__(self) -> None:
-            self.n_systems = n_systems
-            self.device, self.dtype = device, dtype
-            self.system_idx = torch.repeat_interleave(
-                torch.arange(n_systems), n_atoms // n_systems
-            )
-
-            # Set specific force magnitudes per system
-            self.forces = torch.zeros(n_atoms, 3, device=device, dtype=dtype)
-            self.cell_forces = torch.zeros(n_systems, 3, 3, device=device, dtype=dtype)
-
-            for sys_idx, (atomic_force, cell_force) in enumerate(
-                zip(atomic_forces, cell_forces, strict=False)
-            ):
-                system_mask = self.system_idx == sys_idx
-                self.forces[system_mask, 0] = atomic_force
-                self.cell_forces[sys_idx, 0, 0] = cell_force
-
-    state = ControlledMockState()
     convergence_fn = ts.generate_force_convergence_fn(
         force_tol=force_tol, include_cell_forces=True
     )
-    result = convergence_fn(state)
-
-    assert result.tolist() == expected_convergence
-
-
-def test_generate_force_convergence_fn_ignores_last_energy(
-    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel
-) -> None:
-    """Test that convergence function ignores last_energy parameter."""
-    model_output = lj_model(ar_supercell_sim_state)
-
-    test_state = MDState.from_state(
-        ar_supercell_sim_state,
-        energy=model_output["energy"],
-        forces=model_output["forces"],
-        momenta=torch.zeros_like(ar_supercell_sim_state.positions),
-    )
-
-    convergence_fn = ts.generate_force_convergence_fn(
-        force_tol=1e-2, include_cell_forces=False
-    )
-
-    results = [
-        convergence_fn(test_state),
-        convergence_fn(test_state, last_energy=torch.tensor([1.0])),
-        convergence_fn(test_state, last_energy=None),
-    ]
-
-    # All results should be identical
-    assert all(torch.equal(results[0], result) for result in results[1:])
-
-
-def test_generate_force_convergence_fn_default_behavior(
-    mock_state: Callable,
-) -> None:
-    """Test that default behavior includes cell forces."""
-    state = mock_state(include_cell_forces=True)
-    # Set very small forces to ensure convergence
-    state.forces.fill_(0.01)
-    state.cell_forces.fill_(0.01)
-
-    # Default and explicit should give same results
-    default_fn = ts.generate_force_convergence_fn(force_tol=0.1)
-    explicit_fn = ts.generate_force_convergence_fn(
-        force_tol=0.1, include_cell_forces=True
-    )
-
-    result_default = default_fn(state)
-    result_explicit = explicit_fn(state)
-
-    assert torch.equal(result_default, result_explicit)
-    assert result_default.all()  # Should converge with low forces
+    assert convergence_fn(state).tolist() == expected_convergence
+    # by default, cell forces are left out
+    default_fn = ts.generate_force_convergence_fn(force_tol=force_tol)
+    assert default_fn(state).tolist() == [force < force_tol for force in atomic_forces]
