@@ -198,6 +198,29 @@ def _pad_vacuum(state: SimState, accuracy: float) -> _Vacuum:
     return _Vacuum(cell, is_wire, wire_axis, wire_energy, wire_forces)
 
 
+def _shortest_lattice_vector(
+    vector_1: torch.Tensor, vector_2: torch.Tensor
+) -> torch.Tensor:
+    """Length of the shortest vector of each 2D lattice spanned by a pair of vectors.
+
+    Lagrange-Gauss reduction: subtract the multiple of the shorter vector that
+    shortens the longer one most, until that multiple is zero. The shorter vector
+    of the reduced pair is the shortest of the lattice, which for a skewed cell is
+    none of the cell vectors, their sum or their difference.
+    """
+    for _ in range(64):  # the vectors shrink geometrically, so a few steps suffice
+        swap = (vector_2.norm(dim=-1) < vector_1.norm(dim=-1))[:, None]
+        vector_1, vector_2 = (
+            torch.where(swap, vector_2, vector_1),
+            torch.where(swap, vector_1, vector_2),
+        )
+        overlap = (vector_1 * vector_2).sum(dim=-1) / vector_1.pow(2).sum(dim=-1)
+        if not (multiple := torch.round(overlap)).any():
+            break
+        vector_2 = vector_2 - multiple[:, None] * vector_1
+    return vector_1.norm(dim=-1)
+
+
 def _pad_slabs(
     state: SimState,
     cell: torch.Tensor,
@@ -221,11 +244,10 @@ def _pad_slabs(
     area = normal.norm(dim=-1)
     normal = normal / area[:, None]
     # the shortest reciprocal vector has length 2 pi / area times that of the
-    # shortest of these lattice vectors
-    lattice_vectors = torch.stack(
-        [in_plane_1, in_plane_2, in_plane_1 - in_plane_2, in_plane_1 + in_plane_2]
-    )
-    gap = decay_length * area / lattice_vectors.norm(dim=-1).min(dim=0).values
+    # shortest lattice vector
+    shortest = torch.ones_like(area)
+    shortest[is_slab] = _shortest_lattice_vector(in_plane_1[is_slab], in_plane_2[is_slab])
+    gap = decay_length * area / shortest
     height = torch.ceil(_extent(state, normal) + gap)
     too_thin = is_slab & ((cell[systems, axis] * normal).sum(dim=-1).abs() < height)
     if (too_thin & is_charged).any():
@@ -277,35 +299,38 @@ def _isolate_wires(
         row = (axis + offset) % 3
         cell[systems[is_wire], row[is_wire]] = (side[:, None] * frame)[is_wire]
 
-    # In-plane positions as complex numbers in units of the lattice spacing, from
-    # each wire's center so their powers stay small
-    positions = state.positions.detach().to(torch.float64).requires_grad_()
-    frames = torch.stack([frame_1, frame_2]).to(torch.float64)[:, system_idx]
-    coords = (positions * frames).sum(dim=-1)
-    center = torch.zeros(2, state.n_systems, dtype=torch.float64, device=state.device)
-    for reduce in ("amin", "amax"):
-        center += 0.5 * torch.zeros_like(center).scatter_reduce(
-            1, system_idx.expand(2, -1), coords.detach(), reduce, include_self=False
-        )
-    coords = (coords - center[:, system_idx]) / side[system_idx]
-    orders = torch.arange(max(_SQUARE_LATTICE_SUMS) + 1, device=state.device)
-    powers = torch.complex(coords[0], coords[1])[:, None] ** orders
-    moments = torch.zeros(
-        state.n_systems, len(orders), dtype=powers.dtype, device=state.device
-    ).index_add(0, system_idx, powers * state.partial_charges[:, None])
-    energy = math.pi * moments[:, 1].abs().pow(2)
-    for order, lattice_sum in _SQUARE_LATTICE_SUMS.items():
-        # sum over atom pairs of q_i q_j (z_i - z_j)^order by the binomial theorem
-        binomial = torch.tensor(
-            [math.comb(order, k) * (-1) ** (order - k) for k in range(order + 1)],
-            dtype=torch.float64,
-            device=state.device,
-        )
-        pair_sum = binomial * moments[:, : order + 1] * moments[:, : order + 1].flip(1)
-        energy = energy - lattice_sum / order * pair_sum.sum(dim=1).real
-    energy = torch.where(is_wire, energy / period, 0.0)
-    energy = energy * UnitConversion.e2_per_Ang_to_eV
-    forces = -torch.autograd.grad(energy.sum(), positions)[0]
+    with torch.enable_grad():  # for the forces, also when called under no_grad
+        # In-plane positions as complex numbers in units of the lattice spacing,
+        # from each wire's center so their powers stay small
+        positions = state.positions.detach().to(torch.float64).requires_grad_()
+        frames = torch.stack([frame_1, frame_2]).to(torch.float64)[:, system_idx]
+        coords = (positions * frames).sum(dim=-1)
+        center = torch.zeros(2, state.n_systems, dtype=torch.float64, device=state.device)
+        for reduce in ("amin", "amax"):
+            center += 0.5 * torch.zeros_like(center).scatter_reduce(
+                1, system_idx.expand(2, -1), coords.detach(), reduce, include_self=False
+            )
+        coords = (coords - center[:, system_idx]) / side[system_idx]
+        orders = torch.arange(max(_SQUARE_LATTICE_SUMS) + 1, device=state.device)
+        powers = torch.complex(coords[0], coords[1])[:, None] ** orders
+        moments = torch.zeros(
+            state.n_systems, len(orders), dtype=powers.dtype, device=state.device
+        ).index_add(0, system_idx, powers * state.partial_charges[:, None])
+        energy = math.pi * moments[:, 1].abs().pow(2)
+        for order, lattice_sum in _SQUARE_LATTICE_SUMS.items():
+            # sum over atom pairs of q_i q_j (z_i - z_j)^order by the binomial theorem
+            binomial = torch.tensor(
+                [math.comb(order, k) * (-1) ** (order - k) for k in range(order + 1)],
+                dtype=torch.float64,
+                device=state.device,
+            )
+            pair_sum = (
+                binomial * moments[:, : order + 1] * moments[:, : order + 1].flip(1)
+            )
+            energy = energy - lattice_sum / order * pair_sum.sum(dim=1).real
+        energy = torch.where(is_wire, energy / period, 0.0)
+        energy = energy * UnitConversion.e2_per_Ang_to_eV
+        forces = -torch.autograd.grad(energy.sum(), positions)[0]
     return wire_axis, energy.detach(), forces
 
 

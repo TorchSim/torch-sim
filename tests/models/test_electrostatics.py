@@ -359,10 +359,15 @@ def test_wire_matches_1d_lattice_sum(
     )
     state._atom_extras["partial_charges"] = charges
 
-    out = model_cls(device=DEVICE, dtype=DTYPE)(state)
+    model = model_cls(device=DEVICE, dtype=DTYPE)
+    out = model(state)
     energy, forces = _wire_reference_energy_forces(positions, charges, cell[1])
     torch.testing.assert_close(out["energy"][0], energy, atol=2e-5, rtol=0)
     torch.testing.assert_close(out["forces"], forces, atol=5e-5, rtol=0)
+    with torch.no_grad():  # the correction's forces don't need the caller's graph
+        out_no_grad = model(state)
+    for key, value in out.items():
+        assert torch.equal(out_no_grad[key], value)
 
     # the energy of a charged wire diverges
     state._atom_extras["partial_charges"] = charges + 0.1
@@ -370,10 +375,20 @@ def test_wire_matches_1d_lattice_sum(
         model_cls(device=DEVICE, dtype=DTYPE)(state)
 
 
-@pytest.mark.parametrize("height", [20.0, 3.0], ids=["vacuum", "no-vacuum"])
+@pytest.mark.parametrize(
+    ("in_plane", "height"),
+    [
+        ([[6.0, 0.0], [0.0, 6.0]], 20.0),
+        ([[6.0, 0.0], [0.0, 6.0]], 3.0),
+        # the same lattice in a skewed basis: its shortest vector, which sets the
+        # vacuum, is none of the cell vectors, their sum or their difference
+        ([[12.0, 6.0], [30.0, 18.0]], 3.0),
+    ],
+    ids=["vacuum", "no-vacuum", "skewed"],
+)
 @pytest.mark.parametrize("model_cls", EWALD_PME_CLASSES)
 def test_slab_matches_2d_lattice_sum(
-    model_cls: type[EwaldModel | PMEModel], height: float
+    model_cls: type[EwaldModel | PMEModel], in_plane: list[list[float]], height: float
 ) -> None:
     """A slab state should match the direct Coulomb sum over its 2D lattice.
 
@@ -381,6 +396,9 @@ def test_slab_matches_2d_lattice_sum(
     overlap its images, which without padding is off by 2.5 eV.
     """
     box = 6.0
+    row_cell = torch.zeros(3, 3, dtype=DTYPE, device=DEVICE)
+    row_cell[:2, :2] = torch.tensor(in_plane, dtype=DTYPE, device=DEVICE)
+    row_cell[2, 2] = height
     positions = torch.tensor(
         [[0.3, 0.4, 8.8], [3.1, 2.7, 11.1], [1.4, 4.2, 10.6], [4.4, 1.0, 9.3]],
         dtype=DTYPE,
@@ -390,9 +408,7 @@ def test_slab_matches_2d_lattice_sum(
     state = ts.SimState(
         positions=positions,
         masses=torch.ones(4, dtype=DTYPE, device=DEVICE),
-        cell=torch.diag(
-            torch.tensor([box, box, height], dtype=DTYPE, device=DEVICE)
-        ).unsqueeze(0),
+        cell=row_cell.mT.unsqueeze(0),
         pbc=[True, True, False],
         atomic_numbers=torch.tensor([11, 17, 11, 17], dtype=torch.int64, device=DEVICE),
     )
@@ -402,9 +418,14 @@ def test_slab_matches_2d_lattice_sum(
     out = model(state)
     energy, forces = _slab_reference_energy_forces(positions, charges, box)
     torch.testing.assert_close(out["energy"][0], energy, atol=1e-4, rtol=0)
-    torch.testing.assert_close(out["forces"], forces, atol=1e-4, rtol=0)
+    # the default PME mesh is off by 2.4e-4 eV/A in the skewed basis, as it is for
+    # the bulk crystal in that cell and with 60 A of vacuum
+    is_skewed_pme = model_cls is PMEModel and in_plane[0][0] != box
+    force_atol = 5e-4 if is_skewed_pme else 1e-4
+    torch.testing.assert_close(out["forces"], forces, atol=force_atol, rtol=0)
 
-    if model_cls is PMEModel:  # an explicit mesh keeps its spacing in the padding
+    # an explicit mesh keeps its spacing in the padding
+    if model_cls is PMEModel and in_plane[0][0] == box:
         out = PMEModel(mesh_dimensions=(12, 12, 12), device=DEVICE, dtype=DTYPE)(state)
         atol = 2e-3 if height < 10 else 5e-2  # 0.25 A or 1.7 A between mesh planes
         torch.testing.assert_close(out["forces"], forces, atol=atol, rtol=0)
