@@ -9,7 +9,7 @@ from ``state.partial_charges`` (a SimState atom extra).
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from nvalchemiops.torch.interactions.electrostatics import (
@@ -106,9 +106,9 @@ def _aperiodic_result(
 ) -> dict[str, torch.Tensor] | None:
     """Ewald and PME results for states with non-periodic systems, else None.
 
-    Systems without any periodic axis get the bare Coulomb sum. Ewald and PME treat
-    a non-periodic axis of a partially periodic system as a periodic one padded with
-    vacuum, so it needs a non-zero cell vector whose length sets that vacuum.
+    Systems without any periodic axis get the bare Coulomb sum. A non-periodic axis of
+    a partially periodic system needs a non-zero cell vector, which sets the volume
+    its stress refers to.
     """
     if not state.pbc.any():
         return _direct_coulomb_result(
@@ -128,6 +128,187 @@ def _aperiodic_result(
     return None
 
 
+# Sums of z^-n over the non-zero Gaussian integers, which vanish unless 4 divides n
+_SQUARE_LATTICE_SUMS = {
+    4: 3.151212002153897,
+    8: 4.255773035365187,
+    12: 3.938849012827967,
+    16: 4.015695033025020,
+    20: 3.996096753176283,
+    24: 4.000976805303832,
+}
+_NEUTRAL_RTOL = 1e-5  # net charge over summed absolute charges of a neutral system
+
+
+class _Vacuum(NamedTuple):
+    """Kernel cell of partially periodic systems and the correction for wires."""
+
+    cell: torch.Tensor  # row vectors, with vacuum padded along non-periodic axes
+    is_wire: torch.Tensor  # [n_systems], systems periodic along one axis
+    wire_axis: torch.Tensor  # [n_systems, 3], unit vector along that axis
+    wire_energy: torch.Tensor  # [n_systems], in eV, zero for non-wires
+    wire_forces: torch.Tensor  # [n_atoms, 3], in eV / Angstrom
+
+
+def _extent(state: SimState, direction: torch.Tensor) -> torch.Tensor:
+    """Extent of each system's atoms along its row of ``direction``."""
+    coords = (state.positions * direction[state.system_idx]).sum(dim=-1)
+    low, high = (
+        coords.new_zeros(state.n_systems).scatter_reduce(
+            0, state.system_idx, coords, reduce, include_self=False
+        )
+        for reduce in ("amin", "amax")
+    )
+    return high - low
+
+
+def _pad_vacuum(state: SimState, accuracy: float) -> _Vacuum:
+    """Make Ewald and PME exact for slabs and wires up to ``accuracy``.
+
+    The kernels sum over a 3D lattice, so along a non-periodic axis a system
+    interacts with its own images. :func:`_pad_slabs` and :func:`_isolate_wires`
+    remove that interaction. A padded length is rounded up to whole Angstrom, so
+    the reciprocal-space grid only changes when the atoms' extent grows past the
+    next one.
+    """
+    cell = state.row_vector_cell.clone()
+    n_periodic = state.pbc.sum(dim=1)
+    is_slab, is_wire = n_periodic == 2, n_periodic == 1
+    charges, system_idx = state.partial_charges, state.system_idx
+    net_charge = cell.new_zeros(state.n_systems).scatter_add(0, system_idx, charges)
+    abs_charge = cell.new_zeros(state.n_systems).scatter_add(0, system_idx, charges.abs())
+    is_charged = net_charge.abs() > _NEUTRAL_RTOL * abs_charge
+    if (is_wire & is_charged).any():
+        idx = int((is_wire & is_charged).nonzero()[0])
+        raise ValueError(
+            f"System {idx} is periodic along one axis and has a net charge of "
+            f"{net_charge[idx]:.3g} e: the energy of a charged wire diverges."
+        )
+    # e^-(2 pi x / period) = accuracy at x = decay_length * period
+    decay_length = -math.log(accuracy) / (2 * math.pi)
+    if is_slab.any():
+        _pad_slabs(state, cell, is_slab, is_charged, decay_length)
+    wire_axis = torch.zeros_like(cell[:, 0])
+    wire_energy = cell.new_zeros(state.n_systems, dtype=torch.float64)
+    wire_forces = torch.zeros_like(state.positions, dtype=torch.float64)
+    if is_wire.any():
+        wire_axis, wire_energy, wire_forces = _isolate_wires(
+            state, cell, is_wire, decay_length
+        )
+    return _Vacuum(cell, is_wire, wire_axis, wire_energy, wire_forces)
+
+
+def _pad_slabs(
+    state: SimState,
+    cell: torch.Tensor,
+    is_slab: torch.Tensor,
+    is_charged: torch.Tensor,
+    decay_length: float,
+) -> None:
+    """Give slabs in ``cell`` the vacuum the kernels' slab correction needs.
+
+    The Yeh-Berkowitz correction removes the dipole coupling of a slab to its
+    images. What remains decays like ``exp(-k * gap)`` with the vacuum gap and the
+    shortest in-plane reciprocal vector ``k``, so a non-periodic vector spanning
+    less than the atoms' extent plus ``decay_length * 2 pi / k`` is replaced by one
+    of that height along the plane normal.
+    """
+    systems = torch.arange(state.n_systems, device=state.device)
+    axis = (~state.pbc).int().argmax(dim=1)  # the non-periodic one
+    in_plane_1 = cell[systems, (axis + 1) % 3]
+    in_plane_2 = cell[systems, (axis + 2) % 3]
+    normal = torch.linalg.cross(in_plane_1, in_plane_2)
+    area = normal.norm(dim=-1)
+    normal = normal / area[:, None]
+    # the shortest reciprocal vector has length 2 pi / area times that of the
+    # shortest of these lattice vectors
+    lattice_vectors = torch.stack(
+        [in_plane_1, in_plane_2, in_plane_1 - in_plane_2, in_plane_1 + in_plane_2]
+    )
+    gap = decay_length * area / lattice_vectors.norm(dim=-1).min(dim=0).values
+    height = torch.ceil(_extent(state, normal) + gap)
+    too_thin = is_slab & ((cell[systems, axis] * normal).sum(dim=-1).abs() < height)
+    if (too_thin & is_charged).any():
+        idx = int((too_thin & is_charged).nonzero()[0])
+        raise ValueError(
+            f"System {idx} is a charged slab, whose energy depends on the cell "
+            f"height: its non-periodic cell vector must span {height[idx]:.0f} A "
+            "along the plane normal to keep the slab from its periodic images."
+        )
+    cell[systems[too_thin], axis[too_thin]] = (height[:, None] * normal)[too_thin]
+
+
+def _isolate_wires(
+    state: SimState,
+    cell: torch.Tensor,
+    is_wire: torch.Tensor,
+    decay_length: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Put wires in ``cell`` on a square lattice and correct for their images.
+
+    The kernels have no correction for systems periodic along one axis, whose
+    interaction with their images decays only like the inverse square of the
+    vacuum. Each wire is put on a square lattice of image wires, perpendicular to
+    its axis and wide enough for the fields that vary along the axis to decay.
+    What remains is the interaction of 2D multipoles on that lattice, whose sum is
+    known in closed form: the dipole term is the shape term of a cylindrical
+    sample, ``pi / volume * dipole^2``, and order ``n`` adds the lattice sum of
+    ``z^-n`` times the ``n``-th powers of the in-plane separations of the atoms,
+    taken as complex numbers. The series converges like ``2^-n``, as the lattice
+    is at least twice as wide as the wire.
+
+    Returns:
+        The unit vector along each wire, and the energy [n_systems] in eV and
+        forces [n_atoms, 3] in eV / Angstrom to add to the kernel's.
+    """
+    systems = torch.arange(state.n_systems, device=state.device)
+    system_idx = state.system_idx
+    axis = state.pbc.int().argmax(dim=1)  # the periodic one
+    period = cell[systems, axis].norm(dim=-1)
+    wire_axis = cell[systems, axis] / period[:, None]
+    # Orthonormal in-plane frame, from the Cartesian axis furthest from the wire's
+    seed = torch.nn.functional.one_hot(wire_axis.abs().argmin(dim=1), 3).to(cell)
+    frame_1 = seed - (seed * wire_axis).sum(dim=-1, keepdim=True) * wire_axis
+    frame_1 = frame_1 / frame_1.norm(dim=-1, keepdim=True)
+    frame_2 = torch.linalg.cross(wire_axis, frame_1)
+    diameter = torch.hypot(_extent(state, frame_1), _extent(state, frame_2))
+    side = torch.ceil(torch.maximum(2 * diameter, diameter + decay_length * period))
+    for frame, offset in ((frame_1, 1), (frame_2, 2)):
+        row = (axis + offset) % 3
+        cell[systems[is_wire], row[is_wire]] = (side[:, None] * frame)[is_wire]
+
+    # In-plane positions as complex numbers in units of the lattice spacing, from
+    # each wire's center so their powers stay small
+    positions = state.positions.detach().to(torch.float64).requires_grad_()
+    frames = torch.stack([frame_1, frame_2]).to(torch.float64)[:, system_idx]
+    coords = (positions * frames).sum(dim=-1)
+    center = torch.zeros(2, state.n_systems, dtype=torch.float64, device=state.device)
+    for reduce in ("amin", "amax"):
+        center += 0.5 * torch.zeros_like(center).scatter_reduce(
+            1, system_idx.expand(2, -1), coords.detach(), reduce, include_self=False
+        )
+    coords = (coords - center[:, system_idx]) / side[system_idx]
+    orders = torch.arange(max(_SQUARE_LATTICE_SUMS) + 1, device=state.device)
+    powers = torch.complex(coords[0], coords[1])[:, None] ** orders
+    moments = torch.zeros(
+        state.n_systems, len(orders), dtype=powers.dtype, device=state.device
+    ).index_add(0, system_idx, powers * state.partial_charges[:, None])
+    energy = math.pi * moments[:, 1].abs().pow(2)
+    for order, lattice_sum in _SQUARE_LATTICE_SUMS.items():
+        # sum over atom pairs of q_i q_j (z_i - z_j)^order by the binomial theorem
+        binomial = torch.tensor(
+            [math.comb(order, k) * (-1) ** (order - k) for k in range(order + 1)],
+            dtype=torch.float64,
+            device=state.device,
+        )
+        pair_sum = binomial * moments[:, : order + 1] * moments[:, : order + 1].flip(1)
+        energy = energy - lattice_sum / order * pair_sum.sum(dim=1).real
+    energy = torch.where(is_wire, energy / period, 0.0)
+    energy = energy * UnitConversion.e2_per_Ang_to_eV
+    forces = -torch.autograd.grad(energy.sum(), positions)[0]
+    return wire_axis, energy.detach(), forces
+
+
 def _csr_neighbor_list(
     model: DSFCoulombModel | EwaldModel | PMEModel, state: SimState
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -144,6 +325,7 @@ def _results(
     out: torch.Tensor | tuple[torch.Tensor, ...],
     *,
     per_atom_energy: bool,
+    vacuum: _Vacuum | None = None,
 ) -> dict[str, torch.Tensor]:
     """Detached results in eV units and the model dtype from nvalchemiops outputs.
 
@@ -158,13 +340,50 @@ def _results(
             state.n_systems, dtype=torch.float64, device=state.device
         )
         energy = system_energy.scatter_add(0, state.system_idx.long(), energy)
+    forces = out[1] * UnitConversion.e2_per_Ang_to_eV if len(out) > 1 else None
+    virial = out[-1] * UnitConversion.e2_per_Ang_to_eV
+    if vacuum is not None and vacuum.is_wire.any():
+        energy = energy + vacuum.wire_energy
+        if forces is not None:
+            forces = forces + vacuum.wire_forces
+        if model.compute_stress and forces is not None:
+            virial = _wire_virial(state, vacuum, forces, virial)
     results = {"energy": energy}
-    if model.compute_forces:
-        results["forces"] = out[1] * UnitConversion.e2_per_Ang_to_eV
+    if model.compute_forces and forces is not None:
+        results["forces"] = forces
     if model.compute_stress:
-        volumes = state.volume[:, None, None]
-        results["stress"] = -(out[-1] * UnitConversion.e2_per_Ang_to_eV) / volumes
+        results["stress"] = -virial / state.volume[:, None, None]
     return {key: val.to(model.dtype).detach() for key, val in results.items()}
+
+
+def _wire_virial(
+    state: SimState, vacuum: _Vacuum, forces: torch.Tensor, virial: torch.Tensor
+) -> torch.Tensor:
+    """Virial of wires from their forces, replacing the kernel's.
+
+    The kernel's virial strains the padded lattice too, on which the energy of a
+    wire doesn't depend. Only its component along the wire axis is the wire's, up
+    to the correction energy, which scales like the inverse period. A strain
+    across the axis only moves the atoms, so those components follow from the
+    forces, as do the mixed ones by rotational invariance.
+    """
+    axis = vacuum.wire_axis.to(torch.float64)
+    forces, positions = forces.to(torch.float64), state.positions.to(torch.float64)
+    outer = positions[:, :, None] * forces[:, None, :]
+    force_virial = torch.zeros(
+        state.n_systems, 3, 3, dtype=torch.float64, device=state.device
+    ).index_add(0, state.system_idx, outer)
+    across = torch.eye(3, dtype=torch.float64, device=state.device) - (
+        axis[:, :, None] * axis[:, None, :]
+    )
+    in_plane = across @ force_virial @ across
+    mixed = (across @ force_virial @ axis[:, :, None]) * axis[:, None, :]
+    along = torch.einsum("si,sij,sj->s", axis, virial.to(torch.float64), axis)
+    along = (along + vacuum.wire_energy)[:, None, None] * (
+        axis[:, :, None] * axis[:, None, :]
+    )
+    wire_virial = (in_plane + in_plane.mT) / 2 + mixed + mixed.mT + along
+    return torch.where(vacuum.is_wire[:, None, None], wire_virial.to(virial), virial)
 
 
 class DSFCoulombModel(ModelInterface):
@@ -260,9 +479,11 @@ class EwaldModel(ModelInterface):
 
     Non-periodic states get the bare Coulomb sum over all atom pairs and zero stress.
 
-    Systems with one non-periodic axis are treated as slabs and get the slab
-    correction. Partially periodic states need a non-zero cell vector with vacuum
-    on every non-periodic axis.
+    Slabs (two periodic axes) and wires (one) are isolated from their images along
+    the non-periodic axes up to ``accuracy``, whatever vacuum the cell has: the
+    cell vectors of those axes only set the volume the stress refers to. A wire
+    must be charge neutral, and a charged slab needs a cell with enough vacuum,
+    since its energy depends on the cell height.
 
     Args:
         cutoff: Real-space cutoff in Angstrom.
@@ -317,25 +538,28 @@ class EwaldModel(ModelInterface):
         if (results := _aperiodic_result(self, state)) is not None:
             return results
         edge_index, neighbor_ptr, unit_shifts = _csr_neighbor_list(self, state)
+        vacuum = _pad_vacuum(state, self.accuracy)
         # The real-space cutoff is fixed, so alpha and k_cutoff follow from accuracy
         log_accuracy = math.log(self.accuracy)
         out = ewald_summation(
             positions=state.positions,
             charges=state.partial_charges,
-            cell=state.row_vector_cell.contiguous(),
+            cell=vacuum.cell.contiguous(),
             alpha=math.sqrt(-log_accuracy) / self.cutoff,
             k_cutoff=-2.0 * log_accuracy / self.cutoff,
             neighbor_list=edge_index,
             neighbor_ptr=neighbor_ptr,
             neighbor_shifts=unit_shifts,
             batch_idx=state.system_idx.to(torch.int32),
-            compute_forces=self._compute_forces,
+            # the virial of a wire follows from its forces
+            compute_forces=self._compute_forces
+            or (self._compute_stress and bool(vacuum.is_wire.any())),
             compute_virial=self._compute_stress,
             accuracy=self.accuracy,
             pbc=state.pbc,
             slab_correction=not state.pbc.all(),
         )
-        results = _results(self, state, out, per_atom_energy=True)
+        results = _results(self, state, out, per_atom_energy=True, vacuum=vacuum)
         # A batch shares one k-space grid, which can give a small cell a 0/0 virial
         if self._compute_stress and state.n_systems > 1:
             stress = results["stress"]
@@ -357,9 +581,12 @@ class PMEModel(ModelInterface):
 
     Non-periodic states get the bare Coulomb sum over all atom pairs and zero stress.
 
-    Systems with one non-periodic axis are treated as slabs and get the slab
-    correction. Partially periodic states need a non-zero cell vector with vacuum
-    on every non-periodic axis.
+    Slabs (two periodic axes) and wires (one) are isolated from their images along
+    the non-periodic axes up to ``accuracy``, whatever vacuum the cell has: the
+    cell vectors of those axes only set the volume the stress refers to. A wire
+    must be charge neutral, and a charged slab needs a cell with enough vacuum,
+    since its energy depends on the cell height. Explicit ``mesh_dimensions`` grow
+    with the vacuum that is added, keeping their spacing.
 
     Args:
         cutoff: Real-space cutoff in Angstrom.
@@ -423,18 +650,21 @@ class PMEModel(ModelInterface):
         if (results := _aperiodic_result(self, state)) is not None:
             return results
         edge_index, neighbor_ptr, unit_shifts = _csr_neighbor_list(self, state)
+        vacuum = _pad_vacuum(state, self.accuracy)
         batch_idx = state.system_idx.to(torch.int32) if state.n_systems > 1 else None
         pme_kwargs: dict = {
             "positions": state.positions,
             "charges": state.partial_charges,
-            "cell": state.row_vector_cell.contiguous(),
+            "cell": vacuum.cell.contiguous(),
             # The real-space cutoff is fixed, so alpha follows from accuracy
             "alpha": math.sqrt(-math.log(self.accuracy)) / self.cutoff,
             "neighbor_list": edge_index,
             "neighbor_ptr": neighbor_ptr,
             "neighbor_shifts": unit_shifts,
             "batch_idx": batch_idx,
-            "compute_forces": self._compute_forces,
+            # the virial of a wire follows from its forces
+            "compute_forces": self._compute_forces
+            or (self._compute_stress and bool(vacuum.is_wire.any())),
             "compute_virial": self._compute_stress,
             "accuracy": self.accuracy,
             "spline_order": self.spline_order,
@@ -444,6 +674,12 @@ class PMEModel(ModelInterface):
         if self.mesh_spacing is not None:
             pme_kwargs["mesh_spacing"] = self.mesh_spacing
         if self.mesh_dimensions is not None:
-            pme_kwargs["mesh_dimensions"] = self.mesh_dimensions
+            # keep the mesh spacing along cell vectors that were padded with vacuum
+            growth = vacuum.cell.norm(dim=-1) / state.row_vector_cell.norm(dim=-1)
+            growth = growth.max(dim=0).values.clamp(min=1).tolist()
+            pme_kwargs["mesh_dimensions"] = tuple(
+                math.ceil(n_points * ratio)
+                for n_points, ratio in zip(self.mesh_dimensions, growth, strict=True)
+            )
         out = particle_mesh_ewald(**pme_kwargs)
-        return _results(self, state, out, per_atom_energy=True)
+        return _results(self, state, out, per_atom_energy=True, vacuum=vacuum)

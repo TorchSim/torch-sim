@@ -109,35 +109,51 @@ def test_dsf_energy(dsf_model: DSFCoulombModel, ewald_model: EwaldModel) -> None
     torch.testing.assert_close(stress, torch.zeros_like(stress))
 
 
-@pytest.mark.parametrize("make_model", EWALD_PME_PARTIALS)
+@pytest.mark.parametrize(
+    ("model_cls", "tolerances"),
+    [
+        pytest.param(EwaldModel, {}, id="ewald"),
+        # the systems of a batch share one mesh, which the padded slab and wire widen,
+        # so each agrees with its own mesh to the accuracy of 1e-6 only
+        pytest.param(
+            PMEModel, {"energy": 2e-5, "forces": 1e-4, "stress": 5e-7}, id="pme"
+        ),
+    ],
+)
 def test_mixed_pbc_batch_matches_systems_alone(
-    make_model: Callable[..., ModelInterface],
+    model_cls: type[EwaldModel | PMEModel],
+    tolerances: dict[str, float],
     benzene_sim_state: ts.SimState,
 ) -> None:
-    """A batch mixing bulk, slab and molecule matches each system evaluated alone."""
-    model = make_model(
-        device=DEVICE,
-        dtype=DTYPE,
-        compute_forces=True,
-        compute_stress=True,
-    )
+    """A batch of bulk, slab, wire and molecule matches each system evaluated alone."""
+    model = model_cls(cutoff=8.0, device=DEVICE, dtype=DTYPE)
     bulk = _make_charged_state()
+    # rattled, so that multipole corrections don't vanish by symmetry
+    generator = torch.Generator(device=DEVICE).manual_seed(0)
+    bulk.positions += 0.2 * torch.randn(
+        bulk.positions.shape, generator=generator, dtype=DTYPE, device=DEVICE
+    )
     slab = bulk.clone()
     slab.pbc = torch.tensor([True, True, False], device=DEVICE)
+    wire = bulk.clone()
+    wire.pbc = torch.tensor([False, True, False], device=DEVICE)
     molecule = _add_partial_charges(benzene_sim_state)
-    systems = [bulk, slab, molecule]
+    systems = [bulk, slab, wire, molecule]
 
     out = model(ts.concatenate_states(systems))
     atom_start = 0
     for sys_idx, system in enumerate(systems):
         ref = model(system)
         atoms = slice(atom_start, atom_start + system.n_atoms)
-        torch.testing.assert_close(out["energy"][sys_idx], ref["energy"][0])
-        torch.testing.assert_close(out["forces"][atoms], ref["forces"])
-        torch.testing.assert_close(out["stress"][sys_idx], ref["stress"][0])
+        for key, value in ref.items():
+            batched = (
+                out[key][atoms] if key == "forces" else out[key][sys_idx : sys_idx + 1]
+            )
+            atol = tolerances.get(key, 1e-7)
+            torch.testing.assert_close(batched, value, rtol=1e-7, atol=atol)
         atom_start += system.n_atoms
-    # the slab correction must apply to the slab only
-    assert not torch.allclose(out["energy"][0], out["energy"][1])
+    # the slab and wire corrections must apply to their system only
+    assert out["energy"][:3].unique().numel() == 3
 
 
 @pytest.mark.parametrize(
@@ -147,10 +163,18 @@ def test_mixed_pbc_batch_matches_systems_alone(
         *EWALD_PME_PARTIALS,
     ],
 )
+@pytest.mark.parametrize(
+    "pbc",
+    [True, [True, False, True], [False, True, False]],
+    ids=["bulk", "slab", "wire"],
+)
 def test_electrostatics_forces_and_stress_match_energy_derivatives(
-    make_model: Callable[..., ModelInterface],
+    make_model: Callable[..., ModelInterface], *, pbc: bool | list[bool]
 ) -> None:
-    """Stress matches dE/dstrain/V (not the virial sign) and forces match -dE/dr."""
+    """Stress matches dE/dstrain/V (not the virial sign) and forces match -dE/dr.
+
+    The slab and the wire have no vacuum at all in this cell.
+    """
     row_cell = torch.tensor(
         [[5.2, 0.3, 0.1], [0.2, 5.6, 0.4], [0.15, 0.35, 6.1]],
         dtype=DTYPE,
@@ -166,7 +190,7 @@ def test_electrostatics_forces_and_stress_match_energy_derivatives(
         positions=positions,
         masses=torch.ones(4, dtype=DTYPE, device=DEVICE),
         cell=row_cell.mT.unsqueeze(0),
-        pbc=True,
+        pbc=pbc,
         atomic_numbers=torch.tensor([11, 17, 11, 17], dtype=torch.int64, device=DEVICE),
     )
     state._atom_extras["partial_charges"] = charges
@@ -179,9 +203,15 @@ def test_electrostatics_forces_and_stress_match_energy_derivatives(
     )
 
     out = model(state)
-    # stresses of ~1e-2 eV/A^3 agree to ~2e-8, or 1e-5 relative
+    # stresses of ~1e-2 eV/A^3 agree to ~2e-7, or 1e-5 relative. A strain doesn't
+    # stretch the vacuum a slab is padded with, so there the error of this coarse
+    # PME mesh, 8e-6 eV/A^3, shows too.
+    is_pme_slab = isinstance(model, PMEModel) and pbc == [True, False, True]
     torch.testing.assert_close(
-        out["stress"][0], finite_strain_stress(model, state), rtol=1e-4, atol=1e-7
+        out["stress"][0],
+        finite_strain_stress(model, state),
+        rtol=1e-4,
+        atol=2e-5 if is_pme_slab else 1e-7,
     )
     # forces of ~1 eV/A agree to ~2e-6, limited by nvalchemiops' approximate erfc
     torch.testing.assert_close(
@@ -261,9 +291,95 @@ def _slab_reference_energy_forces(
     return energy.detach(), forces
 
 
+def _wire_reference_energy_forces(
+    positions: torch.Tensor, charges: torch.Tensor, period: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reference wire energy and forces from a direct Coulomb sum over its images.
+
+    Images up to n_max periods away are summed directly, and the cells beyond are
+    added analytically as point dipoles.
+    """
+    n_max = 2000
+    positions = positions.clone().requires_grad_()
+    image_idx = torch.arange(-n_max, n_max + 1, dtype=positions.dtype, device=DEVICE)
+    pair_vectors = (
+        positions[:, None]
+        - positions[None, :]
+        + (image_idx[:, None] * period)[:, None, None]
+    )
+    dist_sq = pair_vectors.pow(2).sum(dim=-1)
+    pair_charges = (charges[:, None] * charges[None, :]).expand_as(dist_sq)
+    is_pair = dist_sq > 0
+    energy = 0.5 * (pair_charges[is_pair] * dist_sq[is_pair].rsqrt()).sum()
+    # Two dipoles n periods apart interact by (p^2 - 3 p_axis^2) / (n * length)^3,
+    # and the sum of n^-3 beyond n_max is 1 / (2 * (n_max + 1/2)^2)
+    dipole = (charges[:, None] * positions).sum(dim=0)
+    length = period.norm()
+    dipole_term = dipole.pow(2).sum() - 3 * (dipole @ period / length) ** 2
+    energy = energy + dipole_term / (2 * (n_max + 0.5) ** 2 * length**3)
+    energy = energy * UnitConversion.e2_per_Ang_to_eV
+    forces = -torch.autograd.grad(energy, positions)[0]
+    return energy.detach(), forces
+
+
+@pytest.mark.parametrize(
+    ("row_cell", "stretch"),
+    [  # the wire runs along the second cell vector, tilted against all Cartesian axes
+        ([[30.0, 0.0, 0.0], [1.5, 6.0, 2.0], [0.0, 0.0, 30.0]], [1.0, 1.0, 1.0]),
+        # no vacuum, left-handed
+        ([[0.0, 0.0, 7.0], [1.5, 6.0, 2.0], [5.0, -4.0, 1.0]], [1.0, 1.0, 1.0]),
+        # 6 times wider than its period, where the high multipole orders matter
+        ([[0.0, 0.0, 30.0], [0.0, 3.0, 0.0], [30.0, 0.0, 0.0]], [3.0, 0.5, 3.0]),
+    ],
+    ids=["vacuum", "no-vacuum", "wide"],
+)
 @pytest.mark.parametrize("model_cls", EWALD_PME_CLASSES)
-def test_slab_matches_2d_lattice_sum(model_cls: type[EwaldModel | PMEModel]) -> None:
-    """A slab state should match the direct Coulomb sum over its 2D lattice."""
+def test_wire_matches_1d_lattice_sum(
+    model_cls: type[EwaldModel | PMEModel],
+    row_cell: list[list[float]],
+    stretch: list[float],
+) -> None:
+    """A wire should match the direct Coulomb sum over its images, in any cell.
+
+    Without the wire correction the energy is off by 0.05 eV even with 30 A of vacuum.
+    """
+    positions = torch.tensor(
+        [[0.3, 0.4, 0.8], [3.1, 2.7, 5.1], [1.4, 4.2, 2.6], [4.4, 1.0, 3.3]],
+        dtype=DTYPE,
+        device=DEVICE,
+    ) * torch.tensor(stretch, dtype=DTYPE, device=DEVICE)
+    charges = torch.tensor([1.0, -1.0, 0.5, -0.5], dtype=DTYPE, device=DEVICE)
+    cell = torch.tensor(row_cell, dtype=DTYPE, device=DEVICE)
+    state = ts.SimState(
+        positions=positions,
+        masses=torch.ones(4, dtype=DTYPE, device=DEVICE),
+        cell=cell.mT.unsqueeze(0),
+        pbc=[False, True, False],
+        atomic_numbers=torch.tensor([11, 17, 11, 17], dtype=torch.int64, device=DEVICE),
+    )
+    state._atom_extras["partial_charges"] = charges
+
+    out = model_cls(device=DEVICE, dtype=DTYPE)(state)
+    energy, forces = _wire_reference_energy_forces(positions, charges, cell[1])
+    torch.testing.assert_close(out["energy"][0], energy, atol=2e-5, rtol=0)
+    torch.testing.assert_close(out["forces"], forces, atol=5e-5, rtol=0)
+
+    # the energy of a charged wire diverges
+    state._atom_extras["partial_charges"] = charges + 0.1
+    with pytest.raises(ValueError, match="energy of a charged wire diverges"):
+        model_cls(device=DEVICE, dtype=DTYPE)(state)
+
+
+@pytest.mark.parametrize("height", [20.0, 3.0], ids=["vacuum", "no-vacuum"])
+@pytest.mark.parametrize("model_cls", EWALD_PME_CLASSES)
+def test_slab_matches_2d_lattice_sum(
+    model_cls: type[EwaldModel | PMEModel], height: float
+) -> None:
+    """A slab state should match the direct Coulomb sum over its 2D lattice.
+
+    That holds whatever vacuum the cell has: at a height of 3 A the slab would
+    overlap its images, which without padding is off by 2.5 eV.
+    """
     box = 6.0
     positions = torch.tensor(
         [[0.3, 0.4, 8.8], [3.1, 2.7, 11.1], [1.4, 4.2, 10.6], [4.4, 1.0, 9.3]],
@@ -275,7 +391,7 @@ def test_slab_matches_2d_lattice_sum(model_cls: type[EwaldModel | PMEModel]) -> 
         positions=positions,
         masses=torch.ones(4, dtype=DTYPE, device=DEVICE),
         cell=torch.diag(
-            torch.tensor([box, box, 20.0], dtype=DTYPE, device=DEVICE)
+            torch.tensor([box, box, height], dtype=DTYPE, device=DEVICE)
         ).unsqueeze(0),
         pbc=[True, True, False],
         atomic_numbers=torch.tensor([11, 17, 11, 17], dtype=torch.int64, device=DEVICE),
@@ -287,6 +403,19 @@ def test_slab_matches_2d_lattice_sum(model_cls: type[EwaldModel | PMEModel]) -> 
     energy, forces = _slab_reference_energy_forces(positions, charges, box)
     torch.testing.assert_close(out["energy"][0], energy, atol=1e-4, rtol=0)
     torch.testing.assert_close(out["forces"], forces, atol=1e-4, rtol=0)
+
+    if model_cls is PMEModel:  # an explicit mesh keeps its spacing in the padding
+        out = PMEModel(mesh_dimensions=(12, 12, 12), device=DEVICE, dtype=DTYPE)(state)
+        atol = 2e-3 if height < 10 else 5e-2  # 0.25 A or 1.7 A between mesh planes
+        torch.testing.assert_close(out["forces"], forces, atol=atol, rtol=0)
+
+    # a charged slab's energy depends on the cell height, so the cell must give it
+    state._atom_extras["partial_charges"] = charges + 0.1
+    if height < 10:
+        with pytest.raises(ValueError, match=r"charged slab.*must span 16 A"):
+            model(state)
+    else:
+        assert torch.isfinite(model(state)["energy"]).all()
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
