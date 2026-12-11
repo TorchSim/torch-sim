@@ -15,6 +15,7 @@ def morse_pair(
     dr: torch.Tensor,
     zi: torch.Tensor,  # noqa: ARG001
     zj: torch.Tensor,  # noqa: ARG001
+    *,
     sigma: torch.Tensor | float = 1.0,
     epsilon: torch.Tensor | float = 5.0,
     alpha: torch.Tensor | float = 5.0,
@@ -42,6 +43,7 @@ def morse_pair_force(
     dr: torch.Tensor,
     zi: torch.Tensor,  # noqa: ARG001
     zj: torch.Tensor,  # noqa: ARG001
+    *,
     sigma: torch.Tensor | float = 1.0,
     epsilon: torch.Tensor | float = 5.0,
     alpha: torch.Tensor | float = 5.0,

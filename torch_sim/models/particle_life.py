@@ -15,6 +15,7 @@ def particle_life_pair_force(
     dr: torch.Tensor,
     zi: torch.Tensor,  # noqa: ARG001
     zj: torch.Tensor,  # noqa: ARG001
+    *,
     A: torch.Tensor | float = 1.0,
     beta: torch.Tensor | float = 0.3,
     sigma: torch.Tensor | float = 1.0,

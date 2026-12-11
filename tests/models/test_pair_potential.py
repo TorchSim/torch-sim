@@ -245,6 +245,26 @@ def test_analytic_force_fn_matches_potential_model(
 
 
 @pytest.mark.parametrize(
+    "pair_fn",
+    [
+        lennard_jones_pair,
+        lennard_jones_pair_force,
+        morse_pair,
+        morse_pair_force,
+        soft_sphere_pair,
+        soft_sphere_pair_force,
+        particle_life_pair_force,
+    ],
+)
+def test_pair_fn_parameters_are_keyword_only(pair_fn: Callable) -> None:
+    """A parameter passed positionally would land in zi, so it must be named."""
+    dr, z = torch.tensor([1.1, 1.4]), torch.ones(2, dtype=torch.long)
+    assert pair_fn(dr, z, z).shape == dr.shape
+    with pytest.raises(TypeError, match="positional argument"):
+        pair_fn(dr, z, z, 1.0)
+
+
+@pytest.mark.parametrize(
     ("potential", "sim_state_name"),
     [
         ("bmhtf", "nacl_sim_state"),
