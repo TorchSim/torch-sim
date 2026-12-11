@@ -60,10 +60,9 @@ def mattersim_calculator(pretrained_mattersim_model: Potential) -> MatterSimCalc
     return MatterSimCalculator(pretrained_mattersim_model, device=DEVICE)
 
 
-def test_mattersim_initialization(pretrained_mattersim_model: Potential) -> None:
+def test_mattersim_initialization(mattersim_model: MatterSimModel) -> None:
     """Test that the MatterSim model initializes correctly."""
-    model = MatterSimModel(model=pretrained_mattersim_model, device=DEVICE)
-    assert model.device == DEVICE
+    assert mattersim_model.device == DEVICE
 
 
 test_mattersim_consistency = make_model_calculator_consistency_test(

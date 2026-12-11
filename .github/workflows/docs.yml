@@ -30,6 +30,7 @@ jobs:
           sudo tar xzf pandoc.tar.gz --strip-components 1 -C /usr/local && rm pandoc.tar.gz
 
       - uses: actions/setup-python@v6
+        id: python
         with:
           python-version: '3.12'
 
@@ -37,13 +38,26 @@ jobs:
         uses: astral-sh/setup-uv@v8.2.0
 
       - name: Install dependencies
+        id: install
+        # CPU-only torch as in test.yml: the default index adds ~3 GB of CUDA wheels
         run: |
-          uv pip install ".[test,docs]" --system
+          uv pip install "torch>=2.13" --index-url https://download.pytorch.org/whl/cpu --system
+          uv pip install ".[test,docs,mace]" seekpath --system
+          uv pip freeze --system > "$RUNNER_TEMP/packages.txt"
+          echo "packages=$(sha256sum < "$RUNNER_TEMP/packages.txt" | cut -c 1-16)" >> "$GITHUB_OUTPUT"
 
-      - name: Install extras for tutorial generation
-        run: uv pip install ".[mace]" seekpath --system
+      - name: Restore executed tutorials
+        id: tutorials
+        uses: actions/cache@v6
+        with:
+          path: docs/tutorials/*.ipynb
+          # No restore-keys: this job is the tutorials' only test, so their notebooks are
+          # reused only when the tutorials, the package, every installed version and this
+          # workflow are all unchanged.
+          key: tutorials-${{ runner.os }}-py${{ steps.python.outputs.python-version }}-${{ steps.install.outputs.packages }}-${{ hashFiles('examples/tutorials/**', 'torch_sim/**', 'pyproject.toml', '.github/workflows/docs.yml') }}
 
       - name: Execute tutorials
+        if: steps.tutorials.outputs.cache-hit != 'true'
         run: |
           cp -r examples/tutorials docs/
           jupytext --set-formats "py:percent,ipynb" docs/tutorials/*.py
@@ -51,8 +65,12 @@ jobs:
           # mace writes checkpoints straight to their cache path, so parallel notebooks
           # could load a partial download: fetch the ones the tutorials use first
           python -c "from mace.calculators.foundations_models import download_mace_mp_checkpoint as dl; dl('small'); dl('medium-mpa-0')"
-          # 4 notebooks at a time (one per vCPU), logging each one's run time
-          printf '%s\0' docs/tutorials/*.py | OMP_NUM_THREADS=1 xargs -0 -P 4 -n 1 bash -c \
+          # 4 notebooks at a time (one per vCPU), logging each one's run time. The slowest
+          # go first so that only short ones are left at the end; unlisted ones follow.
+          slowest=(diff_sim high_level_tutorial optimization_tutorial low_level_tutorial
+            dynamics_tutorial autobatching_tutorial workflows_tutorial hybrid_swap_tutorial)
+          { printf 'docs/tutorials/%s.py\n' "${slowest[@]}"; ls docs/tutorials/*.py; } |
+            awk '!seen[$0]++' | OMP_NUM_THREADS=1 xargs -P 4 -n 1 bash -c \
             'start=$SECONDS; jupytext --to notebook --execute "$1" > /dev/null && echo "$((SECONDS - start))s $1"' _
           rm docs/tutorials/*.py
           rm docs/tutorials/*.h5*
@@ -62,7 +80,7 @@ jobs:
         run: uv run docs/_static/draw_pkg_treemap.py
 
       - name: Build
-        run: sphinx-build docs docs_build
+        run: sphinx-build -j auto docs docs_build
 
       - name: Upload build artifact
         uses: actions/upload-pages-artifact@v5

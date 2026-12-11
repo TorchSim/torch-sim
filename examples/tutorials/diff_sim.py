@@ -138,7 +138,7 @@ N = 128
 N_2 = N // 2
 species = torch.tensor([0] * (N_2) + [1] * (N_2), dtype=torch.long)
 SMOKE_TEST = os.getenv("CI") is not None  # shortens all runs in CI
-simulation_steps = 100 if SMOKE_TEST else 1000
+simulation_steps = 30 if SMOKE_TEST else 1000
 packing_fraction = 0.98
 markersize = 260
 

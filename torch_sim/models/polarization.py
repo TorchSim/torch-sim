@@ -1,7 +1,5 @@
 """Electric-field corrections for polarization-aware models."""
 
-from typing import Any
-
 import torch
 
 from torch_sim.models.interface import ModelInterface
@@ -61,68 +59,12 @@ class UniformPolarizationModel(ModelInterface):
         """Set whether outputs should remain attached to the autograd graph."""
         self._retain_graph = value
 
-    def _finalize_output(
-        self, output: dict[str, torch.Tensor]
-    ) -> dict[str, torch.Tensor]:
-        """Detach outputs unless graph retention is enabled."""
-        if self.retain_graph:
-            return output
-        return {
-            key: val.detach() if isinstance(val, torch.Tensor) else val
-            for key, val in output.items()
-        }
+    def forward(self, state: SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
+        """Return additive uniform-field corrections for a polarization model.
 
-    def _apply_nonzero_field(
-        self,
-        state: SimState,
-        output: dict[str, torch.Tensor],
-        field: torch.Tensor,
-    ) -> None:
-        """Apply constant-field linear-response corrections.
-
-        Computes the additive updates
-        - delta_energy = -E·P0 - 1/2 E·alpha·E
-        - total_polarization = P0 + alpha·E
-        - delta_forces = Z*·E
+        For a non-zero field E these are delta_energy = -E·P0 - 1/2 E·alpha·E,
+        total_polarization = P0 + alpha·E and delta_forces = Z*·E.
         """
-        required_keys = [
-            SystemExtras.TOTAL_POLARIZATION.value,
-            SystemExtras.POLARIZABILITY.value,
-        ]
-        if self.compute_forces:
-            required_keys.append(AtomExtras.BORN_EFFECTIVE_CHARGES.value)
-
-        missing_keys = [key for key in required_keys if not state.has_extras(key)]
-        if missing_keys:
-            missing = ", ".join(f"'{key}'" for key in missing_keys)
-            raise ValueError(
-                f"UniformPolarizationModel requires {missing} on the state "
-                "when external_E_field is non-zero"
-            )
-
-        dipole_coupling = torch.einsum("si,si->s", field, state.total_polarization)
-        polarization_response = torch.einsum(
-            "si,sij,sj->s", field, state.polarizability, field
-        )
-        output["energy"] = -dipole_coupling - 0.5 * polarization_response
-        output[SystemExtras.TOTAL_POLARIZATION.value] = (
-            torch.einsum(
-                "sij,sj->si",
-                state.polarizability,
-                field,
-            )
-            + state.total_polarization
-        )
-        if self.compute_forces:
-            output["forces"] = torch.einsum(
-                "imn,im->in",
-                state.born_effective_charges,
-                field[state.system_idx],
-            )
-
-    def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
-        """Return additive uniform-field corrections for a polarization model."""
-        del kwargs
         output: dict[str, torch.Tensor] = {
             "energy": torch.zeros(state.n_systems, device=state.device, dtype=state.dtype)
         }
@@ -145,11 +87,35 @@ class UniformPolarizationModel(ModelInterface):
                 "UniformPolarizationModel requires external_E_field to have shape "
                 "(n_systems, 3)"
             )
-        if not torch.any(field != 0):
-            return self._finalize_output(output)
+        if torch.any(field != 0):
+            required_keys = [
+                SystemExtras.TOTAL_POLARIZATION.value,
+                SystemExtras.POLARIZABILITY.value,
+            ]
+            if self.compute_forces:
+                required_keys.append(AtomExtras.BORN_EFFECTIVE_CHARGES.value)
+            missing_keys = [key for key in required_keys if not state.has_extras(key)]
+            if missing_keys:
+                missing = ", ".join(f"'{key}'" for key in missing_keys)
+                raise ValueError(
+                    f"UniformPolarizationModel requires {missing} on the state "
+                    "when external_E_field is non-zero"
+                )
 
-        self._apply_nonzero_field(state, output, field)
-        return self._finalize_output(output)
-
-
-__all__ = ["UniformPolarizationModel"]
+            polarizability = state.polarizability
+            dipole_coupling = torch.einsum("si,si->s", field, state.total_polarization)
+            polarization_response = torch.einsum(
+                "si,sij,sj->s", field, polarizability, field
+            )
+            output["energy"] = -dipole_coupling - 0.5 * polarization_response
+            output[SystemExtras.TOTAL_POLARIZATION.value] = (
+                torch.einsum("sij,sj->si", polarizability, field)
+                + state.total_polarization
+            )
+            if self.compute_forces:
+                output["forces"] = torch.einsum(
+                    "imn,im->in", state.born_effective_charges, field[state.system_idx]
+                )
+        if self.retain_graph:
+            return output
+        return {key: val.detach() for key, val in output.items()}

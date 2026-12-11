@@ -23,12 +23,6 @@ Notes:
     - The ``atomic_numbers_i`` and ``atomic_numbers_j`` arguments are provided for
       type-dependent potentials, but can be ignored (e.g., with ``# noqa: ARG001``)
       for type-independent potentials like Lennard-Jones.
-    - The ``dtype`` of the SimState must match the model's ``dtype``. The model will
-      raise a ``TypeError`` if they don't match.
-    - Use ``reduce_to_half_list=True`` for symmetric potentials to halve computation
-      time. Only use ``False`` for asymmetric interactions or when you need the
-      full neighbor list for other purposes.
-
 
 Example::
 
@@ -103,29 +97,23 @@ def full_to_half_list(
     Returns:
         (mapping, system_mapping, shifts_idx) with duplicates removed.
     """
-    i, j = mapping[0], mapping[1]
-    # For i != j: keep i < j
-    diff_mask = i < j
-    # For i == j (self-image through PBC): keep the copy whose shift vector
-    # is lexicographically positive (first non-zero component > 0).
+    i, j = mapping
+    keep = i < j
     same = i == j
-    if same.any():
-        # Compute sign of first non-zero shift component per pair.
-        # shifts_idx columns are checked in order (x, y, z).
-        s = shifts_idx[same]  # [n_self, 3]
-        # Find first non-zero component: mark columns that are non-zero,
-        # then take the value at the first such column.
-        first_nz_sign = torch.zeros(s.shape[0], dtype=s.dtype, device=s.device)
-        resolved = torch.zeros(s.shape[0], dtype=torch.bool, device=s.device)
-        for dim in range(3):
-            col = s[:, dim]
-            is_nz = (col != 0) & ~resolved
-            first_nz_sign = torch.where(is_nz, col, first_nz_sign)
-            resolved = resolved | is_nz
-        self_mask = first_nz_sign > 0
-        diff_mask = diff_mask.clone()
-        diff_mask[same] = self_mask
-    return mapping[:, diff_mask], system_mapping[diff_mask], shifts_idx[diff_mask]
+    self_shifts = shifts_idx[same]
+    # argmax returns the first maximal index, i.e. the first non-zero component
+    first_nonzero = (self_shifts != 0).int().argmax(dim=1, keepdim=True)
+    keep[same] = self_shifts.gather(1, first_nonzero).squeeze(1) > 0
+    return mapping[:, keep], system_mapping[keep], shifts_idx[keep]
+
+
+def _check_dtype(state: SimState, dtype: torch.dtype) -> None:
+    if state.dtype != dtype:
+        raise TypeError(
+            f"SimState dtype {state.dtype} does not match model dtype {dtype}. "
+            f"Either set the model dtype to {state.dtype} or convert the SimState "
+            f"to {dtype} using sim_state.to(dtype={dtype})."
+        )
 
 
 def _prepare_pairs(
@@ -134,134 +122,64 @@ def _prepare_pairs(
     cutoff: float,
     neighbor_list_fn: Callable,
     reduce_to_half_list: bool,
-) -> tuple[
-    torch.Tensor,  # positions
-    torch.Tensor,  # mapping [2, n_pairs]
-    torch.Tensor,  # system_mapping [n_pairs]
-    torch.Tensor,  # system_idx [n_atoms]
-    torch.Tensor,  # dr_vec [n_pairs, 3]
-    torch.Tensor,  # distances [n_pairs]
-    torch.Tensor,  # zi [n_pairs]
-    torch.Tensor,  # zj [n_pairs]
-    torch.Tensor,  # cutoff_mask [n_pairs]
-    torch.Tensor,  # row_cell [n_systems, 3, 3]
-    int,  # n_systems
-]:
-    """Unpack state, build neighbor list, compute pair vectors and distances."""
-    sim_state = state
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build the neighbor list and the pair vectors r_j - r_i (+ shifts).
 
-    positions = sim_state.positions
-    row_cell = sim_state.row_vector_cell
-    atomic_numbers = sim_state.atomic_numbers
-
-    system_idx = sim_state.system_idx
-
+    Returns:
+        ``(mapping, system_mapping, dr_vec, distances)`` of shapes ``[2, n_pairs]``,
+        ``[n_pairs]``, ``[n_pairs, 3]`` and ``[n_pairs]``.
+    """
+    positions, row_cell = state.positions, state.row_vector_cell
     mapping, system_mapping, shifts_idx = neighbor_list_fn(
         positions=positions,
         cell=row_cell,
-        pbc=sim_state.pbc,
+        pbc=state.pbc,
         cutoff=cutoff,
-        system_idx=system_idx,
+        system_idx=state.system_idx,
     )
-
     if reduce_to_half_list:
         mapping, system_mapping, shifts_idx = full_to_half_list(
             mapping, system_mapping, shifts_idx
         )
-
     cell_shifts = compute_cell_shifts(row_cell, shifts_idx, system_mapping)
     dr_vec = positions[mapping[1]] - positions[mapping[0]] + cell_shifts
-    distances = dr_vec.norm(dim=1)
-
-    return (
-        positions,
-        mapping,
-        system_mapping,
-        system_idx,
-        dr_vec,
-        distances,
-        atomic_numbers[mapping[0]],
-        atomic_numbers[mapping[1]],
-        distances < cutoff,
-        row_cell,
-        sim_state.n_systems,
-    )
-
-
-def _virial_stress(
-    dr_vec: torch.Tensor,
-    force_vectors: torch.Tensor,
-    system_mapping: torch.Tensor,
-    row_cell: torch.Tensor,
-    n_systems: int,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute virial stress tensor from pair displacements and force vectors.
-
-    Uses the pair virial formula: σ = -1/V Σ_{ij} r_ij ⊗ f_ij
-
-    Args:
-        dr_vec: Pair displacement vectors r_j - r_i (+shifts), shape [n_pairs, 3].
-        force_vectors: Force vectors on atom j due to i, shape [n_pairs, 3].
-        system_mapping: System index per pair, shape [n_pairs].
-        row_cell: Row-vector cell tensors, shape [n_systems, 3, 3].
-        n_systems: Number of systems.
-        dtype: Output dtype.
-        device: Output device.
-
-    Returns:
-        ``(stress, stress_per_pair, inv_volumes)`` where stress has shape
-        ``[n_systems, 3, 3]``, stress_per_pair ``[n_pairs, 3, 3]``, and
-        inv_volumes ``[n_systems]``. Zero-volume cells get zero inverse volume
-        and therefore zero stress.
-    """
-    inv_volumes = inverse_volume(cell_volume(row_cell))
-    stress_per_pair = torch.einsum("...i,...j->...ij", dr_vec, force_vectors)
-    stress = torch.zeros((n_systems, 3, 3), dtype=dtype, device=device)
-    stress = stress.index_add(0, system_mapping, -stress_per_pair)
-    stress = stress * inv_volumes[:, None, None]
-    return stress, stress_per_pair, inv_volumes
+    return mapping, system_mapping, dr_vec, dr_vec.norm(dim=1)
 
 
 def _accumulate_stress(
-    positions: torch.Tensor,
+    state: SimState,
     mapping: torch.Tensor,
     system_mapping: torch.Tensor,
-    system_idx: torch.Tensor,
     dr_vec: torch.Tensor,
     force_vectors: torch.Tensor,
-    row_cell: torch.Tensor,
-    n_systems: int,
-    dtype: torch.dtype,
-    device: torch.device,
     *,
     half: bool,
     per_atom: bool,
 ) -> dict[str, torch.Tensor]:
-    """Compute system and (optionally) per-atom virial stresses."""
-    stress, stress_per_pair, inv_volumes = _virial_stress(
-        dr_vec,
-        force_vectors,
-        system_mapping,
-        row_cell,
-        n_systems,
-        dtype,
-        device,
-    )
-    stress_scale = 1.0 if half else 0.5
-    out: dict[str, torch.Tensor] = {"stress": stress * stress_scale}
+    """System and (optionally) per-atom virial stresses σ = -1/V Σ_{ij} r_ij ⊗ f_ij.
+
+    ``force_vectors`` are the forces on atom j due to i. Zero-volume cells get zero
+    stress.
+    """
+    inv_volumes = inverse_volume(cell_volume(state.row_vector_cell))
+    stress_per_pair = torch.einsum("...i,...j->...ij", dr_vec, force_vectors)
+    stress = torch.zeros(
+        (state.n_systems, 3, 3), dtype=dr_vec.dtype, device=dr_vec.device
+    ).index_add(0, system_mapping, -stress_per_pair)
+    stress = stress * inv_volumes[:, None, None]
+    out: dict[str, torch.Tensor] = {"stress": stress * (1.0 if half else 0.5)}
 
     if per_atom:
         # Each endpoint (i and j) gets half the pair's contribution.
         # Half list: each unique pair appears once → w = 0.5.
         # Full list: each unique pair appears twice → w = 0.25.
         w = 0.5 if half else 0.25
-        n_atoms = positions.shape[0]
-        atom_stresses = torch.zeros((n_atoms, 3, 3), dtype=dtype, device=device)
+        atom_stresses = torch.zeros(
+            (state.n_atoms, 3, 3), dtype=dr_vec.dtype, device=dr_vec.device
+        )
         atom_stresses = atom_stresses.index_add(0, mapping[0], -w * stress_per_pair)
         atom_stresses = atom_stresses.index_add(0, mapping[1], -w * stress_per_pair)
-        out["stresses"] = atom_stresses * inv_volumes[system_idx, None, None]
+        out["stresses"] = atom_stresses * inv_volumes[state.system_idx, None, None]
 
     return out
 
@@ -355,53 +273,34 @@ class PairPotentialModel(ModelInterface):
         Raises:
             TypeError: If the SimState's dtype does not match the model's dtype.
         """
-        if state.dtype != self._dtype:
-            raise TypeError(
-                f"SimState dtype {state.dtype} does not match model dtype {self._dtype}. "
-                f"Either set the model dtype to {state.dtype} or convert the SimState "
-                f"to {self._dtype} using sim_state.to(dtype={self._dtype})."
-            )
-        dtype = self._dtype
+        _check_dtype(state, self._dtype)
         half = self.reduce_to_half_list
-        (
-            positions,
-            mapping,
-            system_mapping,
-            system_idx,
-            dr_vec,
-            distances,
-            zi,
-            zj,
-            cutoff_mask,
-            row_cell,
-            n_systems,
-        ) = _prepare_pairs(
+        mapping, system_mapping, dr_vec, distances = _prepare_pairs(
             state,
             cutoff=self.cutoff,
             neighbor_list_fn=self.neighbor_list_fn,
             reduce_to_half_list=half,
         )
+        zi, zj = state.atomic_numbers[mapping[0]], state.atomic_numbers[mapping[1]]
 
         need_grad = self._compute_forces or self._compute_stress
         dist_for_grad = distances.requires_grad_() if need_grad else distances
 
         pair_energies = self.pair_fn(dist_for_grad, zi, zj)
         pair_energies = torch.where(
-            cutoff_mask, pair_energies, torch.zeros_like(pair_energies)
+            distances < self.cutoff, pair_energies, torch.zeros_like(pair_energies)
         )
 
         # Half list: each pair appears once → weight 1.0.
         # Full list: each pair appears as (i,j) and (j,i) → weight 0.5.
         ew = 1.0 if half else 0.5
 
-        results: dict[str, torch.Tensor] = {}
-        energy = torch.zeros(n_systems, dtype=dtype, device=self._device)
-        energy = energy.index_add(0, system_mapping, ew * pair_energies)
-        results["energy"] = energy
+        energy = torch.zeros(state.n_systems, dtype=self._dtype, device=self._device)
+        results = {"energy": energy.index_add(0, system_mapping, ew * pair_energies)}
 
         if self.per_atom_energies:
             atom_energies = torch.zeros(
-                positions.shape[0], dtype=dtype, device=self._device
+                state.n_atoms, dtype=self._dtype, device=self._device
             )
             # Divide each weighted pair energy equally between its endpoints.
             atom_energies = atom_energies.index_add(
@@ -413,11 +312,9 @@ class PairPotentialModel(ModelInterface):
             results["energies"] = atom_energies
 
         if need_grad:
+            # create_graph keeps forces and stress differentiable, not just attached
             (dv_dr,) = torch.autograd.grad(
-                pair_energies.sum(),
-                dist_for_grad,
-                create_graph=False,
-                retain_graph=self.retain_graph,
+                pair_energies.sum(), dist_for_grad, create_graph=self.retain_graph
             )
             safe_dist = torch.where(distances > 0, distances, torch.ones_like(distances))
             # force_vectors = -dV/dr * r̂_ij: positive (repulsive) pushes j away from i.
@@ -427,27 +324,20 @@ class PairPotentialModel(ModelInterface):
                 # -dE/dr of each entry acts on both endpoints with the energy weight.
                 # A full list holds (i,j) and (j,i), which differ for an asymmetric
                 # pair_fn, so source-only accumulation would not give -grad(E).
-                forces = torch.zeros_like(positions)
+                forces = torch.zeros_like(state.positions)
                 forces = forces.index_add(0, mapping[0], -ew * force_vectors)
                 forces = forces.index_add(0, mapping[1], ew * force_vectors)
                 results["forces"] = forces
 
         if self._compute_stress:
-            results.update(
-                _accumulate_stress(
-                    positions,
-                    mapping,
-                    system_mapping,
-                    system_idx,
-                    dr_vec,
-                    force_vectors,
-                    row_cell,
-                    n_systems,
-                    dtype,
-                    self._device,
-                    half=half,
-                    per_atom=self.per_atom_stresses,
-                )
+            results |= _accumulate_stress(
+                state,
+                mapping,
+                system_mapping,
+                dr_vec,
+                force_vectors,
+                half=half,
+                per_atom=self.per_atom_stresses,
             )
 
         if not self.retain_graph:
@@ -467,12 +357,7 @@ class PairForcesModel(ModelInterface):
     Each full-list entry contributes F_i += -f_ij * r̂_ij to its source atom.
     For a half list, the same entry also contributes F_j += +f_ij * r̂_ij.
 
-    Note:
-        Unlike :class:`PairPotentialModel`, this class does not compute energies
-        (returns zeros) since there is no underlying energy function. Use
-        :class:`PairPotentialModel` when your interaction can be expressed as an
-        energy function, as it provides automatic force computation via autograd
-        and is generally more efficient.
+    Energies are returned as zeros since there is no underlying energy function.
 
     Example::
 
@@ -540,65 +425,45 @@ class PairForcesModel(ModelInterface):
         Raises:
             TypeError: If the SimState's dtype does not match the model's dtype.
         """
-        if state.dtype != self._dtype:
-            raise TypeError(
-                f"SimState dtype {state.dtype} does not match model dtype {self._dtype}. "
-                f"Either set the model dtype to {state.dtype} or convert the SimState "
-                f"to {self._dtype} using sim_state.to(dtype={self._dtype})."
-            )
-        dtype = self._dtype
+        _check_dtype(state, self._dtype)
         half = self.reduce_to_half_list
-        (
-            positions,
-            mapping,
-            system_mapping,
-            system_idx,
-            dr_vec,
-            distances,
-            zi,
-            zj,
-            cutoff_mask,
-            row_cell,
-            n_systems,
-        ) = _prepare_pairs(
+        mapping, system_mapping, dr_vec, distances = _prepare_pairs(
             state,
             cutoff=self.cutoff,
             neighbor_list_fn=self.neighbor_list_fn,
             reduce_to_half_list=half,
         )
+        zi, zj = state.atomic_numbers[mapping[0]], state.atomic_numbers[mapping[1]]
 
         pair_forces = self.force_fn(distances, zi, zj)
-        pair_forces = torch.where(cutoff_mask, pair_forces, torch.zeros_like(pair_forces))
+        pair_forces = torch.where(
+            distances < self.cutoff, pair_forces, torch.zeros_like(pair_forces)
+        )
 
         safe_dist = torch.where(distances > 0, distances, torch.ones_like(distances))
         force_vectors = (pair_forces / safe_dist)[:, None] * dr_vec
 
-        forces = torch.zeros_like(positions)
+        forces = torch.zeros_like(state.positions)
         forces = forces.index_add(0, mapping[0], -force_vectors)
         if half:
             forces = forces.index_add(0, mapping[1], force_vectors)
 
-        results: dict[str, torch.Tensor] = {
-            "energy": torch.zeros(n_systems, dtype=dtype, device=self._device),
+        results = {
+            "energy": torch.zeros(
+                state.n_systems, dtype=self._dtype, device=self._device
+            ),
             "forces": forces,
         }
 
         if self._compute_stress:
-            results.update(
-                _accumulate_stress(
-                    positions,
-                    mapping,
-                    system_mapping,
-                    system_idx,
-                    dr_vec,
-                    force_vectors,
-                    row_cell,
-                    n_systems,
-                    dtype,
-                    self._device,
-                    half=half,
-                    per_atom=self.per_atom_stresses,
-                )
+            results |= _accumulate_stress(
+                state,
+                mapping,
+                system_mapping,
+                dr_vec,
+                force_vectors,
+                half=half,
+                per_atom=self.per_atom_stresses,
             )
 
         return results

@@ -179,7 +179,7 @@ model = MaceModel(
     enable_cueq=False,
 )
 
-struct = bulk("Cu", "fcc", a=3.58, cubic=True).repeat((2, 2, 2))
+struct = bulk("Cu", "fcc", a=3.58, cubic=True).repeat(1 if SMOKE_TEST else 2)
 
 # %%
 fmax = 1e-3
