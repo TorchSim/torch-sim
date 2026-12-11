@@ -198,6 +198,17 @@ def _pad_vacuum(state: SimState, accuracy: float) -> _Vacuum:
     return _Vacuum(cell, is_wire, wire_axis, wire_energy, wire_forces)
 
 
+def _whole_angstrom(length: torch.Tensor) -> torch.Tensor:
+    """Round a padded length up to whole Angstrom, less a relative 1e-12.
+
+    The norm of a cell vector of that length is off by round-off either way, which
+    would flip a mesh sized by ``ceil(norm / spacing)`` between two sizes under a
+    tiny strain when the spacing divides the length. Just below it, the mesh only
+    changes with the whole number.
+    """
+    return torch.ceil(length) * (1 - 1e-12)
+
+
 def _shortest_lattice_vector(
     vector_1: torch.Tensor, vector_2: torch.Tensor
 ) -> torch.Tensor:
@@ -248,7 +259,7 @@ def _pad_slabs(
     shortest = torch.ones_like(area)
     shortest[is_slab] = _shortest_lattice_vector(in_plane_1[is_slab], in_plane_2[is_slab])
     gap = decay_length * area / shortest
-    height = torch.ceil(_extent(state, normal) + gap)
+    height = _whole_angstrom(_extent(state, normal) + gap)
     too_thin = is_slab & ((cell[systems, axis] * normal).sum(dim=-1).abs() < height)
     if (too_thin & is_charged).any():
         idx = int((too_thin & is_charged).nonzero()[0])
@@ -294,7 +305,7 @@ def _isolate_wires(
     frame_1 = frame_1 / frame_1.norm(dim=-1, keepdim=True)
     frame_2 = torch.linalg.cross(wire_axis, frame_1)
     diameter = torch.hypot(_extent(state, frame_1), _extent(state, frame_2))
-    side = torch.ceil(torch.maximum(2 * diameter, diameter + decay_length * period))
+    side = _whole_angstrom(torch.maximum(2 * diameter, diameter + decay_length * period))
     for frame, offset in ((frame_1, 1), (frame_2, 2)):
         row = (axis + offset) % 3
         cell[systems[is_wire], row[is_wire]] = (side[:, None] * frame)[is_wire]

@@ -27,7 +27,12 @@ if TYPE_CHECKING:
 
 
 try:
-    from torch_sim.models.electrostatics import DSFCoulombModel, EwaldModel, PMEModel
+    from torch_sim.models.electrostatics import (
+        DSFCoulombModel,
+        EwaldModel,
+        PMEModel,
+        _pad_vacuum,
+    )
 except (ImportError, OSError, RuntimeError) as exc:
     # skip at module level: the parametrize lists below reference the model classes
     pytest.skip(f"nvalchemiops not installed: {exc}", allow_module_level=True)
@@ -204,15 +209,38 @@ def test_electrostatics_forces_and_stress_match_energy_derivatives(
 
     out = model(state)
     # stresses of ~1e-2 eV/A^3 agree to ~2e-7, or 1e-5 relative. A strain doesn't
-    # stretch the vacuum a slab is padded with, so there the error of this coarse
-    # PME mesh, 8e-6 eV/A^3, shows too.
-    is_pme_slab = isinstance(model, PMEModel) and pbc == [True, False, True]
+    # stretch the vacuum a slab or wire is padded with, so there the error of the
+    # PME mesh shows too. At a 1 A spacing nvalchemiops 0.6 sizes it 6 x 6 x 7 for
+    # this cell, where the slab is off by 7.6e-5 eV/A^3 and the wire by 1.4e-6
+    # (0.4 rounded it up to 8 x 8 x 8: 1e-5 and 1e-7).
+    pme_atol = {"slab": 1e-4, "wire": 2e-6}
+    geometry = {3: "bulk", 2: "slab", 1: "wire"}[int(state.pbc.sum())]
+    is_pme = isinstance(model, PMEModel)
     torch.testing.assert_close(
         out["stress"][0],
         finite_strain_stress(model, state),
         rtol=1e-4,
-        atol=2e-5 if is_pme_slab else 1e-7,
+        atol=pme_atol.get(geometry, 1e-7) if is_pme else 1e-7,
     )
+    # A padded length is whole Angstrom less a hair, whose round-off mustn't take
+    # it past the whole number under a strain: a mesh sized by ceil(length /
+    # spacing) would flip, as the wire's did from 18 to 20 points per axis.
+    if is_pme and geometry != "bulk":
+        row_cell = state.row_vector_cell[0]
+        frac_positions = torch.linalg.solve(row_cell.mT, state.positions.mT).mT
+        for strain in (1e-3, -1e-3):
+            for axis in range(3):
+                strained_cell = row_cell.clone()
+                strained_cell[:, axis] *= 1 + strain
+                strained = ts.SimState.from_state(
+                    state,
+                    positions=frac_positions @ strained_cell,
+                    cell=strained_cell.mT.unsqueeze(0),
+                )
+                lengths = _pad_vacuum(strained, 1e-6).cell[0].norm(dim=-1)
+                padded = lengths[~state.pbc[0]]
+                assert (padded < padded.ceil()).all()
+                torch.testing.assert_close(padded.ceil(), padded.round(), rtol=0, atol=0)
     # forces of ~1 eV/A agree to ~2e-6, limited by nvalchemiops' approximate erfc
     torch.testing.assert_close(
         out["forces"], finite_difference_forces(model, state), rtol=0, atol=5e-6
