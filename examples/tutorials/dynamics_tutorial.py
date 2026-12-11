@@ -247,7 +247,7 @@ for step in range(N_steps_npt):
     )
 
 # %%
-# keep stepping the same state: initializing it again would put the barostat at rest
+# production run: keep stepping the equilibrated state
 for step in range(N_steps_npt):
     if step % 100 == 0:
         temp = state.calc_temperature()
