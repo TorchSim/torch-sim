@@ -199,14 +199,14 @@ def _pad_vacuum(state: SimState, accuracy: float) -> _Vacuum:
 
 
 def _whole_angstrom(length: torch.Tensor) -> torch.Tensor:
-    """Round a padded length up to whole Angstrom, less a relative 1e-12.
+    """Round a padded length up to whole Angstrom, less 64 units of round-off.
 
     The norm of a cell vector of that length is off by round-off either way, which
     would flip a mesh sized by ``ceil(norm / spacing)`` between two sizes under a
     tiny strain when the spacing divides the length. Just below it, the mesh only
     changes with the whole number.
     """
-    return torch.ceil(length) * (1 - 1e-12)
+    return torch.ceil(length) * (1 - 64 * torch.finfo(length.dtype).eps)
 
 
 def _shortest_lattice_vector(

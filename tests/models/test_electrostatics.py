@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import math
 from typing import TYPE_CHECKING
 
@@ -230,19 +231,19 @@ def test_electrostatics_forces_and_stress_match_energy_derivatives(
     if is_pme and geometry != "bulk":
         row_cell = state.row_vector_cell[0]
         frac_positions = torch.linalg.solve(row_cell.mT, state.positions.mT).mT
-        for strain in (1e-3, -1e-3):
-            for axis in range(3):
-                strained_cell = row_cell.clone()
-                strained_cell[:, axis] *= 1 + strain
-                strained = ts.SimState.from_state(
-                    state,
-                    positions=frac_positions @ strained_cell,
-                    cell=strained_cell.mT.unsqueeze(0),
-                )
-                lengths = _pad_vacuum(strained, 1e-6).cell[0].norm(dim=-1)
-                padded = lengths[~state.pbc[0]]
-                assert (padded < padded.ceil()).all()
-                torch.testing.assert_close(padded.ceil(), padded.round(), rtol=0, atol=0)
+        strains = itertools.product((1e-3, -1e-3), range(3), (DTYPE, torch.float32))
+        for strain, axis, dtype in strains:
+            strained_cell = row_cell.clone()
+            strained_cell[:, axis] *= 1 + strain
+            strained = ts.SimState.from_state(
+                state,
+                positions=frac_positions @ strained_cell,
+                cell=strained_cell.mT.unsqueeze(0),
+            ).to(dtype=dtype)
+            lengths = _pad_vacuum(strained, 1e-6).cell[0].norm(dim=-1)
+            padded = lengths[~state.pbc[0]]
+            assert (padded < padded.ceil()).all()
+            torch.testing.assert_close(padded.ceil(), padded.round(), rtol=0, atol=0)
     # forces of ~1 eV/A agree to ~2e-6, limited by nvalchemiops' approximate erfc
     torch.testing.assert_close(
         out["forces"], finite_difference_forces(model, state), rtol=0, atol=5e-6
