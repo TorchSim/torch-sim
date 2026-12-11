@@ -85,7 +85,7 @@ ar_state = ts.SimState(
 lj_model = LennardJonesModel(
     sigma=3.405,
     epsilon=0.0104,
-    cutoff=2.5 * 3.405,
+    cutoff=7.9,  # Å, between two neighbor shells
     device=device,
     dtype=dtype,
     compute_forces=True,
@@ -94,9 +94,9 @@ lj_model = LennardJonesModel(
 
 initial_results = lj_model(ar_state)
 
-state = ts.fire_init(state=ar_state, model=lj_model, dt_start=0.005)
+state = ts.fire_init(state=ar_state, model=lj_model)
 for _step in range(n_steps):
-    state = ts.fire_step(state=state, model=lj_model, dt_max=0.01)
+    state = ts.fire_step(state=state, model=lj_model)
 
 print(f"Energy: {initial_results['energy'][0]:.4f} -> {state.energy[0]:.4f} eV")
 initial_max_force = initial_results["forces"].abs().max()
@@ -133,8 +133,9 @@ model = MaceModel(
 def perturbed_state(noise: float = 0.2) -> ts.SimState:
     """Batch perturbed 2x2x2 supercells of diamond Si, FCC Cu and BCC Fe.
 
-    The fixed seed gives every optimizer the same starting structures. CI keeps Si to
-    a single 8-atom cell.
+    The fixed seed gives every optimizer the same starting structures, and the lattice
+    constants are off equilibrium to give the cell filters work. CI keeps Si to a
+    single 8-atom cell.
     """
     rng = np.random.default_rng(seed=0)
     atoms_list = [
@@ -175,11 +176,11 @@ state = perturbed_state()
 print(f"Atoms per system: {state.n_atoms_per_system.tolist()}")
 initial_results = model(state)
 
-state = ts.fire_init(state=state, model=model, dt_start=0.005)
+state = ts.fire_init(state=state, model=model)
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: energies {energies(state.energy)} eV")
-    state = ts.fire_step(state=state, model=model, dt_max=0.01)
+    state = ts.fire_step(state=state, model=model)
 
 print_relaxation(initial_results, state)
 

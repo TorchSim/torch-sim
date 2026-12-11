@@ -236,11 +236,10 @@ all state objects in TorchSim support the operations described above.
 
 # %%
 from torch_sim.integrators import MDState
-from dataclasses import asdict
 
 # Create an MDState from a SimState
 md_state = MDState(
-    **asdict(si_state),  # Copy all SimState properties
+    **si_state.attributes,  # Copy all SimState properties
     momenta=torch.zeros_like(si_state.positions),
     forces=torch.zeros_like(si_state.positions),
     energy=torch.zeros(si_state.n_systems, device=si_state.device, dtype=si_state.dtype),

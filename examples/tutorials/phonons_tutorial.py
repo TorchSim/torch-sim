@@ -2,6 +2,7 @@
 # /// script
 # dependencies = [
 #     "torch_sim_atomistic[mace, io]",
+#     "ipython",
 #     "pymatviz @ git+https://github.com/janosh/pymatviz",
 #     "seekpath",
 # ]
@@ -19,7 +20,7 @@ of them in a single batched model call and hands them back to Phonopy to build t
 force constants.
 
 The band structure needs `seekpath` and the plot needs `pymatviz`. When the `CI`
-environment variable is set, the relaxation is shortened and plotting is skipped.
+environment variable is set, plotting is skipped.
 """
 
 # %%
@@ -68,21 +69,15 @@ model = MaceModel(
     enable_cueq=False,
 )
 
-struct = bulk("Si", "diamond", a=5.431, cubic=True)
-supercell_matrix = 2 * np.eye(3)  # 2x2x2 supercell for phonons
-mesh = [20, 20, 20]  # q-point mesh for the DOS
-max_steps = 10 if SMOKE_TEST else 300
-displ = 0.01  # atomic displacement for finite differences (Å)
-
 final_state = ts.optimize(
-    system=struct,
+    system=bulk("Si", "diamond", a=5.431, cubic=True),
     model=model,
     optimizer=ts.Optimizer.fire,
-    max_steps=max_steps,
-    init_kwargs={
-        "cell_filter": ts.CellFilter.frechet,
-        "hydrostatic_strain": True,
-    },
+    # the default energy criterion stops on FIRE's first overshoot, short of the minimum
+    convergence_fn=ts.generate_force_convergence_fn(
+        force_tol=1e-3, include_cell_forces=True
+    ),
+    init_kwargs={"cell_filter": ts.CellFilter.frechet, "hydrostatic_strain": True},
 )
 lattice_constant = final_state.row_vector_cell[0, 0, 0].item()
 print(f"Relaxed lattice constant: {lattice_constant:.4f} A (start: 5.4310 A)")
@@ -101,10 +96,10 @@ supercell.
 
 # %%
 atoms = ts.io.state_to_phonopy(final_state)[0]
-# "F": face-centered primitive cell of the conventional cubic diamond cell
-ph = Phonopy(atoms, supercell_matrix, primitive_matrix="F")
+# 2x2x2 supercell; "F": face-centered primitive cell of the conventional cubic cell
+ph = Phonopy(atoms, supercell_matrix=2 * np.eye(3), primitive_matrix="F")
 
-ph.generate_displacements(distance=displ)
+ph.generate_displacements(distance=0.01)  # finite-difference displacement in Å
 supercells = ph.supercells_with_displacements
 if supercells is None:
     raise ValueError("No supercells generated - check Phonopy settings")
@@ -125,7 +120,7 @@ forces_per_cell = results["forces"].split([len(cell) for cell in supercells])
 ph.forces = [forces.detach().cpu().numpy() for forces in forces_per_cell]
 ph.produce_force_constants()
 
-ph.run_mesh(mesh, is_gamma_center=True)
+ph.run_mesh([20, 20, 20], is_gamma_center=True)
 ph.run_total_dos()
 
 dos = ph.total_dos
@@ -171,8 +166,8 @@ print(f"Number of bands: {len(frequencies[0][0])}")
 """
 ## Visualization
 
-When run locally (the docs build skips this cell to keep CI fast), `pymatviz` shows
-the band structure and the DOS side by side on a shared frequency axis.
+When run locally (the docs build has no `pymatviz` and skips this cell), `pymatviz`
+shows the band structure and the DOS side by side on a shared frequency axis.
 """
 
 # %%

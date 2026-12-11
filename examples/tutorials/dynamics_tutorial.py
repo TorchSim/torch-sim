@@ -1,7 +1,8 @@
 # %%
 # /// script
 # dependencies = [
-#     "torch_sim_atomistic[mace, io]"
+#     "torch_sim_atomistic[mace, io]",
+#     "matplotlib",
 # ]
 # ///
 
@@ -63,8 +64,9 @@ and timestep. `nve_init` draws initial momenta from a Maxwell-Boltzmann distribu
 `kT`, seeded by `state.rng`. Here we start solid FCC Argon at 80 K with a 1 fs timestep.
 Since the atoms start on their lattice sites, half the kinetic energy flows into
 potential energy and the system settles near 40 K. The Lennard-Jones cutoff sits between
-the fourth and fifth neighbor shells (7.44 and 8.32 A), so no pair crosses it; a cutoff
-just past a shell makes the energy jump whenever a pair crosses it.
+the fourth and fifth neighbor shells (7.44 and 8.32 A), so few pairs cross it. Each
+crossing shifts the energy by 0.27 meV, which is the drift of a few meV below; a cutoff
+just past a shell would be crossed far more often.
 """
 
 # %%
@@ -221,8 +223,7 @@ mace_model_stress = MaceModel(
 
 state = ts.io.atoms_to_state(si_dc, device=device, dtype=dtype)
 
-N_steps_equilibration = 20 if SMOKE_TEST else 1_000
-N_steps_npt = 20 if SMOKE_TEST else 1_000
+N_steps_npt = 20 if SMOKE_TEST else 1_000  # for equilibration and again for production
 to_gpa = UnitConversion.eV_per_Ang3_to_GPa
 dt = torch.tensor(0.001 * Units.time, device=device, dtype=dtype)  # 1 fs
 kT = torch.tensor(300 * Units.temperature, device=device, dtype=dtype)  # 300 K
@@ -232,7 +233,7 @@ state = ts.npt_nose_hoover_isotropic_init(
     state=state, model=mace_model_stress, kT=kT, dt=dt
 )
 
-for step in range(N_steps_equilibration):
+for step in range(N_steps_npt):
     if step % 100 == 0:
         temp = state.calc_temperature()
         invariant = ts.npt_nose_hoover_isotropic_invariant(
@@ -246,10 +247,7 @@ for step in range(N_steps_equilibration):
     )
 
 # %%
-state = ts.npt_nose_hoover_isotropic_init(
-    state=state, model=mace_model_stress, kT=kT, dt=dt
-)
-
+# keep stepping the same state: initializing it again would put the barostat at rest
 for step in range(N_steps_npt):
     if step % 100 == 0:
         temp = state.calc_temperature()
@@ -347,21 +345,17 @@ normalized VACF starts at 1 and decays as collisions randomize the velocities.
 
 # %%
 time_fs = np.arange(window_size) * correlation_dt * timestep * 1000
+vacf_data = vacf_calc.vacf.detach().cpu().numpy()
+print(f"Number of windows averaged: {vacf_calc.window_count}")
+print(f"VACF at t=0: {vacf_data[0]:.4f}")
+print(f"VACF at t_max: {vacf_data[-1]:.4f}")
 
-if vacf_calc.window_count:
-    vacf_data = vacf_calc.vacf.detach().cpu().numpy()
-    print(f"Number of windows averaged: {vacf_calc.window_count}")
-    print(f"VACF at t=0: {vacf_data[0]:.4f}")
-    print(f"VACF at t_max: {vacf_data[-1]:.4f}")
-
-    plt.figure(figsize=(10, 6))
-    plt.plot(time_fs, vacf_data, "b-", linewidth=2)
-    plt.xlabel("Time (fs)", fontsize=12)
-    plt.ylabel("VACF (normalized)", fontsize=12)
-    plt.title(f"VACF of Argon initialized at {temperature} K", fontsize=14)
-    plt.axhline(y=0, color="k", linestyle="--", alpha=0.3)
-    plt.grid(visible=True, alpha=0.3)
-    plt.tight_layout()
-    plt.show()
-else:
-    print("VACF data not available")
+plt.figure(figsize=(10, 6))
+plt.plot(time_fs, vacf_data, "b-", linewidth=2)
+plt.xlabel("Time (fs)", fontsize=12)
+plt.ylabel("VACF (normalized)", fontsize=12)
+plt.title(f"VACF of Argon initialized at {temperature} K", fontsize=14)
+plt.axhline(y=0, color="k", linestyle="--", alpha=0.3)
+plt.grid(visible=True, alpha=0.3)
+plt.tight_layout()
+plt.show()

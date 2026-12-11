@@ -128,10 +128,7 @@ batched integration.
 """
 
 # %% Initialize the batcher, the max memory scaler will be computed automatically
-batcher = ts.BinningAutoBatcher(
-    model=mace_model,
-    memory_scales_with="n_atoms",
-)
+batcher = ts.BinningAutoBatcher(model=mace_model, memory_scales_with="n_atoms")
 
 # Load a single batched state or a list of states, it returns the max memory scaler
 max_memory_scaler = batcher.load_states(state)
@@ -214,16 +211,13 @@ fire_state = ts.fire_init(
     state=state, model=mace_model, cell_filter=ts.CellFilter.frechet
 )
 
-# Initialize the batcher
 batcher = ts.InFlightAutoBatcher(
     model=mace_model,
     memory_scales_with="n_atoms",
-    max_memory_scaler=1000,
+    max_memory_scaler=40,  # two of the 16-atom systems at a time
     max_iterations=100,  # Optional: maximum convergence attempts per state
 )
-# Load states
 batcher.load_states(fire_state)
-total_states = fire_state.n_systems
 
 # Define a convergence function that checks that the force on each atom and, since the
 # cell relaxes too, the cell forces are less than 5e-1
@@ -231,11 +225,12 @@ convergence_fn = ts.generate_force_convergence_fn(5e-1, include_cell_forces=True
 
 # Process states until all are complete
 all_converged_states, convergence_tensor = [], None
-while (result := batcher.next_batch(fire_state, convergence_tensor))[0] is not None:
-    # collect the converged states
-    fire_state, converged_states = result
-    assert fire_state is not None
+while True:
+    # swap converged states for new ones and collect them
+    fire_state, converged_states = batcher.next_batch(fire_state, convergence_tensor)
     all_converged_states.extend(converged_states)
+    if fire_state is None:
+        break
 
     # optimize the batch, we stagger the steps to avoid state processing overhead
     for _ in range(10):
@@ -244,14 +239,10 @@ while (result := batcher.next_batch(fire_state, convergence_tensor))[0] is not N
     # Check which states have converged
     convergence_tensor = convergence_fn(fire_state, None)
     print(f"Systems in current batch: {batcher.current_idx}")
-else:
-    all_converged_states.extend(result[1])
 
 # Restore original order
 final_states = batcher.restore_original_order(all_converged_states)
-
-# Verify all states were processed
-assert len(final_states) == total_states
+assert len(final_states) == state.n_systems  # all states were processed
 
 
 # %% [markdown]

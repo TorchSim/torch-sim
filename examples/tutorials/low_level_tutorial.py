@@ -213,10 +213,7 @@ for step in range(5 if SMOKE_TEST else 30):
         state=state, model=model, dt=dt, kT=current_kT, gamma=gamma
     )
     if step % 5 == 0:
-        kT_now = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        print(f"{step=}: Temperature: {kT_now / MetalUnits.temperature}")
+        print(f"{step=}: Temperature: {state.calc_temperature()} K")
 
 
 # %% [markdown]

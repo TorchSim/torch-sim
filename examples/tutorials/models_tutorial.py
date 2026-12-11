@@ -49,11 +49,10 @@ base_positions = torch.tensor(
 )
 
 # offset the unit cell into a 4x4x4 supercell, then scale by the lattice constant
-positions = []
-for i, j, k in itertools.product(range(4), range(4), range(4)):
-    for base_pos in base_positions:
-        positions.append(base_pos + torch.tensor([i, j, k], device=device, dtype=dtype))
-positions = torch.stack(positions) * a_len
+cell_offsets = torch.tensor(
+    list(itertools.product(range(4), repeat=3)), device=device, dtype=dtype
+)
+positions = (cell_offsets[:, None] + base_positions).reshape(-1, 3) * a_len
 
 cell = 4 * a_len * torch.eye(3, device=device, dtype=dtype)
 atomic_numbers = torch.full((positions.shape[0],), 18, device=device, dtype=torch.int)

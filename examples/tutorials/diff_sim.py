@@ -1,6 +1,6 @@
 # %%
 # /// script
-# dependencies = ["matplotlib",]
+# dependencies = ["torch_sim_atomistic", "matplotlib"]
 # ///
 
 # %% [markdown]
@@ -14,7 +14,6 @@ and perform meta-optimization to find the optimal diameter.
 
 # %%
 import os
-import typing
 import torch
 import matplotlib.pyplot as plt
 from torch_sim.state import SimState
@@ -27,9 +26,6 @@ from torch_sim.optimizers.gradient_descent import (
     gradient_descent_init,
     gradient_descent_step,
 )
-from torch._functorch import config
-
-config.donated_buffer = False  # ty: ignore[invalid-assignment]  # torch types it Literal[True]
 
 
 # %%
@@ -164,8 +160,6 @@ def relax(
     diameter: torch.Tensor,
     positions: torch.Tensor,
     n_steps: int,
-    *,
-    compile_model: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Relax a bubble raft with gradient descent, return box size, energy, positions."""
     box_size = box_size_at_packing_fraction(diameter, packing_fraction)
@@ -176,11 +170,6 @@ def relax(
         neighbor_list_fn=torch_nl_n2,
         retain_graph=True,
     )
-    if compile_model:
-        # Use aot_eager backend as Inductor has issues with scatter operations (index_add/scatter_add)
-        model = typing.cast(
-            SoftSphereMultiModel, torch.compile(model, backend="aot_eager")
-        )
     state = SimState(
         positions=positions,
         masses=torch.ones(N),
@@ -201,7 +190,7 @@ def simulation(
     box_size = box_size_at_packing_fraction(diameter, packing_fraction)
     positions = torch.rand(N, 3) * box_size
     positions[:, 2] = 0  # the raft is two-dimensional
-    return relax(diameter, positions, simulation_steps, compile_model=True)
+    return relax(diameter, positions, simulation_steps)
 
 
 # %% [markdown]
@@ -236,7 +225,7 @@ for i, d in enumerate(diameters):
         box_size_tensor[i, j] = box_size
         raft_energy_tensor[i, j] = raft_energy.detach()
         bubble_positions_tensor[i, j] = bubble_positions
-    print(f"Finished simulation for diameter {d}, final energy: {raft_energy.detach()}")
+    print(f"Diameter {d:.2f}: mean final energy {raft_energy_tensor[i].mean():.4f}")
 # %%
 plot_mean_std(diameters, raft_energy_tensor, r"$U$")
 plt.show()

@@ -50,10 +50,13 @@ import torch
 from ase.build import bulk
 from torch_sim.models.lennard_jones import LennardJonesModel
 
+torch.manual_seed(0)  # for reproducible thermal noise
+
 # Create a Lennard-Jones model with parameters for Cu (Halicioglu and Pound, 1975)
 lj_model = LennardJonesModel(
     sigma=2.338,  # Å
     epsilon=0.4093,  # eV
+    cutoff=6.0,  # Å, between the fifth and sixth neighbor shells
     device=torch.device("cpu"),
     dtype=torch.float64,
 )
@@ -196,18 +199,11 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # Load the MACE "small" foundation model
 mace = mace_mp(model="small", return_raw_model=True)
 mace_model = MaceModel(
-    model=mace,
-    device=device,
-    dtype=torch.float64,
-    compute_forces=True,
+    model=mace, device=device, dtype=torch.float64, compute_forces=True
 )
 
 # Run the simulation with MACE
-final_state = ts.integrate(
-    system=cu_atoms,
-    model=mace_model,
-    **nvt_kwargs,
-)
+final_state = ts.integrate(system=cu_atoms, model=mace_model, **nvt_kwargs)
 
 
 # %% [markdown]
@@ -368,8 +364,6 @@ This is how we'd manually define the default `convergence_fn`:
 # %% Define a convergence function based on energy differences
 def default_energy_convergence(state, last_energy):
     # Consider converged when energy change is less than 1 meV
-    if last_energy is None:
-        return False
     energy_diff = torch.abs(last_energy - state.energy)
     return energy_diff < 1e-3
 
@@ -476,11 +470,7 @@ from pymatgen.core import Lattice, Structure
 structure = Structure.from_spacegroup("Fm-3m", Lattice.cubic(3.61), ["Cu"], [[0, 0, 0]])
 
 # Run a simulation starting from the PyMatGen structure
-final_state = ts.integrate(
-    system=structure,
-    model=lj_model,
-    **nvt_kwargs,
-)
+final_state = ts.integrate(system=structure, model=lj_model, **nvt_kwargs)
 
 # Convert the final state back to a PyMatGen structure
 final_structure = final_state.to_structures()
@@ -503,14 +493,7 @@ configure_logging(log_level="INFO", log_file="tutorial.log")
 log = get_logger(name="tutorial")
 
 log.info("Running a short NVT simulation")
-final_state = ts.integrate(
-    system=cu_atoms,
-    model=lj_model,
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=10,
-    temperature=2000,
-    timestep=0.002,
-)
+final_state = ts.integrate(system=cu_atoms, model=lj_model, **nvt_kwargs)
 
 
 # %% [markdown]

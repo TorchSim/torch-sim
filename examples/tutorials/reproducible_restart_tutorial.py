@@ -26,7 +26,7 @@ Without it, the stochastic noise will differ on restart and the trajectory will 
 """
 
 # %%
-from pathlib import Path
+import os
 from typing import Any
 
 import numpy as np
@@ -36,24 +36,23 @@ from ase.build import bulk
 from torch_sim.models.lennard_jones import LennardJonesModel
 
 # All generated files go in this directory
-restart_dir = Path("restart_files")
-restart_dir.mkdir(exist_ok=True)
-
-seed = 42
+restart_dir = "restart_files"
+os.makedirs(restart_dir, exist_ok=True)
 
 lj_model = LennardJonesModel(
-    sigma=2.0,
-    epsilon=0.1,
+    sigma=3.405,  # Å, argon
+    epsilon=0.0104,  # eV
+    cutoff=7.9,  # Å, between two neighbor shells
     device=torch.device("cpu"),
     dtype=torch.float64,
 )
 
-si_atoms = bulk("Si", "diamond", a=5.43, cubic=True)
+ar_atoms = bulk("Ar", "fcc", a=5.26, cubic=True)
 
 initial_state = ts.initialize_state(
-    si_atoms, device=torch.device("cpu"), dtype=torch.float64
+    ar_atoms, device=torch.device("cpu"), dtype=torch.float64
 )
-initial_state.rng = seed  # seed the SimState RNG for reproducibility
+initial_state.rng = 42  # seed the SimState RNG for reproducibility
 
 print(f"Initial state: {initial_state.n_atoms} atoms")
 
@@ -81,24 +80,22 @@ class, its integrator-specific fields and its `torch.Generator` (RNG) are includ
 need to save them separately.
 
 **PyTorch 2.6+**: You must pass `weights_only=False` to `torch.load()` to unpickle a
-state and its `torch.Generator`.
+state and its `torch.Generator`. Unpickling runs code from the file, so only load
+checkpoints you wrote yourself.
 """
 
 # %%
-# Run first 50 steps
-trajectory_file_restart = str(restart_dir / "restart_trajectory.h5")
-reporter_restart = make_reporter(trajectory_file_restart)
-
+# Run first 50 steps (ts.integrate closes the reporter's files when it returns)
+trajectory_file_restart = f"{restart_dir}/restart_trajectory.h5"
 state_after_50 = ts.integrate(
     system=initial_state.clone(),
     n_steps=50,
-    trajectory_reporter=reporter_restart,
+    trajectory_reporter=make_reporter(trajectory_file_restart),
     **nvt_kwargs,
 )
-reporter_restart.close()
 
 # Save the complete state (including RNG) in one file
-checkpoint_file = str(restart_dir / "checkpoint.pt")
+checkpoint_file = f"{restart_dir}/checkpoint.pt"
 torch.save(state_after_50, checkpoint_file)
 print(f"Saved checkpoint after 50 steps to {checkpoint_file}")
 
@@ -116,17 +113,14 @@ assert torch.equal(restored_state.rng.get_state(), state_after_50.rng.get_state(
 print(f"Restored state: {restored_state.n_atoms} atoms, RNG matches ✓")
 
 # Continue for another 50 steps (append to existing trajectory)
-reporter_restart_continued = make_reporter(
-    trajectory_file_restart, trajectory_kwargs={"mode": "a"}
-)
-
 state_after_100_restart = ts.integrate(
     system=restored_state,
     n_steps=50,
-    trajectory_reporter=reporter_restart_continued,
+    trajectory_reporter=make_reporter(
+        trajectory_file_restart, trajectory_kwargs={"mode": "a"}
+    ),
     **nvt_kwargs,
 )
-reporter_restart_continued.close()
 print("Completed restart simulation: 50 + 50 = 100 steps")
 
 # %% [markdown]
@@ -135,16 +129,13 @@ print("Completed restart simulation: 50 + 50 = 100 steps")
 """
 
 # %%
-trajectory_file_continuous = str(restart_dir / "continuous_trajectory.h5")
-reporter_continuous = make_reporter(trajectory_file_continuous)
-
+trajectory_file_continuous = f"{restart_dir}/continuous_trajectory.h5"
 state_after_100_continuous = ts.integrate(
     system=initial_state.clone(),  # same atoms and RNG seed as the restarted run
     n_steps=100,
-    trajectory_reporter=reporter_continuous,
+    trajectory_reporter=make_reporter(trajectory_file_continuous),
     **nvt_kwargs,
 )
-reporter_continuous.close()
 print("Completed continuous simulation: 100 steps")
 
 # %% [markdown]

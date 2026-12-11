@@ -30,6 +30,8 @@ for this example, but any TorchSim compatible model would work.
 """
 
 # %%
+import random
+
 import torch
 import torch_sim as ts
 from mace.calculators.foundations_models import mace_mp
@@ -59,6 +61,10 @@ structure = Structure.from_spacegroup(
     "Pm-3m", Lattice.cubic(3.26), ["Cu", "Zr"], [[0, 0, 0], [0.5, 0.5, 0.5]]
 )
 structure.make_supercell(2)
+# Shuffle the species over the sites: the ordered crystal would reject every swap
+species = [site.specie for site in structure]
+random.Random(0).shuffle(species)
+structure = Structure(structure.lattice, species, structure.frac_coords)
 
 # Convert to TorchSim state
 state = ts.initialize_state([structure], device=device, dtype=torch.float64)
@@ -134,11 +140,17 @@ This creates a simulation that can both:
 rng = torch.Generator(device=mace_model.device)
 rng.manual_seed(42)
 
+unswapped = torch.arange(hybrid_state.n_atoms, device=hybrid_state.device)
+n_accepted = 0
 for step in range(100):
     if step % 10 == 0:  # Attempt swap Monte Carlo move
         hybrid_state = ts.swap_mc_step(
             state=hybrid_state, model=mace_model, kT=kT, rng=rng
         )
+        if (hybrid_state.last_permutation != unswapped).any():
+            n_accepted += 1
+            # the swap step updates the energy only: the next MD step needs new forces
+            hybrid_state.forces = mace_model(hybrid_state)["forces"]
     else:  # Perform MD step
         hybrid_state = ts.nvt_langevin_step(
             state=hybrid_state, model=mace_model, dt=0.002 * MetalUnits.time, kT=kT
@@ -146,6 +158,8 @@ for step in range(100):
 
     if step % 20 == 0:
         print(f"Step {step}: Energy = {hybrid_state.energy.item():.3f} eV")
+
+print(f"Accepted {n_accepted} of 10 swaps")
 
 
 # %% [markdown]
