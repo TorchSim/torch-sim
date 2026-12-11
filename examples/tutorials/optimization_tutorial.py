@@ -134,11 +134,12 @@ model = MaceModel(
 def perturbed_state(noise: float = 0.2) -> ts.SimState:
     """Batch perturbed 2x2x2 supercells of diamond Si, FCC Cu and BCC Fe.
 
-    The fixed seed gives every optimizer the same starting structures.
+    The fixed seed gives every optimizer the same starting structures. CI keeps Si to
+    a single 8-atom cell.
     """
     rng = np.random.default_rng(seed=0)
     atoms_list = [
-        bulk("Si", "diamond", a=5.21, cubic=True).repeat((2, 2, 2)),
+        bulk("Si", "diamond", a=5.21, cubic=True).repeat(1 if SMOKE_TEST else 2),
         bulk("Cu", "fcc", a=3.85).repeat((2, 2, 2)),
         bulk("Fe", "bcc", a=2.95).repeat((2, 2, 2)),
     ]

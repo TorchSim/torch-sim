@@ -98,8 +98,9 @@ print(f"Final total energy: {final_total_energy.item():.4f} eV")
 ## MACE NVE
 
 Swapping in a machine-learning potential only changes the model. We start a 64-atom
-diamond Silicon supercell with momenta drawn at 1000 K and a 2 fs timestep, using MACE-MPA-0 without
-stress, since constant-volume dynamics only needs forces.
+diamond Silicon supercell (a single 8-atom cell in CI) with momenta drawn at 1000 K and
+a 2 fs timestep, using MACE-MPA-0 without stress, since constant-volume dynamics only
+needs forces.
 """
 
 # %%
@@ -124,7 +125,7 @@ mace_model = MaceModel(
     enable_cueq=False,
 )
 
-si_dc = bulk("Si", "diamond", a=5.43, cubic=True).repeat((2, 2, 2))
+si_dc = bulk("Si", "diamond", a=5.43, cubic=True).repeat(1 if SMOKE_TEST else 2)
 state = ts.io.atoms_to_state(si_dc, device=device, dtype=dtype)
 
 kT = torch.tensor(1000 * Units.temperature, device=device, dtype=dtype)  # 1000 K

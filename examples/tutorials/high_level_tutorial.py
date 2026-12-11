@@ -229,8 +229,9 @@ potentials that benefit from GPU acceleration:
 
 # %% Create multiple systems to simulate
 fe_atoms = bulk("Fe", "fcc", a=5.26, cubic=True)
-fe_atoms_supercell = fe_atoms.repeat([2, 2, 2])
-cu_atoms_supercell = cu_atoms.repeat([2, 2, 2])
+supercell = [2, 1, 1] if SMOKE_TEST else [2, 2, 2]  # smaller supercells in CI
+fe_atoms_supercell = fe_atoms.repeat(supercell)
+cu_atoms_supercell = cu_atoms.repeat(supercell)
 
 # Pack them into a list
 systems = [cu_atoms, fe_atoms, cu_atoms_supercell, fe_atoms_supercell]
