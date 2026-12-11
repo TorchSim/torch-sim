@@ -2,8 +2,7 @@
 # /// script
 # dependencies = [
 #     "torch_sim_atomistic[mace, io]",
-#     "pymatviz>=0.17.1",
-#     "plotly>=6.3.0",
+#     "pymatviz @ git+https://github.com/janosh/pymatviz",
 #     "seekpath",
 # ]
 # ///
@@ -19,7 +18,7 @@ Phonopy generates finite-displacement supercells; TorchSim evaluates the forces 
 of them in a single batched model call and hands them back to Phonopy to build the
 force constants.
 
-The band structure needs `seekpath` and the plots need `pymatviz`. When the `CI`
+The band structure needs `seekpath` and the plot needs `pymatviz`. When the `CI`
 environment variable is set, the relaxation is shortened and plotting is skipped.
 """
 
@@ -155,61 +154,33 @@ else:
 ## Phonon Band Structure
 
 For the band structure we need a path through high-symmetry points of the Brillouin
-zone. `seekpath` provides one, and Phonopy interpolates 51 q-points per segment and
-diagonalizes the dynamical matrix at each.
+zone. Phonopy's `auto_band_structure` gets a labelled one from `seekpath`, samples it
+with up to 51 q-points per segment and diagonalizes the dynamical matrix at each.
 """
 
 # %%
-try:
-    import seekpath
-    from phonopy.phonon.band_structure import get_band_qpoints_and_path_connections
-
-    seekpath_data = seekpath.get_path((atoms.cell, atoms.scaled_positions, atoms.numbers))
-
-    points = seekpath_data["point_coords"]
-    path = [[points[start], points[end]] for start, end in seekpath_data["path"]]
-
-    q_pts, connections = get_band_qpoints_and_path_connections(path, npoints=51)
-    if q_pts is None:
-        raise ValueError("phonopy returned no band q-points for the seekpath path")
-
-    ph.run_band_structure(q_pts, path_connections=connections)
-    if ph.band_structure is None:
-        raise ValueError("phonopy returned no band structure")
-    frequencies = ph.band_structure.frequencies
-    print(f"Number of paths: {len(frequencies)}")
-    print(f"Number of bands: {len(frequencies[0][0])}")
-except ImportError as exc:
-    print(f"Skipping band structure calculation ({exc}). Install seekpath to run it.")
+ph.auto_band_structure(npoints=51)
+if ph.band_structure is None:
+    raise RuntimeError("phonopy returned no band structure")
+frequencies = ph.band_structure.frequencies
+print(f"Number of paths: {len(frequencies)}")
+print(f"Number of bands: {len(frequencies[0][0])}")
 
 
 # %% [markdown]
 """
 ## Visualization
 
-When run locally (the docs build skips this cell to keep CI fast), we plot the DOS and
-band structure with `pymatviz`. The band plot uses Phonopy's `auto_band_structure`,
-which picks its own high-symmetry path (also via `seekpath`).
+When run locally (the docs build skips this cell to keep CI fast), `pymatviz` shows
+the band structure and the DOS side by side on a shared frequency axis.
 """
 
 # %%
 if not SMOKE_TEST:
     import pymatviz as pmv
+    from IPython.display import display
 
-    layout = dict(font={"size": 18}, width=800, height=600)
-    fig_dos = pmv.phonon_dos(dos)
-    fig_dos.update_traces(line_width=3)
-    fig_dos.update_layout(xaxis_title="Frequency (THz)", yaxis_title="DOS", **layout)
-    fig_dos.show()
-
-    ph.auto_band_structure(plot=False)
-    if ph.band_structure is None:
-        raise RuntimeError("Phonopy band_structure not available for plotting")
-    fig_bands = pmv.phonon_bands(ph.band_structure, line_kwargs={"width": 3})
-    fig_bands.update_layout(
-        xaxis_title="Wave Vector", yaxis_title="Frequency (THz)", **layout
-    )
-    fig_bands.show()
+    display(pmv.bands_and_dos(ph.band_structure, dos))
 
 
 # %% [markdown]

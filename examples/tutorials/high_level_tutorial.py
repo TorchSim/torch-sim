@@ -37,7 +37,7 @@ by steadily adding functionality.
 """
 ## Basic Molecular Dynamics
 
-We'll start with a simple example: simulating a silicon system using a Lennard-Jones
+We'll start with a simple example: simulating a copper crystal using a Lennard-Jones
 potential. First, let's set up our model and create an atomic structure:
 """
 
@@ -50,16 +50,16 @@ import torch
 from ase.build import bulk
 from torch_sim.models.lennard_jones import LennardJonesModel
 
-# Create a Lennard-Jones model with parameters suitable for Si
+# Create a Lennard-Jones model with parameters for Cu (Halicioglu and Pound, 1975)
 lj_model = LennardJonesModel(
-    sigma=2.0,  # Å, typical for Si-Si interaction
-    epsilon=0.1,  # eV, typical for Si-Si interaction
+    sigma=2.338,  # Å
+    epsilon=0.4093,  # eV
     device=torch.device("cpu"),
     dtype=torch.float64,
 )
 
 # Create an FCC copper structure using ASE
-cu_atoms = bulk("Cu", "fcc", a=5.43, cubic=True)
+cu_atoms = bulk("Cu", "fcc", a=3.61, cubic=True)
 
 
 # %% [markdown]
@@ -80,9 +80,6 @@ final_state = ts.integrate(
     temperature=2000,  # Target temperature (K)
     timestep=0.002,  # Integration timestep (ps)
 )
-
-# Convert the final state back to ASE atoms
-final_atoms = final_state.to_atoms()
 
 
 # %% [markdown]
@@ -120,7 +117,7 @@ This makes it easier to customize the trajectory reporter to your needs. Below,
 we show how to periodically report additional quantities and manually specify the
 frequency that the state is saved.
 
-For more detail, see the [trajectory reporter tutorial](./trajectory_reporter.ipynb).
+For more detail, see the [trajectory reporter tutorial](./reporting_tutorial.ipynb).
 """
 
 # %% Define the output trajectory file
@@ -212,8 +209,6 @@ final_state = ts.integrate(
     **nvt_kwargs,
 )
 
-final_atoms = final_state.to_atoms()
-
 
 # %% [markdown]
 """
@@ -225,7 +220,7 @@ potentials that benefit from GPU acceleration:
 """
 
 # %% Create multiple systems to simulate
-fe_atoms = bulk("Fe", "fcc", a=5.26, cubic=True)
+fe_atoms = bulk("Fe", "bcc", a=2.87, cubic=True)
 supercell = [2, 1, 1] if SMOKE_TEST else [2, 2, 2]  # smaller supercells in CI
 fe_atoms_supercell = fe_atoms.repeat(supercell)
 cu_atoms_supercell = cu_atoms.repeat(supercell)
@@ -246,6 +241,7 @@ final_state = ts.integrate(
     **nvt_kwargs,
 )
 
+# Convert the final state back to a list of ASE atoms, one per system
 final_atoms = final_state.to_atoms()
 print(f"Number of systems simulated: {len(final_atoms)}")
 print(f"Number of atoms in last system: {len(final_atoms[3])}")
@@ -314,7 +310,8 @@ ts.autobatching.determine_max_batch_size = lambda *args, **kwargs: 10  # ty: ign
 """
 We enable autobatching by simply setting the `autobatcher` argument to `True`.
 """
-# %% Run the simulation with batch reporting
+
+# %% Run the simulation with autobatching
 final_state = ts.integrate(
     system=systems,
     model=mace_model,
@@ -352,8 +349,6 @@ final_state = ts.optimize(
     max_steps=20 if SMOKE_TEST else 10_000,
     init_kwargs=dict(cell_filter=ts.CellFilter.unit),
 )
-
-final_atoms = final_state.to_atoms()
 
 
 # %% [markdown]
@@ -406,12 +401,17 @@ print(f"Final energies: {[round(e, 4) for e in final_state.energy.tolist()]} eV"
 
 # %% [markdown]
 """
-For convenience TorchSim provides constructors for common convergence functions.
+For convenience TorchSim provides constructors for common convergence functions:
+`ts.generate_energy_convergence_fn` and `ts.generate_force_convergence_fn`. Since the
+cell filter relaxes the cell too, we pass `include_cell_forces=True`. Otherwise a
+crystal at the wrong volume, whose atomic forces vanish by symmetry, would count as
+converged right away.
 """
 
 # %% we use metal units for these functions
-energy_convergence_fn = ts.generate_energy_convergence_fn(energy_tol=1e-6)
-force_convergence_fn = ts.generate_force_convergence_fn(force_tol=1e-3)
+force_convergence_fn = ts.generate_force_convergence_fn(
+    force_tol=1e-3, include_cell_forces=True
+)
 
 # Run optimization with custom convergence
 final_state = ts.optimize(
@@ -419,7 +419,7 @@ final_state = ts.optimize(
     model=mace_model,
     optimizer=ts.Optimizer.fire,
     convergence_fn=force_convergence_fn,  # Custom convergence function
-    max_steps=20 if SMOKE_TEST else 10_000,
+    max_steps=40 if SMOKE_TEST else 10_000,
     init_kwargs=dict(cell_filter=ts.CellFilter.unit),
 )
 
@@ -472,8 +472,8 @@ TorchSim supports PyMatGen Structure objects in addition to ASE Atoms objects:
 # %%
 from pymatgen.core import Lattice, Structure
 
-# Define a conventional silicon diamond cell (8 atoms) using PyMatGen
-structure = Structure.from_spacegroup("Fd-3m", Lattice.cubic(5.43), ["Si"], [[0, 0, 0]])
+# Define a conventional fcc copper cell (4 atoms) using PyMatGen
+structure = Structure.from_spacegroup("Fm-3m", Lattice.cubic(3.61), ["Cu"], [[0, 0, 0]])
 
 # Run a simulation starting from the PyMatGen structure
 final_state = ts.integrate(

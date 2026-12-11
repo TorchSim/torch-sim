@@ -24,7 +24,6 @@ convergence checks, see `ts.optimize` in the
 # %%
 import itertools
 import os
-from typing import Any
 
 import numpy as np
 import torch
@@ -211,27 +210,19 @@ print_relaxation(initial_results, state)
 ## Relaxing the Unit Cell
 
 So far only positions moved. Passing a `cell_filter` to an optimizer's init function
-also relaxes the cell against the stress until the target `scalar_pressure` is reached.
-`ts.CellFilter.unit` treats the deformation gradient as extra degrees of freedom scaled
-by `cell_factor` (default: number of atoms per system). `hydrostatic_strain=True` would
-restrict the cell to isotropic scaling and `constant_volume=True` would keep its volume
-fixed. With gradient descent, the cell gets its own learning rate `cell_lr`.
+also relaxes the cell against the stress until the target `scalar_pressure` (default 0)
+is reached. `ts.CellFilter.unit` treats the deformation gradient as extra degrees of
+freedom scaled by `cell_factor` (default: number of atoms per system).
+`hydrostatic_strain=True` would restrict the cell to isotropic scaling and
+`constant_volume=True` would keep its volume fixed. With gradient descent, the cell gets
+its own learning rate `cell_lr`.
 """
 
 # %%
-cell_filter_kwargs: dict[str, Any] = dict(
-    cell_factor=None,  # defaults to the number of atoms per system
-    hydrostatic_strain=False,
-    constant_volume=False,
-    scalar_pressure=0.0,
-)
-
 state = perturbed_state()
 initial_results = model(state)
 
-state = ts.gradient_descent_init(
-    state=state, model=model, cell_filter=ts.CellFilter.unit, **cell_filter_kwargs
-)
+state = ts.gradient_descent_init(state=state, model=model, cell_filter=ts.CellFilter.unit)
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: pressures {pressures(state.stress)} GPa")
@@ -249,9 +240,7 @@ The same unit cell filter works with FIRE:
 state = perturbed_state()
 initial_results = model(state)
 
-state = ts.fire_init(
-    state=state, model=model, cell_filter=ts.CellFilter.unit, **cell_filter_kwargs
-)
+state = ts.fire_init(state=state, model=model, cell_filter=ts.CellFilter.unit)
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: pressures {pressures(state.stress)} GPa")
@@ -273,9 +262,7 @@ deformations well, which makes it the usual choice for full cell relaxations.
 state = perturbed_state()
 initial_results = model(state)
 
-state = ts.fire_init(
-    state=state, model=model, cell_filter=ts.CellFilter.frechet, **cell_filter_kwargs
-)
+state = ts.fire_init(state=state, model=model, cell_filter=ts.CellFilter.frechet)
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: pressures {pressures(state.stress)} GPa")

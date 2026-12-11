@@ -13,7 +13,7 @@
 This tutorial demonstrates how to combine different TorchSim components to implement new
 simulation methods. We'll implement a hybrid Monte Carlo method that alternates between:
 - Molecular dynamics (MD) for local exploration
-- Swap Monte Carlo for composition changes
+- Swap Monte Carlo for exchanging atoms of different species between sites
 
 This is an advanced tutorial that will cover:
 - Creating custom state objects
@@ -52,22 +52,13 @@ Structure class to define our system, but you could also use ASE or other format
 """
 
 # %%
-from pymatgen.core import Structure
+from pymatgen.core import Lattice, Structure
 
-# Create a binary Cu-Zr alloy structure
-lattice = [[5.43, 0, 0], [0, 5.43, 0], [0, 0, 5.43]]
-species = ["Cu", "Cu", "Cu", "Zr", "Cu", "Zr", "Zr", "Zr"]
-coords = [
-    [0.0, 0.0, 0.0],
-    [0.25, 0.25, 0.25],
-    [0.0, 0.5, 0.5],
-    [0.25, 0.75, 0.75],
-    [0.5, 0.0, 0.5],
-    [0.75, 0.25, 0.75],
-    [0.5, 0.5, 0.0],
-    [0.75, 0.75, 0.25],
-]
-structure = Structure(lattice, species, coords)
+# Create a 2x2x2 supercell of B2 (CsCl-type) CuZr, 16 atoms
+structure = Structure.from_spacegroup(
+    "Pm-3m", Lattice.cubic(3.26), ["Cu", "Zr"], [[0, 0, 0], [0.5, 0.5, 0.5]]
+)
+structure.make_supercell(2)
 
 # Convert to TorchSim state
 state = ts.initialize_state([structure], device=device, dtype=torch.float64)
@@ -135,7 +126,7 @@ We'll run our hybrid simulation by alternating between MD and MC moves:
 
 This creates a simulation that can both:
 - Explore local energy minima through MD
-- Make larger compositional changes through swap moves
+- Make larger jumps in configurational space through swap moves
 """
 
 # %%
@@ -150,7 +141,7 @@ for step in range(100):
         )
     else:  # Perform MD step
         hybrid_state = ts.nvt_langevin_step(
-            state=hybrid_state, model=mace_model, dt=0.002, kT=kT
+            state=hybrid_state, model=mace_model, dt=0.002 * MetalUnits.time, kT=kT
         )
 
     if step % 20 == 0:

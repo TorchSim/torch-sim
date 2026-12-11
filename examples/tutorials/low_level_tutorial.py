@@ -28,8 +28,9 @@ TorchSim's state aka `SimState` is a class that contains the information of the
 system like positions, cell, etc. of the system(s). All the models in the TorchSim
 package take in a `SimState` as an input and return the properties of the system(s).
 
-First we will create two simple structures of 2x2x2 unit cells of Body Centered Cubic
-(BCC) Iron and Diamond Cubic Silicon and combine them into a batched state.
+First we will create two simple structures, a 2x2x2 supercell of Diamond Cubic Silicon
+and a 3x3x3 supercell of Body Centered Cubic (BCC) Iron, and combine them into a batched
+state.
 """
 
 # %%
@@ -40,6 +41,7 @@ import torch
 import torch_sim as ts
 
 SMOKE_TEST = os.getenv("CI") is not None  # shortens runs in CI
+torch.manual_seed(0)  # for reproducible random displacements and momenta
 
 si_dc = bulk("Si", "diamond", a=5.43, cubic=True).repeat((2, 2, 2))
 fe_bcc = bulk("Fe", "bcc", a=2.8665, cubic=True).repeat((3, 3, 3))
@@ -135,10 +137,10 @@ We will walk through the fire optimizer with unit cell filter as an example.
 """
 
 # %%
-state = ts.fire_init(state=state, model=model, cell_filter=ts.CellFilter.unit)
-
 # add a little noise so we have something to relax
 state.positions = state.positions + torch.randn_like(state.positions) * 0.05
+
+state = ts.fire_init(state=state, model=model, cell_filter=ts.CellFilter.unit)
 
 
 # %% [markdown]
@@ -150,7 +152,6 @@ high-level API.
 """
 
 # %%
-
 for step in range(5 if SMOKE_TEST else 20):
     state = ts.fire_step(state=state, model=model)
     print(f"{step=}: Total energy: {state.energy} eV")

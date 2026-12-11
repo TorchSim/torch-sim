@@ -92,7 +92,7 @@ def draw_raft(
     draw_system(positions[N_2:], float(box_size), marker_size, color)
 
 
-def plot_mean_std(values: torch.Tensor, ylabel: str) -> None:
+def plot_mean_std(diameters: torch.Tensor, values: torch.Tensor, ylabel: str) -> None:
     """Plot the mean and standard deviation over seeds against the diameter."""
     mean, std = values.mean(dim=1), values.std(dim=1)
     plt.plot(diameters, mean, linewidth=3)
@@ -110,7 +110,7 @@ We will use the soft sphere potential as our model.
 
 $$
 U(r_{ij}) = \begin{cases}
-    \left(1 - \frac{r_{ij}}{\sigma_{ij}}\right)^2 & \text{if } r_{ij} < \sigma_{ij} \\
+    \frac{1}{2}\left(1 - \frac{r_{ij}}{\sigma_{ij}}\right)^2 & \text{if } r_{ij} < \sigma_{ij} \\
     0 & \text{if } r_{ij} \geq \sigma_{ij}
 \end{cases}
 $$
@@ -137,12 +137,6 @@ plt.show()
 
 
 # %%
-def box_size_at_number_density(
-    particle_count: int, number_density: torch.Tensor
-) -> torch.Tensor:
-    return (particle_count / number_density) ** 0.5
-
-
 def box_size_at_packing_fraction(
     diameter: torch.Tensor, packing_fraction: float
 ) -> torch.Tensor:
@@ -206,6 +200,7 @@ def simulation(
     torch.manual_seed(seed)
     box_size = box_size_at_packing_fraction(diameter, packing_fraction)
     positions = torch.rand(N, 3) * box_size
+    positions[:, 2] = 0  # the raft is two-dimensional
     return relax(diameter, positions, simulation_steps, compile_model=True)
 
 
@@ -243,7 +238,7 @@ for i, d in enumerate(diameters):
         bubble_positions_tensor[i, j] = bubble_positions
     print(f"Finished simulation for diameter {d}, final energy: {raft_energy.detach()}")
 # %%
-plot_mean_std(raft_energy_tensor, r"$U$")
+plot_mean_std(diameters, raft_energy_tensor, r"$U$")
 plt.show()
 # %%
 U_mean = raft_energy_tensor.mean(dim=1)
@@ -281,8 +276,8 @@ for i, d in enumerate(diameters):
 
 # %%
 plt.subplot(2, 1, 1)
-plot_mean_std(dU_dD.detach(), r"$\langle{dU}/{dD}\rangle$")
+plot_mean_std(diameters, dU_dD.detach(), r"$\langle{dU}/{dD}\rangle$")
 plt.subplot(2, 1, 2)
-plot_mean_std(raft_energy_tensor, r"$U$")
+plot_mean_std(diameters, raft_energy_tensor, r"$U$")
 
 finalize_plot((1, 1))

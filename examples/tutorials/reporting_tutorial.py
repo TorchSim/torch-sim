@@ -27,7 +27,7 @@ equivalent to the ASE `.traj` file format or the classical MD `.dcd` file format
 `TrajectoryReporter` builds on `TorchSimTrajectory` to make it easier to record
 simulation data. It provides a high-level interface for saving states at regular
 intervals, calculating and saving properties during simulation, and handling
-multi-batch simulations.
+batches of several systems.
 
 We'll start with the low-level interface to understand the fundamentals.
 """
@@ -116,8 +116,8 @@ with ts.TorchSimTrajectory("random_state.h5", mode="w") as traj:
 """
 ### Reading Trajectory Data
 
-Once we've written a trajectory, we can get the raw arrays, a SimState object, or
-convert the state to an atoms or ase.Atoms object.
+Once we've written a trajectory, we can get the raw arrays, or read any frame as a
+SimState, an ASE Atoms object or a pymatgen Structure.
 """
 
 # %% Open for reading
@@ -126,13 +126,13 @@ with ts.TorchSimTrajectory("random_state.h5", mode="r") as traj:
     positions = traj.get_array("positions")
     steps = traj.get_steps("positions")
 
-    # Get a SimState object from the first cell
+    # Get a SimState object from the first frame
     state = traj.get_state(0)
 
-    # Get ase atoms from the second cell
+    # Get ase atoms from the third frame
     atoms = traj.get_atoms(2)
 
-    # get pymatgen structure from the last cell
+    # get pymatgen structure from the last frame
     structure = traj.get_structure(-1)
 
     # write ase trajectory
@@ -147,7 +147,7 @@ While TorchSimTrajectory is powerful, it is low-level and requires too much
 code to do the things that are most common in atomistic simulation. To bridge the gap
 TorchSim provides the TrajectoryReporter, which makes it easier to save states at
 regular intervals, calculate and save properties during simulation, and handle
-multi-batch simulations.
+batches of several systems.
 
 ### Basic State Saving
 
@@ -167,6 +167,8 @@ for step in range(50):
 # under the hood, the reporter is using TorchSimTrajectory
 traj = reporter.trajectories[0]
 print(traj)
+
+reporter.close()
 
 
 # %% [markdown]
@@ -249,7 +251,7 @@ The TrajectoryReporter also accepts `state_kwargs` that are passed to the
 `TorchSimTrajectory.write_state` method, allowing us to save velocities, forces,
 and other properties that might be part of the SimState. Note that velocities and
 forces are not attributes of the base SimState but are attributes of the MDState,
-which it inherits from.
+which inherits from it.
 
 We can also save metadata about the simulation, which will be saved in the HDF5 file
 and can be accessed later.
@@ -272,10 +274,12 @@ reporter = ts.TrajectoryReporter(
 traj = reporter.trajectories[0]
 print(traj.metadata)
 
+reporter.close()
+
 
 # %% [markdown]
 """
-### Multi-Batch Simulations
+### Batched Simulations
 
 When simulating multiple systems simultaneously, the reporter can split the data across
 multiple trajectory files:
@@ -319,7 +323,7 @@ reporter = ts.TrajectoryReporter(
 )
 
 props = reporter.report(state, 0, lj_model)
-print(f"We calculated the following properties: {[list(prop)[0] for prop in props]}")
+print(f"We calculated the following properties: {[list(prop) for prop in props]}")
 
 reporter.close()
 

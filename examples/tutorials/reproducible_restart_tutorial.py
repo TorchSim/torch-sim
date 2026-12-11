@@ -26,16 +26,13 @@ Without it, the stochastic noise will differ on restart and the trajectory will 
 """
 
 # %%
-from dataclasses import asdict
 from pathlib import Path
-
 from typing import Any
 
 import numpy as np
 import torch
 import torch_sim as ts
 from ase.build import bulk
-from torch_sim.integrators import MDState
 from torch_sim.models.lennard_jones import LennardJonesModel
 
 # All generated files go in this directory
@@ -43,7 +40,6 @@ restart_dir = Path("restart_files")
 restart_dir.mkdir(exist_ok=True)
 
 seed = 42
-torch.manual_seed(seed)
 
 lj_model = LennardJonesModel(
     sigma=2.0,
@@ -80,12 +76,12 @@ def make_reporter(filename: str, **kwargs) -> ts.TrajectoryReporter:
 """
 ## Part 1: Run 50 Steps, Save State, Resume for 50 More
 
-We save the complete state with `asdict()` + `torch.save()`. Since `torch.save()`
-uses pickle, the `torch.Generator` (RNG) is included automatically — no need to
-save it separately.
+We save the complete state with `torch.save()`. It pickles the state object, so its
+class, its integrator-specific fields and its `torch.Generator` (RNG) are included — no
+need to save them separately.
 
-**PyTorch 2.6+**: You must pass `weights_only=False` to `torch.load()` when loading
-checkpoints that contain `torch.Generator` objects.
+**PyTorch 2.6+**: You must pass `weights_only=False` to `torch.load()` to unpickle a
+state and its `torch.Generator`.
 """
 
 # %%
@@ -103,7 +99,7 @@ reporter_restart.close()
 
 # Save the complete state (including RNG) in one file
 checkpoint_file = str(restart_dir / "checkpoint.pt")
-torch.save(asdict(state_after_50), checkpoint_file)
+torch.save(state_after_50, checkpoint_file)
 print(f"Saved checkpoint after 50 steps to {checkpoint_file}")
 
 # %% [markdown]
@@ -112,9 +108,8 @@ Now restore the state and continue for another 50 steps:
 """
 
 # %%
-# Load checkpoint (weights_only=False needed for torch.Generator in PyTorch 2.6+)
-loaded = torch.load(checkpoint_file, weights_only=False)
-restored_state = MDState(**loaded)
+# Load checkpoint (weights_only=False needed to unpickle the state in PyTorch 2.6+)
+restored_state = torch.load(checkpoint_file, weights_only=False)
 
 # Verify RNG was restored
 assert torch.equal(restored_state.rng.get_state(), state_after_50.rng.get_state())
@@ -193,18 +188,18 @@ print("Restarted and continuous trajectories match exactly.")
 """
 ## Key Takeaways
 
-1. **Save with `asdict()` + `torch.save()`**: This captures everything — positions,
+1. **Save with `torch.save(state, ...)`**: This captures everything — positions,
    momenta, forces, energy, cell, and the `torch.Generator` RNG state — in a single
    checkpoint file.
 
-2. **Restore with `MDState(**torch.load(...))`**: The `torch.Generator` is unpickled
-   automatically, so the RNG state is restored without any extra steps.
+2. **Restore with `torch.load(..., weights_only=False)`**: The state comes back as the
+   class it was saved as, with its RNG state, without any extra steps.
 
 3. **Use append mode** (`trajectory_kwargs={"mode": "a"}`) in `TrajectoryReporter`
    to continue an existing trajectory file.
 
-4. **Pickle caveats**: The `torch.Generator` object in the checkpoint requires pickle
-   (`weights_only=False`) and may not load across PyTorch versions. For portable
+4. **Pickle caveats**: The pickled state requires `weights_only=False` and may not
+   load across PyTorch or TorchSim versions. For portable
    checkpoints, save tensors normally and use `state.rng.get_state()` to extract the
    RNG state as a plain `uint8` tensor that works with `weights_only=True`.
 

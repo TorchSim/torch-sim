@@ -96,7 +96,10 @@ print(f"Relaxing {len(ase_atoms_list):,} structures")
 """
 We initialize FIRE with a Frechet cell filter for all structures, then hand the state
 to the autobatcher. `max_memory_scaler` caps the batch size; leaving it as `None`
-lets TorchSim estimate the limit from available GPU memory.
+lets TorchSim estimate the limit from available GPU memory, which is not possible on
+CPU, so there we set it by hand. Since the cell relaxes too, the convergence check
+includes the cell forces: a symmetric crystal at the wrong volume has zero atomic
+forces.
 """
 
 # %%
@@ -109,9 +112,11 @@ fire_states = ts.fire_init(
 batcher = ts.autobatching.InFlightAutoBatcher(
     model=mace_model,
     memory_scales_with="n_atoms_x_density",
-    max_memory_scaler=1000 if SMOKE_TEST else None,
+    max_memory_scaler=None if device.type == "cuda" else 1000,
 )
-converge_max_force = ts.runners.generate_force_convergence_fn(force_tol=fmax)
+converge_max_force = ts.runners.generate_force_convergence_fn(
+    force_tol=fmax, include_cell_forces=True
+)
 
 # %% [markdown]
 """
