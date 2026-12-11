@@ -206,6 +206,8 @@ def swap_mc_step[T: SwapMCState](
 
     Proposes atom swaps, evaluates the energy change, and uses the Metropolis
     criterion to determine whether to accept the move. Rejected moves are reversed.
+    The energy, the model's extras and, if the state stores them, forces and stress
+    are those of the configuration each system ends up in.
 
     Args:
         model: Energy model that takes a SimState and returns a dict containing
@@ -237,18 +239,30 @@ def swap_mc_step[T: SwapMCState](
     reverse_rejected_swaps = swaps_to_permutation(rejected_swaps, state.n_atoms)
     state.positions = state.positions[reverse_rejected_swaps]
 
-    state.energy = torch.where(accepted, energies_new, energies_old)
     state.last_permutation = permutation[reverse_rejected_swaps].clone()
-    # rejected systems keep the extras of their unchanged configuration
+
+    # accepted systems take the model's outputs, rejected ones keep those of their
+    # unchanged configuration
+    def keep_accepted(
+        new: torch.Tensor, old: torch.Tensor, mask: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.where(mask.view(-1, *[1] * (new.ndim - 1)), new, old)
+
+    atom_accepted = accepted[state.system_idx]
+    state.energy = keep_accepted(energies_new, energies_old, accepted)
+    # states that store forces or stress, e.g. hybrid MD states, keep them current
+    for key, mask in (("forces", atom_accepted), ("stress", accepted)):
+        if key in model_output and hasattr(state, key):
+            old = getattr(state, key)
+            setattr(state, key, keep_accepted(model_output[key], old, mask))
     old_extras = [dict(state._atom_extras), dict(state._system_extras)]  # noqa: SLF001
     state.store_model_extras(model_output)
     new_extras = [state._atom_extras, state._system_extras]  # noqa: SLF001
-    for extras, old, keep_new in zip(
-        new_extras, old_extras, (accepted[state.system_idx], accepted), strict=True
+    for extras, old, mask in zip(
+        new_extras, old_extras, (atom_accepted, accepted), strict=True
     ):
         for key, new in extras.items():
             if key in old:
-                mask = keep_new.view(-1, *[1] * (new.ndim - 1))
-                extras[key] = torch.where(mask, new, old[key])
+                extras[key] = keep_accepted(new, old[key], mask)
 
     return state
