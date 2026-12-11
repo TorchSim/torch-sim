@@ -912,7 +912,8 @@ def test_optimize_resumes_with_partial_batch(
 ) -> None:
     """Resuming with only some systems in flight reports to just their files, and
     warns how many systems or groups ran out of steps. max_steps counts from the
-    first run, so max_steps=0 and a run resumed at the limit take no step.
+    first run and is the only limit, so max_steps=0 and systems resumed at the limit
+    take no step, also when their batch mates still have some.
     """
     n_systems = 4
     systems = ts.concatenate_states([ar_supercell_sim_state] * n_systems)
@@ -929,12 +930,13 @@ def test_optimize_resumes_with_partial_batch(
     never_converged = lambda state, _energy: torch.zeros(  # noqa: E731
         state.n_systems, dtype=torch.bool, device=state.device
     )
-    # the last two calls resume, the last one already at the limit
-    for max_steps, mode in ((0, "w"), (10, "w"), (20, "a"), (20, "a")):
+
+    def optimize(max_steps: int, mode: str) -> SimState:
         autobatcher = InFlightAutoBatcher(  # 2 of 4 systems fit
             lj_model,
             memory_scales_with="n_atoms",
             max_memory_scaler=2 * ar_supercell_sim_state.n_atoms,
+            max_iterations=1,  # cleared: it would retire systems after one swap
         )
         match = rf"{unconverged} reached the maximum number of steps \({max_steps}\)"
         with pytest.warns(UserWarning, match=match):
@@ -952,13 +954,31 @@ def test_optimize_resumes_with_partial_batch(
                     "trajectory_kwargs": {"mode": mode},
                 },
             )
+        assert autobatcher.max_iterations is None
+        return final_state
 
-        if max_steps == 0:
-            assert torch.equal(final_state.positions, systems.positions)
+    def last_steps() -> list[int]:
+        steps = []
         for filename in filenames:
             with TorchSimTrajectory(filename, mode="r") as traj:
-                steps = traj.get_steps("positions").tolist()
-            assert steps == list(range(max_steps + 1))
+                file_steps = traj.get_steps("positions").tolist()
+            assert file_steps == list(range(len(file_steps)))  # no step skipped
+            steps.append(file_steps[-1])
+        return steps
+
+    # the last two calls resume, the last one already at the limit
+    for max_steps, mode in ((0, "w"), (10, "w"), (20, "a"), (20, "a")):
+        final_state = optimize(max_steps, mode)
+        if max_steps == 0:
+            assert torch.equal(final_state.positions, systems.positions)
+        assert last_steps() == [max_steps] * n_systems
+
+    # one system falls behind its batch mate, which is at the limit and must not step.
+    # On its own it catches up, but in a group, which steps as one, it can't
+    with TorchSimTrajectory(filenames[0], mode="a") as traj:
+        traj.truncate_to_step(10)
+    optimize(20, "a")
+    assert last_steps() == [10 if group_idx else 20, 20, 20, 20]
 
 
 FRECHET = {"cell_filter": ts.CellFilter.frechet}

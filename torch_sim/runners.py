@@ -505,14 +505,15 @@ def _configure_in_flight_autobatcher(
     model: ModelInterface,
     *,
     autobatcher: InFlightAutoBatcher | bool,
-    max_iterations: int,
 ) -> InFlightAutoBatcher:
-    """The in-flight autobatcher for optimize, retiring groups after max_iterations.
+    """The in-flight autobatcher for optimize, which caps the steps itself.
 
+    The batcher's own ``max_iterations`` is cleared: it counts the swaps of one call,
+    so it would retire resumed systems at the wrong step, and without a warning.
     Without autobatching, all systems fit into a single batch.
     """
     if isinstance(autobatcher, InFlightAutoBatcher):
-        autobatcher.max_iterations = max_iterations
+        autobatcher.max_iterations = None
         return autobatcher
     if not isinstance(autobatcher, bool):
         autobatcher_type = type(autobatcher).__name__
@@ -522,7 +523,6 @@ def _configure_in_flight_autobatcher(
         model=model,
         max_memory_scaler=None if autobatcher else state.n_atoms + 1,
         memory_scales_with=model.memory_scales_with if autobatcher else "n_atoms",
-        max_iterations=max_iterations,
         max_memory_padding=0.9,
     )
 
@@ -649,10 +649,11 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             infinite memory and will not batch, but will still remove converged
             structures from the batch. If True, the system will estimate the memory
             available and batch accordingly. If a InFlightAutoBatcher, the system
-            will use the provided autobatcher, but will reset the max_iterations to
-            max_steps // steps_between_swaps.
-        max_steps (int): Maximum number of total optimization steps. When resuming
-            from trajectory files, it counts from the first run's start, so systems
+            will use the provided autobatcher, but will clear its max_iterations,
+            since max_steps alone caps the steps.
+        max_steps (int): Maximum number of total optimization steps, rounded down to
+            a multiple of steps_between_swaps (but not to 0). When resuming from
+            trajectory files, it counts from the first run's start, so systems
             already at the limit (or ``max_steps=0``) take no step.
         steps_between_swaps: Number of steps to take before checking convergence
             and swapping out states.
@@ -704,12 +705,12 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                 f"(init_func, step_func), got {optimizer_type}"
             )
 
-        max_iterations = max_steps // steps_between_swaps
-        # the autobatcher retires groups after max(max_iterations, 1) swaps, which is
-        # before max_steps when max_steps isn't a multiple of steps_between_swaps
-        step_limit = min(max_steps, max(max_iterations, 1) * steps_between_swaps)
+        # systems run whole swaps, so the limit is max_steps rounded down to a multiple
+        # of steps_between_swaps, unless that leaves no step at all
+        whole_swaps = max(max_steps // steps_between_swaps, 1) * steps_between_swaps
+        step_limit = min(max_steps, whole_swaps)
         autobatcher = _configure_in_flight_autobatcher(
-            initial_state, model, autobatcher=autobatcher, max_iterations=max_iterations
+            initial_state, model, autobatcher=autobatcher
         )
 
         if isinstance(optimizer, Optimizer):
@@ -797,10 +798,10 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
 
             stepped = False
             for _step in range(steps_between_swaps):
-                # systems outside the batch never step, so only the batch decides.
-                # Checked before stepping, so a batch that starts with no steps left
-                # (max_steps=0, or resumed at the limit) retires without taking one
-                if (step[active_og_sys_idx] > step_limit).all():
+                # Checked before stepping, so no system steps past the limit: the
+                # batch stops for the swap that retires a system out of steps, also one
+                # that starts with none left (max_steps=0, or resumed at the limit)
+                if (step[active_og_sys_idx] > step_limit).any():
                     break
                 if hasattr(state, "energy"):
                     last_energy = state.energy
@@ -813,7 +814,13 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                     )
                 step[active_og_sys_idx] += 1
 
-            exceeded = step[active_og_sys_idx] > step_limit
+            # a group steps as one, so it is out of steps once any of its systems is
+            out_of_steps = _sum_per_system(
+                (step[active_og_sys_idx] > step_limit).long(),
+                state.group_idx,
+                state.n_groups,
+            )
+            exceeded = (out_of_steps > 0)[state.group_idx]
             if not stepped:  # convergence can't be judged without a step
                 convergence_tensor = torch.zeros_like(exceeded)
             elif last_energy is None:
