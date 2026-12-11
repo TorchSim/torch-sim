@@ -149,8 +149,6 @@ for step in range(100):
         )
         if (hybrid_state.last_permutation != unswapped).any():
             n_accepted += 1
-            # the swap step updates the energy only: the next MD step needs new forces
-            hybrid_state.forces = mace_model(hybrid_state)["forces"]
     else:  # Perform MD step
         hybrid_state = ts.nvt_langevin_step(
             state=hybrid_state, model=mace_model, dt=0.002 * MetalUnits.time, kT=kT
