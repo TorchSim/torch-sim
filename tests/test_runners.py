@@ -15,7 +15,7 @@ from ase.build.bulk import bulk
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
 from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
-from torch_sim.integrators.md import MDState, TimeArg
+from torch_sim.integrators.md import MDState, NoseHooverChain, TimeArg
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.properties.correlations import VelocityAutoCorrelation
 from torch_sim.runners import _unit_kwargs
@@ -280,6 +280,80 @@ def test_integrate_many_nvt(
 
     assert torch.allclose(final_state.energy[0], final_state.energy[1], atol=1e-2)
     assert not torch.allclose(final_state.energy[0], final_state.energy[2], atol=1e-2)
+
+
+DETERMINISTIC_INTEGRATORS = (
+    ts.Integrator.nve,
+    ts.Integrator.nvt_nose_hoover,
+    ts.Integrator.npt_nose_hoover_isotropic,
+)
+
+
+@pytest.mark.parametrize(
+    ("integrator", "autobatched"),
+    [
+        *((integrator, False) for integrator in ts.Integrator),
+        # an autobatcher seeds its later batches anew on every call, so there only
+        # integrators that draw no noise continue the same run
+        *((integrator, True) for integrator in DETERMINISTIC_INTEGRATORS),
+    ],
+)
+def test_integrate_continues_its_own_state(
+    integrator: ts.Integrator,
+    autobatched: bool,  # noqa: FBT001
+    ar_double_sim_state: SimState,
+    lj_model: LennardJonesModel,
+) -> None:
+    """Two integrate calls end where one call with all their steps does."""
+
+    one_system_per_batch = BinningAutoBatcher(
+        lj_model,
+        memory_scales_with="n_atoms",
+        max_memory_scaler=ar_double_sim_state.n_atoms / 2,
+    )
+
+    step_kwargs: dict[str, Any] = (
+        {"external_pressure": 0.0} if integrator.startswith("npt") else {}
+    )
+
+    def run(*chunks: int) -> SimState:
+        state = ar_double_sim_state.clone()
+        state.rng = 0
+        for n_steps in chunks:
+            state = ts.integrate(
+                state,
+                lj_model,
+                integrator=integrator,
+                n_steps=n_steps,
+                temperature=80,
+                timestep=0.002,
+                autobatcher=one_system_per_batch if autobatched else False,
+                **step_kwargs,
+            )
+        return state
+
+    def float_tensors(state: SimState) -> dict[str, torch.Tensor]:
+        tensors = {}
+        for name, value in state.attributes.items():
+            fields = vars(value) if isinstance(value, NoseHooverChain) else {"": value}
+            for field, tensor in fields.items():
+                if isinstance(tensor, torch.Tensor) and tensor.is_floating_point():
+                    tensors[f"{name}.{field}"] = tensor
+        return tensors
+
+    resumed, uninterrupted = float_tensors(run(10, 10)), float_tensors(run(20))
+    assert {"positions.", "momenta.", "cell."} <= resumed.keys() == uninterrupted.keys()
+    for name, expected in uninterrupted.items():
+        # not bit-identical: a momentum-conserving integrator removes the center-of-mass
+        # momentum again when it continues, which costs round-off (relative 1e-14
+        # after 100 steps). A thermostat or barostat that restarts is off by 1e-3.
+        torch.testing.assert_close(
+            resumed[name],
+            expected,
+            rtol=1e-10,
+            atol=1e-12,
+            msg=functools.partial("{}: {}".format, name),
+        )
 
 
 @pytest.fixture

@@ -24,7 +24,6 @@ convergence checks, see `ts.optimize` in the
 # %%
 import itertools
 import os
-from typing import Any
 
 import numpy as np
 import torch
@@ -86,7 +85,7 @@ ar_state = ts.SimState(
 lj_model = LennardJonesModel(
     sigma=3.405,
     epsilon=0.0104,
-    cutoff=2.5 * 3.405,
+    cutoff=7.9,  # Å, between two neighbor shells
     device=device,
     dtype=dtype,
     compute_forces=True,
@@ -95,9 +94,9 @@ lj_model = LennardJonesModel(
 
 initial_results = lj_model(ar_state)
 
-state = ts.fire_init(state=ar_state, model=lj_model, dt_start=0.005)
+state = ts.fire_init(state=ar_state, model=lj_model)
 for _step in range(n_steps):
-    state = ts.fire_step(state=state, model=lj_model, dt_max=0.01)
+    state = ts.fire_step(state=state, model=lj_model)
 
 print(f"Energy: {initial_results['energy'][0]:.4f} -> {state.energy[0]:.4f} eV")
 initial_max_force = initial_results["forces"].abs().max()
@@ -111,7 +110,7 @@ print(f"Max force: {initial_max_force:.4f} -> {state.forces.abs().max():.4f} eV/
 Next we switch to the MACE-MPA-0 foundation model and relax three perturbed crystals
 (silicon, copper and iron) at once. A small helper creates fresh perturbed copies of
 these structures so each optimizer below starts from a comparable point. We also define
-helpers to print per-system energies and pressures.
+helpers to print per-system energies and pressures before and after each relaxation.
 """
 
 # %%
@@ -134,8 +133,9 @@ model = MaceModel(
 def perturbed_state(noise: float = 0.2) -> ts.SimState:
     """Batch perturbed 2x2x2 supercells of diamond Si, FCC Cu and BCC Fe.
 
-    The fixed seed gives every optimizer the same starting structures. CI keeps Si to
-    a single 8-atom cell.
+    The fixed seed gives every optimizer the same starting structures, and the lattice
+    constants are off equilibrium to give the cell filters work. CI keeps Si to a
+    single 8-atom cell.
     """
     rng = np.random.default_rng(seed=0)
     atoms_list = [
@@ -161,19 +161,28 @@ def pressures(stress: torch.Tensor) -> list[float]:
     ]
 
 
+def print_relaxation(initial_results: dict, state: ts.SimState) -> None:
+    """Print per-system energies and pressures before and after a relaxation."""
+    print(
+        f"Energies: {energies(initial_results['energy'])} -> {energies(state.energy)} eV"
+    )
+    print(
+        f"Pressures: {pressures(initial_results['stress'])} -> {pressures(state.stress)} GPa"
+    )
+
+
 # %%
 state = perturbed_state()
 print(f"Atoms per system: {state.n_atoms_per_system.tolist()}")
 initial_results = model(state)
 
-state = ts.fire_init(state=state, model=model, dt_start=0.005)
+state = ts.fire_init(state=state, model=model)
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: energies {energies(state.energy)} eV")
-    state = ts.fire_step(state=state, model=model, dt_max=0.01)
+    state = ts.fire_step(state=state, model=model)
 
-print(f"Initial energies: {energies(initial_results['energy'])} eV")
-print(f"Final energies: {energies(state.energy)} eV")
+print_relaxation(initial_results, state)
 
 
 # %% [markdown]
@@ -194,8 +203,7 @@ for step in range(n_steps):
         print(f"Step {step}: energies {energies(state.energy)} eV")
     state = ts.gradient_descent_step(state=state, model=model, pos_lr=0.01)
 
-print(f"Initial energies: {energies(initial_results['energy'])} eV")
-print(f"Final energies: {energies(state.energy)} eV")
+print_relaxation(initial_results, state)
 
 
 # %% [markdown]
@@ -203,36 +211,25 @@ print(f"Final energies: {energies(state.energy)} eV")
 ## Relaxing the Unit Cell
 
 So far only positions moved. Passing a `cell_filter` to an optimizer's init function
-also relaxes the cell against the stress until the target `scalar_pressure` is reached.
-`ts.CellFilter.unit` treats the deformation gradient as extra degrees of freedom scaled
-by `cell_factor` (default: number of atoms per system). `hydrostatic_strain=True` would
-restrict the cell to isotropic scaling and `constant_volume=True` would keep its volume
-fixed. With gradient descent, the cell gets its own learning rate `cell_lr`.
+also relaxes the cell against the stress until the target `scalar_pressure` (default 0)
+is reached. `ts.CellFilter.unit` treats the deformation gradient as extra degrees of
+freedom scaled by `cell_factor` (default: number of atoms per system).
+`hydrostatic_strain=True` would restrict the cell to isotropic scaling and
+`constant_volume=True` would keep its volume fixed. With gradient descent, the cell gets
+its own learning rate `cell_lr`.
 """
 
 # %%
-cell_filter_kwargs: dict[str, Any] = dict(
-    cell_factor=None,  # defaults to the number of atoms per system
-    hydrostatic_strain=False,
-    constant_volume=False,
-    scalar_pressure=0.0,
-)
-
 state = perturbed_state()
 initial_results = model(state)
 
-state = ts.gradient_descent_init(
-    state=state, model=model, cell_filter=ts.CellFilter.unit, **cell_filter_kwargs
-)
+state = ts.gradient_descent_init(state=state, model=model, cell_filter=ts.CellFilter.unit)
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: pressures {pressures(state.stress)} GPa")
     state = ts.gradient_descent_step(state=state, model=model, pos_lr=0.01, cell_lr=0.1)
 
-print(f"Energies: {energies(initial_results['energy'])} -> {energies(state.energy)} eV")
-print(
-    f"Pressures: {pressures(initial_results['stress'])} -> {pressures(state.stress)} GPa"
-)
+print_relaxation(initial_results, state)
 
 
 # %% [markdown]
@@ -244,18 +241,13 @@ The same unit cell filter works with FIRE:
 state = perturbed_state()
 initial_results = model(state)
 
-state = ts.fire_init(
-    state=state, model=model, cell_filter=ts.CellFilter.unit, **cell_filter_kwargs
-)
+state = ts.fire_init(state=state, model=model, cell_filter=ts.CellFilter.unit)
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: pressures {pressures(state.stress)} GPa")
     state = ts.fire_step(state=state, model=model)
 
-print(f"Energies: {energies(initial_results['energy'])} -> {energies(state.energy)} eV")
-print(
-    f"Pressures: {pressures(initial_results['stress'])} -> {pressures(state.stress)} GPa"
-)
+print_relaxation(initial_results, state)
 
 
 # %% [markdown]
@@ -271,18 +263,13 @@ deformations well, which makes it the usual choice for full cell relaxations.
 state = perturbed_state()
 initial_results = model(state)
 
-state = ts.fire_init(
-    state=state, model=model, cell_filter=ts.CellFilter.frechet, **cell_filter_kwargs
-)
+state = ts.fire_init(state=state, model=model, cell_filter=ts.CellFilter.frechet)
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: pressures {pressures(state.stress)} GPa")
     state = ts.fire_step(state=state, model=model)
 
-print(f"Energies: {energies(initial_results['energy'])} -> {energies(state.energy)} eV")
-print(
-    f"Pressures: {pressures(initial_results['stress'])} -> {pressures(state.stress)} GPa"
-)
+print_relaxation(initial_results, state)
 
 
 # %% [markdown]
@@ -304,8 +291,7 @@ for step in range(n_steps):
         print(f"Step {step}: energies {energies(state.energy)} eV")
     state = ts.lbfgs_step(state=state, model=model, max_history=100)
 
-print(f"Initial energies: {energies(initial_results['energy'])} eV")
-print(f"Final energies: {energies(state.energy)} eV")
+print_relaxation(initial_results, state)
 
 
 # %% [markdown]
@@ -327,5 +313,4 @@ for step in range(n_steps):
         print(f"Step {step}: energies {energies(state.energy)} eV")
     state = ts.bfgs_step(state=state, model=model)
 
-print(f"Initial energies: {energies(initial_results['energy'])} eV")
-print(f"Final energies: {energies(state.energy)} eV")
+print_relaxation(initial_results, state)

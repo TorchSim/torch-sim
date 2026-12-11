@@ -49,15 +49,12 @@ base_positions = torch.tensor(
 )
 
 # offset the unit cell into a 4x4x4 supercell, then scale by the lattice constant
-positions = []
-for i, j, k in itertools.product(range(4), range(4), range(4)):
-    for base_pos in base_positions:
-        positions.append(base_pos + torch.tensor([i, j, k], device=device, dtype=dtype))
-positions = torch.stack(positions) * a_len
-
-cell = torch.tensor(
-    [[4 * a_len, 0, 0], [0, 4 * a_len, 0], [0, 0, 4 * a_len]], device=device, dtype=dtype
+cell_offsets = torch.tensor(
+    list(itertools.product(range(4), repeat=3)), device=device, dtype=dtype
 )
+positions = (cell_offsets[:, None] + base_positions).reshape(-1, 3) * a_len
+
+cell = 4 * a_len * torch.eye(3, device=device, dtype=dtype)
 atomic_numbers = torch.full((positions.shape[0],), 18, device=device, dtype=torch.int)
 masses = torch.full((positions.shape[0],), 39.948, device=device, dtype=dtype)
 
@@ -253,14 +250,7 @@ print(f"  Cell shifts shape: {cell_shifts.shape}")
 print(f"  Distances shape: {distances.shape}")
 
 # %%
-mapping_n2, mapping_system_n2, shifts_idx_n2 = torch_nl_n2(
+mapping_n2, _, _ = torch_nl_n2(
     pos, cell, pbc, cutoff, state.system_idx, self_interaction=False
 )
-cell_shifts_n2 = transforms.compute_cell_shifts(cell, shifts_idx_n2, mapping_system_n2)
-distances_n2 = transforms.compute_distances_with_cell_shifts(
-    pos, mapping_n2, cell_shifts_n2
-)
-
-print(f"N^2 neighbor pairs: {mapping_n2.shape[1]}")
-print(f"Linked cell neighbor pairs: {mapping.shape[1]}")
-print(f"Same number of neighbors: {mapping.shape[1] == mapping_n2.shape[1]}")
+print(f"Neighbor pairs: {mapping.shape[1]} (linked cell), {mapping_n2.shape[1]} (N^2)")

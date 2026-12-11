@@ -37,27 +37,32 @@ by steadily adding functionality.
 """
 ## Basic Molecular Dynamics
 
-We'll start with a simple example: simulating a silicon system using a Lennard-Jones
+We'll start with a simple example: simulating a copper crystal using a Lennard-Jones
 potential. First, let's set up our model and create an atomic structure:
 """
 
 # %%
 import os
+from typing import Any
+
 import torch_sim as ts
 import torch
 from ase.build import bulk
 from torch_sim.models.lennard_jones import LennardJonesModel
 
-# Create a Lennard-Jones model with parameters suitable for Si
+torch.manual_seed(0)  # for reproducible thermal noise
+
+# Create a Lennard-Jones model with parameters for Cu (Halicioglu and Pound, 1975)
 lj_model = LennardJonesModel(
-    sigma=2.0,  # Å, typical for Si-Si interaction
-    epsilon=0.1,  # eV, typical for Si-Si interaction
+    sigma=2.338,  # Å
+    epsilon=0.4093,  # eV
+    cutoff=6.0,  # Å, between the fifth and sixth neighbor shells
     device=torch.device("cpu"),
     dtype=torch.float64,
 )
 
-# Create a silicon FCC structure using ASE
-cu_atoms = bulk("Cu", "fcc", a=5.43, cubic=True)
+# Create an FCC copper structure using ASE
+cu_atoms = bulk("Cu", "fcc", a=3.61, cubic=True)
 
 
 # %% [markdown]
@@ -79,9 +84,6 @@ final_state = ts.integrate(
     timestep=0.002,  # Integration timestep (ps)
 )
 
-# Convert the final state back to ASE atoms
-final_atoms = final_state.to_atoms()
-
 
 # %% [markdown]
 """
@@ -93,16 +95,18 @@ argument in the `integrate` function. This will assume some reasonable default
 settings for the trajectory reporter and write to the specified files.
 """
 
-# %%
-n_steps = 20 if SMOKE_TEST else 50
-final_state = ts.integrate(
-    system=cu_atoms,
-    model=lj_model,
+# %% The remaining examples reuse the NVT settings from above
+nvt_kwargs: dict[str, Any] = dict(
     integrator=ts.Integrator.nvt_langevin,
     n_steps=n_steps,
     temperature=2000,
     timestep=0.002,
+)
+final_state = ts.integrate(
+    system=cu_atoms,
+    model=lj_model,
     trajectory_reporter={"filenames": "lj_trajectory.h5"},
+    **nvt_kwargs,
 )
 
 
@@ -116,7 +120,7 @@ This makes it easier to customize the trajectory reporter to your needs. Below,
 we show how to periodically report additional quantities and manually specify the
 frequency that the state is saved.
 
-For more detail, see the [trajectory reporter tutorial](./trajectory_reporter.ipynb).
+For more detail, see the [trajectory reporter tutorial](./reporting_tutorial.ipynb).
 """
 
 # %% Define the output trajectory file
@@ -151,11 +155,8 @@ Now we can run the simulation with trajectory reporting:
 final_state = ts.integrate(
     system=cu_atoms,
     model=lj_model,
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=n_steps,
-    temperature=2000,
-    timestep=0.002,
     trajectory_reporter=reporter,  # Add the reporter
+    **nvt_kwargs,
 )
 
 
@@ -193,29 +194,16 @@ using MACE:
 from mace.calculators.foundations_models import mace_mp
 from torch_sim.models.mace import MaceModel
 
-# Use CUDA if available
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # Load the MACE "small" foundation model
 mace = mace_mp(model="small", return_raw_model=True)
 mace_model = MaceModel(
-    model=mace,
-    device=device,
-    dtype=torch.float64,
-    compute_forces=True,
+    model=mace, device=device, dtype=torch.float64, compute_forces=True
 )
 
 # Run the simulation with MACE
-final_state = ts.integrate(
-    system=cu_atoms,
-    model=mace_model,
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=n_steps,
-    temperature=2000,
-    timestep=0.002,
-)
-
-final_atoms = final_state.to_atoms()
+final_state = ts.integrate(system=cu_atoms, model=mace_model, **nvt_kwargs)
 
 
 # %% [markdown]
@@ -228,7 +216,7 @@ potentials that benefit from GPU acceleration:
 """
 
 # %% Create multiple systems to simulate
-fe_atoms = bulk("Fe", "fcc", a=5.26, cubic=True)
+fe_atoms = bulk("Fe", "bcc", a=2.87, cubic=True)
 supercell = [2, 1, 1] if SMOKE_TEST else [2, 2, 2]  # smaller supercells in CI
 fe_atoms_supercell = fe_atoms.repeat(supercell)
 cu_atoms_supercell = cu_atoms.repeat(supercell)
@@ -242,16 +230,14 @@ systems = [cu_atoms, fe_atoms, cu_atoms_supercell, fe_atoms_supercell]
 We can simulate all these systems in a single call to `integrate`:
 """
 
-# %% Run batch simulation with
+# %% Run batch simulation
 final_state = ts.integrate(
     system=systems,  # List of systems to simulate
     model=mace_model,  # Single model for all systems
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=n_steps,
-    temperature=2000,
-    timestep=0.002,
+    **nvt_kwargs,
 )
 
+# Convert the final state back to a list of ASE atoms, one per system
 final_atoms = final_state.to_atoms()
 print(f"Number of systems simulated: {len(final_atoms)}")
 print(f"Number of atoms in last system: {len(final_atoms[3])}")
@@ -278,11 +264,8 @@ batch_reporter = ts.TrajectoryReporter(
 final_state = ts.integrate(
     system=systems,
     model=mace_model,
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=n_steps,
-    temperature=2000,
-    timestep=0.002,
     trajectory_reporter=batch_reporter,
+    **nvt_kwargs,
 )
 
 
@@ -292,12 +275,10 @@ We can analyze each trajectory individually:
 """
 
 # %% Calculate final energy per atom for each system
-final_energies_per_atom = []
 for sys_idx, filename in enumerate(filenames):
     with ts.TorchSimTrajectory(filename) as traj:
         final_energy = traj.get_array("potential_energy")[-1].item()
         n_atoms = len(traj.get_atoms(-1))
-        final_energies_per_atom.append(final_energy / n_atoms)
         print(
             f"System {sys_idx}: {final_energy:.6f} eV, {final_energy / n_atoms:.6f} eV/atom"
         )
@@ -325,15 +306,13 @@ ts.autobatching.determine_max_batch_size = lambda *args, **kwargs: 10  # ty: ign
 """
 We enable autobatching by simply setting the `autobatcher` argument to `True`.
 """
-# %% Run the simulation with batch reporting
+
+# %% Run the simulation with autobatching
 final_state = ts.integrate(
     system=systems,
     model=mace_model,
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=n_steps,
-    temperature=2000,
-    timestep=0.002,
     autobatcher=True,
+    **nvt_kwargs,
 )
 
 # %% [markdown]
@@ -367,10 +346,6 @@ final_state = ts.optimize(
     init_kwargs=dict(cell_filter=ts.CellFilter.unit),
 )
 
-final_atoms = final_state.to_atoms()
-# `optimize` may return `final_atoms` before convergence if `max_steps` is reached.
-# Evaluate `convergence_fn` on `final_state` to verify per-system convergence
-
 
 # %% [markdown]
 """
@@ -389,8 +364,6 @@ This is how we'd manually define the default `convergence_fn`:
 # %% Define a convergence function based on energy differences
 def default_energy_convergence(state, last_energy):
     # Consider converged when energy change is less than 1 meV
-    if last_energy is None:
-        return False
     energy_diff = torch.abs(last_energy - state.energy)
     return energy_diff < 1e-3
 
@@ -422,12 +395,17 @@ print(f"Final energies: {[round(e, 4) for e in final_state.energy.tolist()]} eV"
 
 # %% [markdown]
 """
-For convenience TorchSim provides constructors for common convergence functions.
+For convenience TorchSim provides constructors for common convergence functions:
+`ts.generate_energy_convergence_fn` and `ts.generate_force_convergence_fn`. Since the
+cell filter relaxes the cell too, we pass `include_cell_forces=True`. Otherwise a
+crystal at the wrong volume, whose atomic forces vanish by symmetry, would count as
+converged right away.
 """
 
 # %% we use metal units for these functions
-energy_convergence_fn = ts.generate_energy_convergence_fn(energy_tol=1e-6)
-force_convergence_fn = ts.generate_force_convergence_fn(force_tol=1e-3)
+force_convergence_fn = ts.generate_force_convergence_fn(
+    force_tol=1e-3, include_cell_forces=True
+)
 
 # Run optimization with custom convergence
 final_state = ts.optimize(
@@ -435,11 +413,9 @@ final_state = ts.optimize(
     model=mace_model,
     optimizer=ts.Optimizer.fire,
     convergence_fn=force_convergence_fn,  # Custom convergence function
-    max_steps=20 if SMOKE_TEST else 10_000,
+    max_steps=40 if SMOKE_TEST else 10_000,
     init_kwargs=dict(cell_filter=ts.CellFilter.unit),
 )
-
-final_atoms = final_state.to_atoms()
 
 # Check per-system convergence on the returned state
 convergence_tensor = force_convergence_fn(final_state)
@@ -473,17 +449,11 @@ final_results = ts.static(
     trajectory_reporter={"filenames": None, "prop_calculators": prop_calculators},
 )
 
-print(f"Static returns {len(final_results)} results, one for each system")
-print(f"Matches the number of systems? {len(final_results) == len(systems)}")
-print(f"len(final_results): {len(final_results)}")
 assert len(final_results) == len(systems)
+print(f"Static returns {len(final_results)} results, one for each system")
 
-cu_results = final_results[0]
-print(
-    "The Cu system has a final energy of ",
-    cu_results["potential_energy"][-1].item(),
-    " eV",
-)
+cu_energy = final_results[0]["potential_energy"][-1].item()
+print(f"The Cu system has a final energy of {cu_energy:.4f} eV")
 
 
 # %% [markdown]
@@ -494,32 +464,13 @@ TorchSim supports PyMatGen Structure objects in addition to ASE Atoms objects:
 """
 
 # %%
-from pymatgen.core import Structure
+from pymatgen.core import Lattice, Structure
 
-# Define a silicon diamond structure using PyMatGen
-lattice = [[5.43, 0, 0], [0, 5.43, 0], [0, 0, 5.43]]
-species = ["Si"] * 8
-coords = [
-    [0.0, 0.0, 0.0],
-    [0.25, 0.25, 0.25],
-    [0.0, 0.5, 0.5],
-    [0.25, 0.75, 0.75],
-    [0.5, 0.0, 0.5],
-    [0.75, 0.25, 0.75],
-    [0.5, 0.5, 0.0],
-    [0.75, 0.75, 0.25],
-]
-structure = Structure(lattice, species, coords)
+# Define a conventional fcc copper cell (4 atoms) using PyMatGen
+structure = Structure.from_spacegroup("Fm-3m", Lattice.cubic(3.61), ["Cu"], [[0, 0, 0]])
 
 # Run a simulation starting from the PyMatGen structure
-final_state = ts.integrate(
-    system=structure,
-    model=lj_model,
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=n_steps,
-    temperature=2000,
-    timestep=0.002,
-)
+final_state = ts.integrate(system=structure, model=lj_model, **nvt_kwargs)
 
 # Convert the final state back to a PyMatGen structure
 final_structure = final_state.to_structures()
@@ -542,14 +493,7 @@ configure_logging(log_level="INFO", log_file="tutorial.log")
 log = get_logger(name="tutorial")
 
 log.info("Running a short NVT simulation")
-final_state = ts.integrate(
-    system=cu_atoms,
-    model=lj_model,
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=10,
-    temperature=2000,
-    timestep=0.002,
-)
+final_state = ts.integrate(system=cu_atoms, model=lj_model, **nvt_kwargs)
 
 
 # %% [markdown]

@@ -2,8 +2,8 @@
 # /// script
 # dependencies = [
 #     "torch_sim_atomistic[mace, io]",
-#     "pymatviz>=0.17.1",
-#     "plotly>=6.3.0",
+#     "ipython",
+#     "pymatviz @ git+https://github.com/janosh/pymatviz",
 #     "seekpath",
 # ]
 # ///
@@ -19,8 +19,8 @@ Phonopy generates finite-displacement supercells; TorchSim evaluates the forces 
 of them in a single batched model call and hands them back to Phonopy to build the
 force constants.
 
-The band structure needs `seekpath` and the plots need `pymatviz`. When the `CI`
-environment variable is set, the relaxation is shortened and plotting is skipped.
+The band structure needs `seekpath` and the plot needs `pymatviz`. When the `CI`
+environment variable is set, plotting is skipped.
 """
 
 # %%
@@ -69,21 +69,15 @@ model = MaceModel(
     enable_cueq=False,
 )
 
-struct = bulk("Si", "diamond", a=5.431, cubic=True)
-supercell_matrix = 2 * np.eye(3)  # 2x2x2 supercell for phonons
-mesh = [20, 20, 20]  # q-point mesh for the DOS
-max_steps = 10 if SMOKE_TEST else 300
-displ = 0.01  # atomic displacement for finite differences (Å)
-
 final_state = ts.optimize(
-    system=struct,
+    system=bulk("Si", "diamond", a=5.431, cubic=True),
     model=model,
     optimizer=ts.Optimizer.fire,
-    max_steps=max_steps,
-    init_kwargs={
-        "cell_filter": ts.CellFilter.frechet,
-        "hydrostatic_strain": True,
-    },
+    # the default energy criterion stops on FIRE's first overshoot, short of the minimum
+    convergence_fn=ts.generate_force_convergence_fn(
+        force_tol=1e-3, include_cell_forces=True
+    ),
+    init_kwargs={"cell_filter": ts.CellFilter.frechet, "hydrostatic_strain": True},
 )
 lattice_constant = final_state.row_vector_cell[0, 0, 0].item()
 print(f"Relaxed lattice constant: {lattice_constant:.4f} A (start: 5.4310 A)")
@@ -102,10 +96,10 @@ supercell.
 
 # %%
 atoms = ts.io.state_to_phonopy(final_state)[0]
-# "F": face-centered primitive cell of the conventional cubic diamond cell
-ph = Phonopy(atoms, supercell_matrix, primitive_matrix="F")
+# 2x2x2 supercell; "F": face-centered primitive cell of the conventional cubic cell
+ph = Phonopy(atoms, supercell_matrix=2 * np.eye(3), primitive_matrix="F")
 
-ph.generate_displacements(distance=displ)
+ph.generate_displacements(distance=0.01)  # finite-difference displacement in Å
 supercells = ph.supercells_with_displacements
 if supercells is None:
     raise ValueError("No supercells generated - check Phonopy settings")
@@ -122,17 +116,11 @@ integrate the DOS on a Gamma-centered 20x20x20 q-point mesh.
 """
 
 # %%
-force_sets = []
-start_idx = 0
-for cell in supercells:
-    end_idx = start_idx + len(cell)
-    force_sets.append(results["forces"][start_idx:end_idx].detach().cpu().numpy())
-    start_idx = end_idx
-
-ph.forces = force_sets
+forces_per_cell = results["forces"].split([len(cell) for cell in supercells])
+ph.forces = [forces.detach().cpu().numpy() for forces in forces_per_cell]
 ph.produce_force_constants()
 
-ph.run_mesh(mesh, is_gamma_center=True)
+ph.run_mesh([20, 20, 20], is_gamma_center=True)
 ph.run_total_dos()
 
 dos = ph.total_dos
@@ -161,76 +149,33 @@ else:
 ## Phonon Band Structure
 
 For the band structure we need a path through high-symmetry points of the Brillouin
-zone. `seekpath` provides one, and Phonopy interpolates 51 q-points per segment and
-diagonalizes the dynamical matrix at each.
+zone. Phonopy's `auto_band_structure` gets a labelled one from `seekpath`, samples it
+with up to 51 q-points per segment and diagonalizes the dynamical matrix at each.
 """
 
 # %%
-try:
-    import seekpath
-    from ase import Atoms
-    from phonopy.phonon.band_structure import get_band_qpoints_and_path_connections
-
-    ase_atoms = Atoms(
-        symbols=atoms.symbols, positions=atoms.positions, cell=atoms.cell, pbc=True
-    )
-    seekpath_data = seekpath.get_path(
-        (ase_atoms.cell, ase_atoms.get_scaled_positions(), ase_atoms.numbers)
-    )
-
-    points = seekpath_data["point_coords"]
-    path = [[points[start], points[end]] for start, end in seekpath_data["path"]]
-
-    q_pts, connections = get_band_qpoints_and_path_connections(path, npoints=51)
-    if q_pts is None:
-        raise ValueError("phonopy returned no band q-points for the seekpath path")
-
-    ph.run_band_structure(q_pts, path_connections=connections)
-    if ph.band_structure is None:
-        raise ValueError("phonopy returned no band structure")
-    frequencies = ph.band_structure.frequencies
-    print(f"Number of paths: {len(frequencies)}")
-    print(f"Number of bands: {len(frequencies[0][0])}")
-except ImportError as exc:
-    print(f"Skipping band structure calculation ({exc}). Install seekpath to run it.")
+ph.auto_band_structure(npoints=51)
+if ph.band_structure is None:
+    raise RuntimeError("phonopy returned no band structure")
+frequencies = ph.band_structure.frequencies
+print(f"Number of paths: {len(frequencies)}")
+print(f"Number of bands: {len(frequencies[0][0])}")
 
 
 # %% [markdown]
 """
 ## Visualization
 
-When run locally (the docs build skips this cell to keep CI fast), we plot the DOS and
-band structure with `pymatviz`. The band plot uses Phonopy's `auto_band_structure`,
-which picks its own high-symmetry path (also via `seekpath`).
+When run locally (the docs build has no `pymatviz` and skips this cell), `pymatviz`
+shows the band structure and the DOS side by side on a shared frequency axis.
 """
 
 # %%
 if not SMOKE_TEST:
     import pymatviz as pmv
+    from IPython.display import display
 
-    fig_dos = pmv.phonon_dos(dos)
-    fig_dos.update_traces(line_width=3)
-    fig_dos.update_layout(
-        xaxis_title="Frequency (THz)",
-        yaxis_title="DOS",
-        font={"size": 18},
-        width=800,
-        height=600,
-    )
-    fig_dos.show()
-
-    ph.auto_band_structure(plot=False)
-    if ph.band_structure is None:
-        raise RuntimeError("Phonopy band_structure not available for plotting")
-    fig_bands = pmv.phonon_bands(ph.band_structure, line_kwargs={"width": 3})
-    fig_bands.update_layout(
-        xaxis_title="Wave Vector",
-        yaxis_title="Frequency (THz)",
-        font={"size": 18},
-        width=800,
-        height=600,
-    )
-    fig_bands.show()
+    display(pmv.bands_and_dos(ph.band_structure, dos))
 
 
 # %% [markdown]

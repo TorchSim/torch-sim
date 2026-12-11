@@ -1,7 +1,8 @@
 # %%
 # /// script
 # dependencies = [
-#     "torch_sim_atomistic[mace, io]"
+#     "torch_sim_atomistic[mace, io]",
+#     "matplotlib",
 # ]
 # ///
 
@@ -47,6 +48,13 @@ N_steps = 20 if SMOKE_TEST else 2_000
 
 torch.manual_seed(42)
 
+
+def kinetic_energy(state):
+    return ts.calc_kinetic_energy(
+        masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
+    )
+
+
 # %% [markdown]
 """
 ## Lennard-Jones NVE
@@ -56,8 +64,9 @@ and timestep. `nve_init` draws initial momenta from a Maxwell-Boltzmann distribu
 `kT`, seeded by `state.rng`. Here we start solid FCC Argon at 80 K with a 1 fs timestep.
 Since the atoms start on their lattice sites, half the kinetic energy flows into
 potential energy and the system settles near 40 K. The Lennard-Jones cutoff sits between
-the fourth and fifth neighbor shells (7.44 and 8.32 A), so no pair crosses it; a cutoff
-just past a shell makes the energy jump whenever a pair crosses it.
+the fourth and fifth neighbor shells (7.44 and 8.32 A), so few pairs cross it. Each
+crossing shifts the energy by 0.27 meV, which is the drift of a few meV below; a cutoff
+just past a shell would be crossed far more often.
 """
 
 # %%
@@ -82,15 +91,11 @@ state = ts.nve_init(state=state, model=lj_model, kT=kT)
 
 for step in range(N_steps):
     if step % 100 == 0:
-        total_energy = state.energy + ts.calc_kinetic_energy(
-            masses=state.masses, momenta=state.momenta
-        )
+        total_energy = state.energy + kinetic_energy(state)
         print(f"Step {step}: Total energy: {total_energy.item():.4f} eV")
     state = ts.nve_step(state=state, model=lj_model, dt=dt)
 
-final_total_energy = state.energy + ts.calc_kinetic_energy(
-    masses=state.masses, momenta=state.momenta
-)
+final_total_energy = state.energy + kinetic_energy(state)
 print(f"Final total energy: {final_total_energy.item():.4f} eV")
 
 # %% [markdown]
@@ -137,16 +142,12 @@ state = ts.nve_init(state=state, model=mace_model, kT=kT)
 start_time = time.perf_counter()
 for step in range(N_steps):
     if step % 100 == 0:
-        total_energy = state.energy + ts.calc_kinetic_energy(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
+        total_energy = state.energy + kinetic_energy(state)
         print(f"Step {step}: Total energy: {total_energy.item():.4f} eV")
     state = ts.nve_step(state=state, model=mace_model, dt=dt)
 elapsed = time.perf_counter() - start_time
 
-final_total_energy = state.energy + ts.calc_kinetic_energy(
-    masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-)
+final_total_energy = state.energy + kinetic_energy(state)
 print(f"Final total energy: {final_total_energy.item():.4f} eV")
 print(f"Time taken: {elapsed:.2f} s, per step: {elapsed / N_steps:.4f} s")
 
@@ -156,8 +157,7 @@ print(f"Time taken: {elapsed:.2f} s, per step: {elapsed / N_steps:.4f} s")
 
 The Langevin thermostat adds friction and random kicks to hold the system at the target
 temperature. `gamma` sets the friction coefficient, i.e. how strongly the system couples
-to the heat bath. `state.calc_kT()` returns the instantaneous temperature in energy
-units.
+to the heat bath. `state.calc_temperature()` returns the instantaneous temperature in K.
 """
 
 # %%
@@ -169,11 +169,11 @@ state = ts.nvt_langevin_init(model=mace_model, state=state, kT=kT)
 
 for step in range(N_steps):
     if step % 100 == 0:
-        temp = state.calc_kT() / Units.temperature
+        temp = state.calc_temperature()
         print(f"Step {step}: Temperature: {temp.item():.4f} K")
     state = ts.nvt_langevin_step(state=state, model=mace_model, dt=dt, kT=kT, gamma=gamma)
 
-final_temp = state.calc_kT() / Units.temperature
+final_temp = state.calc_temperature()
 print(f"Final temperature: {final_temp.item():.4f} K")
 
 # %% [markdown]
@@ -191,14 +191,14 @@ state = ts.nvt_nose_hoover_init(state=state, model=mace_model, kT=kT, dt=dt)
 
 for step in range(N_steps):
     if step % 100 == 0:
-        temp = state.calc_kT() / Units.temperature
+        temp = state.calc_temperature()
         invariant = float(ts.nvt_nose_hoover_invariant(state, kT=kT))
         print(
             f"Step {step}: Temperature: {temp.item():.4f} K, Invariant: {invariant:.4f}"
         )
     state = ts.nvt_nose_hoover_step(state=state, model=mace_model, dt=dt, kT=kT)
 
-final_temp = state.calc_kT() / Units.temperature
+final_temp = state.calc_temperature()
 print(f"Final temperature: {final_temp.item():.4f} K")
 
 # %% [markdown]
@@ -207,7 +207,7 @@ print(f"Final temperature: {final_temp.item():.4f} K")
 
 Constant-pressure dynamics lets the cell fluctuate, so the model must also compute
 stress. The isotropic Nosé-Hoover barostat scales the cell uniformly to reach the target
-pressure. We first equilibrate for a while, then re-initialize the integrator and
+pressure. We first equilibrate for a while, then keep stepping the same state and
 monitor temperature, pressure and cell lengths during the production run.
 """
 
@@ -223,8 +223,7 @@ mace_model_stress = MaceModel(
 
 state = ts.io.atoms_to_state(si_dc, device=device, dtype=dtype)
 
-N_steps_equilibration = 20 if SMOKE_TEST else 1_000
-N_steps_npt = 20 if SMOKE_TEST else 1_000
+N_steps_npt = 20 if SMOKE_TEST else 1_000  # for equilibration and again for production
 to_gpa = UnitConversion.eV_per_Ang3_to_GPa
 dt = torch.tensor(0.001 * Units.time, device=device, dtype=dtype)  # 1 fs
 kT = torch.tensor(300 * Units.temperature, device=device, dtype=dtype)  # 300 K
@@ -234,63 +233,43 @@ state = ts.npt_nose_hoover_isotropic_init(
     state=state, model=mace_model_stress, kT=kT, dt=dt
 )
 
-for step in range(N_steps_equilibration):
+for step in range(N_steps_npt):
     if step % 100 == 0:
-        temp = state.calc_kT() / Units.temperature
-        invariant = float(
-            ts.npt_nose_hoover_isotropic_invariant(
-                state, kT=kT, external_pressure=target_pressure
-            )
-        )
+        temp = state.calc_temperature()
+        invariant = ts.npt_nose_hoover_isotropic_invariant(
+            state, kT=kT, external_pressure=target_pressure
+        ).item()
         print(
             f"Step {step}: Temperature: {temp.item():.4f} K, Invariant: {invariant:.4f}"
         )
     state = ts.npt_nose_hoover_isotropic_step(
-        state=state,
-        model=mace_model_stress,
-        dt=dt,
-        kT=kT,
-        external_pressure=target_pressure,
+        state, mace_model_stress, dt=dt, kT=kT, external_pressure=target_pressure
     )
 
 # %%
-state = ts.npt_nose_hoover_isotropic_init(
-    state=state, model=mace_model_stress, kT=kT, dt=dt
-)
-
+# production run: keep stepping the equilibrated state
 for step in range(N_steps_npt):
     if step % 100 == 0:
-        temp = state.calc_kT() / Units.temperature
-        invariant = float(
-            ts.npt_nose_hoover_isotropic_invariant(
-                state, kT=kT, external_pressure=target_pressure
-            )
+        temp = state.calc_temperature()
+        invariant = ts.npt_nose_hoover_isotropic_invariant(
+            state, kT=kT, external_pressure=target_pressure
+        ).item()
+        pressure = to_gpa * ts.get_pressure(
+            state.stress, kinetic_energy(state), state.volume
         )
-        e_kin = ts.calc_kinetic_energy(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        pressure = float(ts.get_pressure(state.stress, e_kin, state.volume)) * to_gpa
         xx, yy, zz = torch.diag(state.current_cell[0])
         print(
             f"Step {step}: Temperature: {temp.item():.4f} K, Invariant: {invariant:.4f}, "
-            f"Pressure: {pressure:.3f} GPa, "
+            f"Pressure: {pressure.item():.3f} GPa, "
             f"Cell: [{xx.item():.4f}, {yy.item():.4f}, {zz.item():.4f}]"
         )
     state = ts.npt_nose_hoover_isotropic_step(
-        state=state,
-        model=mace_model_stress,
-        dt=dt,
-        kT=kT,
-        external_pressure=target_pressure,
+        state, mace_model_stress, dt=dt, kT=kT, external_pressure=target_pressure
     )
 
-final_temp = state.calc_kT() / Units.temperature
+final_temp = state.calc_temperature()
 final_pressure = to_gpa * ts.get_pressure(
-    state.stress,
-    ts.calc_kinetic_energy(
-        masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-    ),
-    state.volume,
+    state.stress, kinetic_energy(state), state.volume
 )
 print(f"Final temperature: {final_temp.item():.4f} K")
 print(f"Final pressure: {final_pressure.item():.3f} GPa")
@@ -303,7 +282,9 @@ The velocity autocorrelation function (VACF) measures how long atoms remember th
 velocity; its Fourier transform is the vibrational density of states. The
 `VelocityAutoCorrelation` property calculator is passed to a `TrajectoryReporter`, which
 samples it every `correlation_dt` steps and averages over consecutive windows. We run
-NVE dynamics of solid Argon at 50 K in float64.
+NVE dynamics of solid Argon in float64, with momenta initialized at 50 K. As in the first
+section, the atoms start on their lattice sites, so the temperature settles at roughly
+half of that (near 30 K), and the Lennard-Jones cutoff sits between two neighbor shells.
 """
 
 # %%
@@ -314,15 +295,15 @@ from torch_sim.properties.correlations import VelocityAutoCorrelation
 
 
 vacf_dtype = torch.float64
-temperature = 50.0  # K
+temperature = 50.0  # K, of the initial momenta
 
 atoms = bulk("Ar", crystalstructure="fcc", a=5.256, cubic=True).repeat((3, 3, 3))
 state = ts.io.atoms_to_state(atoms, device=device, dtype=vacf_dtype)
 
 vacf_lj_model = LennardJonesModel(
-    sigma=3.4,
+    sigma=3.405,
     epsilon=0.0104,
-    cutoff=2.5 * 3.4,
+    cutoff=7.9,
     device=device,
     dtype=vacf_dtype,
     compute_forces=True,
@@ -352,9 +333,7 @@ for step in range(num_steps):
     state = ts.nve_step(state=state, model=vacf_lj_model, dt=dt)
     reporter.report(state, step)
     if step % 1000 == 0 and not SMOKE_TEST:
-        total_energy = state.energy + ts.calc_kinetic_energy(
-            masses=state.masses, momenta=state.momenta
-        )
+        total_energy = state.energy + kinetic_energy(state)
         print(f"Step {step}: Total energy: {total_energy.item():.4f} eV")
 reporter.close()
 
@@ -366,21 +345,17 @@ normalized VACF starts at 1 and decays as collisions randomize the velocities.
 
 # %%
 time_fs = np.arange(window_size) * correlation_dt * timestep * 1000
+vacf_data = vacf_calc.vacf.detach().cpu().numpy()
+print(f"Number of windows averaged: {vacf_calc.window_count}")
+print(f"VACF at t=0: {vacf_data[0]:.4f}")
+print(f"VACF at t_max: {vacf_data[-1]:.4f}")
 
-if vacf_calc.window_count:
-    vacf_data = vacf_calc.vacf.detach().cpu().numpy()
-    print(f"Number of windows averaged: {vacf_calc.window_count}")
-    print(f"VACF at t=0: {vacf_data[0]:.4f}")
-    print(f"VACF at t_max: {vacf_data[-1]:.4f}")
-
-    plt.figure(figsize=(10, 6))
-    plt.plot(time_fs, vacf_data, "b-", linewidth=2)
-    plt.xlabel("Time (fs)", fontsize=12)
-    plt.ylabel("VACF (normalized)", fontsize=12)
-    plt.title(f"Velocity Autocorrelation Function (Argon at {temperature}K)", fontsize=14)
-    plt.axhline(y=0, color="k", linestyle="--", alpha=0.3)
-    plt.grid(visible=True, alpha=0.3)
-    plt.tight_layout()
-    plt.show()
-else:
-    print("VACF data not available")
+plt.figure(figsize=(10, 6))
+plt.plot(time_fs, vacf_data, "b-", linewidth=2)
+plt.xlabel("Time (fs)", fontsize=12)
+plt.ylabel("VACF (normalized)", fontsize=12)
+plt.title(f"VACF of Argon initialized at {temperature} K", fontsize=14)
+plt.axhline(y=0, color="k", linestyle="--", alpha=0.3)
+plt.grid(visible=True, alpha=0.3)
+plt.tight_layout()
+plt.show()

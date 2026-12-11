@@ -19,6 +19,7 @@ from torch_sim.integrators.md import (
     PressureArg,
     TimeArg,
     _chain_energy,
+    _continue_chain,
     _init_md_state,
     _kinetic_energy,
     _per_atom,
@@ -334,7 +335,11 @@ def _npt_langevin_init[T: _NPTLangevinState](
     b_tau: TimeArg | None,
     strain_shape: tuple[int, ...],
 ) -> T:
-    """Initialize a GJF Langevin NPT state with zero strain of ``strain_shape``."""
+    """Initialize a GJF Langevin NPT state with zero strain of ``strain_shape``.
+
+    A ``state`` that is already a ``state_cls`` keeps its strain, strain rate and
+    reference cell, so a run continued from it goes on as if not interrupted.
+    """
     if alpha is None:
         alpha = 1.0 / (5 * dt)
     if cell_alpha is None:
@@ -343,7 +348,14 @@ def _npt_langevin_init[T: _NPTLangevinState](
         b_tau = 300 * dt
     b_tau = _system_tensor(b_tau, state)
     kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
-    cell_positions = torch.zeros(strain_shape, device=state.device, dtype=state.dtype)
+    cell_fields: dict[str, torch.Tensor] = {}
+    if not isinstance(state, state_cls):  # else the state's own cell DOF carry over
+        strain = torch.zeros(strain_shape, device=state.device, dtype=state.dtype)
+        cell_fields = {
+            "reference_cell": state.cell.clone(),
+            "cell_positions": strain,
+            "cell_velocities": torch.zeros_like(strain),
+        }
     return _init_md_state(
         state_cls,
         state,
@@ -352,10 +364,8 @@ def _npt_langevin_init[T: _NPTLangevinState](
         alpha=_system_tensor(alpha, state),
         cell_alpha=_system_tensor(cell_alpha, state),
         b_tau=b_tau,
-        reference_cell=state.cell.clone(),
-        cell_positions=cell_positions,
-        cell_velocities=torch.zeros_like(cell_positions),
         cell_masses=_langevin_cell_masses(state, kT, b_tau),
+        **cell_fields,
     )
 
 
@@ -818,7 +828,10 @@ def npt_nose_hoover_isotropic_init(
     logarithmic cell coordinate at zero with the cell at rest, and momenta drawn
     from the Maxwell-Boltzmann distribution unless passed in ``kwargs``.
 
-    To seed the RNG set ``state.rng = seed`` before calling.
+    A ``state`` that is already an ``NPTNoseHooverIsotropicState``, e.g. the result
+    of an earlier run, keeps its cell coordinate, cell momentum and reference cell
+    and the positions and momenta of both chains, so the run continues as if it had
+    not been interrupted. To seed the RNG set ``state.rng = seed`` before calling.
 
     Args:
         state: Initial system state as SimState containing positions, masses,
@@ -852,6 +865,22 @@ def npt_nose_hoover_isotropic_init(
     momenta = sample_momenta(state, kT_tensor, NPTNoseHooverIsotropicState, momenta)
     barostat_dof = torch.ones(n_systems, device=device, dtype=dtype)  # the cell
 
+    barostat = nose_hoover_chain_init(barostat_dof, kT_tensor, b_tau_tensor, chain_length)
+    thermostat = nose_hoover_chain_init(
+        momentum_conserving_dof(state), kT_tensor, t_tau_tensor, chain_length
+    )
+    cell_fields: dict[str, torch.Tensor] = {}
+    if isinstance(state, NPTNoseHooverIsotropicState):
+        # the state's own cell DOF carry over, as do its chains
+        barostat = _continue_chain(barostat, state.barostat)
+        thermostat = _continue_chain(thermostat, state.thermostat)
+    else:
+        cell_fields = {
+            "reference_cell": state.cell.clone(),
+            "cell_position": torch.zeros(n_systems, device=device, dtype=dtype),
+            "cell_momentum": torch.zeros(n_systems, 1, device=device, dtype=dtype),
+        }
+
     model_output = model(state)
     _warn_if_constrained(state, "NPT Nosé Hoover")
     npt_state = NPTNoseHooverIsotropicState.from_state(
@@ -861,16 +890,10 @@ def npt_nose_hoover_isotropic_init(
         forces=model_output["forces"],
         stress=model_output["stress"],
         atomic_numbers=state.atomic_numbers if atomic_numbers is None else atomic_numbers,
-        reference_cell=state.cell.clone(),
-        cell_position=torch.zeros(n_systems, device=device, dtype=dtype),
-        cell_momentum=torch.zeros(n_systems, 1, device=device, dtype=dtype),
         cell_mass=_npt_nose_hoover_isotropic_cell_mass(state, kT_tensor, b_tau_tensor),
-        barostat=nose_hoover_chain_init(
-            barostat_dof, kT_tensor, b_tau_tensor, chain_length
-        ),
-        thermostat=nose_hoover_chain_init(
-            momentum_conserving_dof(state), kT_tensor, t_tau_tensor, chain_length
-        ),
+        barostat=barostat,
+        thermostat=thermostat,
+        **cell_fields,
     )
     npt_state.store_model_extras(model_output)
     return npt_state
@@ -1637,7 +1660,9 @@ def npt_crescale_init(
     Only allows isotropic external stress, but can run both isotropic and
     triclinic cell rescaling.
 
-    To seed the RNG set ``state.rng = seed`` before calling.
+    A ``state`` that is already an ``NPTCRescaleState``, e.g. the result of an earlier
+    run, keeps its reference cell. To seed the RNG set ``state.rng = seed`` before
+    calling.
 
     Args:
         state: Initial system state as SimState containing positions, masses,
@@ -1655,7 +1680,14 @@ def npt_crescale_init(
         tau_p = 1000 * dt  # 1ps for dt=1fs
     if isothermal_compressibility is None:
         isothermal_compressibility = 1e-6 / MetalUnits.pressure
-    initial_cell = state.cell.clone()
+    cell_fields: dict[str, torch.Tensor] = {}
+    if not isinstance(state, NPTCRescaleState):  # else its reference cell carries over
+        initial_cell = state.cell.clone()
+        cell_fields = {
+            "initial_cell": initial_cell,
+            "initial_cell_inv": torch.inverse(initial_cell),
+            "initial_volume": state.volume,  # for the deviatoric correction
+        }
     return _init_md_state(
         NPTCRescaleState,
         state,
@@ -1663,7 +1695,5 @@ def npt_crescale_init(
         kT,
         tau_p=_system_tensor(tau_p, state),
         isothermal_compressibility=_system_tensor(isothermal_compressibility, state),
-        initial_cell=initial_cell,
-        initial_cell_inv=torch.inverse(initial_cell),
-        initial_volume=state.volume,  # for the deviatoric correction
+        **cell_fields,
     )
