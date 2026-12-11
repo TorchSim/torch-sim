@@ -201,21 +201,23 @@ def test_electrostatics_forces_and_stress_match_energy_derivatives(
     state._atom_extras["partial_charges"] = charges
 
     model = make_model(
-        device=DEVICE,
-        dtype=DTYPE,
-        compute_forces=True,
-        compute_stress=True,
+        device=DEVICE, dtype=DTYPE, compute_forces=True, compute_stress=True
     )
-
-    out = model(state)
     # stresses of ~1e-2 eV/A^3 agree to ~2e-7, or 1e-5 relative. A strain doesn't
     # stretch the vacuum a slab or wire is padded with, so there the error of the
-    # PME mesh shows too. At a 1 A spacing nvalchemiops 0.6 sizes it 6 x 6 x 7 for
-    # this cell, where the slab is off by 7.6e-5 eV/A^3 and the wire by 1.4e-6
-    # (0.4 rounded it up to 8 x 8 x 8: 1e-5 and 1e-7).
-    pme_atol = {"slab": 1e-4, "wire": 2e-6}
+    # PME mesh shows too. At a 1 A spacing it depends on how the kernel sizes the
+    # mesh: 8 x 8 x 8 in nvalchemiops 0.4 and 6 x 6 x 7 in 0.6, where the slab is
+    # off by 7.6e-5 eV/A^3. At 0.5 A both are off by 3.6e-6 (slab) and 9e-8 (wire).
+    pme_atol = {"slab": 1e-5, "wire": 5e-7}
     geometry = {3: "bulk", 2: "slab", 1: "wire"}[int(state.pbc.sum())]
     is_pme = isinstance(model, PMEModel)
+    if is_pme and geometry != "bulk":
+        make_model = functools.partial(make_model, mesh_spacing=0.5)
+        model = make_model(
+            device=DEVICE, dtype=DTYPE, compute_forces=True, compute_stress=True
+        )
+
+    out = model(state)
     torch.testing.assert_close(
         out["stress"][0],
         finite_strain_stress(model, state),
