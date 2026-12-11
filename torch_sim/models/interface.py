@@ -510,6 +510,8 @@ def _validate_outputs(  # noqa: C901, PLR0915
             "stress": (n_systems, 3, 3),
         }
         for key in keys:
+            if key not in output:
+                raise ValueError(f"{label} {key} not in model output")
             if (shape := tuple(output[key].shape)) != expected[key]:
                 raise ValueError(f"{label} {key} shape {shape} != {expected[key]}")
 
@@ -548,9 +550,6 @@ def _validate_outputs(  # noqa: C901, PLR0915
         if not torch.allclose(og_value, value := getattr(sim_state, attr)):
             raise ValueError(f"model mutated state.{attr}: {og_value=} != {value=}")
 
-    for key in output_keys:
-        if key not in model_output:
-            raise ValueError(f"{key} not in model output")
     _check_shapes(model_output, "batched", 3, 21, output_keys)
 
     # Each system alone must reproduce its slice of the batched outputs. The 1-atom Fe

@@ -90,8 +90,10 @@ test_dsf_model_outputs, test_ewald_model_outputs, test_pme_model_outputs = (
 def test_dsf_energy(dsf_model: DSFCoulombModel, ewald_model: EwaldModel) -> None:
     """DSF approximates the Ewald energy of rocksalt, to 2% at this cutoff and alpha."""
     state = _make_charged_state()
+    ewald_energy = ewald_model(state)["energy"]
+    assert ewald_energy.abs().item() > 1  # two vanishing energies would agree too
     torch.testing.assert_close(
-        dsf_model(state)["energy"], ewald_model(state)["energy"], rtol=0.03, atol=0
+        dsf_model(state)["energy"], ewald_energy, rtol=0.03, atol=0
     )
 
     # A molecule has no cell volume, so its stress is zero rather than NaN

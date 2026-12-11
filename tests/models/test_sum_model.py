@@ -265,7 +265,14 @@ FLAWS: dict[str, tuple[Flaw, str]] = {
         r"mutated state\.positions",
     ),
     "attached": (lambda out, _state: out["energy"].requires_grad_(), "not detached"),
-    "missing_forces": (lambda out, _state: out.pop("forces"), "forces not in model"),
+    "missing_forces": (
+        lambda out, _state: out.pop("forces"),
+        "batched forces not in model output",
+    ),
+    "missing_single_system_stress": (
+        lambda out, state: state.n_systems == 1 and out.pop("stress"),
+        "Si8 stress not in model output",
+    ),
     "batch_dependent": (
         lambda out, state: out["energy"].add_(state.n_systems),
         "single-system energy",
