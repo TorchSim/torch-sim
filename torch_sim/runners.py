@@ -656,7 +656,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             files, it counts from the first run's start, so systems already at the
             limit (or ``max_steps=0``) take no step.
         steps_between_swaps: Number of steps to take before checking convergence
-            and swapping out states.
+            and swapping out states. Must be positive.
         pbar (bool | dict[str, Any], optional): Show a progress bar over the systems,
             in an interactive shell. If a dict is given, it's passed to `tqdm` as
             kwargs.
@@ -683,6 +683,10 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     with contextlib.ExitStack() as stack:
         if isinstance(trajectory_reporter, TrajectoryReporter):
             stack.enter_context(trajectory_reporter)
+        if steps_between_swaps < 1:  # a swap without steps would never retire a system
+            raise ValueError(
+                f"steps_between_swaps must be positive, got {steps_between_swaps}"
+            )
         initial_state = ts.initialize_state(system, model.device, model.dtype)
         logger.info(
             "optimize: n_systems=%d, max_steps=%d, optimizer=%s",

@@ -803,6 +803,13 @@ def test_failed_runs_close_trajectory_files(
             "out of memory",
             False,
         ),
+        "optimize_no_steps_per_swap": (
+            functools.partial(
+                ts.optimize, optimizer=ts.Optimizer.fire, steps_between_swaps=0
+            ),
+            "steps_between_swaps must be positive, got 0",
+            True,
+        ),
         "optimize_init": (  # runs before the first step, during setup
             functools.partial(ts.optimize, optimizer=(out_of_memory, opt_step)),
             "out of memory",
