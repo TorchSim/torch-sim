@@ -9,8 +9,9 @@ All tutorials are built for the documentation and must follow some formatting ru
 1. They must follow the [jupytext percent format](https://jupytext.readthedocs.io/en/latest/formats-scripts.html#the-percent-format)
 where code blocks are annotated with `# %%` and markdown blocks
 are annotated with `# %% [markdown]`.
-2. They must begin with a markdown block with a top level header
-(e.g. #) and that must be the only top level header in the file.
+2. They declare their dependencies in a PEP 723 block inside a `# %%` code block
+at the top, and their first markdown block has a top level header (e.g. #),
+which must be the only top level header in the file.
 This is to ensure documentation builds correctly.
 3. Cells should return sensible values or None as they are executed
 when docs are built.
@@ -42,8 +43,9 @@ CI=1 uv run --with-editable . examples/tutorials/dynamics_tutorial.py  # fewer s
 
 The `examples/benchmarking/` folder contains standalone benchmark scripts. They
 declare their own dependencies via [PEP 723 inline script metadata](https://peps.python.org/pep-0723/)
-and should be run with `uv run --with-editable .` so that the local `torch-sim` package
-is available alongside the script's isolated dependency environment:
+and run in an isolated environment, so install the local `torch-sim` package into it
+with `--with .` (`--with ".[mace]"` for the scripts that need MACE), or with
+`--with-editable .` for an editable install:
 
 ```sh
 # Neighbor-list backend benchmark on WBM or MP structures
@@ -54,13 +56,9 @@ uv run --with-editable . examples/benchmarking/neighborlists.py \
 uv run --with ".[mace]" examples/benchmarking/scaling.py
 
 # MD throughput: ASE Langevin vs torch-sim batched NVT-Langevin
-uv run --with ".[mace]" examples/benchmarking/md-throughput.py --model mace
+uv run --with ".[mace]" examples/benchmarking/md-throughput.py
 
 # Optimization throughput: ASE vs torch-sim LBFGS/FIRE on WBM structures
 uv run --with ".[mace]" examples/benchmarking/opt-throughput.py \
-    --model mace --optimizer lbfgs --n-structures 50
+    --optimizer lbfgs --n-structures 50
 ```
-
-> **Note:** `--with .` installs the local editable `torch-sim` package into the
-> script's isolated environment. Using `--no-project` instead would skip this
-> and fail to find `torch_sim`.

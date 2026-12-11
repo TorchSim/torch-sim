@@ -85,22 +85,21 @@ If strict reproducibility is required, keep your batching setup fixed.
 
 ### Serialising state for reproducible restarts
 
-To resume a simulation and ensure determinism you need to persist and reload the complete state, including the `torch.Generator` RNG state. The simplest approach is to save the full state dict with `torch.save()`:
+To resume a simulation and ensure determinism you need to persist and reload the complete state, including the `torch.Generator` RNG state. The simplest approach is to pickle the whole state with `torch.save()`, which keeps its class and the fields specific to its integrator, such as the Nosé-Hoover `chain`:
 
 ```python
-from dataclasses import asdict
-from torch_sim.integrators import MDState
-
 # save
-torch.save(asdict(state), "checkpoint.pt")
+torch.save(state, "checkpoint.pt")
 
-# restore (weights_only=False needed for torch.Generator in PyTorch 2.6+)
-restored = MDState(**torch.load("checkpoint.pt", weights_only=False))
+# restore (weights_only=False needed to unpickle the state and its torch.Generator)
+restored = torch.load("checkpoint.pt", weights_only=False)
 ```
 
-This captures positions, momenta, forces, energy, cell, and the `torch.Generator` in a single file. Since `torch.save()` uses pickle, the generator is serialised automatically.
+This captures positions, momenta, forces, energy, cell, thermostat variables and the `torch.Generator` in a single file.
 
-> **Pickle caveat**: The `torch.Generator` object in the dict requires `weights_only=False` and may not unpickle across PyTorch versions. For portable checkpoints, save the tensors normally and extract the RNG state as a plain `uint8` tensor via `get_state()` — this loads with `weights_only=True` and is version-safe:
+`ts.integrate` initializes its integrator on every call. That keeps the positions, momenta and generator of a restored state but starts the Nosé-Hoover chain afresh, so a Nosé-Hoover run continued with a second `ts.integrate` call is not the run it would have been without the restart. Langevin runs continue bit-identically, NVE and V-Rescale runs to floating-point round-off. To continue a Nosé-Hoover run exactly, step the restored state with `ts.nvt_nose_hoover_step`.
+
+> **Pickle caveat**: The pickled state requires `weights_only=False` and may not unpickle across PyTorch or TorchSim versions. For portable checkpoints, save the tensors normally and extract the RNG state as a plain `uint8` tensor via `get_state()` — this loads with `weights_only=True` and is version-safe:
 
 ```python
 # save RNG state as a plain uint8 tensor (no pickle needed)
