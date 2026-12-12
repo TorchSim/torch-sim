@@ -46,7 +46,7 @@ from torch_sim.state import (
     _atom_indices,
     detach_state_graph,
 )
-from torch_sim.trajectory import TrajectoryReporter
+from torch_sim.trajectory import TrajectoryReporter, _property_splitter
 from torch_sim.typing import ScopeAnnotation, StateLike, scope_from_annotation
 from torch_sim.units import UnitSystem, unit_factor_from_annotation
 
@@ -76,10 +76,15 @@ def _configure_reporter(
         "max_force": ts.system_wise_max_force,
     }
 
+    requested = {
+        name
+        for names in (trajectory_reporter.get("model_properties") or {}).values()
+        for name in names
+    }
     prop_calculators = {
         prop: calculator
         for prop, calculator in possible_properties.items()
-        if prop in (properties or ())
+        if prop in (properties or ()) and prop not in requested
     }
 
     # a shallow copy, so the caller's dict keeps its keys and stateful calculators
@@ -1125,16 +1130,18 @@ def _add_extra_model_outputs(
     state: SimState,
 ) -> None:
     """Add per-atom and per-system extra model outputs to each system's props."""
-    extra_keys = {key for key in model_outputs if key not in _CANONICAL_MODEL_KEYS}
-    for sys_idx, sys_props in enumerate(props):
-        for key in extra_keys:
-            val = model_outputs[key]
-            if not isinstance(val, torch.Tensor) or val.ndim == 0:
-                continue
-            if val.shape[0] == state.n_atoms:
-                sys_props[key] = val[state.system_idx == sys_idx]
-            elif val.shape[0] == state.n_systems:
-                sys_props[key] = val[sys_idx : sys_idx + 1]
+    split = _property_splitter(state)
+    for key, value in model_outputs.items():
+        if key in _CANONICAL_MODEL_KEYS or key in props[0]:
+            continue  # the reporter already split requested predictions
+        if not isinstance(value, torch.Tensor) or value.shape[:1] not in {
+            (state.n_atoms,),
+            (state.n_systems,),
+        }:
+            continue
+        parts = split(key, value)
+        for system_props, part in zip(props, parts, strict=True):
+            system_props[key] = part
 
 
 def static(
@@ -1199,10 +1206,14 @@ def static(
             if model.compute_stress:
                 properties.append("stress")
             reporter_dict = dict(trajectory_reporter or {"filenames": None})
+            save_forces = model.compute_forces and not any(
+                "forces" in names
+                for names in (reporter_dict.get("model_properties") or {}).values()
+            )
             reporter_dict["state_kwargs"] = {
                 "variable_atomic_numbers": True,
                 "variable_masses": True,
-                "save_forces": model.compute_forces,
+                "save_forces": save_forces,
                 **(reporter_dict.get("state_kwargs") or {}),
             }
             # a reporter dict opens its files only now: in the default "w" mode that
@@ -1248,7 +1259,9 @@ def static(
             )
             static_state.store_model_extras(model_outputs)
 
-            props = trajectory_reporter.report(static_state, 0, model=model)
+            props = trajectory_reporter.report(
+                static_state, 0, model=model, model_outputs=model_outputs
+            )
             _add_extra_model_outputs(props, model_outputs, static_state)
             all_props.extend(props)
 

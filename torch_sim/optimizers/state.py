@@ -1,11 +1,11 @@
 """Optimizer state classes."""
 
 from dataclasses import dataclass
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal, Self
 
 import torch
 
-from torch_sim.state import SimState
+from torch_sim.state import DEFERRED, SimState
 
 
 @dataclass(kw_only=True)
@@ -20,12 +20,23 @@ class OptimState(SimState):
     forces: torch.Tensor
     energy: torch.Tensor
     stress: torch.Tensor
+    _model_forces: torch.Tensor = DEFERRED
 
-    _atom_attributes: ClassVar[set[str]] = {"forces"}
+    _atom_attributes: ClassVar[set[str]] = {"forces", "_model_forces"}
     _system_attributes: ClassVar[set[str]] = {"energy", "stress"}
 
+    @classmethod
+    def from_state(cls, state: SimState, **additional_attrs: Any) -> Self:
+        """A new force prediction supersedes any previous raw forces."""
+        if "forces" in additional_attrs:
+            additional_attrs["_model_forces"] = additional_attrs["forces"]
+        return super().from_state(state, **additional_attrs)
+
     def set_constrained_forces(self, new_forces: torch.Tensor) -> None:
-        """Set new forces in the optimization state."""
+        """Project a private copy only when constraints can modify the prediction."""
+        self._model_forces = new_forces
+        if self._constraints:
+            new_forces = new_forces.clone()
         for constraint in self._constraints:
             constraint.adjust_forces(self, new_forces)
         self.forces = new_forces
@@ -33,7 +44,14 @@ class OptimState(SimState):
     def __post_init__(self) -> None:
         """Validate the state and constrain the forces."""
         super().__post_init__()
-        self.set_constrained_forces(self.forces)
+        # A split can drop the constraints on some systems. Unconstrained states
+        # need only one tensor, even after cloning or concatenating.
+        raw = (
+            self._model_forces
+            if self._constraints and self._model_forces is not None
+            else self.forces
+        )
+        self.set_constrained_forces(raw)
 
 
 @dataclass(kw_only=True)

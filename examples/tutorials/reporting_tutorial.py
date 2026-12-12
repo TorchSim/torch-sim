@@ -305,24 +305,22 @@ reporter.close()
 
 # %% [markdown]
 """
-### Calculating Properties Without Files
+### Reusing model predictions without writing files
 
-This is a bit of a niche use case, but we should mention that the reporter
-can also run the prop calculators without writing to a trajectory file.
-This can be useful if we have defined property calculators and want to call
-all of them without writing to a trajectory file.
+Use `model_properties` to select predictions by frequency. In a custom loop, pass the current predictions to `report` so it can return the energy alongside the center of mass without calling the model again. Setting `filenames=None` keeps the results in memory.
+
+The `static`, `integrate` and `optimize` runners supply predictions automatically. For example, `model_properties={10: ["stress"]}` records stress every ten steps even during NVT dynamics, provided the model computes stress.
 """
 
 # %%
 reporter = ts.TrajectoryReporter(
     filenames=None,
-    prop_calculators={
-        10: {"center_of_mass": calculate_com},
-        20: {"energy": calculate_energy},
-    },
+    prop_calculators={10: {"center_of_mass": calculate_com}},
+    model_properties={20: ["energy"]},
 )
 
-props = reporter.report(state, 0, lj_model)
+predictions = lj_model(state)
+props = reporter.report(state, 0, model_outputs=predictions)
 print(f"We calculated the following properties: {[list(prop) for prop in props]}")
 
 reporter.close()

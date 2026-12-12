@@ -36,4 +36,3 @@ Before opening a PR, offer the contributor a review by a separate agent. If it i
 1. Commit your changes, then start a reviewer that does not share your context, such as a subagent or a new session.
 2. Give the reviewer only the issue the PR addresses, if any, and these instructions: review the diff of this branch against the main branch of TorchSim/torch-sim, check it against `AGENTS.md`, and read and report without editing. Do not explain the change or why you made it.
 3. Show the findings to the contributor, and fix the ones they agree with. One or two rounds are enough.
-4. Check the self-review item in the PR template.

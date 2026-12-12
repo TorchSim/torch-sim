@@ -1,8 +1,9 @@
 import pytest
 import torch
 
+from torch_sim.constraints import FixAtoms
 from torch_sim.optimizers.state import BFGSState, FireState, LBFGSState, OptimState
-from torch_sim.state import SimState
+from torch_sim.state import SimState, concatenate_states
 
 
 F64 = torch.float64
@@ -81,3 +82,16 @@ def test_optimizer_state_stores_fields(
             assert torch.equal(stored, value), name
         else:
             assert stored == value, name
+
+    state.store_model_extras({"forces": state.forces})
+    for copied in (state.clone(), state[0], concatenate_states([state, state])):
+        assert copied.model_outputs["forces"] is copied.forces
+    override = state_cls.from_state(state, forces=torch.zeros_like(FORCES))
+    assert torch.equal(override.model_outputs["forces"], override.forces)
+
+    state.constraints = FixAtoms(atom_idx=[0])
+    constrained = state.split()[0]
+    assert constrained.forces[0].count_nonzero() == 0
+    assert torch.equal(state.forces, FORCES)
+    assert torch.equal(constrained.model_outputs["forces"], FORCES)
+    assert torch.equal(constrained.clone().model_outputs["forces"], FORCES)

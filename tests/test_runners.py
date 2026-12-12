@@ -15,6 +15,7 @@ from ase.build.bulk import bulk
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
 from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
+from torch_sim.constraints import FixAtoms
 from torch_sim.integrators.md import (
     MDState,
     NoseHooverChain,
@@ -1178,6 +1179,7 @@ def test_static(
     [
         ({}, True),  # Default forces property
         ({"state_kwargs": None}, True),
+        ({"model_properties": {1: ["forces", "stress"]}}, True),
         ({"prop_calculators": {1: {"energy": lambda state: state.energy}}}, True),
         (
             {
@@ -1212,6 +1214,106 @@ def test_static_dict_reporter_forces(
                 traj.get_array("forces"),
                 lj_model(state)["forces"][None].numpy(),
             )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"prop_calculators": {1: {"forces": lambda state: state.forces}}},
+        {"state_kwargs": {"save_forces": True}},
+        {"model_properties": {1: ["forces"], 2: ["forces"]}},
+    ],
+)
+def test_model_property_conflict(tmp_path: Path, options: dict) -> None:
+    """Reject duplicate writers before the reporter opens an existing file."""
+    filename = tmp_path / "existing.h5"
+    filename.write_bytes(b"untouched")
+    kwargs: dict[str, Any] = {"model_properties": {2: ["forces"]}, **options}
+    with pytest.raises(ValueError, match="Property 'forces' is already scheduled"):
+        TrajectoryReporter(filename, **kwargs)
+    assert filename.read_bytes() == b"untouched"
+
+
+@pytest.mark.parametrize(
+    "runner", ["static", "nvt_langevin", "nvt_nose_hoover", "optimize"]
+)
+def test_report_model_properties(
+    runner: str,
+    ar_supercell_sim_state: SimState,
+    si_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report each system's raw predictions, even off cadence, with one call per step."""
+    state = ts.concatenate_states([ar_supercell_sim_state, si_sim_state])
+    state.rng = 536
+    files = [tmp_path / f"model_{idx}.h5" for idx in range(state.n_systems)]
+    calls = 0
+
+    def forward(batch: SimState) -> dict[str, torch.Tensor]:
+        nonlocal calls
+        # Distinguish the two systems and every model call, including the initial one.
+        per_atom = batch.atomic_numbers + calls
+        per_system = batch.n_atoms_per_system + calls
+        calls += 1
+        return {
+            "energy": per_system.to(batch.dtype),
+            "forces": per_atom.to(batch.dtype)[:, None].repeat(1, 3),
+            "stress": per_system.to(batch.dtype)[:, None, None].repeat(1, 3, 3),
+            "energies": per_atom.to(batch.dtype),
+            "score": per_system,
+            "unscheduled": per_atom * 2,
+        }
+
+    monkeypatch.setattr(lj_model, "forward", forward)
+    reporter = TrajectoryReporter(
+        files,
+        model_properties={2: ["energy", "forces", "stress", "energies", "score"]},
+        prop_calculators={2: {"potential_energy": lambda state: state.energy}},
+    )
+    if runner == "static":
+        props = ts.static(state, lj_model, trajectory_reporter=reporter)
+        for item, single in zip(props, state.split(), strict=True):
+            assert torch.equal(item["energies"], single.atomic_numbers)
+            assert torch.equal(item["unscheduled"], 2 * single.atomic_numbers)
+    elif runner == "optimize":
+        state.constraints = FixAtoms(atom_idx=[0])
+        optimized = ts.optimize(
+            state,
+            lj_model,
+            optimizer=ts.Optimizer.gradient_descent,
+            trajectory_reporter=reporter,
+            steps_between_swaps=3,
+            convergence_fn=ts.generate_force_convergence_fn(force_tol=100),
+        )
+        assert optimized.forces[0].count_nonzero() == 0
+    else:
+        ts.integrate(
+            state,
+            lj_model,
+            integrator=ts.Integrator(runner),
+            trajectory_reporter=reporter,
+            n_steps=3,
+            temperature=100,
+            timestep=0.001,
+        )
+
+    assert calls == (1 if runner == "static" else 4)
+    steps = np.array([0] if runner == "static" else [0, 2, 3])
+    for filename, single in zip(files, state.split(), strict=True):
+        atom_rows = steps[:, None] + single.atomic_numbers.cpu().numpy()
+        system_rows = steps[:, None] + single.n_atoms
+        with TorchSimTrajectory(filename) as traj:
+            assert "unscheduled" not in traj.array_registry
+            for name in ("energy", "potential_energy", "score"):
+                np.testing.assert_array_equal(traj.get_array(name), system_rows)
+            np.testing.assert_array_equal(traj.get_steps("stress"), steps)
+            np.testing.assert_array_equal(
+                traj.get_array("stress")[:, :, 0, 0], system_rows
+            )
+            np.testing.assert_array_equal(traj.get_array("energies"), atom_rows)
+            np.testing.assert_array_equal(traj.get_array("forces")[:, :, 0], atom_rows)
 
 
 @pytest.mark.parametrize(
@@ -1442,6 +1544,7 @@ def test_runners_with_reporter_without_filenames(
         filenames=None,
         state_frequency=1,
         prop_calculators={1: {"potential_energy": lambda state: state.energy}},
+        model_properties={2: ["stress"]},
         trajectory_kwargs={"mode": mode},
     )
 
@@ -1453,6 +1556,7 @@ def test_runners_with_reporter_without_filenames(
     assert len(props) == 1
     assert "potential_energy" in props[0]
     assert isinstance(props[0]["potential_energy"], torch.Tensor)
+    assert props[0]["stress"].shape == (1, 3, 3)
 
     md_state = ts.integrate(
         system=ar_supercell_sim_state,
@@ -1464,6 +1568,17 @@ def test_runners_with_reporter_without_filenames(
         trajectory_reporter=reporter,
     )
     assert isinstance(md_state, MDState)
+    # Explicit model outputs take precedence over cached predictions at due steps.
+    stress = torch.ones_like(md_state.cell)
+    assert "stress" not in reporter.report(md_state, 1, model_outputs={})[0]
+    supplied = reporter.report(md_state, 2, model_outputs={"stress": stress})
+    assert torch.equal(supplied[0]["stress"], stress)
+    with pytest.raises(ValueError, match="Model did not return property 'stress'"):
+        reporter.report(md_state, 2, model_outputs={})
+    # Stale extras on the input state are not predictions of this model.
+    md_state.system_extras["score"] = torch.ones_like(md_state.energy)
+    with pytest.raises(ValueError, match="Model did not return property 'score'"):
+        TrajectoryReporter(None, model_properties={1: ["score"]}).report(md_state, 1)
     opt_state = ts.optimize(
         system=ar_supercell_sim_state,
         model=lj_model,

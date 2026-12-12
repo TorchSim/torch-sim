@@ -124,6 +124,33 @@ def _with_model_arg(prop_fn: Callable) -> Callable:
     return prop_fn
 
 
+def _property_splitter(
+    state: SimState,
+) -> Callable[[str, torch.Tensor], Sequence[torch.Tensor]]:
+    """Fetch atom counts from the device at most once per batch of properties."""
+    counts = None
+
+    def split(name: str, result: torch.Tensor) -> Sequence[torch.Tensor]:
+        nonlocal counts
+        if result.ndim == 0:
+            result = result.unsqueeze(0)
+        if state.n_systems == 1:
+            return [result]
+        if result.shape[0] == state.n_systems:
+            return result.split(1)
+        if result.shape[0] == state.n_atoms:
+            if counts is None:
+                counts = state.n_atoms_per_system.tolist()
+            return torch.split(result, counts)
+        raise ValueError(
+            f"Property {name!r} has shape {tuple(result.shape)} for a batch of "
+            f"{state.n_systems} systems and {state.n_atoms} atoms. Properties must "
+            "have one row per system or per atom."
+        )
+
+    return split
+
+
 class TrajectoryReporter:
     """Trajectory reporter for saving simulation data at specified intervals.
 
@@ -132,7 +159,8 @@ class TrajectoryReporter:
 
     Attributes:
         state_frequency (int): How often to save full states (in simulation steps)
-        prop_calculators (dict): Map of frequencies to property calculators
+        prop_calculators (dict): Map of frequencies to property calculators.
+            A value of ``None`` marks a direct model output.
         state_kwargs (dict): Additional arguments for state writing
         metadata (dict): Metadata to save in trajectory files
         trajectories (list): TorchSimTrajectory instances
@@ -144,7 +172,7 @@ class TrajectoryReporter:
         reporter = TrajectoryReporter(
             ["system1.h5", "system2.h5"],
             state_frequency=100,
-            prop_calculators={10: {"energy": calculate_energy}},
+            model_properties={10: ["energy", "stress"]},
         )
         for step in range(1000):
             state = step_fn(state)  # run a simulation step
@@ -154,7 +182,7 @@ class TrajectoryReporter:
 
     state_frequency: int
     trajectory_kwargs: dict[str, Any]
-    prop_calculators: dict[int, dict[str, Callable]]
+    prop_calculators: dict[int, dict[str, Callable | None]]
     state_kwargs: dict[str, Any]
     metadata: dict[str, Any] | None
     trajectories: list["TorchSimTrajectory"]
@@ -165,6 +193,7 @@ class TrajectoryReporter:
         state_frequency: int = 100,
         *,
         prop_calculators: Mapping[int, Mapping[str, Callable]] | None = None,
+        model_properties: Mapping[int, Sequence[str]] | None = None,
         state_kwargs: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
         trajectory_kwargs: dict[str, Any] | None = None,
@@ -189,6 +218,12 @@ class TrajectoryReporter:
                 split per system. If ``n_atoms == n_systems`` (only single-atom
                 systems), per-atom and per-system rows coincide.
                 Defaults to None.
+            model_properties (Mapping[int, Sequence[str]], optional): Model output
+                names by reporting frequency, e.g. ``{10: ["stress", "energies"]}``.
+                Uses the predictions from the current step, including raw forces
+                before constraint projection. The model must provide each requested
+                tensor. This does not trigger a new model evaluation. Names must be
+                distinct from calculated properties and saved state arrays.
             state_kwargs (dict, optional): Additional arguments for state writing.
                 Passed to the `TorchSimTrajectory.write_state` method. These can be
                 set to save the velocities and forces or to allow variable masses,
@@ -209,12 +244,37 @@ class TrajectoryReporter:
             for frequency, calculators in (prop_calculators or {}).items()
         }
         self.state_kwargs = dict(state_kwargs or {})
+        if model_properties:
+            self._add_model_properties(model_properties)
         self.metadata = metadata
 
         self.trajectories = []
         if filenames is not None:
             # Unlike reopen_trajectories, a "w" mode starts the files fresh
             self._open_trajectories(filenames, self.trajectory_kwargs["mode"])
+
+    def _add_model_properties(
+        self, model_properties: Mapping[int, Sequence[str]]
+    ) -> None:
+        """Schedule model outputs, rejecting duplicate writes before opening files."""
+        names = {name for props in self.prop_calculators.values() for name in props}
+        if self.state_frequency:
+            names.update({"positions", "cell", "masses", "atomic_numbers", "pbc"})
+            for name in ("forces", "velocities"):
+                if self.state_kwargs.get(f"save_{name}"):
+                    names.add(name)
+        for frequency, keys in model_properties.items():
+            if not isinstance(frequency, int) or frequency < 0:
+                raise ValueError("Model property frequency must be an integer >= 0")
+            if isinstance(keys, str):
+                raise TypeError("Pass a list or tuple of model property names")
+            for name in keys:
+                if not isinstance(name, str) or not name or "/" in name:
+                    raise ValueError(f"Invalid model property name {name!r}")
+                if name in names:
+                    raise ValueError(f"Property {name!r} is already scheduled")
+                names.add(name)
+                self.prop_calculators.setdefault(frequency, {})[name] = None
 
     @property
     def filenames(self) -> list[str] | None:
@@ -307,6 +367,7 @@ class TrajectoryReporter:
         step: int | list[int],
         model: ModelInterface | None = None,
         *,
+        model_outputs: Mapping[str, torch.Tensor] | None = None,
         force: bool = False,
     ) -> list[dict[str, torch.Tensor]]:
         """Report a state and step to the trajectory files.
@@ -325,9 +386,12 @@ class TrajectoryReporter:
                 to 0 will write the state and all properties. If a list is provided, it
                 must have length equal to n_systems. Otherwise, a single integer step
                 is broadcast to all systems.
-            model (ModelInterface, optional): Model used for simulation.
-                Defaults to None. Must be provided if any prop_calculators
-                are provided.
+            model (ModelInterface, optional): Model passed to calculators accepting
+                a second argument.
+            model_outputs (Mapping[str, torch.Tensor], optional): Predictions for
+                ``model_properties`` on the entire batch. By default uses
+                ``state.model_outputs`` populated by the simulation. Pass the
+                outputs explicitly when reporting a manually evaluated state.
             force (bool): If True, bypass the frequency gates and write every array
                 whose last recorded step is below ``step``. Used to capture the
                 initial and final frames of a run, which need not lie on the
@@ -356,6 +420,7 @@ class TrajectoryReporter:
             state,
             steps,
             model,
+            model_outputs=model_outputs,
             bypass_cadence=force,
             trajectories=self.trajectories if force and self.filenames else None,
         )
@@ -408,6 +473,8 @@ class TrajectoryReporter:
         state: SimState,
         step: int,
         model: ModelInterface | None = None,
+        *,
+        model_outputs: Mapping[str, torch.Tensor] | None = None,
     ) -> None:
         """Write the final frame of a single system, bypassing the cadence grid.
 
@@ -422,6 +489,8 @@ class TrajectoryReporter:
             state (SimState): Single-system final state
             step (int): Final step of that system
             model (ModelInterface, optional): Model used for simulation
+            model_outputs (Mapping[str, torch.Tensor], optional): Single-system
+                predictions, defaulting to ``state.model_outputs``.
         """
         if state.n_systems != 1:
             raise ValueError(
@@ -431,6 +500,7 @@ class TrajectoryReporter:
             state,
             [step],
             model,
+            model_outputs=model_outputs,
             bypass_cadence=True,
             trajectories=[self.trajectories[index]],
         )
@@ -442,6 +512,7 @@ class TrajectoryReporter:
         steps: list[int],
         model: ModelInterface | None = None,
         *,
+        model_outputs: Mapping[str, torch.Tensor] | None = None,
         bypass_cadence: bool = False,
         trajectories: "list[TorchSimTrajectory] | None" = None,
     ) -> list[dict[str, torch.Tensor]]:
@@ -451,6 +522,8 @@ class TrajectoryReporter:
             state (SimState): Batched system state.
             steps (list[int]): Current simulation step per system.
             model (ModelInterface, optional): Model used for simulation.
+            model_outputs (Mapping[str, torch.Tensor], optional): Predictions for
+                model properties, defaulting to ``state.model_outputs``.
             bypass_cadence (bool): Bypass cadence for enabled property calculators.
             trajectories (list[TorchSimTrajectory], optional): The systems' files. A
                 property already recorded at or beyond a system's step is not
@@ -460,8 +533,8 @@ class TrajectoryReporter:
         Returns:
             list[dict[str, torch.Tensor]]: Property dictionaries, one per system.
         """
-        n_sys, n_atoms = state.n_systems, state.n_atoms
-        all_props: list[dict[str, torch.Tensor]] = [{} for _ in range(n_sys)]
+        all_props: list[dict[str, torch.Tensor]] = [{} for _ in range(state.n_systems)]
+        split = _property_splitter(state)
         for frequency, calculators in self.prop_calculators.items():
             due = [
                 frequency != 0 and (bypass_cadence or value % frequency == 0)
@@ -478,26 +551,19 @@ class TrajectoryReporter:
                 ]
                 if not any(prop_due):
                     continue
-                result = prop_fn(state, model)
-                if result.dim() == 0:
-                    result = result.unsqueeze(0)
-
-                # infer per-atom vs per-system from shape
-                if n_sys == 1:
-                    splits = [result]
-                elif result.shape[0] == n_atoms:
-                    splits = torch.split(result, state.n_atoms_per_system.tolist())
-                elif result.shape[0] == n_sys:
-                    splits = [result[i : i + 1] for i in range(n_sys)]
+                if prop_fn is None:
+                    if model_outputs is None:
+                        model_outputs = state.model_outputs
+                    if prop_name not in model_outputs:
+                        raise ValueError(f"Model did not return property {prop_name!r}")
+                    result = model_outputs[prop_name]
+                    if not isinstance(result, torch.Tensor):
+                        raise TypeError(f"Model property {prop_name!r} must be a tensor")
                 else:
-                    raise ValueError(
-                        f"Property {prop_name!r} has shape {tuple(result.shape)} for a "
-                        f"batch of {n_sys} systems and {n_atoms} atoms. Property "
-                        "calculators must return one row per system or per atom."
-                    )
-
-                for idx in range(n_sys):
-                    if prop_due[idx]:
+                    result = prop_fn(state, model)
+                splits = split(prop_name, result)
+                for idx, is_due in enumerate(prop_due):
+                    if is_due:
                         all_props[idx][prop_name] = splits[idx]
 
         return all_props
