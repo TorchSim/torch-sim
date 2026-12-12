@@ -44,21 +44,72 @@ def test_calculate_elastic_tensor_requires_full_pbc(
 ) -> None:
     """Elastic tensor calculation rejects systems that are not fully periodic."""
     with pytest.raises(ValueError, match="fully periodic"):
-        # plain SimState on purpose: the PBC check runs before stress is needed
-        calculate_elastic_tensor(benzene_sim_state, lj_model)  # ty: ignore[invalid-argument-type]
+        calculate_elastic_tensor(benzene_sim_state, lj_model)
 
 
-def test_calculate_elastic_tensor_state_dtype_differs_from_model(
-    lj_model: LennardJonesModel,
-) -> None:
-    """A float32 state with a float64 model gives the float64 tensor in float32."""
-    atoms = bulk("Ar", "fcc", a=5.26, cubic=True)
-    state = ts.fire_init(ts.initialize_state(atoms, DEVICE, torch.float64), lj_model)
-    elastic_64 = calculate_elastic_tensor(state, lj_model)
-    elastic_32 = calculate_elastic_tensor(state.to(dtype=torch.float32), lj_model)
+def test_calculate_elastic_tensor_of_a_batch(lj_model: LennardJonesModel) -> None:
+    """A batch of plain states gives each system's tensor for its own Bravais type and
+    reference pressure, and a float32 state with a float64 model a float32 tensor."""
+    cases = [  # the second crystal is compressed, so its reference pressure counts
+        (bulk("Ar", "fcc", a=5.26, cubic=True), BravaisType.CUBIC),
+        (bulk("Ar", "fcc", a=5.0, cubic=True), BravaisType.TRICLINIC),
+        (bulk("Ar", "hcp", a=3.8, c=6.2), BravaisType.HEXAGONAL),
+    ]
+    states = [ts.initialize_state(atoms, DEVICE, torch.float64) for atoms, _ in cases]
+    bravais_types = [bravais_type for _, bravais_type in cases]
+    batch = ts.concatenate_states(states)
+    elastic_64 = calculate_elastic_tensor(batch, lj_model, bravais_type=bravais_types)
+    assert elastic_64.shape == (3, 6, 6)
+    for system_idx, (state, bravais_type) in enumerate(
+        zip(states, bravais_types, strict=True)
+    ):
+        single = calculate_elastic_tensor(state, lj_model, bravais_type=bravais_type)
+        # an optimizer state gives the same tensor, its own stress is not used
+        opt_state = ts.fire_init(state, lj_model)
+        opt_state.stress = opt_state.stress + 1.0
+        from_opt_state = calculate_elastic_tensor(
+            opt_state, lj_model, bravais_type=bravais_type
+        )
+        # measured differences are 0, the tolerance allows for a different summation
+        # order in the batched model call on entries up to 0.08 eV/A^3
+        for tensor in (elastic_64[system_idx : system_idx + 1], from_opt_state):
+            torch.testing.assert_close(tensor, single, rtol=0, atol=1e-12)
+    assert elastic_64[0].abs().max() > 0.02
+    assert (elastic_64[1] - elastic_64[0]).abs().max() > 0.01
+    # the moduli of the batch are those of each tensor alone, bit for bit
+    moduli = calculate_elastic_moduli(elastic_64)
+    assert all(modulus.shape == (3,) for modulus in moduli)
+    for system_idx in range(3):
+        single_moduli = calculate_elastic_moduli(elastic_64[system_idx])
+        for batched, single in zip(moduli, single_moduli, strict=True):
+            assert single.shape == ()
+            assert torch.equal(batched[system_idx], single)
+    # numpy input runs the same operations on the same values
+    np_moduli = calculate_elastic_moduli(elastic_64.cpu().numpy())
+    for from_numpy, from_tensor in zip(np_moduli, moduli, strict=True):
+        assert torch.equal(from_numpy, from_tensor.cpu())
+    with pytest.raises(ValueError, match=r"C must have shape \(\.\.\., 6, 6\)"):
+        calculate_elastic_moduli(elastic_64[:, :3, :3])
+
+    elastic_32 = calculate_elastic_tensor(
+        batch.to(dtype=torch.float32), lj_model, bravais_type=bravais_types
+    )
     assert elastic_32.dtype == torch.float32
     # float32 strains: 2.8e-8 max difference measured on entries up to 0.028 eV/A^3
-    torch.testing.assert_close(elastic_32.double(), elastic_64, rtol=0, atol=1e-7)
+    torch.testing.assert_close(elastic_32[0].double(), elastic_64[0], rtol=0, atol=1e-7)
+    with pytest.raises(ValueError, match="rank"):
+        calculate_elastic_tensor(
+            batch.to(dtype=torch.float32),
+            lj_model,
+            bravais_type=bravais_types,
+            max_strain_normal=1e-10,
+        )
+    with pytest.raises(ValueError, match="max_strain_shear"):
+        calculate_elastic_tensor(batch, lj_model, max_strain_shear=0)
+    with pytest.raises(ValueError, match="n_deform must be positive"):
+        calculate_elastic_tensor(batch, lj_model, n_deform=0)
+    with pytest.raises(ValueError, match="bravais_type must have 3 values, got 2"):
+        calculate_elastic_tensor(batch, lj_model, bravais_type=bravais_types[:2])
 
 
 @pytest.mark.parametrize(
@@ -219,6 +270,11 @@ def test_equation_matrices(bravais_type: BravaisType, expected: list[list[int]])
     # integer strains give exact integer entries
     actual = _equation_matrix(strains, bravais_type)
     torch.testing.assert_close(actual, expected_matrix, rtol=0, atol=0)
+    batch = torch.stack([strains, torch.zeros_like(strains), -strains])
+    expected_batch = torch.stack(
+        [expected_matrix, torch.zeros_like(expected_matrix), -expected_matrix]
+    )
+    assert torch.equal(_equation_matrix(batch, bravais_type), expected_batch)
 
 
 @pytest.mark.parametrize("bravais_type", list(BravaisType))
@@ -226,7 +282,7 @@ def test_get_elastic_coeffs_pressure_correction(
     cu_sim_state: ts.SimState, bravais_type: BravaisType
 ) -> None:
     """Test that the pressure correction is applied to the right elastic constants."""
-    pressure = torch.tensor(1.0, device=DEVICE, dtype=DTYPE)
+    pressure = torch.tensor(1.0, device=DEVICE, dtype=DTYPE, requires_grad=True)
     deformed_states = get_elementary_deformations(cu_sim_state, bravais_type=bravais_type)
     stresses = torch.zeros((len(deformed_states), 6), device=DEVICE, dtype=DTYPE)
 
@@ -241,7 +297,11 @@ def test_get_elastic_coeffs_pressure_correction(
     expected_correction[:3, :3] = -pressure
     expected_correction.diagonal().fill_(pressure)
 
-    torch.testing.assert_close(correction, expected_correction)
+    # Subtracting the fitted coefficients can cost a few ulps of the unit pressure.
+    torch.testing.assert_close(
+        correction, expected_correction, rtol=0, atol=8 * torch.finfo(DTYPE).eps
+    )
+    assert torch.autograd.grad(correction.trace(), pressure)[0].item() == 6
 
 
 @pytest.mark.parametrize("strains", [[0.005, 0.01], [-0.01, -0.005]])
@@ -339,7 +399,7 @@ def test_elastic_tensor_symmetries(
     assert get_bravais_type(state) == expected_bravais_type, "relaxed"
 
     C_symmetric, C_triclinic = (
-        calculate_elastic_tensor(state=state, model=mace_model, bravais_type=bravais)
+        calculate_elastic_tensor(state=state, model=mace_model, bravais_type=bravais)[0]
         * UnitConversion.eV_per_Ang3_to_GPa
         for bravais in (expected_bravais_type, BravaisType.TRICLINIC)
     )
@@ -358,17 +418,24 @@ def test_copper_elastic_properties(
     assert get_bravais_type(primitive) == BravaisType.TRICLINIC
 
     state = _relax(cu_sim_state, mace_model)
-    elastic_tensor = (
+    elastic_tensors = (
         calculate_elastic_tensor(
             state=state, model=mace_model, bravais_type=get_bravais_type(state)
         )
         * UnitConversion.eV_per_Ang3_to_GPa
     )
-    moduli = calculate_elastic_moduli(elastic_tensor)
-    bulk_modulus, shear_modulus, _, _ = moduli
+    elastic_tensor = elastic_tensors[0]
+    moduli = calculate_elastic_moduli(elastic_tensors)
+    assert all(modulus.shape == (state.n_systems,) for modulus in moduli)
+    bulk_modulus, shear_modulus = moduli.bulk[0].item(), moduli.shear[0].item()
     # array input gives the same moduli, up to float64 differences between devices
-    np_moduli = calculate_elastic_moduli(elastic_tensor.cpu().numpy())
-    assert np_moduli == pytest.approx(moduli, rel=1e-12, abs=0)
+    np_moduli = calculate_elastic_moduli(elastic_tensors.cpu().numpy())
+    torch.testing.assert_close(
+        torch.stack(tuple(np_moduli)), torch.stack(tuple(moduli)), rtol=1e-12, atol=0
+    )
+    # a single tensor gives 0-d moduli
+    single = calculate_elastic_moduli(elastic_tensor)
+    torch.testing.assert_close(single.bulk, moduli.bulk[0], rtol=1e-12, atol=0)
 
     expected_elastic_tensor = torch.tensor(
         [

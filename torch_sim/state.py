@@ -67,8 +67,11 @@ def coerce_prng(rng: PRNGLike, device: DeviceLikeType | None) -> torch.Generator
     Returns:
         A ``torch.Generator`` on *device*.
     """
+    device = torch.device("cpu" if device is None else device)
     if isinstance(rng, torch.Generator):
-        if rng.device == device:
+        # Resolve aliases only on a mismatch. "cuda" means the current GPU
+        # and "cpu:0" denotes the same device as "cpu".
+        if rng.device == device or rng.device == torch.empty(0, device=device).device:
             return rng
         # generator states are device-specific, so seed the new generator from a draw
         # of a copy of the old one, leaving the old one untouched
@@ -275,6 +278,8 @@ class SimState:
     _system_attributes: ClassVar[set[str]] = {"cell", "pbc", "group_idx"}
     _group_attributes: ClassVar[set[str]] = set()
     _global_attributes: ClassVar[set[str]] = {"_rng", "_model_output_keys"}
+    # per-system and per-group settings whose writes __setattr__ checks
+    _sized_attributes: ClassVar[dict[str, str]] = {}
 
     @property
     def rng(self) -> torch.Generator:
@@ -339,7 +344,53 @@ class SimState:
                 n_groups = _validate_group_idx(value, self.n_systems)
                 self._check_group_attributes(n_groups)
                 object.__setattr__(self, "_n_groups", n_groups)
+        elif name == "cell" and "_n_groups" in self.__dict__:
+            if not isinstance(value, torch.Tensor) or value.shape != self.cell.shape:
+                raise ValueError(f"New cell must have shape {self.cell.shape}")
+        elif (scope := self._sized_attributes.get(name)) and (
+            "_n_groups" in self.__dict__
+        ):
+            value = self._sized_value(name, value, scope)
         super().__setattr__(name, value)
+
+    def _sized_value(self, name: str, value: object, scope: str) -> object:
+        """Check a per-system or per-group tensor attribute written after init.
+
+        A scalar is broadcast like the value it replaces, and a tensor must have one
+        entry per system or group along its leading dim. Tensors keep their dtype.
+        Reads only shapes, so it doesn't synchronize with the device.
+        """
+        n_values = self.cell.shape[0] if scope == "per-system" else self.n_groups
+        old = self.__dict__.get(name)
+        if not isinstance(old, torch.Tensor):
+            if is_dataclass(value):  # e.g. a NoseHooverChain
+                for field in fields(value):
+                    tensor = getattr(value, field.name)
+                    if (
+                        isinstance(tensor, torch.Tensor)
+                        and tensor.ndim
+                        and len(tensor) != n_values
+                    ):
+                        raise ValueError(
+                            f"{name}.{field.name} must have {n_values} entries"
+                        )
+            return value
+        if isinstance(value, torch.Tensor):
+            value = value.to(old.device)
+        else:
+            value = torch.as_tensor(value, dtype=old.dtype, device=old.device)
+        if value.ndim == 0:
+            return value.expand_as(old).clone()
+        if len(value) != n_values:
+            raise ValueError(
+                f"{name} takes one value {scope.replace('-', ' ')}, so its leading dim "
+                f"must be {n_values}, got shape {tuple(value.shape)}"
+            )
+        if old.ndim == 1 and value.ndim > 1:
+            if value.numel() != n_values:
+                raise ValueError(f"{name} must have one scalar {scope.replace('-', ' ')}")
+            return value.reshape(n_values)
+        return value
 
     def __post_init__(self) -> None:  # noqa: C901
         """Initialize the SimState and validate the arguments."""
@@ -630,6 +681,12 @@ class SimState:
         validate_constraints(constraints, state=self)
         self._constraints = constraints
 
+    def _cell_transform(
+        self, old_cell: torch.Tensor, new_cell: torch.Tensor
+    ) -> torch.Tensor:
+        """Row-vector map that keeps fractional coordinates fixed under a cell change."""
+        return torch.linalg.solve(old_cell.mT, new_cell.mT)
+
     def set_cell(self, cell: torch.Tensor, *, scale_atoms: bool = False) -> None:
         """Set the unit cell of the system, optionally scaling atomic positions.
 
@@ -645,9 +702,9 @@ class SimState:
                 f"New cell must have shape {self.cell.shape}, got {cell.shape}"
             )
         if scale_atoms:
-            M = torch.linalg.solve(self.cell.mT, cell.mT)
+            transform = self._cell_transform(self.cell, cell)
             self.positions = torch.bmm(
-                self.positions.unsqueeze(1), M[self.system_idx]
+                self.positions.unsqueeze(1), transform[self.system_idx]
             ).squeeze(1)
 
         self.cell = cell
@@ -880,6 +937,13 @@ class SimState:
         for scope in SCOPE_SETS.values():
             merged = set().union(*(vars(base).get(scope, ()) for base in cls.__mro__))
             setattr(cls, scope, merged)
+        # Settings only: private caches such as MDState._model_stress may become None
+        cls._sized_attributes = {
+            name: scope
+            for scope in ("per-system", "per-group")
+            for name in getattr(cls, SCOPE_SETS[scope])
+            if name not in {"cell", "pbc", "group_idx"} and not name.startswith("_")
+        }
         cls._assert_no_tensor_attributes_can_be_none()
         cls._assert_all_attributes_have_defined_scope()
         super().__init_subclass__(**kwargs)
@@ -1073,7 +1137,8 @@ def detach_state_graph[T: SimState](state: T) -> T:
     """
     for attr_name, attr_value in state.attributes.items():
         if torch.is_tensor(attr_value) and attr_value.requires_grad:
-            setattr(state, attr_name, attr_value.detach())
+            # Only the graph changes, including for settings fixed at initialization.
+            vars(state)[attr_name] = attr_value.detach()
     return state
 
 
@@ -1414,6 +1479,18 @@ def _pop_states[T: SimState](state: T, pop_indices: torch.Tensor) -> tuple[T, li
     return _select_systems(state, keep_mask), popped
 
 
+def _atom_indices(state: SimState, system_indices: torch.Tensor) -> torch.Tensor:
+    """Atom indices of the selected systems in the requested order."""
+    n_atoms_per_system = state.n_atoms_per_system
+    first_atom = n_atoms_per_system.cumsum(0) - n_atoms_per_system
+    counts = n_atoms_per_system[system_indices]
+    # each selected atom's offset from its position in the output
+    shift = first_atom[system_indices] - (counts.cumsum(0) - counts)
+    atom_indices = torch.repeat_interleave(shift, counts)
+    atom_indices += torch.arange(len(atom_indices), device=state.device)
+    return atom_indices
+
+
 def _slice_state[T: SimState](state: T, system_indices: torch.Tensor) -> T:
     """Copy the given systems as a new state, in the order of ``system_indices``.
 
@@ -1422,15 +1499,7 @@ def _slice_state[T: SimState](state: T, system_indices: torch.Tensor) -> T:
     if len(system_indices) == 0:
         raise ValueError("system_indices cannot be empty")
 
-    # Build atom indices in requested order (preserves system_indices order)
-    n_atoms_per_system = state.n_atoms_per_system
-    first_atom = n_atoms_per_system.cumsum(0) - n_atoms_per_system
-    counts = n_atoms_per_system[system_indices]
-    # each selected atom's offset from its position in the output
-    shift = first_atom[system_indices] - (counts.cumsum(0) - counts)
-    atom_indices = torch.repeat_interleave(shift, counts)
-    atom_indices += torch.arange(len(atom_indices), device=state.device)
-
+    atom_indices = _atom_indices(state, system_indices)
     filtered_attrs = _filter_attrs_by_index(state, atom_indices, system_indices)
     return type(state)(**filtered_attrs)
 

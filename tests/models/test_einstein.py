@@ -1,0 +1,140 @@
+"""Analytic oscillator tests including finite periodic domains."""
+
+import math
+
+import pytest
+import torch
+from ase import Atoms
+
+import torch_sim as ts
+from torch_sim.constraints import FixAtoms
+from torch_sim.models.einstein import EinsteinModel
+from torch_sim.units import MetalUnits
+
+
+@pytest.fixture
+def sites() -> ts.SimState:
+    """Two unequal masses in a periodic cell."""
+    atoms = Atoms(
+        "HHe", positions=[[0.1, 0, 0], [1, 0, 0]], masses=[1, 2], cell=[10] * 3, pbc=True
+    )
+    state = ts.initialize_state(atoms, dtype=torch.float64)
+    state.rng = 42
+    return state
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_einstein_oscillators(
+    sites: ts.SimState, monkeypatch: pytest.MonkeyPatch, *, batched: bool
+) -> None:
+    """Compare energies and forces with explicit springs and the energy gradient."""
+    state = ts.concatenate_states([sites, sites]) if batched else sites
+    positions = state.positions
+    frequencies = positions.new_tensor([1, 2]).repeat(state.n_systems)
+    shifts = positions.new_tensor([1, -3])[: state.n_systems]
+    model = EinsteinModel(state, frequencies.requires_grad_(), reference_energy=shifts)
+    assert not any(buffer.requires_grad for buffer in model.buffers())
+    # Dataclass models may be unhashable. Inspect the flag directly.
+    monkeypatch.setattr(EinsteinModel, "__hash__", None)
+    with pytest.raises(ValueError, match="original system order"):
+        ts.optimize(
+            state, model, optimizer=ts.Optimizer.fire, max_steps=0, autobatcher=True
+        )
+    if batched:
+        with pytest.raises(ValueError, match="original system order"):
+            ts.integrate(
+                state,
+                model,
+                integrator=ts.Integrator.nvt_langevin,
+                n_steps=1,
+                timestep=0.001,
+                temperature=300,
+                autobatcher=True,
+            )
+    assert model.device == state.device
+    assert model.dtype == state.dtype
+    assert model.compute_forces
+    assert not model.compute_stress
+    assert torch.equal(model.reference_energy, shifts)
+    assert torch.equal(model.frequencies, frequencies)
+    positions[:2, 0] = positions.new_tensor([9.9, 1.5])
+    if batched:
+        positions[2, 1] = -1
+    positions.requires_grad_()
+    result = model(state)
+    expected = positions.new_tensor([2.02, -2.5])[: state.n_systems]
+    forces = positions.new_tensor([[0.2, 0, 0], [-4, 0, 0], [0, 1, 0], [0, 0, 0]])
+    torch.testing.assert_close(result["energy"], expected, atol=2e-15, rtol=0)
+    torch.testing.assert_close(
+        result["forces"], forces[: state.n_atoms], atol=2e-15, rtol=0
+    )
+    (gradient,) = torch.autograd.grad(result["energy"].sum(), positions)
+    assert torch.equal(result["forces"], -gradient)
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+def test_einstein_free_energy_and_sampling(sites: ts.SimState, *, periodic: bool) -> None:
+    """The sampler and partition function use the same truncated normal."""
+    sites.cell *= 0.02
+    sites.pbc[:] = periodic
+    state = ts.concatenate_states([sites, sites])
+    model = EinsteinModel(state, 1.0, reference_energy=1.0, compute_forces=False)
+    assert set(model(state)) == {"energy"}
+    thermal = 300 * MetalUnits.temperature
+    # ħ in eV ps using the constants of this project's metal units.
+    hbar = 6.626070040e-34 / (2 * math.pi * 1.6021766208e-19 * 1e-12)
+    expected = 1 + 6 * thermal * math.log(hbar * MetalUnits.time / thermal)
+    if periodic:
+        expected -= (
+            3
+            * thermal
+            * sum(
+                math.log(math.erf(0.1 * math.sqrt(mass / (2 * thermal))))
+                for mass in (1, 2)
+            )
+        )
+    value = model.free_energy(300)
+    torch.testing.assert_close(
+        value, state.positions.new_full((2,), expected), atol=1e-15, rtol=0
+    )
+    assert (model.free_energy(10000) < value).all()
+    sample = model.sample(state, 300)
+    assert isinstance(sample, ts.SimState)
+    assert sample.positions.shape == state.positions.shape
+    assert sample.device == state.device
+    assert sample.dtype == state.dtype
+    assert sample.positions.isfinite().all()
+    assert not torch.equal(sample.positions, state.positions)
+    assert torch.equal(sample.positions, model.sample(state, 300).positions)
+    assert torch.equal(state.positions, model.sites)
+    assert bool(((sample.positions - state.positions).abs() < 0.1).all()) == periodic
+
+
+@pytest.mark.parametrize("frequency", [0.0, -1.0, math.nan, math.inf, torch.ones(3)])
+def test_invalid_frequencies(sites: ts.SimState, frequency: float | torch.Tensor) -> None:
+    """Reject invalid or incorrectly sized spring inputs."""
+    with pytest.raises(ValueError, match="frequencies"):
+        EinsteinModel(sites, frequency)
+
+
+def test_fixed_reference(sites: ts.SimState) -> None:
+    """Reject layout changes and uncontrolled approximations in a skew box."""
+    sites.cell[0, 0, 1] = 2
+    model = EinsteinModel(sites, 0.01)
+    with pytest.raises(ValueError, match="Skew"):
+        model.free_energy(300)
+    assert EinsteinModel(sites, 1).free_energy(300).isfinite().all()
+    sites.pbc[0, 1:] = False
+    partial = EinsteinModel(sites, 0.01).float()
+    sample = partial.sample(sites.to(sites.device, torch.float32), 300)
+    assert sample.dtype == partial.dtype == torch.float32
+    assert (sample.positions[:, 0] - partial.sites[:, 0]).abs().max() < 5
+    sites.masses[0] += 1
+    with pytest.raises(ValueError, match="layout"):
+        model(sites)
+    unconstrained = EinsteinModel(sites, 1)
+    sites.constraints = FixAtoms(atom_idx=[0])
+    with pytest.raises(ValueError, match="unconstrained"):
+        unconstrained.sample(sites, 300)
+    with pytest.raises(ValueError, match="unconstrained"):
+        EinsteinModel(sites, 1)

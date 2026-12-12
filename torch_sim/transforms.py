@@ -274,6 +274,89 @@ def minimum_image_displacement(
     return mic_dr
 
 
+def minimum_image_displacement_batched(
+    dr: torch.Tensor,
+    cell: torch.Tensor,
+    system_idx: torch.Tensor,
+    *,
+    pbc: bool | torch.Tensor = True,
+) -> torch.Tensor:
+    """Return shortest displacements for a batch of orthogonal or reduced cells.
+
+    Args:
+        dr: Cartesian displacements [n_atoms, ..., 3].
+        cell: Cell vectors as columns [n_systems, 3, 3]. Periodic columns
+            must be independent. Reduce highly skewed cells first.
+        system_idx: System of each atom [n_atoms], covering every cell.
+        pbc: Shared flag, three flags or a mask [n_systems, 3].
+
+    Returns:
+        Displacements with the same shape as the input. As in
+        :func:`minimum_image_displacement`, ties favor the rounded image.
+    """
+    if not dr.is_floating_point() or not cell.is_floating_point():
+        raise TypeError("Displacements and cells must be floating point")
+    if cell.ndim != 3 or cell.shape[1:] != (3, 3) or dr.ndim < 2 or dr.shape[-1] != 3:
+        raise ValueError("Expected dr [n_atoms, ..., 3] and cell [n_systems, 3, 3]")
+    if (
+        system_idx.dtype not in {torch.int32, torch.int64}
+        or system_idx.device != dr.device
+    ):
+        raise TypeError("system_idx must contain integer indices on the dr device")
+    if system_idx.shape != dr.shape[:1] or not torch.equal(
+        torch.unique(system_idx), torch.arange(len(cell), device=dr.device)
+    ):
+        raise ValueError("system_idx must assign every atom and cover every cell")
+    periodic = torch.as_tensor(pbc, device=dr.device)
+    if periodic.dtype != torch.bool or periodic.shape not in {(), (3,), (len(cell), 3)}:
+        raise ValueError("pbc must be a bool or a boolean mask [3] or [n_systems, 3]")
+    periodic = periodic.expand(len(cell), 3)
+    basis, dual, shifts = _periodic_geometry(cell.to(dr), periodic)
+    return _wrap_displacements(dr, system_idx, basis, dual, shifts)
+
+
+def _periodic_geometry(
+    cell: torch.Tensor, periodic: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Periodic columns, their duals and the neighboring shifts for reduced cells."""
+    basis = cell * periodic[:, None, :]
+    # Project onto the periodic subspace. An inactive column may be zero or
+    # tilted, and must never affect how many images a displacement crosses.
+    gram = basis.mT @ basis
+    # Use the same inverse as the single-cell path for fully periodic boxes.
+    # Forming normal equations can move a half-cell tie across the rounding boundary.
+    full = periodic.all(dim=1)[:, None, None]
+    identity = torch.eye(3, device=cell.device, dtype=cell.dtype)
+    dual = torch.linalg.solve(
+        torch.where(full, basis, gram + torch.diag_embed((~periodic).to(cell))),
+        torch.where(full, identity, basis.mT),
+    )
+    diagonal = torch.diag_embed(gram.diagonal(dim1=-2, dim2=-1))
+    if torch.equal(gram, diagonal):
+        return basis, dual, None
+    offsets = cell.new_tensor([0, -1, 1])
+    grid = torch.cartesian_prod(offsets, offsets, offsets)
+    return basis, dual, grid @ basis.mT
+
+
+def _wrap_displacements(
+    dr: torch.Tensor,
+    system_idx: torch.Tensor,
+    basis: torch.Tensor,
+    dual: torch.Tensor,
+    shifts: torch.Tensor | None,
+) -> torch.Tensor:
+    """Apply one precomputed periodic geometry to each system."""
+    flat = dr.reshape(len(dr), -1, 3)
+    images = (flat @ dual.mT[system_idx]).round()
+    wrapped = flat - images @ basis.mT[system_idx]
+    if shifts is None:
+        return wrapped.reshape_as(dr)
+    candidates = wrapped[:, :, None] + shifts[system_idx, None]
+    nearest = candidates.square().sum(-1).argmin(-1, keepdim=True)
+    return candidates.gather(2, nearest[..., None].expand(-1, -1, -1, 3)).reshape_as(dr)
+
+
 def get_pair_displacements(
     *,
     positions: torch.Tensor,

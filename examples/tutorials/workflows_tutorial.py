@@ -208,18 +208,18 @@ for step in range(300):
 # %% [markdown]
 """
 `get_bravais_type` detects the lattice symmetry, which determines how many independent
-strain patterns `calculate_elastic_tensor` has to apply. The resulting 6x6 tensor in
-Voigt notation is converted from eV/Å³ to GPa.
+strain patterns `calculate_elastic_tensor` has to apply. It returns one 6x6 tensor in
+Voigt notation per system of the state, converted here from eV/Å³ to GPa.
 """
 
 # %%
 bravais_type = ts.elastic.get_bravais_type(state)
 print(f"Bravais lattice type: {bravais_type}")
 
-elastic_tensor = ts.elastic.calculate_elastic_tensor(
+elastic_tensors = ts.elastic.calculate_elastic_tensor(
     state=state, model=model, bravais_type=bravais_type
 )
-elastic_tensor = elastic_tensor * unit_conv.eV_per_Ang3_to_GPa
+elastic_tensor = elastic_tensors[0] * unit_conv.eV_per_Ang3_to_GPa
 
 print("Elastic tensor (GPa):")
 print(

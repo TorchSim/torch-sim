@@ -16,6 +16,7 @@ from torch_sim.integrators.npt import (
     NPTNoseHooverIsotropicState,
 )
 from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
+from torch_sim.models.interface import ModelInterface
 from torch_sim.monte_carlo import SwapMCState
 from torch_sim.optimizers.state import BFGSState, FireState, LBFGSState, OptimState
 from torch_sim.state import (
@@ -26,6 +27,24 @@ from torch_sim.state import (
     coerce_prng,
     get_attrs_for_scope,
 )
+
+
+def _fire_settings(n_groups: int, **tensor_kwargs: typing.Any) -> dict[str, typing.Any]:
+    """The settings a hand-built FireState needs, as fire_init defaults them."""
+    defaults = {
+        "dt_max": 1.0,
+        "n_min": 5.0,
+        "f_inc": 1.1,
+        "f_dec": 0.5,
+        "alpha_start": 0.1,
+        "f_alpha": 0.99,
+        "max_step": 0.2,
+    }
+    settings: dict[str, typing.Any] = {
+        name: torch.full((n_groups,), value, **tensor_kwargs)
+        for name, value in defaults.items()
+    }
+    return settings | {"fire_flavor": "ase_fire"}
 
 
 def test_get_attrs_for_scope(si_sim_state: SimState) -> None:
@@ -161,6 +180,7 @@ def test_slice_remaps_group_idx(
         dt=torch.tensor([10.0, 20.0], device=triple.device, dtype=triple.dtype),
         alpha=torch.tensor([0.1, 0.2], device=triple.device, dtype=triple.dtype),
         n_pos=torch.tensor([1, 2], device=triple.device, dtype=torch.int32),
+        **_fire_settings(2, device=triple.device, dtype=triple.dtype),
     )
     reordered = fire_triple[[2, 0]]
     assert torch.equal(
@@ -195,6 +215,7 @@ def test_slice_system_range_matches_indexing(
         dt=torch.arange(3, device=device, dtype=dtype),
         alpha=torch.arange(3, device=device, dtype=dtype),
         n_pos=torch.arange(3, device=device, dtype=torch.int32),
+        **_fire_settings(3, device=device, dtype=dtype),
         group_idx=torch.tensor([0, 1, 1, 2, 2], device=device),
         charges=torch.randn(n_atoms, device=device, dtype=dtype),
         dipole=torch.randn(n_systems, 3, device=device, dtype=dtype),
@@ -256,6 +277,7 @@ def test_group_idx_setter_validates_and_rejects_mismatched_group_attrs(
         dt=torch.tensor([0.1, 0.1], device=state.device, dtype=state.dtype),
         alpha=torch.tensor([0.1, 0.1], device=state.device, dtype=state.dtype),
         n_pos=torch.zeros(2, device=state.device, dtype=torch.int32),
+        **_fire_settings(2, device=state.device, dtype=state.dtype),
     )
     with pytest.raises(
         ValueError, match=r"Group attribute '.*' leading dim must be n_groups=1, got 2"
@@ -701,6 +723,8 @@ def test_cell_vector_properties(
     setattr(state, prop, to_prop(new_cell))
     assert torch.equal(getattr(state, cell_attr), new_cell)
     assert torch.equal(getattr(state, prop), to_prop(new_cell))
+    with pytest.raises(ValueError, match=cell_attr):
+        setattr(state, prop, new_cell.expand(2, 3, 3))
 
 
 _EYE = torch.eye(3)
@@ -885,13 +909,30 @@ def test_rng_concat_and_split(si_sim_state: SimState) -> None:
 
 
 def test_coerce_prng_none() -> None:
-    """None seed draws a new seed from torch's global generator each time."""
+    """Draw fresh seeds from the global generator and reuse same-device generators."""
     torch.manual_seed(1)
     gen = coerce_prng(None, device=DEVICE)
     assert isinstance(gen, torch.Generator)
     assert gen.initial_seed() != coerce_prng(None, device=DEVICE).initial_seed()
     torch.manual_seed(1)
     assert coerce_prng(None, device=DEVICE).initial_seed() == gen.initial_seed()
+    # a generator on the requested device is kept, however the device is spelled
+    for device in (DEVICE, str(DEVICE), DEVICE.type):
+        assert coerce_prng(gen, device=device) is gen
+    cpu = torch.Generator()
+    assert coerce_prng(cpu, "cpu:0") is cpu
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+def test_coerce_prng_current_cuda_device() -> None:
+    """An unindexed CUDA target follows the current GPU without advancing the source."""
+    source = torch.Generator(device="cuda:0").manual_seed(7)
+    before = source.get_state()
+    with torch.cuda.device(1):
+        target = coerce_prng(source, "cuda")
+        assert target.device == torch.device("cuda:1")
+        assert coerce_prng(target, "cuda") is target
+    assert torch.equal(source.get_state(), before)
 
 
 def _make_nhc(n_systems: int = 1, chain_length: int = 3) -> NoseHooverChain:
@@ -916,13 +957,6 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
         "forces": torch.zeros(n_atoms, 3),
         "energy": torch.zeros(1),
         "stress": torch.zeros(1, 3, 3),
-    }
-    prev = {
-        "prev_forces": torch.zeros(n_atoms, 3),
-        "prev_positions": torch.zeros(n_atoms, 3),
-        "alpha": torch.ones(1),
-        "n_iter": torch.zeros(1, dtype=torch.int32),
-        "max_atoms": torch.tensor([n_atoms]),
     }
     kwargs_by_cls: dict[type[SimState], dict[str, typing.Any]] = {
         SimState: {},
@@ -957,20 +991,23 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
             "dt": torch.tensor([0.01]),
             "alpha": torch.tensor([0.1]),
             "n_pos": torch.tensor([0]),
-        },
+        }
+        | _fire_settings(1),
         BFGSState: optim
-        | prev
         | {
             "hessian": torch.eye(n_atoms * 3).unsqueeze(0),
+            "alpha": torch.ones(1),
             "max_step": torch.tensor([0.2]),
-            "atom_idx_in_system": torch.arange(n_atoms),
         },
         LBFGSState: optim
-        | prev
         | {
             "s_history": torch.zeros(1, history, n_atoms, 3),
             "y_history": torch.zeros(1, history, n_atoms, 3),
             "step_size": torch.tensor([0.1]),
+            "alpha": torch.ones(1),
+            "max_step": torch.tensor([0.2]),
+            "max_history": history,
+            "curvature_eps": 1e-12,
         },
         SwapMCState: {
             "energy": torch.zeros(1),
@@ -1061,3 +1098,37 @@ def test_single_atom_system_extras_stay_per_system(via: str) -> None:
     assert set(o_atom.atom_extras) == {"custom"}
     info = o_atom.to_atoms(system_extras_map={"charge": "charge", "spin": "spin"})[0].info
     assert info == {"charge": 0.0, "spin": 3.0}
+
+
+@pytest.mark.parametrize(
+    ("init_fn", "scope"), [(ts.fire_init, "per group"), (ts.lbfgs_init, "per system")]
+)
+def test_setting_a_sized_attribute_broadcasts_scalars_and_checks_length(
+    ar_double_sim_state: ts.SimState,
+    lj_model: ModelInterface,
+    init_fn: typing.Callable[..., ts.OptimState],
+    scope: str,
+) -> None:
+    """state.max_step = 0.1 sets it for every group or system, a wrong length raises."""
+    state = init_fn(ar_double_sim_state, lj_model)
+    n_values = len(state.max_step)
+    assert n_values == 2
+    for value in (0.1, torch.tensor(0.1, dtype=state.dtype)):
+        state.max_step = value
+        assert state.max_step.dtype == state.dtype
+        assert state.max_step.tolist() == [0.1] * n_values
+    for wrong in (torch.full((1,), 0.1), torch.full((3,), 0.1), [0.1, 0.2, 0.3]):
+        with pytest.raises(
+            ValueError, match=f"max_step takes one value {scope}, so its leading dim"
+        ):
+            state.max_step = wrong
+    column = torch.tensor([[0.1], [0.2]], dtype=state.dtype)
+    for right in ([0.1, 0.2], column.flatten(), column):
+        state.max_step = right
+        assert state.max_step.tolist() == [0.1, 0.2]
+    with pytest.raises(ValueError, match="max_step"):
+        state.max_step = column.expand(2, 2)
+    # A meta tensor stands in for a non-CPU destination without requiring a GPU.
+    target = type(state).from_state(state, max_step=state.max_step.to("meta"))
+    target.max_step = column.flatten()
+    assert target.max_step.device.type == "meta"
