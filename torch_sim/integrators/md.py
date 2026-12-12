@@ -9,7 +9,7 @@ from torch_sim._duecredit import dcite
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.quantities import calc_kinetic_energy, calc_kT
-from torch_sim.state import SimState
+from torch_sim.state import DEFERRED, SimState
 from torch_sim.units import MetalUnits, UnitAnnotation
 
 
@@ -40,14 +40,26 @@ class MDState(SimState):
     momenta: torch.Tensor
     energy: torch.Tensor
     forces: torch.Tensor
+    _model_stress: torch.Tensor = DEFERRED
 
     _atom_attributes: ClassVar[set[str]] = {"momenta", "forces"}
-    _system_attributes: ClassVar[set[str]] = {"energy"}
+    _system_attributes: ClassVar[set[str]] = {"energy", "_model_stress"}
     # Whether the dynamics conserve each system's total momentum, so its momenta
     # start without center-of-mass motion and temperatures skip those 3 DOF (see
     # ``sample_momenta`` and ``momentum_conserving_dof``). False for Langevin, whose
     # noise thermalizes the center-of-mass motion.
     momentum_conserving: ClassVar[bool] = False
+
+    def store_model_extras(self, model_output: dict[str, torch.Tensor]) -> None:
+        """Retain stress for reporting when the integrator does not store it."""
+        super().store_model_extras(model_output)
+        # A state continued from NVT may have a cached stress even after a switch
+        # to NPT, or to a model which no longer computes stress.
+        self._model_stress = (
+            DEFERRED
+            if "stress" in self.__dataclass_fields__
+            else model_output.get("stress", DEFERRED)
+        )
 
     @property
     def velocities(self) -> torch.Tensor:

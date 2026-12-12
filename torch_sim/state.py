@@ -247,6 +247,7 @@ class SimState:
     _system_extras: dict[str, torch.Tensor] = field(default_factory=dict)
     _atom_extras: dict[str, torch.Tensor] = field(default_factory=dict)
     _rng: PRNGLike = field(default=None, repr=False)
+    _model_output_keys: frozenset[str] = field(default=frozenset(), repr=False)
 
     if TYPE_CHECKING:
 
@@ -273,7 +274,7 @@ class SimState:
     }
     _system_attributes: ClassVar[set[str]] = {"cell", "pbc", "group_idx"}
     _group_attributes: ClassVar[set[str]] = set()
-    _global_attributes: ClassVar[set[str]] = {"_rng"}
+    _global_attributes: ClassVar[set[str]] = {"_rng", "_model_output_keys"}
 
     @property
     def rng(self) -> torch.Generator:
@@ -466,6 +467,27 @@ class SimState:
         """Check if an extras key exists."""
         return key in self._system_extras or key in self._atom_extras
 
+    @property
+    def model_outputs(self) -> dict[str, torch.Tensor]:
+        """Per-atom and per-system predictions retained from the latest evaluation.
+
+        Input extras and predictions from earlier calls are excluded. Values share
+        storage with the state. Optimizers retain the original forces before
+        projection, and constant-volume MD can report stress without using it.
+        """
+        outputs = {}
+        for key in self._model_output_keys:
+            if key in _CANONICAL_MODEL_KEYS:
+                # The raw prediction can differ from the field used for stepping.
+                value = self.__dict__.get(f"_model_{key}")
+                if value is None:
+                    value = self.__dict__.get(key)
+            else:
+                value = self._atom_extras.get(key, self._system_extras.get(key))
+            if value is not None:
+                outputs[key] = value
+        return outputs
+
     def store_model_extras(self, model_output: dict[str, torch.Tensor]) -> None:
         """Store non-canonical model outputs into state extras (in-place).
 
@@ -482,15 +504,23 @@ class SimState:
         Args:
             model_output: Full dict returned by ``model.forward()``.
         """
+        keys = set()
         for key, val in model_output.items():
-            if key in _CANONICAL_MODEL_KEYS:
-                continue
             if not isinstance(val, torch.Tensor) or val.ndim == 0:
                 continue
+            if key in _CANONICAL_MODEL_KEYS:
+                keys.add(key)
+                continue
             if _is_atom_extra(key, val.shape[0], self.n_atoms, self.n_systems):
+                self._system_extras.pop(key, None)
                 self._atom_extras[key] = val
             elif val.shape[0] == self.n_systems:
+                self._atom_extras.pop(key, None)
                 self._system_extras[key] = val
+            else:
+                continue
+            keys.add(key)
+        self._model_output_keys = frozenset(keys)
 
     @property
     def wrap_positions(self) -> torch.Tensor:
@@ -1451,6 +1481,9 @@ def _pad_optimizer_tensors(
 
 def _shared_setting(attr_name: str, values: Sequence[Any]) -> Any:
     """The setting all states to concatenate share, raising if they disagree on it."""
+    if attr_name == "_model_output_keys":
+        # A prediction is reportable only when every system has a current value.
+        return values[0].intersection(*values[1:])
     for value in values[1:]:
         same = (
             torch.equal(value, values[0])
@@ -1546,6 +1579,8 @@ def concatenate_states[T: SimState](  # noqa: C901
     has_cell_dofs = "cell_positions" in getattr(first_state, SCOPE_SETS["per-system"])
 
     for prop, tensors in per_system_tensors.items():
+        if prop == "_model_stress" and any(value is None for value in tensors):
+            continue  # optional stress cache, absent when any model omitted stress
         if isinstance(tensors[0], torch.Tensor):
             if prop in padded_attrs:
                 padded = _pad_optimizer_tensors(tensors, has_cell_dofs=has_cell_dofs)

@@ -114,16 +114,20 @@ class TestExtras:
         """Tensors with leading dim == n_systems go into system_extras."""
         state = si_double_sim_state.clone()
         dipole = torch.randn(state.n_systems, 3)
+        state.atom_extras["dipole"] = torch.zeros(state.n_atoms, 3)
         state.store_model_extras(
             {"energy": torch.randn(state.n_systems), "dipole": dipole}
         )
         assert torch.equal(state.dipole, dipole)
+        assert "dipole" not in state.atom_extras
+        assert state.model_outputs["dipole"] is dipole
 
     def test_store_model_extras_per_atom(self, si_double_sim_state: ts.SimState) -> None:
         """Tensors with leading dim == n_atoms go into atom_extras."""
         state = si_double_sim_state.clone()
         charges = torch.randn(state.n_atoms)
         density = torch.randn(state.n_atoms, 8)
+        state.system_extras["charges"] = torch.zeros(state.n_systems)
         state.store_model_extras(
             {
                 "energy": torch.randn(state.n_systems),
@@ -132,6 +136,8 @@ class TestExtras:
             }
         )
         assert torch.equal(state.charges, charges)
+        assert "charges" not in state.system_extras
+        assert state.model_outputs["charges"] is charges
         assert state.density_coefficients.shape == (state.n_atoms, 8)
 
     def test_store_model_extras_skips_scalars(

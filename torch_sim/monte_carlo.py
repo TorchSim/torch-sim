@@ -250,19 +250,24 @@ def swap_mc_step[T: SwapMCState](
 
     atom_accepted = accepted[state.system_idx]
     state.energy = keep_accepted(energies_new, energies_old, accepted)
-    # states that store forces or stress, e.g. hybrid MD states, keep them current
-    for key, mask in (("forces", atom_accepted), ("stress", accepted)):
-        if key in model_output and hasattr(state, key):
-            old = getattr(state, key)
-            setattr(state, key, keep_accepted(model_output[key], old, mask))
-    old_extras = [dict(state._atom_extras), dict(state._system_extras)]  # noqa: SLF001
-    state.store_model_extras(model_output)
-    new_extras = [state._atom_extras, state._system_extras]  # noqa: SLF001
-    for extras, old, mask in zip(
-        new_extras, old_extras, (atom_accepted, accepted), strict=True
-    ):
-        for key, new in extras.items():
-            if key in old:
-                extras[key] = keep_accepted(new, old[key], mask)
+    # Mask before caching. Hybrid NVT states retain stress for reporting even
+    # though they have no public stress field.
+    previous = state.model_outputs
+    retained = {"energy": state.energy}
+    for key, new in model_output.items():
+        if key == "energy" or not isinstance(new, torch.Tensor) or not new.ndim:
+            continue
+        stored = key in {"forces", "stress"} and key in state.__dataclass_fields__
+        old = getattr(state, key) if stored else previous.get(key)
+        if old is None or old.shape != new.shape:
+            if rejected_swaps.numel():
+                continue  # no prediction for the rejected systems
+            retained[key] = new
+        else:
+            mask = atom_accepted if new.shape[0] == state.n_atoms else accepted
+            retained[key] = keep_accepted(new, old, mask)
+        if stored:
+            setattr(state, key, retained[key])
+    state.store_model_extras(retained)
 
     return state

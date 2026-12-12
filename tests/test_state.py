@@ -37,7 +37,8 @@ def test_get_attrs_for_scope(si_sim_state: SimState) -> None:
     per_group_attrs = dict(get_attrs_for_scope(si_sim_state, "per-group"))
     assert set(per_group_attrs) == set()
     global_attrs = dict(get_attrs_for_scope(si_sim_state, "global"))
-    assert set(global_attrs) == {"_rng"}
+    assert set(global_attrs) == {"_rng", "_model_output_keys"}
+    assert global_attrs["_model_output_keys"] == frozenset()
 
 
 def test_mixed_pbc_batch_operations(
@@ -413,6 +414,23 @@ def test_concatenate_states(
     assert concatenated.n_systems == len(systems)
     for sys_idx, system in enumerate(systems):
         assert torch.equal(concatenated[sys_idx].positions, system.positions)
+
+
+@pytest.mark.parametrize("stress_idx", [0, 1])
+def test_concatenate_model_predictions(si_sim_state: SimState, stress_idx: int) -> None:
+    """Only predictions shared across the full batch can be reported."""
+    zeros = torch.zeros_like(si_sim_state.positions)
+    state = MDState.from_state(
+        si_sim_state, momenta=zeros, forces=zeros, energy=zeros[:1, 0]
+    )
+    outputs = {"forces": zeros, "energy": state.energy}
+    state.store_model_extras(outputs)
+    states = [state, state.clone()]
+    states[stress_idx].store_model_extras({**outputs, "stress": state.cell})
+    assert "stress" in states[stress_idx].model_outputs
+    batch = ts.concatenate_states(states)
+    assert set(batch.model_outputs) == {"forces", "energy"}
+    assert torch.equal(batch.model_outputs["forces"], torch.cat([zeros, zeros]))
 
 
 def test_concatenate_states_rejects_mixed_types(si_sim_state: SimState) -> None:
