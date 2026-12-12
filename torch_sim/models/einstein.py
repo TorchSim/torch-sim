@@ -26,14 +26,15 @@ def thermal_energy(temperature: float) -> float:
     return temperature * MetalUnits.temperature
 
 
+_LAYOUT = ("masses", "system_idx", "atomic_numbers", "cell", "pbc")
+
+
 class EinsteinModel(ModelInterface):
     """Independent 3D oscillators tied to labeled sites in a fixed cell.
 
-    The potential is a constant plus half the sum of mass times squared angular
-    frequency times squared minimum-image displacement. No stress, permutation
-    entropy or center-of-mass constraint is included. The reference defines the
-    system order, cells and masses for all subsequent evaluations. Do not
-    reorder equivalent sites or systems. Use the full fixed batch throughout.
+    Each site contributes ``mass * frequency² * displacement² / 2`` using
+    minimum images. Keep the full batch in its original order, including
+    equivalent sites. Cell, masses and reference positions stay fixed.
 
     For orthogonal cells, the configurational integral and sampler use the same
     finite periodic intervals as the potential. For reduced skew cells the
@@ -65,14 +66,10 @@ class EinsteinModel(ModelInterface):
         reference_energy: float | torch.Tensor = 0.0,
         compute_forces: bool = True,
     ) -> None:
-        """Store the fixed reference and angular frequencies.
+        """Snapshot the sites, frequencies and optional energy offset in eV.
 
-        Args:
-            reference: Equilibrium positions and masses, one or more systems.
-            frequencies: Positive angular frequency in inverse internal time
-                units, shared or one per atom. Divide rad/ps by MetalUnits.time.
-            reference_energy: Constant shift in eV, shared or per system.
-            compute_forces: Include restoring forces in eV/Å.
+        Frequencies are shared or per atom in inverse internal time units
+        (divide rad/ps by MetalUnits.time). Offsets are shared or per system.
         """
         super().__init__()
         self._compute_forces, self._compute_stress = compute_forces, False
@@ -81,13 +78,10 @@ class EinsteinModel(ModelInterface):
             raise ValueError("The Einstein reference requires unconstrained atoms")
         if not ((reference.masses > 0) & torch.isfinite(reference.masses)).all():
             raise ValueError("masses must be finite and positive")
-        if (
-            not reference.positions.isfinite().all()
-            or not reference.cell.isfinite().all()
-        ):
+        if not (reference.positions.isfinite().all() and reference.cell.isfinite().all()):
             raise ValueError("Reference positions and cells must be finite")
-        for name in ("masses", "system_idx", "atomic_numbers", "cell", "pbc"):
-            self.register_buffer(name, getattr(reference, name).clone())
+        for name in _LAYOUT:
+            self.register_buffer(name, getattr(reference, name).detach().clone())
         self.register_buffer("sites", reference.positions.detach().clone())
         basis, dual, shifts = _periodic_geometry(self.cell.to(self.sites), self.pbc)
         self.register_buffer("_basis", basis)
@@ -111,7 +105,7 @@ class EinsteinModel(ModelInterface):
                 raise ValueError(
                     f"{name} must be finite and scalar or have shape ({count},)"
                 )
-            self.register_buffer(name, tensor.expand(count).clone())
+            self.register_buffer(name, tensor.detach().expand(count).clone())
         if (self.frequencies <= 0).any():
             raise ValueError("frequencies must be positive")
 
@@ -141,8 +135,7 @@ class EinsteinModel(ModelInterface):
         if state.device != self.device or state.dtype != self.dtype:
             raise ValueError("State and Einstein reference must share device and dtype")
         if any(
-            not torch.equal(getattr(state, name), getattr(self, name))
-            for name in ("system_idx", "atomic_numbers", "cell", "pbc", "masses")
+            not torch.equal(getattr(state, name), getattr(self, name)) for name in _LAYOUT
         ):
             raise ValueError("State layout differs from the fixed Einstein reference")
 

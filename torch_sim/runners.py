@@ -86,12 +86,11 @@ def _configure_reporter(
 
 def _require_reorderable_model(model: ModelInterface) -> None:
     """Reject order-dependent potentials before splitting or retiring systems."""
-    for component in model.modules():
-        if isinstance(component, ModelInterface) and component.requires_fixed_batch:
-            raise ValueError(
-                f"{type(component).__name__} depends on the original system order. "
-                "Disable autobatching or optimize systems individually."
-            )
+    if model.requires_fixed_batch:
+        raise ValueError(
+            f"{type(model).__name__} depends on the original system order. "
+            "Disable autobatching or optimize systems individually."
+        )
 
 
 def _configure_batches_iterator(

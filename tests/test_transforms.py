@@ -497,6 +497,20 @@ def test_minimum_image_displacement_batched(*, periodic: bool) -> None:
         )
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_half_box_tie(dtype: torch.dtype) -> None:
+    """Rounding 1.5 cells to two images must agree with the single-cell path."""
+    cell = torch.eye(3, dtype=dtype) * 5.26
+    dr = 1.5 * cell
+    expected = tst.minimum_image_displacement(dr=dr, cell=cell)
+    cells = torch.stack([cell, torch.zeros_like(cell)])
+    flags = torch.tensor([[True] * 3, [False] * 3])
+    actual = tst.minimum_image_displacement_batched(
+        dr.expand(2, -1, -1), cells, torch.arange(2), pbc=flags
+    )
+    assert torch.equal(actual, torch.stack([expected, dr]))
+
+
 def test_partial_periodic_displacements() -> None:
     """Open axes never contribute images, even in a tilted or missing box."""
     cells = torch.zeros(3, 3, 3, dtype=torch.float64)

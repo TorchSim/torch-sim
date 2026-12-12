@@ -24,13 +24,18 @@ def sites() -> ts.SimState:
 
 
 @pytest.mark.parametrize("batched", [False, True])
-def test_einstein_oscillators(sites: ts.SimState, *, batched: bool) -> None:
+def test_einstein_oscillators(
+    sites: ts.SimState, monkeypatch: pytest.MonkeyPatch, *, batched: bool
+) -> None:
     """Compare energies and forces with explicit springs and the energy gradient."""
     state = ts.concatenate_states([sites, sites]) if batched else sites
     positions = state.positions
     frequencies = positions.new_tensor([1, 2]).repeat(state.n_systems)
     shifts = positions.new_tensor([1, -3])[: state.n_systems]
-    model = EinsteinModel(state, frequencies, reference_energy=shifts)
+    model = EinsteinModel(state, frequencies.requires_grad_(), reference_energy=shifts)
+    assert not any(buffer.requires_grad for buffer in model.buffers())
+    # Dataclass models may be unhashable. Inspect the flag directly.
+    monkeypatch.setattr(EinsteinModel, "__hash__", None)
     with pytest.raises(ValueError, match="original system order"):
         ts.optimize(
             state, model, optimizer=ts.Optimizer.fire, max_steps=0, autobatcher=True

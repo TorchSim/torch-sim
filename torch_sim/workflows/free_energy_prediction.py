@@ -1,54 +1,46 @@
 """Classical, fixed-volume free energies relative to labeled Einstein sites.
 
-This short example illustrates the API for argon. Increase the sampling
-and equilibration times before using the estimate for a prediction::
+A short argon example. Increase sampling times before making predictions::
 
-    import torch
     from ase.build import bulk
     import torch_sim as ts
     from torch_sim.models.lennard_jones import LennardJonesModel
-    from torch_sim.workflows.free_energy_prediction import (
-        compute_einstein_frequencies_from_nvt,
-        run_switching_from_einstein,
-    )
+    from torch_sim.workflows import free_energy_prediction as free_energy
 
-    crystal = ts.initialize_state(
-        bulk("Ar", "fcc", a=5.26, cubic=True), dtype=torch.float64
-    )
-    crystal.rng = 42
     model = LennardJonesModel(sigma=3.405, epsilon=0.0104, cutoff=8.5)
-    omega = compute_einstein_frequencies_from_nvt(
+    atoms = bulk("Ar", "fcc", a=5.26, cubic=True)
+    crystal = ts.initialize_state(atoms, dtype=model.dtype)
+    crystal.rng = 42
+    omega = free_energy.compute_einstein_frequencies_from_nvt(
         crystal, model, 30, n_equilibration_steps=100, n_steps=200
     )
-    result = run_switching_from_einstein(
+    result = free_energy.run_switching_from_einstein(
         crystal, model, 30, frequencies=omega, n_steps=200, n_trajectories=4
     )
     per_atom = result.free_energy / crystal.n_atoms
 
-All estimators use total energies in eV. Normalize only the final answer.
-Check convergence with respect to the switching time, number of independent
-trajectories or equilibrium window spacing and sampling time. The crystal must
-stay in its solid basin. No indistinguishability, center-of-mass or finite-size
+Normalize total eV only after estimation. Check convergence in switching
+time, replica count, window spacing and sampling time. The crystal must stay
+in its solid basin. No indistinguishability, center-of-mass or finite-size
 corrections are applied.
 """
 
 import math
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.einstein import EinsteinModel, thermal_energy
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import (
-    SimState,
-    concatenate_states,
-    initialize_state,
-    require_full_pbc,
-)
+from torch_sim.state import SimState, concatenate_states, require_full_pbc
 from torch_sim.steered_md import (
     Schedule,
+    _check_finite,
     _langevin_units,
+    _MixedModel,
+    _sampling_state,
     _SamplingModel,
     run_steered_md,
     switching_path,
@@ -68,21 +60,19 @@ def compute_free_energy_jarzynski(work: torch.Tensor, temperature: float) -> tor
             "work must contain finite floating-point values for at least one trajectory"
         )
     # Shift before scaling so large negative absolute work cannot overflow.
+    if work.dtype in {torch.float16, torch.bfloat16}:
+        work = work.float()  # even a sum of ones can overflow float16
     minimum = work.amin(dim=0)
     log_sum = torch.logsumexp((minimum - work) / thermal, dim=0)
     return minimum - thermal * (log_sum - math.log(len(work)))
 
 
-def _crystal(system: SimState, model: ModelInterface, timestep: float) -> SimState:
+def _crystal(system: SimState, model: ModelInterface) -> SimState:
     """Validate the fixed system before constructing independent replicas."""
     if system.n_systems != 1 or system.constraints:
         raise ValueError("Expected one unconstrained crystal")
-    if not 0 < timestep < math.inf or not model.compute_forces:
-        raise ValueError("Require finite timestep > 0 and a model that computes forces")
     require_full_pbc(system, "Einstein crystal free energy")
-    return initialize_state(
-        system, torch.empty(0, device=model.device).device, model.dtype
-    )
+    return _sampling_state(system, model)
 
 
 def compute_einstein_frequencies_from_nvt(
@@ -104,7 +94,7 @@ def compute_einstein_frequencies_from_nvt(
         raise ValueError(
             "Require at least two atoms, n_steps >= 2 and n_equilibration_steps >= 0"
         )
-    crystal = _crystal(system, model, timestep)
+    crystal = _crystal(system, model)
     dt, thermal = _langevin_units(crystal, temperature, timestep)
     target = _SamplingModel(model)
     state = nvt_langevin_init(crystal, target, kT=thermal)
@@ -128,11 +118,14 @@ def _replicas(
     system: SimState, frequencies: float | torch.Tensor, count: int
 ) -> tuple[SimState, EinsteinModel]:
     """Repeat one reference and its site frequencies in the same order."""
-    reference = EinsteinModel(system, frequencies)
-    if count == 1:
-        return system, reference
-    batch = concatenate_states([system] * count)
-    return batch, EinsteinModel(batch, reference.frequencies.repeat(count))
+    if count > 1:
+        omega = torch.as_tensor(frequencies, dtype=system.dtype, device=system.device)
+        if omega.shape == (system.n_atoms,):
+            frequencies = omega.repeat(count)
+        elif omega.shape not in {(), (1,)}:
+            raise ValueError("frequencies must be scalar or one per site of one crystal")
+        system = concatenate_states([system] * count)
+    return system, EinsteinModel(system, frequencies)
 
 
 @dataclass(frozen=True)
@@ -165,10 +158,8 @@ class SwitchingResult:
         """Bidirectional estimate assuming equal dissipation in the two directions."""
         if self.reverse_work is None:
             return None
-        return (
-            self.reference_free_energy
-            + (self.forward_work.mean() - self.reverse_work.mean()) / 2
-        )
+        work_difference = self.forward_work.mean() - self.reverse_work.mean()
+        return self.reference_free_energy + work_difference / 2
 
 
 def run_switching_from_einstein(
@@ -196,18 +187,11 @@ def run_switching_from_einstein(
         raise ValueError(
             "n_trajectories and any requested n_equilibration_steps must be positive"
         )
-    crystal = _crystal(system, model, timestep)
+    crystal = _crystal(system, model)
     path = switching_path(n_steps, schedule, device=model.device, dtype=model.dtype)
     batch, reference = _replicas(crystal, frequencies, n_trajectories)
-    initial = reference.sample(batch, temperature)
-    forward = run_steered_md(
-        initial,
-        reference,
-        model,
-        lambdas=path,
-        temperature=temperature,
-        timestep=timestep,
-    )
+    switch = partial(run_steered_md, temperature=temperature, timestep=timestep)
+    forward = switch(reference.sample(batch, temperature), reference, model, lambdas=path)
     reverse_work = None
     if n_equilibration_steps is not None:
         state = forward.final_state
@@ -215,14 +199,7 @@ def run_switching_from_einstein(
         target = _SamplingModel(model)
         for _ in range(n_equilibration_steps):
             state = nvt_langevin_step(state, target, dt=dt, kT=thermal)
-        reverse_work = run_steered_md(
-            state,
-            reference,
-            model,
-            lambdas=path.flip(0),
-            temperature=temperature,
-            timestep=timestep,
-        ).work
+        reverse_work = switch(state, reference, model, lambdas=path.flip(0)).work
     return SwitchingResult(
         reference.free_energy(temperature)[0], forward.work, reverse_work, temperature
     )
@@ -263,7 +240,7 @@ def run_thermodynamic_integration_from_einstein(
     and n_equilibration_steps in each window before averaging n_steps. Temperature is
     in K, timestep in ps and frequencies in inverse internal time units.
     """
-    crystal = _crystal(system, model, timestep)
+    crystal = _crystal(system, model)
     grid = lambdas.detach().to(crystal.positions, copy=True)
     if (
         grid.ndim != 1
@@ -277,19 +254,25 @@ def run_thermodynamic_integration_from_einstein(
         raise ValueError("Require n_steps >= 1 and n_equilibration_steps >= 0")
     count = len(grid) if run_parallel else 1
     batch, reference = _replicas(crystal, frequencies, count)
+    dt, thermal = _langevin_units(crystal, temperature, timestep)
     state = reference.sample(batch, temperature)
+    # Fixed windows only need the production samples for the mean. Reuse this
+    # storage across serial windows and never expand the grid along time.
+    samples = grid.new_empty(count, n_steps)
     means = []
+    mixed = _MixedModel(reference, model, grid[:count])
     for window in grid.split(count):
-        result = run_steered_md(
-            state,
-            reference,
-            model,
-            lambdas=window[:, None].expand(-1, n_equilibration_steps + n_steps + 1),
-            temperature=temperature,
-            timestep=timestep,
-        )
-        means.append(result.energy_difference[:, -n_steps:].mean(-1))
-        state = result.final_state
+        mixed.coupling = window
+        state = nvt_langevin_init(state, mixed, kT=thermal)
+        warmup = mixed.difference.isfinite()
+        for step in range(-n_equilibration_steps, n_steps):
+            state = nvt_langevin_step(state, mixed, dt=dt, kT=thermal)
+            if step < 0:
+                warmup &= mixed.difference.isfinite()
+            else:
+                samples[:, step] = mixed.difference
+        _check_finite(state, warmup.all() & samples.isfinite().all())
+        means.append(samples.mean(-1))
     return ThermodynamicIntegrationResult(
         reference.free_energy(temperature)[0], grid, torch.cat(means)
     )

@@ -323,7 +323,14 @@ def _periodic_geometry(
     # Project onto the periodic subspace. An inactive column may be zero or
     # tilted, and must never affect how many images a displacement crosses.
     gram = basis.mT @ basis
-    dual = torch.linalg.solve(gram + torch.diag_embed((~periodic).to(cell)), basis.mT)
+    # Use the same inverse as the single-cell path for fully periodic boxes.
+    # Forming normal equations can move a half-cell tie across the rounding boundary.
+    full = periodic.all(dim=1)[:, None, None]
+    identity = torch.eye(3, device=cell.device, dtype=cell.dtype)
+    dual = torch.linalg.solve(
+        torch.where(full, basis, gram + torch.diag_embed((~periodic).to(cell))),
+        torch.where(full, identity, basis.mT),
+    )
     diagonal = torch.diag_embed(gram.diagonal(dim1=-2, dim2=-1))
     if torch.equal(gram, diagonal):
         return basis, dual, None
