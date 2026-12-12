@@ -17,9 +17,16 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class ScopeAnnotation:
-    """Marks an init or step argument that takes one value per system or group."""
+    """Marks an init or step argument that takes one value per system or group.
+
+    ``value_ndim`` is the ndim of one system's (or group's) value. A value of that ndim
+    (or a scalar) is shared by all systems, while one more leading dim holds a value
+    per system, e.g. an (x, y, z) pressure has ``value_ndim=1``, so shape (3,) is
+    shared and (n_systems, 3) is per system. A leading dim of 1 is shared too.
+    """
 
     scope: Literal["per-system", "per-group"]
+    value_ndim: int = 0
 
 
 # A scalar for all systems (or optimizer groups), or a tensor with one value for each.
@@ -30,10 +37,10 @@ PerSystemArg = Annotated[float | torch.Tensor, PER_SYSTEM]
 PerGroupArg = Annotated[float | torch.Tensor, PER_GROUP]
 
 
-def scope_from_annotation(hint: object) -> str | None:
+def scope_from_annotation(hint: object) -> ScopeAnnotation | None:
     """Return the scope of an annotation, including optional annotations."""
-    scopes: set[str] = {
-        meta.scope
+    scopes: set[ScopeAnnotation] = {
+        meta
         for meta in getattr(hint, "__metadata__", ())
         if isinstance(meta, ScopeAnnotation)
     }
@@ -41,7 +48,9 @@ def scope_from_annotation(hint: object) -> str | None:
         if (scope := scope_from_annotation(argument)) is not None:
             scopes.add(scope)
     if len(scopes) > 1:
-        raise TypeError(f"Annotation {hint!r} contains multiple scopes")
+        raise TypeError(
+            f"Annotation {hint!r} has conflicting scopes {sorted(map(repr, scopes))}"
+        )
     return next(iter(scopes), None)
 
 

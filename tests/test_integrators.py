@@ -1,4 +1,5 @@
 import math
+import re
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
@@ -18,7 +19,10 @@ from torch_sim.integrators.md import (
     nose_hoover_chain_init,
     nose_hoover_chain_update_masses,
 )
-from torch_sim.integrators.npt import _npt_langevin_anisotropic_compute_cell_force
+from torch_sim.integrators.npt import (
+    _npt_langevin_anisotropic_compute_cell_force,
+    npt_crescale_triclinic_average_step,
+)
 from torch_sim.integrators.nvt import NVTVRescaleState, _ou_step, _vrescale_update
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.quantities import calc_kinetic_energy
@@ -789,29 +793,58 @@ def test_npt_crescale_init_per_system_coupling(
 
 
 @pytest.mark.parametrize(
-    ("init_fn", "step_fn", "pressure"),
-    [  # shapes without a leading dim of 1 or n_systems, ambiguous for some n_systems
+    ("init_fn", "step_fn", "pressure", "wrong_shape"),
+    [
         (
             ts.npt_langevin_anisotropic_init,
             ts.npt_langevin_anisotropic_step,
-            torch.zeros(3, dtype=DTYPE),
+            torch.tensor([0.0, 1e-4, 3e-4], dtype=DTYPE),
+            (2,),
         ),
-        (ts.npt_crescale_init, ts.npt_crescale_triclinic_step, torch.zeros(3, 3)),
+        (
+            ts.npt_crescale_init,
+            ts.npt_crescale_triclinic_step,
+            torch.tensor([[0, 1, 2], [1, 3, 4], [2, 4, 5]], dtype=DTYPE) * 1e-4,
+            (3, 3, 3),
+        ),
+        (  # C-rescale scalar pressures; the average barostat takes no stress
+            ts.npt_crescale_init,
+            npt_crescale_triclinic_average_step,
+            torch.tensor(1e-4, dtype=DTYPE),
+            (3, 3),
+        ),
+        (
+            ts.npt_crescale_init,
+            ts.npt_crescale_isotropic_step,
+            torch.tensor(1e-4, dtype=DTYPE),
+            (3,),
+        ),
     ],
+    ids=["anisotropic", "triclinic", "triclinic-average", "isotropic"],
 )
-def test_npt_steps_reject_shared_pressures_without_a_leading_dim(
+def test_npt_steps_share_a_bare_pressure_across_systems(
     ar_double_sim_state: ts.SimState,
     lj_model: LennardJonesModel,
     init_fn: Callable[..., MDState],
     step_fn: Callable[..., MDState],
     pressure: torch.Tensor,
+    wrong_shape: tuple[int, ...],
 ) -> None:
-    """A pressure shared by all systems needs a leading dim of 1."""
-    state = init_fn(state=ar_double_sim_state, model=lj_model, dt=DT, kT=KT)
-    with pytest.raises(ValueError, match=r"\(1, 3"):
-        step_fn(state, lj_model, dt=DT, kT=KT, external_pressure=pressure.to(DTYPE))
-    shared = pressure.to(DTYPE)[None]
-    step_fn(state, lj_model, dt=DT, kT=KT, external_pressure=shared)
+    """One system's pressure, with or without a leading dim of 1, acts on every system
+    like the same pressure given per system; other shapes raise."""
+    n_systems = ar_double_sim_state.n_systems
+    finals = []
+    for shape in (pressure, pressure[None], pressure.expand(n_systems, *pressure.shape)):
+        ar_double_sim_state.rng = 5
+        state = init_fn(state=ar_double_sim_state, model=lj_model, dt=DT, kT=KT)
+        for _ in range(3):
+            state = step_fn(state, lj_model, dt=DT, kT=KT, external_pressure=shape)
+        finals.append(state)
+    for final in finals[1:]:
+        for attr in ("positions", "momenta", "cell"):
+            assert torch.equal(getattr(final, attr), getattr(finals[0], attr)), attr
+    with pytest.raises(ValueError, match=rf"got {re.escape(str(wrong_shape))}"):
+        step_fn(state, lj_model, dt=DT, kT=KT, external_pressure=torch.zeros(wrong_shape))
 
 
 @pytest.mark.parametrize(

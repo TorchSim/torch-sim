@@ -10,7 +10,7 @@ from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.quantities import calc_kinetic_energy, calc_kT
 from torch_sim.state import SimState
-from torch_sim.typing import PER_SYSTEM
+from torch_sim.typing import PER_SYSTEM, ScopeAnnotation
 from torch_sim.units import MetalUnits, UnitAnnotation
 
 
@@ -28,6 +28,12 @@ PerSystemTimeArg = Annotated[TimeArg, PER_SYSTEM]
 PerSystemInverseTimeArg = Annotated[InverseTimeArg, PER_SYSTEM]
 PerSystemPressureArg = Annotated[PressureArg, PER_SYSTEM]
 PerSystemInversePressureArg = Annotated[InversePressureArg, PER_SYSTEM]
+# an (x, y, z) pressure, shared or one per system
+PerSystemPressureVectorArg = Annotated[
+    PressureArg, ScopeAnnotation("per-system", value_ndim=1)
+]
+# a scalar pressure or (3, 3) stress, shared or one per system
+PerSystemStressArg = Annotated[PressureArg, ScopeAnnotation("per-system", value_ndim=2)]
 
 
 @dataclass(kw_only=True)

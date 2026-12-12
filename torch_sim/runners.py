@@ -41,7 +41,7 @@ from torch_sim.optimizers import (
 from torch_sim.optimizers.cell_filters import cell_filter_settings
 from torch_sim.state import _CANONICAL_MODEL_KEYS, SimState, detach_state_graph
 from torch_sim.trajectory import TrajectoryReporter
-from torch_sim.typing import StateLike, scope_from_annotation
+from torch_sim.typing import ScopeAnnotation, StateLike, scope_from_annotation
 from torch_sim.units import UnitSystem, unit_factor_from_annotation
 
 
@@ -249,7 +249,7 @@ def _check_required_kwargs(func: Callable[..., Any], kwargs: dict[str, Any]) -> 
         raise TypeError(f"{name} requires {missing}, pass them to integrate")
 
 
-def _kwarg_scopes(func: Callable[..., Any]) -> dict[str, str]:
+def _kwarg_scopes(func: Callable[..., Any]) -> dict[str, ScopeAnnotation]:
     """Map the kwargs of an init or step that take per-system or per-group values.
 
     Reads ``PerSystemArg``/``PerGroupArg`` annotations as :func:`_annotations`
@@ -651,7 +651,7 @@ def _configure_in_flight_autobatcher(
 
 def _batch_kwargs(
     kwargs: dict[str, Any],
-    kwarg_scopes: dict[str, str],
+    kwarg_scopes: dict[str, ScopeAnnotation],
     states: SimState,
     system_indices: list[int],
 ) -> dict[str, Any]:
@@ -659,9 +659,10 @@ def _batch_kwargs(
 
     Batches hold whole optimizer groups, in an order of their own, so a tensor with one
     value per system or group of ``states`` along its leading dim has to follow its
-    systems into the batch, while a leading dim of 1 marks a value shared by all. Which
-    kwargs take such values is declared by the function's annotations
-    (``kwarg_scopes``), other kwargs pass through.
+    systems into the batch. A tensor with the ndim of one system's value, or a leading
+    dim of 1, is shared by all. Which kwargs take such values, and the ndims of one
+    system's value, is declared by the function's annotations (``kwarg_scopes``), other
+    kwargs pass through.
     """
     system_idx = torch.as_tensor(system_indices, device=states.device)
     batch_idx = {
@@ -686,12 +687,18 @@ def _batch_kwargs(
                     "torch_sim.typing), so it can't follow its systems into batches"
                 )
             return value
-        idx, n_values = batch_idx[scope]
+        idx, n_values = batch_idx[scope.scope]
+        if isinstance(value, list | tuple) and scope.value_ndim > 0:
+            value = torch.as_tensor(value, device=states.device)
         if isinstance(value, list | tuple):  # e.g. one cell filter per system
             if len(value) != n_values:
                 raise ValueError(f"{name} must have {n_values} values, got {len(value)}")
             return [value[value_idx] for value_idx in idx.tolist()]
-        if not isinstance(value, torch.Tensor) or value.ndim == 0 or len(value) == 1:
+        if (
+            not isinstance(value, torch.Tensor)
+            or value.ndim in {0, scope.value_ndim}
+            or len(value) == 1
+        ):
             return value
         if len(value) != n_values:
             raise ValueError(f"{name} must have {n_values} values, got {len(value)}")

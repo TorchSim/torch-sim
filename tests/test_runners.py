@@ -15,12 +15,18 @@ from ase.build.bulk import bulk
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
 from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
-from torch_sim.integrators.md import MDState, NoseHooverChain, TimeArg
+from torch_sim.integrators.md import (
+    MDState,
+    NoseHooverChain,
+    PerSystemPressureVectorArg,
+    TimeArg,
+)
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.properties.correlations import VelocityAutoCorrelation
-from torch_sim.runners import _unit_kwargs
+from torch_sim.runners import _batch_kwargs, _unit_kwargs
 from torch_sim.state import SimState
 from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
+from torch_sim.typing import PerSystemArg, ScopeAnnotation, scope_from_annotation
 
 
 if TYPE_CHECKING:
@@ -417,32 +423,65 @@ def test_integrate_resume_keeps_init_settings_and_rejects_new_ones(
     assert type(langevin) is MDState
 
 
+_PRESSURES = torch.tensor([[0.0, 1.0, 2.0], [1.0, 3.0, 4.0], [2.0, 4.0, 5.0]])
+
+
 @pytest.mark.parametrize("max_memory_scaler", [100, 35])  # one bin, or two
+@pytest.mark.parametrize(
+    ("integrator", "pressure", "shared"),
+    [  # three systems, so a shared value of one system's shape has a dim of 3 as well
+        (ts.Integrator.npt_crescale_isotropic, _PRESSURES[0], False),
+        (ts.Integrator.npt_langevin_anisotropic, _PRESSURES[0], True),
+        (ts.Integrator.npt_langevin_anisotropic, _PRESSURES[:1], True),
+        (ts.Integrator.npt_langevin_anisotropic, _PRESSURES, False),
+        (ts.Integrator.npt_crescale_triclinic, _PRESSURES[0], False),
+        (ts.Integrator.npt_crescale_triclinic, _PRESSURES, True),
+        (ts.Integrator.npt_crescale_triclinic, _PRESSURES[None], True),
+        (
+            ts.Integrator.npt_crescale_triclinic,
+            _PRESSURES * torch.arange(1, 4)[:, None, None],
+            False,
+        ),
+    ],
+)
 def test_integrate_per_system_kwargs_follow_their_systems(
-    lj_model: LennardJonesModel, max_memory_scaler: float
+    lj_model: LennardJonesModel,
+    max_memory_scaler: float,
+    integrator: ts.Integrator,
+    pressure: torch.Tensor,
+    *,
+    shared: bool,
 ) -> None:
     """Per-system init (tau_p) and step (external_pressure) settings reach their own
-    systems, also when the autobatcher reorders them in one bin or splits them."""
+    systems, also when the autobatcher reorders them in one bin or splits them, and
+    a pressure of one system's shape reaches every system."""
     systems = [
         bulk("Ar", "fcc", a=5.26, cubic=True).repeat(reps) for reps in (2, 1, (2, 1, 1))
     ]
     state = ts.io.atoms_to_state(systems, device=DEVICE, dtype=DTYPE)
     n_atoms = state.n_atoms_per_system.tolist()
     tau_p = torch.tensor([0.1, 0.2, 0.3], dtype=DTYPE)
-    pressure = torch.tensor([0.0, 1.0, 5.0], dtype=DTYPE)
-    init_fn, step_fn = ts.INTEGRATOR_REGISTRY[ts.Integrator.npt_crescale_isotropic]
-    pressure_by_n_atoms: dict[int, float] = {}
+    pressure = pressure.to(DTYPE) * 1e-4
+    init_fn, step_fn = ts.INTEGRATOR_REGISTRY[integrator]
+    pressure_by_n_atoms: dict[int, list[float]] = {}
+    one_value = shared and pressure.shape[:1] != (1,)
+    value_shape = pressure.shape if one_value else pressure.shape[1:]
 
     @functools.wraps(step_fn)
     def recording_step(state: SimState, model: LennardJonesModel, **kwargs: Any) -> Any:
+        batch_pressure = kwargs["external_pressure"] / ts.units.MetalUnits.pressure
+        if shared:  # passed through unsliced
+            assert batch_pressure.shape == pressure.shape
+            batch_pressure = batch_pressure.reshape(value_shape).expand(
+                state.n_systems, *value_shape
+            )
         for system_n_atoms, system_pressure in zip(
-            state.n_atoms_per_system.tolist(),
-            kwargs["external_pressure"] / ts.units.MetalUnits.pressure,
-            strict=True,
+            state.n_atoms_per_system.tolist(), batch_pressure, strict=True
         ):
-            pressure_by_n_atoms[system_n_atoms] = system_pressure.item()
+            pressure_by_n_atoms[system_n_atoms] = system_pressure.tolist()
         return step_fn(state, model, **kwargs)
 
+    init_kwargs: dict[str, Any] = {"tau_p": tau_p} if "crescale" in integrator else {}
     batcher = BinningAutoBatcher(
         lj_model, memory_scales_with="n_atoms", max_memory_scaler=max_memory_scaler
     )
@@ -454,14 +493,36 @@ def test_integrate_per_system_kwargs_follow_their_systems(
         temperature=80,
         timestep=0.002,
         autobatcher=batcher,
-        tau_p=tau_p,
         external_pressure=pressure,
+        **init_kwargs,
     )
-    torch.testing.assert_close(
-        final.tau_p / ts.units.MetalUnits.time, tau_p, rtol=1e-15, atol=0
+    if "crescale" in integrator:
+        torch.testing.assert_close(
+            final.tau_p / ts.units.MetalUnits.time, tau_p, rtol=1e-15, atol=0
+        )
+    per_system = (
+        pressure.reshape(value_shape).expand(3, *value_shape) if shared else pressure
     )
-    expected = dict(zip(n_atoms, pressure.tolist(), strict=True))
-    assert pressure_by_n_atoms == pytest.approx(expected, rel=1e-15, abs=0)
+    expected = dict(zip(n_atoms, per_system.tolist(), strict=True))
+    assert pressure_by_n_atoms.keys() == expected.keys()
+    for key, values in expected.items():
+        np.testing.assert_allclose(pressure_by_n_atoms[key], values, rtol=1e-14, atol=0)
+
+
+def test_batch_kwargs_reads_lists_like_tensors(si_sim_state: SimState) -> None:
+    """A list of one system's ndim is shared like a tensor, one more dim is per system,
+    and a hint with conflicting scope annotations raises."""
+    states = ts.concatenate_states([si_sim_state] * 3)
+    scopes = {"pressure": ScopeAnnotation("per-system", value_ndim=1)}
+    shared = [1.0, 2.0, 3.0]
+    for value in (shared, torch.tensor(shared)):
+        batch = _batch_kwargs({"pressure": value}, scopes, states, [2, 0])
+        assert batch["pressure"].tolist() == shared
+    rows = [[1.0] * 3, [2.0] * 3, [3.0] * 3]
+    batch = _batch_kwargs({"pressure": rows}, scopes, states, [2, 0])
+    assert batch["pressure"].tolist() == [rows[2], rows[0]]
+    with pytest.raises(TypeError, match="conflicting scopes"):
+        scope_from_annotation(PerSystemArg | PerSystemPressureVectorArg)
 
 
 def test_integrate_checks_required_kwargs_before_writing(

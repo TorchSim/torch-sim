@@ -19,6 +19,8 @@ from torch_sim.integrators.md import (
     PerSystemInversePressureArg,
     PerSystemInverseTimeArg,
     PerSystemPressureArg,
+    PerSystemPressureVectorArg,
+    PerSystemStressArg,
     PerSystemTimeArg,
     PressureArg,
     TimeArg,
@@ -295,7 +297,7 @@ def _npt_langevin_anisotropic_compute_cell_force(
     """Per-dimension force F_εi = V·(P_ii - P_ext_i) on the strain in eV [n_systems, 3].
 
     P_ii = -σ_ii + N·kT/V is the diagonal pressure component at the target kT
-    (scalar or [n_systems]). ``external_pressure`` has shape [1, 3] or [n_systems, 3].
+    (scalar or [n_systems]). ``external_pressure`` has shape [n_systems, 3].
     """
     volumes = state.volume
     n_atoms = state.n_atoms_per_system.to(dtype=state.dtype)
@@ -454,7 +456,7 @@ def npt_langevin_anisotropic_step(
     *,
     dt: TimeArg,
     kT: EnergyArg,
-    external_pressure: PerSystemPressureArg,
+    external_pressure: PerSystemPressureVectorArg,
 ) -> NPTLangevinAnisotropicState:
     r"""Perform one NPT Langevin step with independent per-dimension cell lengths.
 
@@ -493,8 +495,9 @@ def npt_langevin_anisotropic_step(
         model: Model computing energy, forces, stress
         dt: Integration timestep
         kT: Target temperature in energy units
-        external_pressure: Target pressure — scalar (same for all dims), shape
-            [1, 3] (per dimension, shared by all systems), or [n_systems, 3]
+        external_pressure: Target pressure: a scalar (same for all dims), an
+            (x, y, z) pressure of shape [3] or [1, 3] shared by all systems, or one
+            per system, of shape [n_systems, 3]
 
     Returns:
         NPTLangevinAnisotropicState: Updated state
@@ -508,14 +511,13 @@ def npt_langevin_anisotropic_step(
     external_pressure = torch.as_tensor(
         external_pressure, device=state.device, dtype=state.dtype
     )
-    # a leading dim of 1 marks an (x, y, z) pressure shared by all systems
-    if external_pressure.ndim == 0:
-        external_pressure = external_pressure.expand(state.n_systems, 3)
-    elif external_pressure.shape not in {(1, 3), (state.n_systems, 3)}:
+    if external_pressure.shape not in {(), (3,), (1, 3), (state.n_systems, 3)}:
         raise ValueError(
-            "external_pressure must be a scalar or have shape (1, 3) or (n_systems, 3) "
-            f"= {(state.n_systems, 3)}, got {tuple(external_pressure.shape)}"
+            "external_pressure must be a scalar, an (x, y, z) pressure of shape (3,) "
+            f"or (1, 3), or one per system of shape {(state.n_systems, 3)}, got "
+            f"{tuple(external_pressure.shape)}"
         )
+    external_pressure = external_pressure.expand(state.n_systems, 3)
     return _npt_langevin_step(
         state,
         model,
@@ -1265,10 +1267,11 @@ def _crescale_triclinic_barostat_step(
     # Deviatoric correction for non-hydrostatic external stress
     effective_p_ext, P_drive = external_pressure, P_int
     if external_pressure.ndim >= 2:
-        if external_pressure.shape not in {(1, 3, 3), (state.n_systems, 3, 3)}:
+        if external_pressure.shape not in {(3, 3), (1, 3, 3), (state.n_systems, 3, 3)}:
             raise ValueError(
-                "An external stress must have shape (1, 3, 3), shared by all systems, "
-                f"or (n_systems, 3, 3), got {tuple(external_pressure.shape)}"
+                "An external stress must have shape (3, 3) or (1, 3, 3), shared by all "
+                f"systems, or {(state.n_systems, 3, 3)}, got "
+                f"{tuple(external_pressure.shape)}"
             )
         ext_p_tensor = external_pressure.expand(state.n_systems, 3, 3)
         pressure_hydro, pressure_dev, trace_pressure_dev = _compute_deviatoric_correction(
@@ -1404,6 +1407,14 @@ def _crescale_step(
     kT = torch.as_tensor(kT, device=device, dtype=dtype)
     external_pressure = torch.as_tensor(external_pressure, device=device, dtype=dtype)
     tau = torch.as_tensor(dt if tau is None else tau, device=device, dtype=dtype)
+    takes_stress = barostat_step is _crescale_triclinic_barostat_step
+    is_stress = takes_stress and external_pressure.ndim >= 2  # its barostat checks it
+    if not is_stress and external_pressure.shape not in {(), (1,), (state.n_systems,)}:
+        raise ValueError(
+            f"external_pressure must be a scalar or have shape (1,) or "
+            f"({state.n_systems},){', or be a stress' if takes_stress else ''}, got "
+            f"{tuple(external_pressure.shape)}"
+        )
 
     state = _vrescale_update(state, tau, kT, dt / 2)
     state = momentum_step(state, dt / 2)
@@ -1421,7 +1432,7 @@ def npt_crescale_triclinic_step(
     *,
     dt: TimeArg,
     kT: EnergyArg,
-    external_pressure: PerSystemPressureArg,
+    external_pressure: PerSystemStressArg,
     tau: PerSystemTimeArg | None = None,
 ) -> NPTCRescaleState:
     r"""Perform one NPT integration step with anisotropic stochastic cell rescaling.
@@ -1502,8 +1513,10 @@ def npt_crescale_triclinic_step(
         state: Current system state
         dt: Integration timestep
         kT: Target temperature
-        external_pressure: Target external pressure, scalar or [n_systems], or a
-            stress of shape [1, 3, 3] (shared by all systems) or [n_systems, 3, 3]
+        external_pressure: Target external pressure, scalar or [n_systems] (so
+            shape [3] is one pressure per system for 3 systems, unlike the (x, y, z)
+            pressure of :func:`npt_langevin_anisotropic_step`), or a stress of shape
+            [3, 3] or [1, 3, 3] (shared by all systems) or [n_systems, 3, 3]
         tau: V-Rescale thermostat relaxation time. If None, defaults to dt
 
     Returns:
@@ -1543,7 +1556,8 @@ def npt_crescale_triclinic_average_step(
     Same Trotter splitting and arguments as :func:`npt_crescale_triclinic_step`, but
     the pressure uses the average kinetic energy from the equipartition theorem and
     only positions are scaled with the cell. Only isotropic external stress is
-    allowed. Time reversible. Inspired by
+    allowed: ``external_pressure`` is a scalar or [n_systems], not a stress. Time
+    reversible. Inspired by
     https://github.com/bussilab/crescale/blob/master/simplemd_anisotropic/simplemd.cpp
     """
     return _crescale_step(
