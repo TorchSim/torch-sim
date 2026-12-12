@@ -31,6 +31,7 @@ from torch_sim.integrators.md import (
 )
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState
+from torch_sim.typing import PerAtomArg
 
 
 def _ou_step[T: MDState](
@@ -193,8 +194,7 @@ def nvt_nose_hoover_init(
     dt: TimeArg,
     tau: PerSystemTimeArg | None = None,
     chain_length: int = 3,
-    momenta: torch.Tensor | None = None,
-    atomic_numbers: torch.Tensor | None = None,
+    momenta: PerAtomArg | None = None,
 ) -> NVTNoseHooverState:
     """Initialize the NVT Nose-Hoover state.
 
@@ -216,7 +216,6 @@ def nvt_nose_hoover_init(
         tau: Thermostat relaxation time (defaults to 10*dt)
         chain_length: Number of thermostats in Nose-Hoover chain (default: 3)
         momenta: Initial momenta, sampled from Maxwell-Boltzmann if None
-        atomic_numbers: Atomic numbers, defaulting to the state's
 
     Returns:
         Initialized NVTNoseHooverState with positions, momenta, forces,
@@ -241,7 +240,6 @@ def nvt_nose_hoover_init(
         momenta=momenta,
         energy=model_output["energy"],
         forces=model_output["forces"],
-        atomic_numbers=state.atomic_numbers if atomic_numbers is None else atomic_numbers,
         chain=chain,
     )
     nh_state.store_model_extras(model_output)

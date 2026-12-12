@@ -705,6 +705,8 @@ def test_cell_vector_properties(
     setattr(state, prop, to_prop(new_cell))
     assert torch.equal(getattr(state, cell_attr), new_cell)
     assert torch.equal(getattr(state, prop), to_prop(new_cell))
+    with pytest.raises(ValueError, match=cell_attr):
+        setattr(state, prop, new_cell.expand(2, 3, 3))
 
 
 _EYE = torch.eye(3)
@@ -896,6 +898,9 @@ def test_coerce_prng_none() -> None:
     assert gen.initial_seed() != coerce_prng(None, device=DEVICE).initial_seed()
     torch.manual_seed(1)
     assert coerce_prng(None, device=DEVICE).initial_seed() == gen.initial_seed()
+    # a generator on the requested device is kept, however the device is spelled
+    for device in (DEVICE, str(DEVICE), DEVICE.type):
+        assert coerce_prng(gen, device=device) is gen
 
 
 def _make_nhc(n_systems: int = 1, chain_length: int = 3) -> NoseHooverChain:
@@ -1085,6 +1090,13 @@ def test_setting_a_sized_attribute_broadcasts_scalars_and_checks_length(
             ValueError, match=f"max_step takes one value {scope}, so its leading dim"
         ):
             state.max_step = wrong
-    for right in ([0.1, 0.2], torch.tensor([0.1, 0.2], dtype=state.dtype)):
+    column = torch.tensor([[0.1], [0.2]], dtype=state.dtype)
+    for right in ([0.1, 0.2], column.flatten(), column):
         state.max_step = right
         assert state.max_step.tolist() == [0.1, 0.2]
+    with pytest.raises(ValueError, match="max_step"):
+        state.max_step = column.expand(2, 2)
+    # A meta tensor stands in for a non-CPU destination without requiring a GPU.
+    target = type(state).from_state(state, max_step=state.max_step.to("meta"))
+    target.max_step = column.flatten()
+    assert target.max_step.device.type == "meta"

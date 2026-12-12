@@ -81,9 +81,7 @@ def bfgs_init(
 
     # The extra 9 DOFs of a cell filter are the flattened 3x3 cell positions
     dim = 3 * global_max_atoms + (9 if cell_filter is not None else 0)  # D or D_ext
-    hessian = torch.eye(dim, device=device, dtype=dtype).unsqueeze(0).repeat(
-        n_systems, 1, 1
-    ) * alpha_t.view(n_systems, 1, 1)  # [S, D, D] or [S, D_ext, D_ext]
+    hessian = torch.eye(dim, device=device, dtype=dtype) * alpha_t[:, None, None]
 
     return _init_optim_state(
         state,
@@ -130,7 +128,7 @@ def bfgs_step(  # noqa: PLR0915
     global_max_atoms = (hessian_dim - (9 if is_cell_state else 0)) // 3  # M
     atom_dim = 3 * global_max_atoms  # D
     n_atoms_per_system = state.n_atoms_per_system  # [S]
-    atom_idx = _compute_atom_idx(state.system_idx, n_systems)  # [N]
+    atom_idx = _compute_atom_idx(state.system_idx, n_atoms_per_system)  # [N]
 
     def extended() -> tuple[torch.Tensor, torch.Tensor]:
         """Positions and forces as padded per-system rows, [S, D] or [S, D_ext].
@@ -221,7 +219,9 @@ def bfgs_step(  # noqa: PLR0915
     ]  # [N, 3]
 
     if is_cell_state:
-        frac_positions = state.frac_positions()  # [N, 3]
+        frac_positions = pos_old[:, :atom_dim].reshape(n_systems, -1, 3)[
+            state.system_idx, atom_idx
+        ]
         dr_cell = (step_cell * scale.unsqueeze(1)).view(n_systems, 3, 3)
         _apply_cell_step(state, dr_cell)
         # Apply position step in fractional space, then convert to Cartesian

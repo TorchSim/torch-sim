@@ -108,6 +108,7 @@ class TestExpmFrechet:
         [
             ((3, 3), (2, 3, 3), "SPS", "expected A and E to be the same shape"),
             ((3, 3), (3, 3), "bogus", "Unknown method='bogus'"),
+            ((3, 3), (3, 3), None, "Unknown method=None"),
             ((3, 3), (3, 3), "blockEnlarge", "Unknown method='blockEnlarge'"),
             ((3, 3), (3, 3), "BE", r"expected A to be \(B, N, N\)"),
             ((2, 2), (2, 2), "SPS", r"expected A, E to be \(3, 3\) or \(B, 3, 3\)"),

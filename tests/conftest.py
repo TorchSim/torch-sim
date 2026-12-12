@@ -21,6 +21,28 @@ from torch_sim.testing import SIMSTATE_GENERATORS
 torch.set_num_threads(1 if "PYTEST_XDIST_WORKER" in os.environ else 4)
 
 
+OPTIMIZERS: dict[str, tuple[Callable, dict[str, Any], Callable]] = {
+    # each optimizer maps to its init_fn, init kwargs and step_fn
+    "gradient_descent": (
+        ts.gradient_descent_init,
+        {"pos_lr": 0.01},
+        ts.gradient_descent_step,
+    ),
+    "vv_fire": (
+        ts.fire_init,
+        {"dt_start": 0.1, "dt_max": 0.3, "fire_flavor": "vv_fire"},
+        ts.fire_step,
+    ),
+    "ase_fire": (
+        ts.fire_init,
+        {"dt_start": 0.1, "dt_max": 0.3, "fire_flavor": "ase_fire"},
+        ts.fire_step,
+    ),
+    "bfgs": (ts.bfgs_init, {}, ts.bfgs_step),
+    "lbfgs": (ts.lbfgs_init, {}, ts.lbfgs_step),
+}
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--validation-plots",

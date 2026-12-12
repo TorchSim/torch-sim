@@ -30,8 +30,8 @@ def expm_frechet(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Frechet derivative of the matrix exponential of A in the direction E.
 
-    Optimized for batched 3x3 matrices. Also handles single 3x3 matrices by
-    auto-adding a batch dimension.
+    SPS accepts a single 3x3 matrix or a batch of them. BE requires a batch
+    of square matrices, including a leading dimension of 1 for a single matrix.
 
     Method notes:
         - ``SPS`` uses scaling-Pade-squaring for the matrix exponential and its
@@ -41,9 +41,8 @@ def expm_frechet(
           See :func:`expm_frechet_block_enlarge`.
 
     Args:
-        A: (B, 3, 3) or (3, 3) tensor. Matrix of which to take the matrix exponential.
-        E: (B, 3, 3) or (3, 3) tensor. Matrix direction in which to take the Frechet
-            derivative. Must have same shape as A.
+        A: Input of shape (3, 3) or (B, 3, 3) for SPS, (B, N, N) for BE.
+        E: Direction of the Frechet derivative. Must have the same shape as A.
         method: Choice of algorithm, one of
             - `SPS` - Scaling-Pade-squaring (default)
             - `BE` - Block-enlarge

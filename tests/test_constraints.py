@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from functools import partial
 from typing import Any
 
 import pytest
@@ -7,7 +6,7 @@ import torch
 from ase.build import bulk
 
 import torch_sim as ts
-from tests.conftest import DTYPE, md_init
+from tests.conftest import DTYPE, OPTIMIZERS, md_init
 from torch_sim.constraints import (
     Constraint,
     FixAtoms,
@@ -25,24 +24,6 @@ from torch_sim.units import MetalUnits
 
 KT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
 DT = torch.tensor(0.001, dtype=DTYPE)
-
-
-OPTIMIZERS: dict[str, tuple[Callable, Callable]] = {
-    "gradient_descent": (
-        partial(ts.gradient_descent_init, pos_lr=0.01),
-        ts.gradient_descent_step,
-    ),
-    "vv_fire": (
-        partial(ts.fire_init, dt_start=0.1, dt_max=0.3, fire_flavor="vv_fire"),
-        ts.fire_step,
-    ),
-    "ase_fire": (
-        partial(ts.fire_init, dt_start=0.1, dt_max=0.3, fire_flavor="ase_fire"),
-        ts.fire_step,
-    ),
-    "bfgs": (ts.bfgs_init, ts.bfgs_step),
-    "lbfgs": (ts.lbfgs_init, ts.lbfgs_step),
-}
 
 
 def test_fix_com(
@@ -267,8 +248,8 @@ def test_optimizers_respect_constraints(
         FixAtoms(atom_idx=fixed_idx) if constraint_type == "fix_atoms" else FixCom([0])
     ]
     initial_positions = sim_state.positions.clone()
-    init_fn, step_fn = OPTIMIZERS[optimizer]
-    state = init_fn(sim_state, lj_model)
+    init_fn, settings, step_fn = OPTIMIZERS[optimizer]
+    state = init_fn(sim_state, lj_model, **settings)
     energies = [1000, state.energy.item()]
     for _ in range(5000):  # gradient descent needs ~3300 steps with FixAtoms
         if abs(energies[-2] - energies[-1]) <= 1e-6:
@@ -661,10 +642,10 @@ def test_cell_optimization_with_constraints(
     sim_state.constraints = [
         FixAtoms(atom_idx=fixed_idx) if is_fix_atoms else FixCom([0])
     ]
-    init_fn, step_fn = OPTIMIZERS[optimizer]
+    init_fn, settings, step_fn = OPTIMIZERS[optimizer]
     if optimizer.endswith("fire"):  # smaller max time step for FIRE
-        init_fn = partial(init_fn, dt_max=0.1)
-    state = init_fn(sim_state, lj_model, cell_filter=cell_filter)
+        settings = settings | {"dt_max": 0.1}
+    state = init_fn(sim_state, lj_model, cell_filter=cell_filter, **settings)
     initial_energy, initial_cell = state.energy.clone(), state.cell.clone()
 
     def constrained_frac() -> torch.Tensor:

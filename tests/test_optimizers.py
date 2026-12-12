@@ -6,39 +6,22 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from ase import Atoms
 from ase.build import bulk
 from ase.cluster import Icosahedron
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE, make_left_handed
+from tests.conftest import DEVICE, DTYPE, OPTIMIZERS, make_left_handed
 from torch_sim.constraints import FixSymmetry
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.optimizers import BFGSState, FireFlavor, FireState, LBFGSState, OptimState
-from torch_sim.optimizers.cell_filters import CellLBFGSState, CellOptimState
+from torch_sim.optimizers.cell_filters import (
+    CellLBFGSState,
+    CellOptimState,
+    _frechet_cell_forces,
+)
 from torch_sim.state import SimState
-
-
-OPTIMIZERS: dict[str, tuple[Callable, dict[str, Any], Callable]] = {
-    # each optimizer maps to its init_fn, init kwargs and step_fn
-    "gradient_descent": (
-        ts.gradient_descent_init,
-        {"pos_lr": 0.01},
-        ts.gradient_descent_step,
-    ),
-    "vv_fire": (
-        ts.fire_init,
-        {"dt_start": 0.1, "dt_max": 0.3, "fire_flavor": "vv_fire"},
-        ts.fire_step,
-    ),
-    "ase_fire": (
-        ts.fire_init,
-        {"dt_start": 0.1, "dt_max": 0.3, "fire_flavor": "ase_fire"},
-        ts.fire_step,
-    ),
-    "bfgs": (ts.bfgs_init, {}, ts.bfgs_step),
-    "lbfgs": (ts.lbfgs_init, {}, ts.lbfgs_step),
-}
 
 
 def _relax[T: OptimState](
@@ -848,6 +831,19 @@ def test_batch_mixes_cell_filter_settings(
         batched = init_fn(start.clone(), lj_model, **init_kwargs, **batch_kwargs)
     assert forward.call_count == 1
     assert batched.cell_filter.tolist() == [ts.CellFilter.unit, ts.CellFilter.frechet]
+    for name, replacement in (
+        ("cell_filter", ts.CellFilter.frechet),
+        ("cell_factor", 10.0),
+        ("cell_strain", ts.CellStrain.fixed),
+        ("pressure", 0.02),
+    ):
+        original = getattr(batched, name)
+        with pytest.raises(ValueError, match=f"Changing {name}.*to the init instead"):
+            setattr(batched, name, replacement)
+        assert getattr(batched, name) is original
+    batched.cell_factor.requires_grad_()
+    ts.state.detach_state_graph(batched)
+    assert not batched.cell_factor.requires_grad
     concatenated = ts.concatenate_states([single.clone() for single in singles])
 
     for _ in range(5):
@@ -864,6 +860,9 @@ def test_batch_mixes_cell_filter_settings(
         for state in (batched, concatenated):
             torch.testing.assert_close(getattr(state, attr), expected, rtol=0, atol=1e-12)
 
+    for option in (*ts.CellFilter, *ts.CellStrain):  # print as names, all truthy
+        assert option
+        assert str(option) == f"{option}" == option.name
     for bogus in ("bogus", "Frechet"):  # exact member names
         with pytest.raises(ValueError, match=r"must be one of \['unit', 'frechet'\]"):
             init_fn(systems[0], lj_model, cell_filter=bogus)
@@ -1096,11 +1095,24 @@ def test_gradient_descent_cell_step_scales_atoms(
 
 @pytest.mark.parametrize("max_history", [0, 2])
 def test_lbfgs_history_is_capped(
-    ar_supercell_sim_state: SimState, lj_model: ModelInterface, max_history: int
+    ar_supercell_sim_state: SimState,
+    lj_model: ModelInterface,
+    max_history: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """L-BFGS keeps the last max_history (s, y) pairs, none gives steepest descent."""
     alpha = 70.0
     sim_state = _perturbed(ar_supercell_sim_state)
+    # A model may return the same output buffer on every call.
+    force_buffer = torch.empty_like(sim_state.positions)
+    forward = lj_model.forward
+
+    def reuse_forces(state: SimState) -> dict[str, torch.Tensor]:
+        output = forward(state)
+        output["forces"] = force_buffer.copy_(output["forces"])
+        return output
+
+    monkeypatch.setattr(lj_model, "forward", reuse_forces)
     state = ts.lbfgs_init(
         sim_state, lj_model, alpha=alpha, max_history=max_history, max_step=1.0
     )
@@ -1115,6 +1127,7 @@ def test_lbfgs_history_is_capped(
             torch.testing.assert_close(
                 state.s_history[0, -1], state.positions - positions
             )
+            assert torch.equal(state.y_history[0, -1], forces - state.forces)
     with pytest.raises(
         ValueError, match=r"max_step must have 1 values.*got shape \(2,\)"
     ):
@@ -1232,15 +1245,80 @@ def test_cell_optimization_is_independent_of_cell_handedness(
     torch.testing.assert_close(final["left"].positions, final["right"].positions)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("optimizer", list(OPTIMIZERS))
+def test_fixed_cells_in_a_mixed_batch(optimizer: str, dtype: torch.dtype) -> None:
+    """Fixed skew and absent cells stay fixed alongside a relaxing crystal, exactly,
+    also in float32, where the fixed cells drifted by up to 1e-5 A when recomputed."""
+    lj_model = LennardJonesModel(
+        sigma=3.405, epsilon=0.0104, cutoff=2.5 * 3.405, dtype=dtype, compute_stress=True
+    )
+    crystal = bulk("Ar", "fcc", a=5.0, cubic=True)
+    molecule = Atoms("Ar2", positions=[[0, 0, 0], [3.6, 0, 0]])
+    state = ts.io.atoms_to_state([crystal, molecule, crystal], DEVICE, dtype)
+    # float32 round-off, as in BFGS's differently sized eigensolve
+    atol = 1e-12 if dtype == torch.float64 else 1e-4
+    state.cell[0, 0, 1] = 0.3
+    state.cell[0, 1, 0] = 0.4
+    init_fn, settings, step_fn = OPTIMIZERS[optimizer]
+    batched = init_fn(
+        state,
+        lj_model,
+        **settings,
+        cell_filter=["unit", "frechet", "unit"],
+        cell_strain=["fixed", "fixed", "full"],
+    )
+    single = init_fn(state[1], lj_model, **settings)
+    for _ in range(3):
+        step_fn(batched, lj_model)
+        step_fn(single, lj_model)
+    assert torch.equal(batched.cell[:2], state.cell[:2])
+    assert not torch.equal(batched.cell[2], state.cell[2])
+    # The extra cell DOFs change the size of the BFGS eigensolve.
+    torch.testing.assert_close(batched[1].positions, single.positions, rtol=0, atol=atol)
+    # a fixed crystal's atoms still follow a rescaled cell (0.26 A off when its
+    # transform was the identity), up to the solve's 3e-17 A round-off near the origin
+    before = batched.positions.clone()
+    batched.set_cell(batched.cell * 1.1, scale_atoms=True)
+    crystal_atoms = batched.system_idx == 0
+    torch.testing.assert_close(
+        batched.positions[crystal_atoms],
+        before[crystal_atoms] * 1.1,
+        rtol=1e-14 if dtype == torch.float64 else 1e-6,
+        atol=1e-15 if dtype == torch.float64 else 1e-6,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_frechet_cell_forces_adjoint(dtype: torch.dtype) -> None:
+    """The adjoint contraction agrees with all nine derivatives, for both methods."""
+    log_deform = torch.randn(4, 3, 3, dtype=dtype) * 0.1
+    log_deform[0].zero_()
+    log_deform[-1].diagonal().copy_(torch.tensor([2.0, -2.0, 0.0]))
+    gradient = torch.randn_like(log_deform)
+    expected = torch.empty_like(gradient)
+    for idx, direction in enumerate(torch.eye(9, dtype=dtype).view(9, 3, 3)):
+        _, deriv = ts.math.expm_frechet(log_deform, direction.expand_as(log_deform))
+        expected.flatten(1)[:, idx] = (deriv * gradient).sum((1, 2))
+    # Two 3x3 solves and nine terms in the contraction; allow 32 eps at unit scale.
+    tolerance = 32 * torch.finfo(dtype).eps
+    for method in ("SPS", "BE"):
+        torch.testing.assert_close(
+            _frechet_cell_forces(log_deform, gradient, method),
+            expected,
+            rtol=tolerance,
+            atol=tolerance,
+        )
+
+
 def test_lbfgs_alpha_mixes_dynamic_and_fixed_h0_through_init(
     ar_supercell_sim_state: SimState, lj_model: ModelInterface
 ) -> None:
     """A NaN entry of alpha makes that system's H0 dynamic, in a batch as alone."""
     sim_state = _perturbed(ar_supercell_sim_state)
     both = ts.concatenate_states([sim_state, sim_state.clone()])
-    mixed = ts.lbfgs_init(
-        both, lj_model, alpha=torch.tensor([torch.nan, 70.0], dtype=DTYPE)
-    )
+    alpha = torch.tensor([torch.nan, 70.0], dtype=DTYPE, requires_grad=True)
+    mixed = ts.lbfgs_init(both, lj_model, alpha=alpha)
     assert mixed.alpha.isnan().tolist() == [True, False]
     singles = [
         ts.lbfgs_init(sim_state, lj_model),
@@ -1253,3 +1331,6 @@ def test_lbfgs_alpha_mixes_dynamic_and_fixed_h0_through_init(
     # the two kinds take different steps, so the mix isn't trivially one of them
     assert (singles[0].positions - singles[1].positions).abs().max() > 1e-3
     torch.testing.assert_close(mixed.positions, positions, rtol=0, atol=0)
+    gradient = torch.autograd.grad(mixed.positions.sum(), alpha)[0]
+    assert gradient[0] == 0
+    assert gradient[1].isfinite()

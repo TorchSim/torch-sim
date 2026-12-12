@@ -41,15 +41,39 @@ from torch_sim.integrators.md import (
 from torch_sim.integrators.nvt import _vrescale_update
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState
+from torch_sim.typing import PerAtomArg
 from torch_sim.units import MetalUnits
 
 
-def _system_tensor(value: float | torch.Tensor, state: SimState) -> torch.Tensor:
+def _system_tensor(
+    name: str, value: float | torch.Tensor, state: SimState
+) -> torch.Tensor:
     """Convert a shared (scalar or [1]) or per-system parameter to shape [n_systems]."""
     tensor = torch.as_tensor(value, device=state.device, dtype=state.dtype)
-    if tensor.ndim == 0 or tensor.shape == (1,):
-        return tensor.reshape(()).expand(state.n_systems)
-    return tensor
+    _check_system_shape(name, tensor, state.n_systems)
+    return tensor.reshape(-1).expand(state.n_systems).clone()
+
+
+def _check_system_shape(
+    name: str, value: torch.Tensor, n_systems: int, value_ndim: int = 0
+) -> None:
+    """Check the shape of a shared or per-system setting before any write.
+
+    One system's value has ``value_ndim`` dims of size 3: a scalar, an (x, y, z)
+    pressure or a stress.
+    """
+    shapes = {()}
+    # A vector always means (x, y, z) for anisotropic Langevin, even with 3 systems.
+    if value_ndim != 1:
+        shapes.update({(1,), (n_systems,)})
+    if value_ndim:
+        axes = (3,) * value_ndim
+        shapes.update({axes, (1, *axes), (n_systems, *axes)})
+    if value.shape not in shapes:
+        raise ValueError(
+            f"{name} must have one of the shapes {sorted(shapes)}, "
+            f"got {tuple(value.shape)}"
+        )
 
 
 def _warn_if_constrained(state: SimState, integrator_name: str) -> None:
@@ -318,11 +342,6 @@ def _compute_isotropic_cell_force(
     P_avg = -(1/3)·Tr(σ) + N·kT/V and d·V is the Jacobian dV/dε.
     ``external_pressure`` and kT are scalars or per-system tensors.
     """
-    if external_pressure.ndim >= 2:
-        raise ValueError(
-            f"External pressure tensor provided with shape {external_pressure.shape}. "
-            "Only scalar or per-system external pressure is supported."
-        )
     dim = state.positions.shape[1]
     volumes = state.volume
     avg_virial_pressure = -torch.einsum("nii->n", state.stress) / 3
@@ -354,7 +373,7 @@ def _npt_langevin_init[T: _NPTLangevinState](
         cell_alpha = 1.0 / (30 * dt)
     if b_tau is None:
         b_tau = 300 * dt
-    b_tau = _system_tensor(b_tau, state)
+    b_tau = _system_tensor("b_tau", b_tau, state)
     kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
     cell_fields: dict[str, torch.Tensor] = {}
     if not isinstance(state, state_cls):  # else the state's own cell DOF carry over
@@ -369,8 +388,8 @@ def _npt_langevin_init[T: _NPTLangevinState](
         state,
         model,
         kT,
-        alpha=_system_tensor(alpha, state),
-        cell_alpha=_system_tensor(cell_alpha, state),
+        alpha=_system_tensor("alpha", alpha, state),
+        cell_alpha=_system_tensor("cell_alpha", cell_alpha, state),
         b_tau=b_tau,
         cell_masses=_langevin_cell_masses(state, kT, b_tau),
         **cell_fields,
@@ -511,12 +530,7 @@ def npt_langevin_anisotropic_step(
     external_pressure = torch.as_tensor(
         external_pressure, device=state.device, dtype=state.dtype
     )
-    if external_pressure.shape not in {(), (3,), (1, 3), (state.n_systems, 3)}:
-        raise ValueError(
-            "external_pressure must be a scalar, an (x, y, z) pressure of shape (3,) "
-            f"or (1, 3), or one per system of shape {(state.n_systems, 3)}, got "
-            f"{tuple(external_pressure.shape)}"
-        )
+    _check_system_shape("external_pressure", external_pressure, state.n_systems, 1)
     external_pressure = external_pressure.expand(state.n_systems, 3)
     return _npt_langevin_step(
         state,
@@ -620,12 +634,14 @@ def npt_langevin_isotropic_step(
         NPTLangevinIsotropicState: Updated state
     """
     device, dtype = state.device, state.dtype
+    external_pressure = torch.as_tensor(external_pressure, device=device, dtype=dtype)
+    _check_system_shape("external_pressure", external_pressure, state.n_systems, 0)
     return _npt_langevin_step(
         state,
         model,
         dt=torch.as_tensor(dt, device=device, dtype=dtype),
         kT=torch.as_tensor(kT, device=device, dtype=dtype),
-        external_pressure=torch.as_tensor(external_pressure, device=device, dtype=dtype),
+        external_pressure=external_pressure,
         cell_force_fn=_compute_isotropic_cell_force,
     )
 
@@ -820,8 +836,7 @@ def npt_nose_hoover_isotropic_init(
     chain_length: int = 3,
     t_tau: PerSystemTimeArg | None = None,
     b_tau: PerSystemTimeArg | None = None,
-    momenta: torch.Tensor | None = None,
-    atomic_numbers: torch.Tensor | None = None,
+    momenta: PerAtomArg | None = None,
 ) -> NPTNoseHooverIsotropicState:
     """Initialize the NPT Nose-Hoover state.
 
@@ -846,7 +861,6 @@ def npt_nose_hoover_isotropic_init(
         b_tau: Barostat relaxation time. Controls how quickly pressure equilibrates.
             Defaults to 100*dt
         momenta: Initial momenta, sampled from Maxwell-Boltzmann if None
-        atomic_numbers: Atomic numbers, defaulting to the state's
 
     Returns:
         NPTNoseHooverIsotropicState: Initialized state
@@ -888,7 +902,6 @@ def npt_nose_hoover_isotropic_init(
         energy=model_output["energy"],
         forces=model_output["forces"],
         stress=model_output["stress"],
-        atomic_numbers=state.atomic_numbers if atomic_numbers is None else atomic_numbers,
         cell_mass=_npt_nose_hoover_isotropic_cell_mass(state, kT_tensor, b_tau_tensor),
         barostat=barostat,
         thermostat=thermostat,
@@ -1015,6 +1028,7 @@ def npt_nose_hoover_isotropic_step(
     kT = torch.as_tensor(kT, device=device, dtype=dtype)
     external_pressure = torch.as_tensor(external_pressure, device=device, dtype=dtype)
 
+    _check_system_shape("external_pressure", external_pressure, state.n_systems, 0)
     state.barostat = nose_hoover_chain_update_masses(state.barostat, kT)
     state.thermostat = nose_hoover_chain_update_masses(state.thermostat, kT)
     state.cell_mass = _npt_nose_hoover_isotropic_cell_mass(state, kT, state.barostat.tau)
@@ -1267,12 +1281,6 @@ def _crescale_triclinic_barostat_step(
     # Deviatoric correction for non-hydrostatic external stress
     effective_p_ext, P_drive = external_pressure, P_int
     if external_pressure.ndim >= 2:
-        if external_pressure.shape not in {(3, 3), (1, 3, 3), (state.n_systems, 3, 3)}:
-            raise ValueError(
-                "An external stress must have shape (3, 3) or (1, 3, 3), shared by all "
-                f"systems, or {(state.n_systems, 3, 3)}, got "
-                f"{tuple(external_pressure.shape)}"
-            )
         ext_p_tensor = external_pressure.expand(state.n_systems, 3, 3)
         pressure_hydro, pressure_dev, trace_pressure_dev = _compute_deviatoric_correction(
             cell=state.cell,
@@ -1408,13 +1416,9 @@ def _crescale_step(
     external_pressure = torch.as_tensor(external_pressure, device=device, dtype=dtype)
     tau = torch.as_tensor(dt if tau is None else tau, device=device, dtype=dtype)
     takes_stress = barostat_step is _crescale_triclinic_barostat_step
-    is_stress = takes_stress and external_pressure.ndim >= 2  # its barostat checks it
-    if not is_stress and external_pressure.shape not in {(), (1,), (state.n_systems,)}:
-        raise ValueError(
-            f"external_pressure must be a scalar or have shape (1,) or "
-            f"({state.n_systems},){', or be a stress' if takes_stress else ''}, got "
-            f"{tuple(external_pressure.shape)}"
-        )
+    _check_system_shape(
+        "external_pressure", external_pressure, state.n_systems, 2 if takes_stress else 0
+    )
 
     state = _vrescale_update(state, tau, kT, dt / 2)
     state = momentum_step(state, dt / 2)
@@ -1708,7 +1712,9 @@ def npt_crescale_init(
         state,
         model,
         kT,
-        tau_p=_system_tensor(tau_p, state),
-        isothermal_compressibility=_system_tensor(isothermal_compressibility, state),
+        tau_p=_system_tensor("tau_p", tau_p, state),
+        isothermal_compressibility=_system_tensor(
+            "isothermal_compressibility", isothermal_compressibility, state
+        ),
         **cell_fields,
     )

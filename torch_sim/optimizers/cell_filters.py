@@ -86,19 +86,9 @@ def _broadcast_param(
     return tensor.reshape(n_values)
 
 
-def _compute_atom_idx(system_idx: torch.Tensor, n_systems: int) -> torch.Tensor:
-    """Index of each atom within its system, for atoms grouped by system.
-
-    Args:
-        system_idx: System index for each atom [N]
-        n_systems: Number of systems S
-
-    Returns:
-        Tensor [N] like [0, 1, 2, ..., 0, 1, ...]
-    """
-    counts = torch.bincount(system_idx, minlength=n_systems)
-    offsets = torch.zeros(n_systems, device=system_idx.device, dtype=torch.long)
-    offsets[1:] = counts[:-1].cumsum(0)
+def _compute_atom_idx(system_idx: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+    """Atom indices within systems, given each system's atom count."""
+    offsets = counts.cumsum(0) - counts
     return torch.arange(len(system_idx), device=system_idx.device) - offsets[system_idx]
 
 
@@ -106,8 +96,12 @@ class _PerSystemOption(IntEnum):
     """A cell option that cell states store per system as integers.
 
     ``state.cell_filter == CellFilter.frechet`` then masks a batch. Init functions also
-    accept the member names, e.g. ``cell_filter="frechet"``.
+    accept the member names, e.g. ``cell_filter="frechet"``. Members print as their
+    names and count from 1, so all are truthy.
     """
+
+    def __str__(self) -> str:
+        return self.name
 
     @classmethod
     def parse(cls, value: "_PerSystemOption | str") -> Self:
@@ -146,19 +140,19 @@ class _PerSystemOption(IntEnum):
 class CellFilter(_PerSystemOption):
     """How a cell optimizer parameterizes the cell of each system."""
 
-    unit = 0  # the deformation gradient
-    frechet = 1  # the log of the deformation gradient
+    unit = 1  # the deformation gradient
+    frechet = 2  # the log of the deformation gradient
 
 
 class CellStrain(_PerSystemOption):
     """Which cell deformations a cell optimizer allows each system."""
 
-    full = 0  # any deformation
-    hydrostatic = 1  # isotropic scaling only, ASE's hydrostatic_strain
+    full = 1  # any deformation
+    hydrostatic = 2  # isotropic scaling only, ASE's hydrostatic_strain
     # volume-preserving deformations only, ASE's constant_volume: exactly with the
     # Frechet filter, to first order in the strain step with the unit filter (as in ASE)
-    constant_volume = 2
-    fixed = 3  # none, so the system relaxes its positions in a fixed cell
+    constant_volume = 3
+    fixed = 4  # none, so the system relaxes its positions in a fixed cell
 
 
 # One option for all systems or one per system
@@ -287,21 +281,16 @@ def _frechet_cell_forces(
     Returns:
         Cell forces in log-space, shape (n_systems, 3, 3).
     """
-    device, dtype = deform_grad_log.device, deform_grad_log.dtype
-    n_systems = deform_grad_log.shape[0]
-
-    # Unit direction matrices spanning the 3x3 space
-    directions = torch.eye(9, device=device, dtype=dtype).view(9, 3, 3)
-
-    # Batch Frechet derivatives over systems and directions
-    A_batch = deform_grad_log.unsqueeze(1).expand(n_systems, 9, 3, 3).reshape(-1, 3, 3)
-    E_batch = directions.unsqueeze(0).expand(n_systems, 9, 3, 3).reshape(-1, 3, 3)
-    _, expm_derivs_batch = tsm.expm_frechet(A_batch, E_batch, method=frechet_method)
-    expm_derivs = expm_derivs_batch.reshape(n_systems, 9, 3, 3)
-
-    # Contract Frechet derivatives with the cell gradient
-    forces_flat = (expm_derivs * ucf_cell_grad.unsqueeze(1)).sum(dim=(2, 3))
-    return forces_flat.reshape(n_systems, 3, 3)
+    # The adjoint of the exponential's derivative at A is its derivative at A.T. BE
+    # also scales by the direction, so the direction is normalized for accuracy.
+    norm = (
+        ucf_cell_grad.flatten(1)
+        .norm(dim=1)
+        .clamp_min(torch.finfo(ucf_cell_grad.dtype).tiny)
+    )
+    direction = ucf_cell_grad / norm[:, None, None]
+    _, deriv = tsm.expm_frechet(deform_grad_log.mT, direction, method=frechet_method)
+    return deriv * norm[:, None, None]
 
 
 def _unit_cell_forces(
@@ -380,9 +369,9 @@ def _apply_cell_step(state: "AnyCellState", dr_cell: torch.Tensor) -> None:
     if has_frechet:
         deform_grad_log = _clamp_deform_grad_log(new_deform_grad[is_frechet])
         new_deform_grad[is_frechet] = tsm.matrix_exp(deform_grad_log)
-    state.set_constrained_cell(
-        torch.bmm(new_deform_grad, state.reference_cell), scale_atoms=True
-    )
+    new_cell = torch.bmm(new_deform_grad, state.reference_cell)
+    fixed = (state.cell_strain == CellStrain.fixed)[:, None, None]
+    state.set_constrained_cell(torch.where(fixed, state.cell, new_cell), scale_atoms=True)
     adjusted_deform_grad = state.deform_grad()
     if has_frechet:
         adjusted_deform_grad[is_frechet] = tsm.matrix_log_33(
@@ -466,6 +455,10 @@ def _update_from_model(state: OptimState, model: ModelInterface) -> None:
 class CellOptimState(OptimState, DeformGradMixin):
     """State class for cell optimization.
 
+    The cell coordinates, forces and history depend on the filter, cell factor,
+    strain mode and pressure. To change one, reinitialize from
+    ``SimState.from_state(state)``. In-place edits of these tensors are unsupported.
+
     Attributes:
         cell_filter: Each system's :class:`CellFilter`, i.e. whether its cell positions
             are its deformation gradient (unit) or the log of it (Frechet), times
@@ -495,6 +488,31 @@ class CellOptimState(OptimState, DeformGradMixin):
         "cell_forces",
     }
     _global_attributes: ClassVar[set[str]] = {"frechet_method"}
+
+    def _sized_value(self, name: str, value: object, scope: str) -> object:
+        """Reject changes that would invalidate the stored cell coordinates or forces."""
+        if name in {"cell_filter", "cell_factor", "cell_strain", "pressure"}:
+            setting = "scalar_pressure" if name == "pressure" else name
+            raise ValueError(
+                f"Changing {name} invalidates the cell optimizer state. Pass "
+                f"SimState.from_state(state) and the new {setting} to the init instead."
+            )
+        return super()._sized_value(name, value, scope)
+
+    def _cell_transform(
+        self, old_cell: torch.Tensor, new_cell: torch.Tensor
+    ) -> torch.Tensor:
+        """The identity for fixed systems without a cell (e.g. molecules)."""
+        no_cell = (self.cell_strain == CellStrain.fixed) & (old_cell.det() == 0)
+        eye = torch.eye(3, device=self.device, dtype=self.dtype)
+        return super()._cell_transform(
+            torch.where(no_cell[:, None, None], eye, old_cell),
+            torch.where(no_cell[:, None, None], eye, new_cell),
+        )
+
+    def deform_grad(self) -> torch.Tensor:
+        """Column-vector deformation gradient from the reference cell."""
+        return self._cell_transform(self.reference_cell, self.cell).mT
 
     def deform_grad_forces(self, forces: torch.Tensor | None = None) -> torch.Tensor:
         """Atomic forces in deformation gradient space, ``forces @ deform_grad``.

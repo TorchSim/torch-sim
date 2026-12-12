@@ -188,7 +188,8 @@ def lbfgs_step(  # noqa: PLR0915
     # Derive max_atoms from history shape: [S, H, M, 3] or [S, H, M_ext, 3]
     max_atoms = state.s_history.shape[2] - (3 if is_cell_state else 0)  # M
 
-    atom_idx = _compute_atom_idx(state.system_idx, n_systems)  # [N]
+    counts = state.n_atoms_per_system
+    atom_idx = _compute_atom_idx(state.system_idx, counts)
 
     def pad(atom_values: torch.Tensor) -> torch.Tensor:
         """Convert atom-indexed [N, 3] to zero-padded per-system [S, M, 3]."""
@@ -197,9 +198,7 @@ def lbfgs_step(  # noqa: PLR0915
         return padded
 
     # Valid atom mask for per-system operations, extended by the cell DOFs: [S, M_ext]
-    ext_mask = (
-        torch.arange(max_atoms, device=device)[None] < state.n_atoms_per_system[:, None]
-    )
+    ext_mask = torch.arange(max_atoms, device=device)[None] < counts[:, None]
     if is_cell_state:
         cell_mask = torch.ones((n_systems, 3), device=device, dtype=torch.bool)
         ext_mask = torch.cat([ext_mask, cell_mask], dim=1)
@@ -244,7 +243,11 @@ def lbfgs_step(  # noqa: PLR0915
         gamma_dynamic = torch.ones((n_systems,), device=device, dtype=dtype)  # [S]
 
     # Fixed gamma (ASE style: 1/alpha) unless H0 is dynamic
-    gamma = torch.where(state.alpha.isnan(), gamma_dynamic, 1.0 / state.alpha)  # [S]
+    # Mask before division so the unused branch has a finite backward pass.
+    dynamic = state.alpha.isnan()
+    gamma = torch.where(
+        dynamic, gamma_dynamic, state.alpha.masked_fill(dynamic, 1).reciprocal()
+    )
     z = gamma.view(-1, 1, 1) * q  # [S, M_ext, 3]
 
     # Second loop (from oldest to newest)
@@ -279,13 +282,12 @@ def lbfgs_step(  # noqa: PLR0915
         # step leaves unchanged, and the gradient at the start of the step, i.e. the
         # old forces under the old deformation gradient
         prev_positions = state.frac_positions()  # [N, 3]
-        prev_forces = forces_scaled  # [N, 3]
 
         # Apply position step in fractional space, then convert to Cartesian
         new_frac = frac_positions + step_positions  # [N, 3]
         state.set_constrained_positions(state.positions_from_frac(new_frac))  # [N, 3]
     else:
-        prev_positions, prev_forces = state.positions, state.forces  # [N, 3]
+        prev_positions = state.positions
         state.set_constrained_positions(state.positions + step_positions)  # [N, 3]
 
     _update_from_model(state, model)
@@ -301,7 +303,8 @@ def lbfgs_step(  # noqa: PLR0915
         new_positions = state.positions  # [N, 3]
         new_forces = state.forces  # [N, 3]
     s_new = pad(new_positions - prev_positions)  # [S, M, 3]
-    y_new = pad(prev_forces - new_forces)  # [S, M, 3]
+    # The padded gradient owns the old forces even if the model reused its buffer.
+    y_new = -g[:, :max_atoms] - pad(new_forces)
     if is_cell_state:
         s_new = torch.cat([s_new, s_new_cell], dim=1)  # [S, M_ext, 3]
         y_new = torch.cat([y_new, y_new_cell], dim=1)  # [S, M_ext, 3]

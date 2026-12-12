@@ -420,7 +420,7 @@ def nose_hoover_chain_init(
     dtype = kT.dtype
     n_systems = degrees_of_freedom.shape[0]
     xi = torch.zeros((n_systems, chain_length), device=kT.device, dtype=dtype)
-    tau = torch.as_tensor(tau, device=xi.device, dtype=dtype).expand(n_systems)
+    tau = torch.as_tensor(tau, device=xi.device, dtype=dtype).expand(n_systems).clone()
     dof = degrees_of_freedom.to(dtype)
     chain = NoseHooverChain(xi, torch.zeros_like(xi), torch.ones_like(xi), tau, dof)
     return nose_hoover_chain_update_masses(chain, kT)

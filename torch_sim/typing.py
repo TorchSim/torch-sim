@@ -17,15 +17,19 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class ScopeAnnotation:
-    """Marks an init or step argument that takes one value per system or group.
+    """Marks an init or step argument that follows systems, groups or atoms into batches.
 
     ``value_ndim`` is the ndim of one system's (or group's) value. A value of that ndim
     (or a scalar) is shared by all systems, while one more leading dim holds a value
     per system, e.g. an (x, y, z) pressure has ``value_ndim=1``, so shape (3,) is
-    shared and (n_systems, 3) is per system. A leading dim of 1 is shared too.
+    shared and (n_systems, 3) is per system. A leading dim of 1 is shared too. Per-system
+    values with ``value_ndim > 0`` are pressures, whose dims have size 3, as
+    ``ts.integrate`` checks before opening any trajectory files.
+    Per-atom inputs always have one row per atom. Use a global scope for shared
+    sequences whose length can coincide with a system or group count.
     """
 
-    scope: Literal["per-system", "per-group"]
+    scope: Literal["per-system", "per-group", "per-atom", "global"]
     value_ndim: int = 0
 
 
@@ -33,6 +37,7 @@ class ScopeAnnotation:
 # ts.optimize and ts.integrate initialize states in batches and hand each batch its
 # own values.
 PER_SYSTEM, PER_GROUP = ScopeAnnotation("per-system"), ScopeAnnotation("per-group")
+PerAtomArg = Annotated[torch.Tensor, ScopeAnnotation("per-atom")]
 PerSystemArg = Annotated[float | torch.Tensor, PER_SYSTEM]
 PerGroupArg = Annotated[float | torch.Tensor, PER_GROUP]
 

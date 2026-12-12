@@ -771,6 +771,10 @@ def test_npt_crescale_init_per_system_coupling(
             ar_double_sim_state.n_systems
         )
         torch.testing.assert_close(stored, expected)
+        if isinstance(value, float):
+            stored[0] = 2 * value
+            assert stored[1] == value
+            stored[0] = value
 
     # The steps' thermostat tau had the same ``tau or default`` guard. At kT=0 the
     # steps are noise-free, so a batched step with per-system tau matches each system
@@ -819,8 +823,27 @@ def test_npt_crescale_init_per_system_coupling(
             torch.tensor(1e-4, dtype=DTYPE),
             (3,),
         ),
+        (
+            ts.npt_langevin_isotropic_init,
+            ts.npt_langevin_isotropic_step,
+            torch.tensor(1e-4, dtype=DTYPE),
+            (2, 1),
+        ),
+        (
+            ts.npt_nose_hoover_isotropic_init,
+            ts.npt_nose_hoover_isotropic_step,
+            torch.tensor(1e-4, dtype=DTYPE),
+            (3,),
+        ),
     ],
-    ids=["anisotropic", "triclinic", "triclinic-average", "isotropic"],
+    ids=[
+        "anisotropic",
+        "triclinic",
+        "triclinic-average",
+        "isotropic",
+        "langevin",
+        "nose-hoover",
+    ],
 )
 def test_npt_steps_share_a_bare_pressure_across_systems(
     ar_double_sim_state: ts.SimState,
@@ -843,8 +866,11 @@ def test_npt_steps_share_a_bare_pressure_across_systems(
     for final in finals[1:]:
         for attr in ("positions", "momenta", "cell"):
             assert torch.equal(getattr(final, attr), getattr(finals[0], attr)), attr
+    momenta, rng_state = state.momenta.clone(), state.rng.get_state()
     with pytest.raises(ValueError, match=rf"got {re.escape(str(wrong_shape))}"):
         step_fn(state, lj_model, dt=DT, kT=KT, external_pressure=torch.zeros(wrong_shape))
+    assert torch.equal(state.momenta, momenta)
+    assert torch.equal(state.rng.get_state(), rng_state)
 
 
 @pytest.mark.parametrize(
