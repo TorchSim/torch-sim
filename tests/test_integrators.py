@@ -580,7 +580,7 @@ def test_npt_nose_hoover(
         pytest.param(
             ts.npt_nose_hoover_isotropic_init,
             ts.npt_nose_hoover_isotropic_step,
-            {"external_pressure": ZERO_PRESSURE},
+            {},
             {"external_pressure": ZERO_PRESSURE},
             lambda state: ts.npt_nose_hoover_isotropic_invariant(
                 state, MULTI_KT, ZERO_PRESSURE
@@ -645,14 +645,15 @@ def test_nose_hoover_multi_equivalent_to_single(
 ) -> None:
     """A batch runs like its systems run alone from the same momenta, chains intact."""
     n_steps = 100
-    kwargs: dict[str, Any] = {"model": lj_model, "dt": DT, "kT": KT, **pressure_kwargs}
+    init_kwargs: dict[str, Any] = {"model": lj_model, "dt": DT, "kT": KT}
+    kwargs: dict[str, Any] = init_kwargs | pressure_kwargs
 
     final_temperatures = []
     initial_momenta = []
     for sys_idx in range(mixed_double_sim_state.n_systems):
         sub_state = mixed_double_sim_state[sys_idx]
         sub_state.rng = 42
-        state = md_init(init_fn, state=sub_state, **kwargs)
+        state = init_fn(state=sub_state, **init_kwargs)
         initial_momenta.append(state.momenta.clone())
         state, _, temperatures, _ = _run_md(
             state, step_fn=step_fn, n_steps=n_steps, **kwargs
@@ -660,11 +661,10 @@ def test_nose_hoover_multi_equivalent_to_single(
         final_temperatures.append(temperatures[-1])
 
     mixed_double_sim_state.rng = 42
-    state = md_init(
-        init_fn,
+    state = init_fn(
         state=mixed_double_sim_state,
         momenta=torch.concat(initial_momenta),
-        **kwargs,
+        **init_kwargs,
     )
     state, _, temperatures, _ = _run_md(state, step_fn=step_fn, n_steps=n_steps, **kwargs)
     assert torch.allclose(torch.concat(final_temperatures), temperatures[-1])
@@ -786,6 +786,76 @@ def test_npt_crescale_init_per_system_coupling(
                     rtol=1e-14,
                     atol=1e-14,
                 )
+
+
+@pytest.mark.parametrize(
+    ("init_fn", "step_fn", "pressure"),
+    [  # shapes without a leading dim of 1 or n_systems, ambiguous for some n_systems
+        (
+            ts.npt_langevin_anisotropic_init,
+            ts.npt_langevin_anisotropic_step,
+            torch.zeros(3, dtype=DTYPE),
+        ),
+        (ts.npt_crescale_init, ts.npt_crescale_triclinic_step, torch.zeros(3, 3)),
+    ],
+)
+def test_npt_steps_reject_shared_pressures_without_a_leading_dim(
+    ar_double_sim_state: ts.SimState,
+    lj_model: LennardJonesModel,
+    init_fn: Callable[..., MDState],
+    step_fn: Callable[..., MDState],
+    pressure: torch.Tensor,
+) -> None:
+    """A pressure shared by all systems needs a leading dim of 1."""
+    state = init_fn(state=ar_double_sim_state, model=lj_model, dt=DT, kT=KT)
+    with pytest.raises(ValueError, match=r"\(1, 3"):
+        step_fn(state, lj_model, dt=DT, kT=KT, external_pressure=pressure.to(DTYPE))
+    shared = pressure.to(DTYPE)[None]
+    step_fn(state, lj_model, dt=DT, kT=KT, external_pressure=shared)
+
+
+@pytest.mark.parametrize(
+    ("init_fn", "step_fn", "name", "on_init"),
+    [
+        (ts.nvt_langevin_init, ts.nvt_langevin_step, "gamma", False),
+        (ts.npt_langevin_isotropic_init, ts.npt_langevin_isotropic_step, "alpha", True),
+    ],
+)
+def test_langevin_friction_of_shape_1_is_shared(
+    ar_double_sim_state: ts.SimState,
+    lj_model: LennardJonesModel,
+    init_fn: Callable[..., MDState],
+    step_fn: Callable[..., MDState],
+    name: str,
+    *,
+    on_init: bool,
+) -> None:
+    """A friction of shape (1,) acts on every system like the same scalar."""
+    step_kwargs = {"external_pressure": ZERO_PRESSURE} if on_init else {}
+    finals = []
+    for value in (10.0, torch.tensor([10.0], dtype=DTYPE)):
+        ar_double_sim_state.rng = 3
+        setting = {name: value}
+        state = md_init(
+            init_fn,
+            state=ar_double_sim_state,
+            model=lj_model,
+            dt=DT,
+            kT=KT,
+            **(setting if on_init else {}),
+        )
+        for _ in range(3):
+            state = step_fn(
+                state,
+                lj_model,
+                dt=DT,
+                kT=KT,
+                **step_kwargs,
+                **({} if on_init else setting),
+            )
+        finals.append(state)
+    for attr in ("positions", "momenta", "cell"):
+        assert torch.equal(getattr(finals[0], attr), getattr(finals[1], attr)), attr
 
 
 def test_npt_crescale_triclinic_shear(

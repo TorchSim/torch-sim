@@ -84,6 +84,10 @@ def test_calculate_elastic_tensor_of_a_batch(lj_model: LennardJonesModel) -> Non
         for batched, single in zip(moduli, single_moduli, strict=True):
             assert single.shape == ()
             assert torch.equal(batched[system_idx], single)
+    # numpy input runs the same operations on the same values
+    np_moduli = calculate_elastic_moduli(elastic_64.cpu().numpy())
+    for from_numpy, from_tensor in zip(np_moduli, moduli, strict=True):
+        assert torch.equal(from_numpy, from_tensor.cpu())
     with pytest.raises(ValueError, match=r"C must have shape \(\.\.\., 6, 6\)"):
         calculate_elastic_moduli(elastic_64[:, :3, :3])
 

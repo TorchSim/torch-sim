@@ -355,12 +355,13 @@ class SimState:
         """
         n_values = self.cell.shape[0] if scope == "per-system" else self.n_groups
         old = self.__dict__.get(name)
-        if isinstance(old, torch.Tensor) and (
-            not isinstance(value, torch.Tensor) or value.ndim == 0
-        ):
+        if not isinstance(old, torch.Tensor):  # e.g. a NoseHooverChain
+            return value
+        if not isinstance(value, torch.Tensor):
             value = torch.as_tensor(value, dtype=old.dtype, device=old.device)
-            return value.expand(n_values, *old.shape[1:]).clone()
-        if isinstance(value, torch.Tensor) and value.ndim > 0 and len(value) != n_values:
+        if value.ndim == 0:
+            return value.to(old.device).expand(n_values, *old.shape[1:]).clone()
+        if len(value) != n_values:
             raise ValueError(
                 f"{name} takes one value {scope.replace('-', ' ')}, so its leading dim "
                 f"must be {n_values}, got shape {tuple(value.shape)}"

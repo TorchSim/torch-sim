@@ -200,8 +200,9 @@ def _resolve_integrator(
         )
     for func_kwargs, func in ((init_kwargs, init_func), (step_kwargs, step_func)):
         for key, factor in _unit_kwargs(func).items():
-            if func_kwargs.get(key) is not None:
-                func_kwargs[key] = func_kwargs[key] * factor
+            if (value := func_kwargs.get(key)) is not None:
+                tensor = torch.as_tensor(value, dtype=state.dtype, device=state.device)
+                func_kwargs[key] = tensor * factor
 
     # a registered integrator continues a state of the type its init builds
     resume = isinstance(integrator, Integrator) and (
@@ -211,9 +212,9 @@ def _resolve_integrator(
         raise ValueError(
             f"A {type(state).__name__} continues its run with the init settings it "
             f"stores, so {sorted(init_kwargs)} can't be applied to it. Write a stored "
-            "setting on the state, in internal units (e.g. state.tau_p = 0.5 * "
-            "ts.units.MetalUnits.time), or pass SimState.from_state(state) to start a "
-            "new run."
+            "setting where the state keeps it, in internal units (e.g. state.tau_p or "
+            "state.chain.tau = 0.5 * ts.units.MetalUnits.time), or pass "
+            "SimState.from_state(state) to start a new run."
         )
     _check_required_kwargs(step_func, step_kwargs)
     if resume:
@@ -249,7 +250,7 @@ def _check_required_kwargs(func: Callable[..., Any], kwargs: dict[str, Any]) -> 
 
 
 def _kwarg_scopes(func: Callable[..., Any]) -> dict[str, str]:
-    """Map the kwargs of an optimizer init that take per-system or per-group values.
+    """Map the kwargs of an init or step that take per-system or per-group values.
 
     Reads ``PerSystemArg``/``PerGroupArg`` annotations as :func:`_annotations`
     resolves them.
@@ -518,6 +519,7 @@ def integrate[T: SimState](  # noqa: C901
             integrator, initial_state, integrator_kwargs
         )
         dt = torch.as_tensor(timestep * unit_system.time, dtype=dtype, device=device)
+        step_input_keys = _accepted({"dt": dt, "kT": None}, step_func).keys()
         batch_iterator = _configure_batches_iterator(
             initial_state, model, autobatcher=autobatcher
         )
@@ -589,12 +591,11 @@ def integrate[T: SimState](  # noqa: C901
             for step in tqdm(
                 range(initial_step, initial_step + n_steps), **inner_pbar_kwargs
             ):
+                step_inputs = {"dt": dt, "kT": batch_kT[step - initial_step]}
                 state = step_func(
                     state=state,
                     model=model,
-                    **_accepted(
-                        {"dt": dt, "kT": batch_kT[step - initial_step]}, step_func
-                    ),
+                    **{key: step_inputs[key] for key in step_input_keys},
                     **batch_step_kwargs,
                 )
 
@@ -680,10 +681,9 @@ def _batch_kwargs(
             )
             if n_entries > 1 and n_entries in {states.n_systems, states.n_groups}:
                 raise TypeError(
-                    f"{name} has one value per system or group, but the init function "
-                    "doesn't annotate it as PerSystemArg or PerGroupArg (from "
-                    "torch_sim.optimizers.state), so it can't follow its systems into "
-                    "the batches the state is initialized in"
+                    f"{name} has one value per system or group, but the function it "
+                    "goes to doesn't annotate it as PerSystemArg or PerGroupArg (from "
+                    "torch_sim.typing), so it can't follow its systems into batches"
                 )
             return value
         idx, n_values = batch_idx[scope]

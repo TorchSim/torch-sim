@@ -1,4 +1,5 @@
 import copy
+import math
 from collections.abc import Callable
 from typing import Any, get_args
 from unittest.mock import patch
@@ -946,7 +947,9 @@ def test_fire_settings_take_one_value_per_group(
     assert column.dt.shape == column.alpha.shape == column.n_pos.shape == (2,)
     assert torch.equal(column.positions, flat.positions)
     assert torch.equal(column.dt, flat.dt)
-    with pytest.raises(ValueError, match=f"{param} must have 2 values, got 3"):
+    with pytest.raises(
+        ValueError, match=rf"{param} must have 2 values.*got shape \(3,\)"
+    ):
         relax(torch.ones(3, dtype=DTYPE))
 
 
@@ -1112,7 +1115,9 @@ def test_lbfgs_history_is_capped(
             torch.testing.assert_close(
                 state.s_history[0, -1], state.positions - positions
             )
-    with pytest.raises(ValueError, match="max_step must have 1 values, got 2"):
+    with pytest.raises(
+        ValueError, match=r"max_step must have 1 values.*got shape \(2,\)"
+    ):
         ts.lbfgs_init(sim_state, lj_model, max_step=torch.ones(2, dtype=DTYPE))
 
 
@@ -1128,10 +1133,11 @@ def test_lbfgs_dynamic_h0_is_a_nan_alpha_not_a_small_alpha(
     # of 0.18 A. As a fixed H0 = 1e7 A^2/eV, the step runs into the 0.2 A max_step cap.
     soft = ts.lbfgs_init(sim_state, lj_model, alpha=1e-7)
     assert soft.alpha.isnan().tolist() == [False]
-    with pytest.raises(ValueError, match="alpha must be positive or NaN"):
-        ts.lbfgs_init(sim_state, lj_model, alpha=0.0)
+    for bad_alpha in (0.0, math.inf):  # an infinite alpha would never move
+        with pytest.raises(ValueError, match="alpha must be positive and finite"):
+            ts.lbfgs_init(sim_state, lj_model, alpha=bad_alpha)
     two = ts.concatenate_states([sim_state, sim_state.clone()])
-    with pytest.raises(ValueError, match="alpha must be positive or NaN"):
+    with pytest.raises(ValueError, match="alpha must be positive and finite"):
         ts.lbfgs_init(two, lj_model, alpha=torch.tensor([70.0, -1.0], dtype=DTYPE))
 
     singles = [dynamic, soft]

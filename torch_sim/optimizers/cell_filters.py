@@ -68,16 +68,21 @@ def _broadcast_param(
     dtype: torch.dtype,
     name: str,
 ) -> torch.Tensor:
-    """Expand a scalar optimizer parameter to (n_values,) or flatten a tensor of n_values.
+    """Expand a shared optimizer parameter to (n_values,), or flatten one of n_values.
 
-    Scalars are cloned after expanding so that in-place updates of one system or group
-    don't leak into the others.
+    A single value (a scalar or e.g. shape (1,)) is shared by all systems or groups,
+    and is cloned after expanding so that in-place updates of one system or group
+    don't leak into the others. Otherwise the leading dim must hold the n_values, as
+    in (n_values,) or (n_values, 1), the way ts.optimize hands them to batches.
     """
     tensor = torch.as_tensor(value, device=device, dtype=dtype)
-    if tensor.ndim == 0:
-        return tensor.expand(n_values).clone()
-    if tensor.numel() != n_values:
-        raise ValueError(f"{name} must have {n_values} values, got {tensor.numel()}")
+    if tensor.numel() == 1:
+        return tensor.reshape(()).expand(n_values).clone()
+    if tensor.shape[0] != n_values or tensor.numel() != n_values:
+        raise ValueError(
+            f"{name} must have {n_values} values along its leading dim, or a single "
+            f"one shared by all, got shape {tuple(tensor.shape)}"
+        )
     return tensor.reshape(n_values)
 
 

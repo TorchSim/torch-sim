@@ -212,8 +212,10 @@ def _kinetic_energy(state: SimState, momenta: torch.Tensor | None = None) -> tor
 
 
 def _per_atom(values: torch.Tensor, state: SimState) -> torch.Tensor:
-    """Map per-system values to atoms, leaving scalars as they are."""
-    return values[state.system_idx] if values.ndim > 0 else values
+    """Map per-system values to atoms, leaving shared ones (scalar or [1]) as they are."""
+    if values.ndim == 0 or values.shape == (1,):
+        return values.reshape(())
+    return values[state.system_idx]
 
 
 def _init_md_state[T: MDState](

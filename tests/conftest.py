@@ -177,6 +177,7 @@ def make_left_handed(state: ts.SimState) -> ts.SimState:
 
 
 def md_init(init_fn: Callable[..., Any], **kwargs: Any) -> Any:
-    """Call an integrator init with the kwargs it takes (nve_init has no dt)."""
-    params = inspect.signature(init_fn).parameters
-    return init_fn(**{key: val for key, val in kwargs.items() if key in params})
+    """Call an integrator init, leaving out dt where it takes none (e.g. nve_init)."""
+    if "dt" not in inspect.signature(init_fn).parameters:
+        kwargs.pop("dt", None)
+    return init_fn(**kwargs)

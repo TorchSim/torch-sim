@@ -404,6 +404,17 @@ def test_integrate_resume_keeps_init_settings_and_rejects_new_ones(
     )
     expected_alpha = torch.full_like(first.alpha, 3.0 / ts.units.MetalUnits.time)
     torch.testing.assert_close(restarted.alpha, expected_alpha, rtol=1e-15, atol=0)
+    # only the exact state type resumes: an NVEState is an MDState subclass, so
+    # nvt_langevin, whose init builds a plain MDState, initializes it
+    langevin = ts.integrate(
+        nve_state,
+        lj_model,
+        integrator=ts.Integrator.nvt_langevin,
+        n_steps=1,
+        temperature=80,
+        timestep=0.002,
+    )
+    assert type(langevin) is MDState
 
 
 @pytest.mark.parametrize("max_memory_scaler", [100, 35])  # one bin, or two
@@ -775,6 +786,20 @@ def test_optimize_per_system_kwargs_follow_their_systems(
         cell_factor=cell_factor.numpy(),
     )
     assert torch.equal(from_numpy.cell_factor.flatten(), cell_factor)
+    # a leading dim of 1 is shared by all groups, and a (1, n) row, which used to be
+    # reshaped into the order of the batch it reached, raises
+    shared = ts.optimize(
+        state,
+        lj_model,
+        optimizer=ts.Optimizer.fire,
+        max_steps=1,
+        max_step=torch.tensor([0.3], device=DEVICE, dtype=DTYPE),
+    )
+    assert shared.max_step.tolist() == [0.3] * state.n_groups
+    with pytest.raises(
+        ValueError, match=r"max_step must have \d values.*got shape \(1, \d\)"
+    ):
+        ts.optimize(state, lj_model, optimizer=ts.Optimizer.fire, max_step=max_step[None])
 
     # values of unannotated kwargs can't follow their systems, so they raise
     def custom_init(

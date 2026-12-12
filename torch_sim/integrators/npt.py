@@ -43,9 +43,11 @@ from torch_sim.units import MetalUnits
 
 
 def _system_tensor(value: float | torch.Tensor, state: SimState) -> torch.Tensor:
-    """Convert a scalar or per-system parameter to a tensor of shape [n_systems]."""
+    """Convert a shared (scalar or [1]) or per-system parameter to shape [n_systems]."""
     tensor = torch.as_tensor(value, device=state.device, dtype=state.dtype)
-    return tensor.expand(state.n_systems) if tensor.ndim == 0 else tensor
+    if tensor.ndim == 0 or tensor.shape == (1,):
+        return tensor.reshape(()).expand(state.n_systems)
+    return tensor
 
 
 def _warn_if_constrained(state: SimState, integrator_name: str) -> None:

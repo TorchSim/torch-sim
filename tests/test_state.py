@@ -1080,10 +1080,11 @@ def test_setting_a_sized_attribute_broadcasts_scalars_and_checks_length(
         state.max_step = value
         assert state.max_step.dtype == state.dtype
         assert state.max_step.tolist() == [0.1] * n_values
-    for n_wrong in (1, 3):
+    for wrong in (torch.full((1,), 0.1), torch.full((3,), 0.1), [0.1, 0.2, 0.3]):
         with pytest.raises(
             ValueError, match=f"max_step takes one value {scope}, so its leading dim"
         ):
-            state.max_step = torch.full((n_wrong,), 0.1, dtype=state.dtype)
-    state.max_step = torch.tensor([0.1, 0.2], dtype=state.dtype)  # right length
-    assert state.max_step.tolist() == [0.1, 0.2]
+            state.max_step = wrong
+    for right in ([0.1, 0.2], torch.tensor([0.1, 0.2], dtype=state.dtype)):
+        state.max_step = right
+        assert state.max_step.tolist() == [0.1, 0.2]

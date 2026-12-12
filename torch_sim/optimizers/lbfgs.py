@@ -107,8 +107,10 @@ def lbfgs_init(
         dtype=model.dtype,
         name="alpha",
     )
-    if not (alpha_t.isnan() | (alpha_t > 0)).all():
-        raise ValueError(f"alpha must be positive or NaN (dynamic H0), got {alpha}")
+    if not (alpha_t.isnan() | ((alpha_t > 0) & alpha_t.isfinite())).all():
+        raise ValueError(
+            f"alpha must be positive and finite, or NaN (dynamic H0), got {alpha}"
+        )
     device, dtype = model.device, model.dtype
     n_systems = state.n_systems  # S
     counts = state.n_atoms_per_system  # [S]

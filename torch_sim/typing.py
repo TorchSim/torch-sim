@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class ScopeAnnotation:
-    """Marks an init argument that takes one value per system or group."""
+    """Marks an init or step argument that takes one value per system or group."""
 
     scope: Literal["per-system", "per-group"]
 
