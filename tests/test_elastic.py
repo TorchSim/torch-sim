@@ -97,6 +97,17 @@ def test_calculate_elastic_tensor_of_a_batch(lj_model: LennardJonesModel) -> Non
     assert elastic_32.dtype == torch.float32
     # float32 strains: 2.8e-8 max difference measured on entries up to 0.028 eV/A^3
     torch.testing.assert_close(elastic_32[0].double(), elastic_64[0], rtol=0, atol=1e-7)
+    with pytest.raises(ValueError, match="rank"):
+        calculate_elastic_tensor(
+            batch.to(dtype=torch.float32),
+            lj_model,
+            bravais_type=bravais_types,
+            max_strain_normal=1e-10,
+        )
+    with pytest.raises(ValueError, match="max_strain_shear"):
+        calculate_elastic_tensor(batch, lj_model, max_strain_shear=0)
+    with pytest.raises(ValueError, match="n_deform must be positive"):
+        calculate_elastic_tensor(batch, lj_model, n_deform=0)
     with pytest.raises(ValueError, match="bravais_type must have 3 values, got 2"):
         calculate_elastic_tensor(batch, lj_model, bravais_type=bravais_types[:2])
 
@@ -259,6 +270,11 @@ def test_equation_matrices(bravais_type: BravaisType, expected: list[list[int]])
     # integer strains give exact integer entries
     actual = _equation_matrix(strains, bravais_type)
     torch.testing.assert_close(actual, expected_matrix, rtol=0, atol=0)
+    batch = torch.stack([strains, torch.zeros_like(strains), -strains])
+    expected_batch = torch.stack(
+        [expected_matrix, torch.zeros_like(expected_matrix), -expected_matrix]
+    )
+    assert torch.equal(_equation_matrix(batch, bravais_type), expected_batch)
 
 
 @pytest.mark.parametrize("bravais_type", list(BravaisType))
@@ -266,7 +282,7 @@ def test_get_elastic_coeffs_pressure_correction(
     cu_sim_state: ts.SimState, bravais_type: BravaisType
 ) -> None:
     """Test that the pressure correction is applied to the right elastic constants."""
-    pressure = torch.tensor(1.0, device=DEVICE, dtype=DTYPE)
+    pressure = torch.tensor(1.0, device=DEVICE, dtype=DTYPE, requires_grad=True)
     deformed_states = get_elementary_deformations(cu_sim_state, bravais_type=bravais_type)
     stresses = torch.zeros((len(deformed_states), 6), device=DEVICE, dtype=DTYPE)
 
@@ -281,7 +297,11 @@ def test_get_elastic_coeffs_pressure_correction(
     expected_correction[:3, :3] = -pressure
     expected_correction.diagonal().fill_(pressure)
 
-    torch.testing.assert_close(correction, expected_correction)
+    # Subtracting the fitted coefficients can cost a few ulps of the unit pressure.
+    torch.testing.assert_close(
+        correction, expected_correction, rtol=0, atol=8 * torch.finfo(DTYPE).eps
+    )
+    assert torch.autograd.grad(correction.trace(), pressure)[0].item() == 6
 
 
 @pytest.mark.parametrize("strains", [[0.005, 0.01], [-0.01, -0.005]])

@@ -19,6 +19,7 @@ Online Resources:
 """
 
 import itertools
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
@@ -163,24 +164,23 @@ def _equation_matrix(strains: torch.Tensor, bravais_type: BravaisType) -> torch.
     and ε' = [εxx, εyy, εzz, 2εyz, 2εxz, 2εxy] the engineering strain.
 
     Args:
-        strains: Strain components [εxx, εyy, εzz, εyz, εxz, εxy], shape (6,)
+        strains: Strain components [εxx, εyy, εzz, εyz, εxz, εxy], shape (..., 6)
         bravais_type: Crystal system that relates the constants to the full tensor
 
     Returns:
-        torch.Tensor: Equation matrix of shape (6, n_constants), columns in the order
+        torch.Tensor: Shape (..., 6, n_constants), with columns in the order
             of the constants in ``get_elastic_tensor_from_coeffs``
     """
     strains = torch.as_tensor(strains)
-    if strains.shape != (6,):
-        raise ValueError("Strains tensor must have shape (6,)")
-    engineering_strain = torch.cat([strains[:3], 2 * strains[3:]])
+    if strains.shape[-1:] != (6,):
+        raise ValueError("Strains tensor must have shape (..., 6)")
+    engineering_strain = torch.cat([strains[..., :3], 2 * strains[..., 3:]], dim=-1)
     n_constants = _DEFORMATION_RULES[bravais_type].n_constants
     unit_coeffs = torch.eye(n_constants, dtype=strains.dtype, device=strains.device)
-    columns = [
-        get_elastic_tensor_from_coeffs(coeffs, bravais_type) @ engineering_strain
-        for coeffs in unit_coeffs
-    ]
-    return torch.stack(columns, dim=1)
+    basis = torch.stack(
+        [get_elastic_tensor_from_coeffs(coeffs, bravais_type) for coeffs in unit_coeffs]
+    )
+    return torch.einsum("...j,kij->...ik", engineering_strain, basis)
 
 
 # Strain axes to deform and number of independent elastic constants of each system
@@ -272,6 +272,14 @@ def get_elementary_deformations(
             0,1,2: x,y,z cartesian deformations
             3,4,5: yz,xz,xy shear deformations
     """
+    if n_deform < 1:
+        raise ValueError(f"n_deform must be positive, got {n_deform}")
+    for name, magnitude in (
+        ("max_strain_normal", max_strain_normal),
+        ("max_strain_shear", max_strain_shear),
+    ):
+        if not math.isfinite(magnitude) or magnitude <= 0:
+            raise ValueError(f"{name} must be finite and positive, got {magnitude}")
     axes = _DEFORMATION_RULES[bravais_type or BravaisType.TRICLINIC].axes
     deformed_states = []
     for axis in axes:
@@ -356,13 +364,27 @@ def full_3x3_to_voigt_6_stress(stress: torch.Tensor) -> torch.Tensor:
     return stress[..., rows, cols]
 
 
+_PRESSURE_CORRECTIONS = {
+    BravaisType.CUBIC: (-1, 1, -1),
+    BravaisType.HEXAGONAL: (-1, 1, 1, -1, -1),
+    BravaisType.TRIGONAL: (-1, 1, 1, 0, 0, -1, -1),
+    BravaisType.TETRAGONAL: (-1, 1, 1, 0, -1, -1, -1),
+    BravaisType.ORTHORHOMBIC: (-1, 1, 1, -1, 1, -1, -1, -1, -1),
+    BravaisType.MONOCLINIC: (-1, 1, 1, 0, -1, 1, 0, -1, 0, -1, 0, -1, -1),
+    # Upper triangle in row order.
+    BravaisType.TRICLINIC: tuple(
+        -1 if row == col else int(col < 3) for row in range(6) for col in range(row, 6)
+    ),
+}
+
+
 def get_elastic_coeffs(
     state: SimState,
     deformed_states: list[SimState],
     stresses: torch.Tensor,
     base_pressure: torch.Tensor,
     bravais_type: BravaisType = BravaisType.TRICLINIC,
-) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, int, torch.Tensor]]:
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Calculate elastic tensor from stress-strain relationships.
 
     Computes the elastic tensor by fitting stress-strain relations to a set of
@@ -384,7 +406,7 @@ def get_elastic_coeffs(
         - tuple containing:
             - torch.Tensor: Bij Birch coefficients
             - torch.Tensor: Residuals from least squares fit
-            - int: Rank of solution
+            - torch.Tensor: Rank of solution
             - torch.Tensor: Singular values
 
     Notes:
@@ -404,30 +426,18 @@ def get_elastic_coeffs(
     corrected_stresses[:, :3] += base_pressure
 
     # Stack the equation matrices of all deformations into one least squares problem
-    eq_matrix = torch.cat([_equation_matrix(strain, bravais_type) for strain in strains])
+    eq_matrix = _equation_matrix(torch.stack(strains), bravais_type).flatten(0, 1)
     stress_vector = corrected_stresses.reshape(-1)
     Bij, residuals, rank, singular_values = torch.linalg.lstsq(eq_matrix, stress_vector)
+    # CUDA's gels driver assumes full column rank and does not report it.
+    if not rank.numel():
+        rank = torch.linalg.matrix_rank(eq_matrix)
 
     # Calculate elastic constants with pressure correction. Each vector follows the
     # column order of the equation matrix: -p for C11, C22, C33, C44, C55 and C66,
     # +p for C12, C13 and C23, and 0 for every other constant.
-    p = base_pressure
-    pressure_corrections = {
-        BravaisType.CUBIC: torch.tensor([-p, p, -p]),
-        BravaisType.HEXAGONAL: torch.tensor([-p, p, p, -p, -p]),
-        BravaisType.TRIGONAL: torch.tensor([-p, p, p, 0, 0, -p, -p]),
-        BravaisType.TETRAGONAL: torch.tensor([-p, p, p, 0, -p, -p, -p]),
-        BravaisType.ORTHORHOMBIC: torch.tensor([-p, p, p, -p, p, -p, -p, -p, -p]),
-        BravaisType.MONOCLINIC: torch.tensor(
-            [-p, p, p, 0, -p, p, 0, -p, 0, -p, 0, -p, -p]
-        ),
-        # rows C11-C16, C22-C26, C33-C36, C44-C46, C55-C56, C66
-        BravaisType.TRICLINIC: torch.tensor(
-            [-p, p, p, 0, 0, 0, -p, p, 0, 0, 0, -p, 0, 0, 0, -p, 0, 0, -p, 0, -p]
-        ),
-    }
-
-    Cij = Bij - pressure_corrections[bravais_type].to(Bij.device)
+    signs = Bij.new_tensor(_PRESSURE_CORRECTIONS[bravais_type])
+    Cij = Bij - base_pressure * signs
 
     return Cij, (Bij, residuals, rank, singular_values)
 
@@ -475,19 +485,19 @@ def get_elastic_tensor_from_coeffs(  # noqa: C901, PLR0915
 
     elif bravais_type == BravaisType.CUBIC:
         C11, C12, C44 = Cij
-        diag = torch.tensor([C11, C11, C11, C44, C44, C44])
+        diag = torch.stack([C11, C11, C11, C44, C44, C44])
         C.diagonal().copy_(diag)
         C[0, 1] = C[1, 0] = C[0, 2] = C[2, 0] = C[1, 2] = C[2, 1] = C12
 
     elif bravais_type == BravaisType.HEXAGONAL:
         C11, C12, C13, C33, C44 = Cij
-        C.diagonal().copy_(torch.tensor([C11, C11, C33, C44, C44, (C11 - C12) / 2]))
+        C.diagonal().copy_(torch.stack([C11, C11, C33, C44, C44, (C11 - C12) / 2]))
         C[0, 1] = C[1, 0] = C12
         C[0, 2] = C[2, 0] = C[1, 2] = C[2, 1] = C13
 
     elif bravais_type == BravaisType.TRIGONAL:
         C11, C12, C13, C14, C15, C33, C44 = Cij
-        C.diagonal().copy_(torch.tensor([C11, C11, C33, C44, C44, (C11 - C12) / 2]))
+        C.diagonal().copy_(torch.stack([C11, C11, C33, C44, C44, (C11 - C12) / 2]))
         C[0, 1] = C[1, 0] = C12
         C[0, 2] = C[2, 0] = C[1, 2] = C[2, 1] = C13
         C[0, 3] = C[3, 0] = C14
@@ -499,7 +509,7 @@ def get_elastic_tensor_from_coeffs(  # noqa: C901, PLR0915
 
     elif bravais_type == BravaisType.TETRAGONAL:
         C11, C12, C13, C16, C33, C44, C66 = Cij
-        C.diagonal().copy_(torch.tensor([C11, C11, C33, C44, C44, C66]))
+        C.diagonal().copy_(torch.stack([C11, C11, C33, C44, C44, C66]))
         C[0, 1] = C[1, 0] = C12
         C[0, 2] = C[2, 0] = C[1, 2] = C[2, 1] = C13
         C[0, 5] = C[5, 0] = C16
@@ -507,14 +517,14 @@ def get_elastic_tensor_from_coeffs(  # noqa: C901, PLR0915
 
     elif bravais_type == BravaisType.ORTHORHOMBIC:
         C11, C12, C13, C22, C23, C33, C44, C55, C66 = Cij
-        C.diagonal().copy_(torch.tensor([C11, C22, C33, C44, C55, C66]))
+        C.diagonal().copy_(torch.stack([C11, C22, C33, C44, C55, C66]))
         C[0, 1] = C[1, 0] = C12
         C[0, 2] = C[2, 0] = C13
         C[1, 2] = C[2, 1] = C23
 
     elif bravais_type == BravaisType.MONOCLINIC:
         C11, C12, C13, C15, C22, C23, C25, C33, C35, C44, C46, C55, C66 = Cij
-        C.diagonal().copy_(torch.tensor([C11, C22, C33, C44, C55, C66]))
+        C.diagonal().copy_(torch.stack([C11, C22, C33, C44, C55, C66]))
         C[0, 1] = C[1, 0] = C12
         C[0, 2] = C[2, 0] = C13
         C[0, 4] = C[4, 0] = C15
@@ -608,17 +618,19 @@ def calculate_elastic_tensor(
         zip(systems, bravais_types, strict=True)
     ):
         n_deformations = len(deformations[system_idx])
-        deformed_stresses = torch.stack(
-            [
-                full_3x3_to_voigt_6_stress(stress)
-                for stress in stresses[n_done : n_done + n_deformations]
-            ]
+        deformed_stresses = full_3x3_to_voigt_6_stress(
+            stresses[n_done : n_done + n_deformations]
         )
         n_done += n_deformations
         ref_pressure = -torch.trace(stresses[system_idx]) / 3
-        C_ij, _residuals = get_elastic_coeffs(
+        C_ij, (_, _, rank, _) = get_elastic_coeffs(
             system, deformations[system_idx], deformed_stresses, ref_pressure, system_type
         )
+        if rank < C_ij.numel():
+            raise ValueError(
+                f"Elastic fit for system {system_idx} has rank {int(rank)}, expected "
+                f"{C_ij.numel()}. Increase the strain magnitudes or use float64."
+            )
         elastic_tensors.append(get_elastic_tensor_from_coeffs(C_ij, system_type))
     return torch.stack(elastic_tensors)
 
