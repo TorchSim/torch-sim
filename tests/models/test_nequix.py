@@ -4,7 +4,7 @@ import traceback
 
 import pytest
 
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, ignore_import_warnings
 from tests.models.conftest import (
     make_model_calculator_consistency_test,
     make_validate_model_outputs_test,
@@ -12,18 +12,25 @@ from tests.models.conftest import (
 from torch_sim.testing import SIMSTATE_BULK_GENERATORS, ModelTolerance
 
 
-try:
-    from nequix.calculator import NequixCalculator
+with ignore_import_warnings(
+    "jax.interpreters.batching.NotMapped is deprecated",
+    "__array__ implementation doesn't accept a copy keyword",
+) as warning_marks:
+    try:
+        from nequix.calculator import NequixCalculator
 
-    from torch_sim.models.nequix import NequixModel
+        from torch_sim.models.nequix import NequixModel
 
-    _IMPORT_ERROR: str | None = None
-except (ImportError, ModuleNotFoundError):
-    _IMPORT_ERROR = traceback.format_exc()
+        _IMPORT_ERROR: str | None = None
+    except ImportError:
+        _IMPORT_ERROR = traceback.format_exc()
 
-pytestmark = pytest.mark.skipif(
-    _IMPORT_ERROR is not None, reason=f"nequix not installed: {_IMPORT_ERROR}"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        _IMPORT_ERROR is not None, reason=f"nequix not installed: {_IMPORT_ERROR}"
+    ),
+    *warning_marks,
+]
 
 
 @pytest.fixture(scope="session")
@@ -48,12 +55,8 @@ test_nequix_consistency = make_model_calculator_consistency_test(
     calculator_fixture_name="nequix_calculator",
     sim_state_names=tuple(SIMSTATE_BULK_GENERATORS.keys()),
     force_atol=ModelTolerance.LOOSE,
-    dtype=DTYPE,
-    device=DEVICE,
 )
 
 test_nequix_model_outputs = make_validate_model_outputs_test(
-    model_fixture_name="nequix_model",
-    dtype=DTYPE,
-    device=DEVICE,
+    model_fixture_name="nequix_model"
 )

@@ -49,8 +49,8 @@ def torchsim_nl(
     pbc: torch.Tensor,
     cutoff: float,
     system_idx: torch.Tensor,
-    self_interaction: bool = False,  # noqa: FBT001, FBT002
     *,
+    self_interaction: bool = False,
     max_neighbors: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute neighbor lists with automatic selection of best available implementation.
@@ -71,7 +71,11 @@ def torchsim_nl(
         max_neighbors: Upper bound on neighbors per atom, used to size the
             Alchemiops neighbor matrix; an undersized bound raises
             NeighborOverflowError. Other backends return exact lists and
-            ignore it. Default: None (Alchemiops' bulk-density estimate)
+            ignore it. Default: None, an estimate from the densest periodic
+            system that is rerun with the exact maximum if it overflows. To skip
+            that rerun for locally dense systems, pass
+            ``functools.partial(torchsim_nl, max_neighbors=...)`` as a model's
+            ``neighbor_list_fn``.
 
     Returns:
         tuple containing:
@@ -80,8 +84,6 @@ def torchsim_nl(
             - shifts_idx: Tensor [num_neighbors, 3] - periodic shift indices
 
     Notes:
-        - Automatically uses best available implementation
-        - Priority: Alchemiops > Vesin > torch_nl_linked_cell
         - Fallback works on NVIDIA CUDA, AMD ROCm, and CPU
         - For non-periodic systems (pbc=False), shifts will be zero vectors
         - The neighbor list includes both (i,j) and (j,i) pairs
@@ -94,18 +96,17 @@ def torchsim_nl(
             pbc,
             cutoff,
             system_idx,
-            self_interaction,
+            self_interaction=self_interaction,
             max_neighbors=max_neighbors,
         )
-
     if VESIN_TORCHSCRIPT_AVAILABLE:
-        return vesin_nl_ts(positions, cell, pbc, cutoff, system_idx, self_interaction)
-
-    if VESIN_AVAILABLE:
-        return vesin_nl(positions, cell, pbc, cutoff, system_idx, self_interaction)
-
-    return torch_nl_linked_cell(
-        positions, cell, pbc, cutoff, system_idx, self_interaction
+        nl_fn = vesin_nl_ts
+    elif VESIN_AVAILABLE:
+        nl_fn = vesin_nl
+    else:
+        nl_fn = torch_nl_linked_cell
+    return nl_fn(
+        positions, cell, pbc, cutoff, system_idx, self_interaction=self_interaction
     )
 
 

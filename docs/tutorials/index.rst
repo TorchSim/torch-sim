@@ -11,11 +11,19 @@ versions of the tutorials can also be found in the `torch-sim /examples/tutorial
 
 .. toctree::
     :titlesonly:
+    :glob:
 
     high_level_tutorial
     state_tutorial
+    models_tutorial
+    optimization_tutorial
+    dynamics_tutorial
     reporting_tutorial
     autobatching_tutorial
+    workflows_tutorial
+    phonons_tutorial
     low_level_tutorial
     hybrid_swap_tutorial
     nudged_elastic_band_tutorial
+    reproducible_restart_tutorial
+    *

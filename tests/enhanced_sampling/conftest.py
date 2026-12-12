@@ -55,7 +55,7 @@ class HarmonicModel(ModelInterface):
         self.register_buffer("centers", centers.to(device, dtype))
         self.n_calls = 0
 
-    def forward(self, state: ts.SimState, **_kwargs) -> dict[str, torch.Tensor]:
+    def forward(self, state: ts.SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
         self.n_calls += 1
         disp = state.positions - self.centers
         e_atom = 0.5 * self.k * disp.pow(2).sum(dim=-1)

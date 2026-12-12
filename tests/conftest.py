@@ -1,4 +1,7 @@
-from collections.abc import Callable
+import contextlib
+import os
+import warnings
+from collections.abc import Callable, Generator
 from typing import Any
 
 import pytest
@@ -13,7 +16,8 @@ from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.testing import SIMSTATE_GENERATORS
 
 
-torch.set_num_threads(4)
+# one torch thread per pytest-xdist worker (CI runs 4 on 4 vCPUs), else 4
+torch.set_num_threads(1 if "PYTEST_XDIST_WORKER" in os.environ else 4)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -33,6 +37,35 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 DEVICE = torch.device("cpu")
 DTYPE = torch.float64
+
+# mace sets TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD on import, so torch.load warns about it
+MACE_WARNINGS = ("Environment variable TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD",)
+
+# conventional diamond-cubic silicon cell shared by the pymatgen and phonopy fixtures
+SI_LATTICE = [[5.43, 0, 0], [0, 5.43, 0], [0, 0, 5.43]]
+SI_FRAC_COORDS = [
+    [0.0, 0.0, 0.0],
+    [0.25, 0.25, 0.25],
+    [0.0, 0.5, 0.5],
+    [0.25, 0.75, 0.75],
+    [0.5, 0.0, 0.5],
+    [0.75, 0.25, 0.75],
+    [0.5, 0.5, 0.0],
+    [0.75, 0.75, 0.25],
+]
+
+
+@contextlib.contextmanager
+def ignore_import_warnings(*messages: str) -> Generator[list[pytest.MarkDecorator]]:
+    """Ignore a model package's warnings while importing it and in the module's tests.
+
+    Imports run during collection, where pytestmark doesn't apply, so the filters are
+    set here for the import and yielded as marks to add to the module's pytestmark.
+    """
+    with warnings.catch_warnings():
+        for message in messages:
+            warnings.filterwarnings("ignore", message=message)
+        yield [pytest.mark.filterwarnings(f"ignore:{message}") for message in messages]
 
 
 def _make_simstate_fixture(name: str) -> Callable[[], ts.SimState]:
@@ -91,40 +124,14 @@ def benzene_atoms() -> Atoms:
 @pytest.fixture
 def si_structure() -> Structure:
     """Create crystalline silicon using pymatgen."""
-    lattice = [[5.43, 0, 0], [0, 5.43, 0], [0, 0, 5.43]]
-    species = ["Si"] * 8
-    coords = [
-        [0.0, 0.0, 0.0],
-        [0.25, 0.25, 0.25],
-        [0.0, 0.5, 0.5],
-        [0.25, 0.75, 0.75],
-        [0.5, 0.0, 0.5],
-        [0.75, 0.25, 0.75],
-        [0.5, 0.5, 0.0],
-        [0.75, 0.75, 0.25],
-    ]
-    return Structure(lattice, species, coords)
+    return Structure(SI_LATTICE, ["Si"] * 8, SI_FRAC_COORDS)
 
 
 @pytest.fixture
 def si_phonopy_atoms() -> Any:
     """Create crystalline silicon using PhonopyAtoms."""
-    lattice = [[5.43, 0, 0], [0, 5.43, 0], [0, 0, 5.43]]
-    species = ["Si"] * 8
-    coords = [
-        [0.0, 0.0, 0.0],
-        [0.25, 0.25, 0.25],
-        [0.0, 0.5, 0.5],
-        [0.25, 0.75, 0.75],
-        [0.5, 0.0, 0.5],
-        [0.75, 0.25, 0.75],
-        [0.5, 0.5, 0.0],
-        [0.75, 0.75, 0.25],
-    ]
     return PhonopyAtoms(
-        cell=lattice,
-        scaled_positions=coords,
-        symbols=species,
+        cell=SI_LATTICE, scaled_positions=SI_FRAC_COORDS, symbols=["Si"] * 8
     )
 
 
@@ -135,42 +142,23 @@ def _seed_torch() -> None:
 
 
 @pytest.fixture
-def cu_supercell_sim_state() -> ts.SimState:
-    """Create a 4x4x4 FCC Copper supercell with small random displacements."""
-    atoms = bulk("Cu", "fcc", a=3.61, cubic=True).repeat([4, 4, 4])
-    state = ts.io.atoms_to_state(atoms, DEVICE, DTYPE)
-    torch.manual_seed(42)
-    state.positions = state.positions + 0.1 * torch.randn_like(state.positions)
-    return state
-
-
-@pytest.fixture
 def ar_double_sim_state(ar_supercell_sim_state: ts.SimState) -> ts.SimState:
     """Create a batched state from ar_fcc_sim_state."""
-    return ts.concatenate_states(
-        [ar_supercell_sim_state, ar_supercell_sim_state],
-        device=ar_supercell_sim_state.device,
-    )
+    return ts.concatenate_states([ar_supercell_sim_state, ar_supercell_sim_state])
 
 
 @pytest.fixture
 def si_double_sim_state(si_sim_state: ts.SimState) -> ts.SimState:
-    """Create a basic state from si_structure."""
-    return ts.concatenate_states(
-        [si_sim_state, si_sim_state],
-        device=si_sim_state.device,
-    )
+    """Create a batched state of two Si cells."""
+    return ts.concatenate_states([si_sim_state, si_sim_state])
 
 
 @pytest.fixture
 def mixed_double_sim_state(
     ar_supercell_sim_state: ts.SimState, si_sim_state: ts.SimState
 ) -> ts.SimState:
-    """Create a batched state from ar_fcc_sim_state."""
-    return ts.concatenate_states(
-        [ar_supercell_sim_state, si_sim_state],
-        device=ar_supercell_sim_state.device,
-    )
+    """Create a batched state of the Ar supercell and Si."""
+    return ts.concatenate_states([ar_supercell_sim_state, si_sim_state])
 
 
 def make_left_handed(state: ts.SimState) -> ts.SimState:

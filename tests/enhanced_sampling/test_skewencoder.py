@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 import torch
 from scipy.stats import skew
@@ -10,7 +12,7 @@ from torch_sim.enhanced_sampling.skewencoder import (
 )
 
 
-def _encoder(**kwargs: object) -> Skewencoder:
+def _encoder(**kwargs: Any) -> Skewencoder:
     config = SkewencoderConfig(input_dim=4, hidden_dims=(8, 4), batch_size=16, **kwargs)
     return Skewencoder(config).to(DTYPE)
 
@@ -32,15 +34,31 @@ def test_skewness_matches_scipy(values: list[float]) -> None:
     """Sample skewness equals scipy's biased estimator and is differentiable."""
     tensor = torch.tensor(values, dtype=DTYPE, requires_grad=True)
     assert skewness(tensor).item() == pytest.approx(skew(values, bias=True), abs=1e-14)
+    torch.testing.assert_close(
+        skewness(tensor * 1e-8), skewness(tensor), rtol=0, atol=1e-14
+    )
     assert torch.autograd.gradcheck(skewness, (tensor,))
 
 
+def test_constant_skewness() -> None:
+    """A constant batch with an inexact mean has no skew or gradient."""
+    values = torch.full((7,), 0.1, dtype=torch.float32, requires_grad=True)
+    result = skewness(values)
+    assert result == 0
+    assert torch.equal(torch.autograd.grad(result, values)[0], torch.zeros_like(values))
+
+
 def test_config_and_activation_validation() -> None:
-    """Counts below one, batches too small for a skewness and unknown activations
-    are rejected."""
+    """Reject invalid optimization settings, counts, samples and activations."""
+    for name in ("alpha", "learning_rate", "weight_decay", "min_delta"):
+        with pytest.raises(ValueError, match=name):
+            _encoder(**{name: torch.nan})
+    with pytest.raises(ValueError, match="hidden_dims"):
+        SkewencoderConfig(input_dim=4, hidden_dims=(4, 0))
     for name in ("input_dim", "max_epochs", "patience"):
+        settings: dict[str, Any] = {"input_dim": 4, name: 0}
         with pytest.raises(ValueError, match=f"{name}=0 must be >= 1"):
-            SkewencoderConfig(**{"input_dim": 4, name: 0})
+            SkewencoderConfig(**settings)
     with pytest.raises(ValueError, match=r"batch_size=2 must be >= 3"):
         SkewencoderConfig(input_dim=4, batch_size=2)
     global_x, local_x = _data()
@@ -48,7 +66,15 @@ def test_config_and_activation_validation() -> None:
     with pytest.raises(ValueError, match=r"n_local=2 must be >= 3"):
         encoder.fit(global_x, local_x[:2])
     assert encoder.std.eq(1).all()  # rejected before the scalings change
-    for activation in ("ShiftedSoftplus", "Linear", "MultiheadAttention", "GLU"):
+    for invalid in (global_x[:0], global_x[:, :1], global_x * torch.nan):
+        with pytest.raises(ValueError, match="global_x"):
+            encoder.fit(invalid, local_x)
+    assert encoder.std.eq(1).all()
+    with torch.no_grad():
+        next(encoder.parameters()).fill_(torch.nan)
+    with pytest.raises(ValueError, match="Non-finite skewencoder loss"):
+        encoder.fit(global_x, local_x)
+    for activation in ("RReLU", "ShiftedSoftplus", "Linear", "MultiheadAttention", "GLU"):
         with pytest.raises(ValueError, match=r"not an elementwise torch\.nn activation"):
             SkewencoderConfig(input_dim=4, activation=activation)
 
@@ -92,14 +118,14 @@ def test_fit(
 ) -> None:
     """fit sets both scalings, lowers the loss and reports its final state."""
     torch.manual_seed(0)
-    settings = {"learning_rate": 0.01, "weight_decay": 0.02}
+    settings: dict[str, Any] = {"learning_rate": 0.01, "weight_decay": 0.02}
     model = _encoder(max_epochs=12, patience=patience, min_delta=min_delta, **settings)
     initial = {key: val.clone() for key, val in model.state_dict().items()}
     global_x, local_x = _data()
     adam_kwargs: list[dict] = []
     adam = torch.optim.Adam
 
-    def spy_adam(params: object, **kwargs: float) -> torch.optim.Adam:
+    def spy_adam(params: Any, **kwargs: Any) -> torch.optim.Adam:
         adam_kwargs.append(kwargs)
         return adam(params, **kwargs)
 
@@ -107,7 +133,9 @@ def test_fit(
     loss_sizes: list[tuple[int, int]] = []
     real_loss = Skewencoder.loss
 
-    def spy_loss(self, global_x, local_x) -> tuple[torch.Tensor, ...]:
+    def spy_loss(
+        self: Skewencoder, global_x: torch.Tensor, local_x: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
         loss_sizes.append((len(global_x), len(local_x)))
         return real_loss(self, global_x, local_x)
 
@@ -156,6 +184,7 @@ def test_fit(
 
 
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+@torch.no_grad()
 def test_fit_constant_descriptor_is_not_amplified(dtype: torch.dtype) -> None:
     """A descriptor fixed to round-off stays near zero; all fixed collapse the latent."""
     global_x, _ = _data()

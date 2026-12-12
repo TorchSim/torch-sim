@@ -13,22 +13,31 @@ multiple walkers are not included.
 
 from __future__ import annotations
 
+import math
+from collections import deque
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
 
 import torch_sim as ts
+from torch_sim.enhanced_sampling.metadynamics import _check_energy_label
 from torch_sim.enhanced_sampling.skewencoder import (
     MIN_SKEWNESS_SAMPLES,
     Skewencoder,
     SkewencoderConfig,
     SkewencoderTrainingReport,
 )
-from torch_sim.integrators import INTEGRATOR_KWARG_UNITS, Integrator
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.interface import ModelInterface, SumModel
-from torch_sim.runners import _configure_reporter, _write_final_state
+from torch_sim.runners import (
+    _configure_reporter,
+    _determine_initial_step_for_integrate,
+    _unit_kwargs,
+    _write_initial_state,
+)
+from torch_sim.trajectory import TrajectoryReporter
 from torch_sim.units import UnitSystem
 
 
@@ -36,8 +45,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from torch_sim.integrators.md import MDState
-    from torch_sim.state import SimState, StateLike
-    from torch_sim.trajectory import TrajectoryReporter
+    from torch_sim.state import SimState
+    from torch_sim.typing import StateLike
 
 _WALL_ENERGY_LABEL = "loxodynamics_wall_energy"
 
@@ -59,13 +68,15 @@ class PairDistanceDescriptor(torch.nn.Module):
                 f"pairs must have shape [n_pairs >= 1, 2], got {pairs.shape}"
             )
         # an atom's distance to itself is a constant zero
+        if pairs.dtype not in {torch.int32, torch.int64} or (pairs < 0).any():
+            raise ValueError("pairs must contain non-negative integer indices")
         if (pairs[:, 0] == pairs[:, 1]).any():
             raise ValueError("pairs must join two different atoms")
-        self.register_buffer("pairs", pairs.long())
+        self.register_buffer("pairs", pairs.long().clone())
 
     def forward(self, positions: torch.Tensor) -> torch.Tensor:
         """Return the pair distances [n_pairs] for positions [n_atoms, 3]."""
-        diff = positions[self.pairs[:, 0]] - positions[self.pairs[:, 1]]
+        diff = positions[..., self.pairs[:, 0], :] - positions[..., self.pairs[:, 1], :]
         return diff.norm(dim=-1)
 
 
@@ -120,6 +131,14 @@ class LoxodynamicsWallModel(ModelInterface):
     ) -> None:
         """Build the wall from a trained encoder and latent statistics."""
         super().__init__()
+        if (
+            not all(map(math.isfinite, (mu, sigma, skewness, kappa, offset)))
+            or sigma < 0
+            or kappa <= 0
+        ):
+            raise ValueError(
+                "Wall parameters must be finite with sigma >= 0 and kappa > 0"
+            )
         param = next(skewencoder.parameters())
         self._device = param.device if device is None else device
         self._dtype = param.dtype if dtype is None else dtype
@@ -133,6 +152,9 @@ class LoxodynamicsWallModel(ModelInterface):
         self.sign = 1.0 if skewness >= 0 else -1.0
         self.kappa = kappa
         self.offset = offset
+        _check_energy_label(energy_label)
+        if energy_label == "loxodynamics_cv":
+            raise ValueError("Reserved energy_label 'loxodynamics_cv'")
         self.energy_label = energy_label
 
     def forward(self, state: SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
@@ -242,15 +264,17 @@ def _init_langevin(
         Maxwell-Boltzmann ones from ``state.rng``), and the ``nvt_langevin_step``
         keyword arguments in internal units.
     """
+    if not 0 < timestep < math.inf or not 0 <= temperature < math.inf:
+        raise ValueError("Require finite timestep > 0 and temperature >= 0")
+    if gamma is not None and not 0 <= gamma < math.inf:
+        raise ValueError("gamma must be non-negative and finite")
     state = ts.initialize_state(system, model.device, model.dtype)
     if state.n_systems != 1:
         raise ValueError(f"needs a single system, got {state.n_systems}")
     # converted in the same order as integrate, so float32 runs match it bitwise
-    step_kwargs: dict[str, Any] = {"gamma": gamma}
-    for key, meta in INTEGRATOR_KWARG_UNITS[Integrator.nvt_langevin].items():
-        for channel, factor in meta.factors:
-            if channel == "step" and step_kwargs.get(key) is not None:
-                step_kwargs[key] = step_kwargs[key] * factor
+    step_kwargs: dict[str, Any] = {}
+    if gamma is not None:
+        step_kwargs["gamma"] = gamma * _unit_kwargs(nvt_langevin_step)["gamma"]
     metal = UnitSystem.metal
     step_kwargs["dt"] = torch.as_tensor(
         timestep * metal.time, device=state.device, dtype=state.dtype
@@ -280,7 +304,11 @@ def _check_stiffness(
     """
     with torch.enable_grad():
         positions = positions.detach().requires_grad_()
-        descriptors = torch.stack([wall.descriptor(frame) for frame in positions])
+        descriptors = (
+            wall.descriptor(positions)
+            if isinstance(wall.descriptor, PairDistanceDescriptor)
+            else torch.stack([wall.descriptor(frame) for frame in positions])
+        )
         latent = wall.skewencoder(descriptors).flatten()
         (grad,) = torch.autograd.grad(latent.sum(), positions)
     depth = wall.sigma + wall.offset - wall.sign * (latent.detach() - wall.mu)
@@ -315,7 +343,42 @@ def _swap_wall(
     state.energy, state.forces = energy, forces
 
 
-def run_loxodynamics(  # noqa: C901
+def _fit_wall(
+    skewencoder: Skewencoder,
+    descriptor: Callable[[torch.Tensor], torch.Tensor],
+    model: ModelInterface,
+    global_x: torch.Tensor,
+    local_x: torch.Tensor,
+    shuffle_rng: torch.Generator,
+    *,
+    kappa: float,
+    wall_offset: float,
+) -> tuple[LoxodynamicsWallModel, LoxodynamicsIteration]:
+    """Fit the latent coordinate and use its local statistics for the next wall."""
+    training = skewencoder.fit(global_x, local_x, generator=shuffle_rng)
+    with torch.no_grad():
+        latent = skewencoder(local_x).flatten()
+    iteration = LoxodynamicsIteration(
+        mu=latent.mean().item(),
+        sigma=latent.std(unbiased=False).item(),
+        skewness=training.local_skewness,
+        training=training,
+    )
+    wall = LoxodynamicsWallModel(
+        skewencoder,
+        descriptor,
+        mu=iteration.mu,
+        sigma=iteration.sigma,
+        skewness=iteration.skewness,
+        kappa=kappa,
+        offset=wall_offset,
+        device=model.device,
+        dtype=model.dtype,
+    )
+    return wall, iteration
+
+
+def run_loxodynamics(  # noqa: C901, PLR0915
     system: StateLike,
     model: ModelInterface,
     descriptor: Callable[[torch.Tensor], torch.Tensor],
@@ -341,7 +404,7 @@ def run_loxodynamics(  # noqa: C901
     :func:`torch_sim.integrate` with :class:`~torch_sim.integrators.Integrator`
     ``nvt_langevin``: ps, K and 1/ps, so the unbiased segment matches
     ``integrate`` with the same ``state.rng`` step for step. The encoder's
-    initial weights and minibatch order come from a seed drawn from
+    initial weights and minibatch order come from a seed drawn from a copy of
     ``state.rng`` after that segment, so setting ``state.rng`` (as for
     ``integrate``) makes a run reproducible.
 
@@ -394,99 +457,111 @@ def run_loxodynamics(  # noqa: C901
             During the run, if the global samples' latent collapses to a point
             or a new wall is too stiff for the timestep (see ``kappa``).
     """
-    n_initial = (
-        segment_steps if initial_unbiased_steps is None else initial_unbiased_steps
-    )
-    _check_budget(
-        n_steps=n_steps,
-        segment_steps=segment_steps,
-        initial_unbiased_steps=n_initial,
-        sample_stride=sample_stride,
-        global_buffer_capacity=global_buffer_capacity,
-    )
-    if not 0 < kappa < float("inf"):
-        raise ValueError(f"{kappa=} must be positive and finite")
-    state, step_kwargs = _init_langevin(
-        system, model, temperature=temperature, timestep=timestep, gamma=gamma
-    )
-    n_desc = descriptor(state.positions).numel()
-    skewencoder_config = skewencoder_config or SkewencoderConfig(input_dim=n_desc)
-    if skewencoder_config.input_dim != n_desc:
-        raise ValueError(f"{skewencoder_config.input_dim=} != {n_desc} descriptors")
-    # reporters can read the wall's extras from step 0 on; NaN marks "no wall yet"
-    for key in (_WALL_ENERGY_LABEL, "loxodynamics_cv"):
-        state.system_extras[key] = torch.full_like(state.energy, torch.nan)
-    if trajectory_reporter is not None:
-        trajectory_reporter = _configure_reporter(
-            trajectory_reporter,
-            properties=["kinetic_energy", "potential_energy", "temperature"],
+    with ExitStack() as stack:
+        reporter = (
+            stack.enter_context(trajectory_reporter)
+            if isinstance(trajectory_reporter, TrajectoryReporter)
+            else None
         )
-        trajectory_reporter.report(state, 0, model, force=True)
-
-    global_samples: list[torch.Tensor] = []
-    iterations: list[LoxodynamicsIteration] = []
-    biased_model, step = model, 0
-    skewencoder: Skewencoder | None = None
-    wall: LoxodynamicsWallModel | None = None
-    while True:
-        local: list[torch.Tensor] = []
-        local_positions: list[torch.Tensor] = []
-        n_segment = min(segment_steps if iterations else n_initial, n_steps - step)
-        for seg_step in range(1, n_segment + 1):
-            state = nvt_langevin_step(state, biased_model, **step_kwargs)
-            if seg_step % sample_stride == 0:
-                local.append(descriptor(state.positions).detach())
-                local_positions.append(state.positions.detach())
-            if trajectory_reporter is not None:
-                trajectory_reporter.report(state, step + seg_step, model)
-        step += n_segment
-        global_samples = (global_samples + local)[-global_buffer_capacity:]
-        if skewencoder is None:
-            # seeded from state.rng after the unbiased segment, whose thermostat
-            # noise thus matches integrate's
-            skewencoder, shuffle_rng = _seeded_skewencoder(
-                skewencoder_config, state.rng, model.device, model.dtype
+        n_initial = (
+            segment_steps if initial_unbiased_steps is None else initial_unbiased_steps
+        )
+        _check_budget(
+            n_steps=n_steps,
+            segment_steps=segment_steps,
+            initial_unbiased_steps=n_initial,
+            sample_stride=sample_stride,
+            global_buffer_capacity=global_buffer_capacity,
+        )
+        if not 0 < kappa < float("inf"):
+            raise ValueError(f"{kappa=} must be positive and finite")
+        if not math.isfinite(wall_offset):
+            raise ValueError("wall_offset must be finite")
+        state, step_kwargs = _init_langevin(
+            system, model, temperature=temperature, timestep=timestep, gamma=gamma
+        )
+        if "energies" in state.atom_extras and n_steps > n_initial:
+            raise ValueError(
+                "Disable per-atom energies: a collective wall has no atomic decomposition"
             )
-        if step >= n_steps:
-            break
+        sample = descriptor(state.positions)
+        if sample.ndim != 1 or not sample.numel():
+            raise ValueError("descriptor must return a non-empty vector")
+        n_desc = sample.numel()
+        skewencoder_config = skewencoder_config or SkewencoderConfig(input_dim=n_desc)
+        if skewencoder_config.input_dim != n_desc:
+            raise ValueError(f"{skewencoder_config.input_dim=} != {n_desc} descriptors")
+        # reporters can read the wall's extras from step 0 on; NaN marks "no wall yet"
+        for key in (_WALL_ENERGY_LABEL, "loxodynamics_cv"):
+            state.system_extras[key] = torch.full_like(state.energy, torch.nan)
+        if isinstance(trajectory_reporter, dict):
+            reporter = stack.enter_context(
+                _configure_reporter(
+                    trajectory_reporter,
+                    properties=["kinetic_energy", "potential_energy", "temperature"],
+                )
+            )
+        first_step = _determine_initial_step_for_integrate(reporter)
+        _write_initial_state(reporter, state, model)
+        global_samples: deque[torch.Tensor] = deque(maxlen=global_buffer_capacity)
+        iterations: list[LoxodynamicsIteration] = []
+        biased_model, step = model, 0
+        skewencoder: Skewencoder | None = None
+        wall: LoxodynamicsWallModel | None = None
+        while True:
+            local: list[torch.Tensor] = []
+            local_positions: list[torch.Tensor] = []
+            n_segment = min(segment_steps if iterations else n_initial, n_steps - step)
+            for seg_step in range(1, n_segment + 1):
+                state = nvt_langevin_step(state, biased_model, **step_kwargs)
+                if seg_step % sample_stride == 0:
+                    local.append(descriptor(state.positions).detach())
+                    if step + n_segment < n_steps:
+                        local_positions.append(state.positions.detach())
+                if reporter is not None:
+                    reporter.report(
+                        state,
+                        first_step - 1 + step + seg_step,
+                        model,
+                        force=step + seg_step == n_steps,
+                    )
+            step += n_segment
+            global_samples.extend(local)
+            if skewencoder is None:
+                # seeded from state.rng after the unbiased segment, whose thermostat
+                # noise thus matches integrate's
+                skewencoder, shuffle_rng = _seeded_skewencoder(
+                    skewencoder_config, state.rng.clone_state(), model.device, model.dtype
+                )
+            if step >= n_steps:
+                break
 
-        local_x, global_x = torch.stack(local), torch.stack(global_samples)
-        # the outgoing wall's share of the current energy and forces, taken
-        # before training changes the encoder it shares with the next wall
-        old_wall_output = None if wall is None else wall(state)
-        training = skewencoder.fit(global_x, local_x, generator=shuffle_rng)
-        with torch.no_grad():
-            latent = skewencoder(local_x).flatten()
-        iteration = LoxodynamicsIteration(
-            mu=latent.mean().item(),
-            sigma=latent.std(unbiased=False).item(),
-            skewness=training.local_skewness,
-            training=training,
-        )
-        iterations.append(iteration)
-        wall = LoxodynamicsWallModel(
-            skewencoder,
-            descriptor,
-            mu=iteration.mu,
-            sigma=iteration.sigma,
-            skewness=iteration.skewness,
-            kappa=kappa,
-            offset=wall_offset,
-            device=model.device,
-            dtype=model.dtype,
-        )
-        frames = torch.stack([*local_positions, state.positions.detach()])
-        _check_stiffness(wall, frames, state.masses, step_kwargs["dt"])
-        # the next step starts from the current forces, which must include the wall
-        _swap_wall(state, old_wall_output, wall(state))
-        biased_model = SumModel(model, wall)
+            local_x, global_x = torch.stack(local), torch.stack(list(global_samples))
+            # the outgoing wall's share of the current energy and forces, taken
+            # before training changes the encoder it shares with the next wall
+            old_wall_output = None if wall is None else wall(state)
+            wall, iteration = _fit_wall(
+                skewencoder,
+                descriptor,
+                model,
+                global_x,
+                local_x,
+                shuffle_rng,
+                kappa=kappa,
+                wall_offset=wall_offset,
+            )
+            iterations.append(iteration)
+            if n_segment % sample_stride:
+                local_positions.append(state.positions.detach())
+            frames = torch.stack(local_positions)
+            _check_stiffness(wall, frames, state.masses, step_kwargs["dt"])
+            # the next step starts from the current forces, which must include the wall
+            _swap_wall(state, old_wall_output, wall(state))
+            biased_model = SumModel(model, wall)
 
-    if trajectory_reporter is not None:
-        _write_final_state(trajectory_reporter, state, model, n_steps)
-        trajectory_reporter.finish()
     return LoxodynamicsResult(
         final_state=state,
         iterations=iterations,
-        global_descriptors=torch.stack(global_samples),
+        global_descriptors=torch.stack(list(global_samples)),
         skewencoder=skewencoder,
     )

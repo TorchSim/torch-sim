@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 import torch
 from ase.build import molecule
@@ -18,10 +20,10 @@ from torch_sim.integrators.nvt import nvt_langevin_init
 from torch_sim.models.interface import ModelInterface
 
 
-SETTINGS = {"timestep": 0.001, "temperature": 300}
+SETTINGS: dict[str, Any] = {"timestep": 0.001, "temperature": 300}
 
 
-def _bxd(state: ts.SimState, model: ModelInterface, **kwargs) -> BoxedMDState:
+def _bxd(state: ts.SimState, model: ModelInterface, **kwargs: Any) -> BoxedMDState:
     return ts.integrate(
         state, model, integrator=ts.Integrator.bxd_langevin, **SETTINGS | kwargs
     )
@@ -43,6 +45,7 @@ def test_velocity_inversion_is_an_elastic_reflection() -> None:
     """Per system: flips F.v, keeps kinetic energy, is an involution, no-op for F=0."""
     gen = torch.Generator().manual_seed(0)
     momenta, forces = torch.randn(2, 9, 3, generator=gen, dtype=DTYPE)
+    forces[4:6] *= 1e-16  # the force direction is independent of its scale
     forces[6:] = 0  # the third system feels no force
     masses = torch.rand(9, generator=gen, dtype=DTYPE) + 0.5
     system_idx = torch.tensor([0] * 4 + [1] * 2 + [2] * 3)
@@ -55,7 +58,12 @@ def test_velocity_inversion_is_an_elastic_reflection() -> None:
     def f_dot_v(mom: torch.Tensor) -> torch.Tensor:
         return per_system(forces * mom * inv_mass)
 
-    torch.testing.assert_close(f_dot_v(reflected)[:2], -f_dot_v(momenta)[:2])
+    torch.testing.assert_close(
+        f_dot_v(reflected)[:2],
+        -f_dot_v(momenta)[:2],
+        rtol=32 * torch.finfo(DTYPE).eps,
+        atol=0,
+    )
     kinetic = per_system(momenta.pow(2) * inv_mass)
     torch.testing.assert_close(per_system(reflected.pow(2) * inv_mass), kinetic)
     torch.testing.assert_close(
@@ -125,6 +133,13 @@ def test_bxd_ratchets_the_floor(
     assert more.energy_floor.item() >= final.energy_floor.item()
     assert more.n_floors.item() >= final.n_floors.item()
     assert more.n_rejected.item() >= final.n_rejected.item()
+    assert isinstance(harmonic_model, HarmonicModel)
+    below = final.clone()
+    below.energy = below.energy_floor - 1
+    with pytest.raises(ValueError, match="start below"):
+        bxd_langevin_step(
+            below, harmonic_model, dt=0.01, kT=0.03, window_steps=window_steps
+        )
     shallower = HarmonicModel(harmonic_model.centers, k=0.1)
     with pytest.raises(ValueError, match=r"system\(s\) \[0\] start below"):
         _bxd(final, shallower, n_steps=1, window_steps=window_steps)
@@ -141,7 +156,7 @@ def test_bxd_keeps_moving_at_a_floor() -> None:
     frames: list[torch.Tensor] = []
 
     def recording_step(
-        state: BoxedMDState, model: ModelInterface, **kwargs: object
+        state: BoxedMDState, model: ModelInterface, **kwargs: Any
     ) -> BoxedMDState:
         state = bxd_langevin_step(state, model, **kwargs)
         frames.append(state.positions)
@@ -194,9 +209,9 @@ def test_bxd_places_floors_and_rolls_back(  # noqa: PLR0915
         noise.append(torch.rand(1, generator=state.rng, device=state.device).item())
         state.positions = state.positions + 1.0
         state.momenta = state.momenta * 2.0
-        state.forces = state.forces * 3.0
-        state.energy = state.positions.new_tensor([next(energies)])
-        state.system_extras["tag"] = state.system_extras["tag"] + 1
+        state.forces.mul_(3.0)
+        state.energy.fill_(next(energies))
+        state.system_extras["tag"].add_(1)
         state.atom_extras["flag"] = state.atom_extras["flag"] + 1
         if len(noise) == 6:  # keys first written by the undone step
             state.system_extras["late"] = state.energy.clone()
@@ -265,7 +280,7 @@ def test_bxd_batched_matches_single_systems() -> None:
     batch = nvt_langevin_init(batch, model, kT=0.2)
     # at zero temperature the thermostat is pure friction, so a batch and its
     # systems run alone draw different noise but follow the same paths
-    settings = {"n_steps": 200, "window_steps": 2, "temperature": 0}
+    settings: dict[str, Any] = {"n_steps": 200, "window_steps": 2, "temperature": 0}
     batched = _bxd(batch, model, **settings)
     assert (batched.n_rejected > 0).all()
     assert len(set(batched.n_rejected.tolist())) > 1  # undone at different steps

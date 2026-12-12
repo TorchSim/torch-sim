@@ -1,3 +1,11 @@
+# %%
+# /// script
+# dependencies = [
+#     "torch_sim_atomistic[io]",
+# ]
+# ///
+
+
 # %% [markdown]
 """
 # Nudged Elastic Band
@@ -15,13 +23,6 @@ bands different defects, reactions or starting guesses.
 """
 
 # %%
-# /// script
-# dependencies = [
-#     "ase",
-# ]
-# ///
-
-# %%
 import numpy as np
 import torch
 from ase.build import bulk
@@ -32,9 +33,8 @@ from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.workflows.neb import run_neb
 
 
-model = LennardJonesModel(
-    sigma=3.405, epsilon=0.0104, cutoff=2.5 * 3.405, dtype=torch.float64
-)
+# the cutoff lies between the fifth and sixth neighbor shells of all three lattices
+model = LennardJonesModel(sigma=3.405, epsilon=0.0104, cutoff=8.8, dtype=torch.float64)
 
 # %% [markdown]
 """
@@ -59,7 +59,7 @@ def vacancy_hop(lattice_constant: float) -> tuple[ts.SimState, ts.SimState]:
     raw_distances = np.linalg.norm(crystal.positions - crystal.positions[0], axis=1)
     neighbors = np.flatnonzero(np.isclose(distances, distances[1:].min()))
     hopper = neighbors[np.argmax(raw_distances[neighbors])]
-    farthest = np.argmax(distances)
+    farthest = int(np.argmax(distances))
 
     final = crystal.copy()
     final.positions[hopper] = crystal.positions[0]

@@ -50,9 +50,7 @@ sim_state.rng = 42  # fixes the stream, whatever else uses the global generator
 
 ### Deterministic vs stochastic integrators in TorchSim
 
-- `ts.Integrator.nvt_langevin` and `ts.Integrator.npt_langevin_anisotropic` include stochastic
-  terms by design. When seeded via `state.rng`, they produce identical trajectories.
-  The `rng` generator controls **both** the initial momenta sampling **and** all per-step stochastic noise (Langevin OU noise, V-Rescale draws, C-Rescale barostat noise, etc.). It is stored on the state and automatically advances on every step, so running the same seed twice produces identical trajectories.
+- `ts.Integrator.nvt_langevin` and `ts.Integrator.npt_langevin_anisotropic` include stochastic terms by design. The `rng` generator controls **both** the initial momenta sampling **and** all per-step stochastic noise (Langevin OU noise, V-Rescale draws, C-Rescale barostat noise, etc.). It is stored on the state and automatically advances on every step, so running the same seed twice produces identical trajectories.
 - `ts.Integrator.nvt_nose_hoover` and `ts.Integrator.nve` are deterministic at the
   algorithmic level, but they still draw their starting momenta from `state.rng`.
 
@@ -81,26 +79,23 @@ Because TorchSim runs batched simulations, all systems in a batch share a single
 
 A `BinningAutoBatcher` gives each batch after the first its own seed drawn from the state's generator, so replicas in different batches get independent noise.
 
-If strict reproducibility is required, keep your batching setup fixed.
-
 ### Serialising state for reproducible restarts
 
-To resume a simulation and ensure determinism you need to persist and reload the complete state, including the `torch.Generator` RNG state. The simplest approach is to save the full state dict with `torch.save()`:
+To resume a simulation and ensure determinism you need to persist and reload the complete state, including the `torch.Generator` RNG state. The simplest approach is to pickle the whole state with `torch.save()`, which keeps its class and the fields specific to its integrator, such as the Nosé-Hoover `chain`:
 
 ```python
-from dataclasses import asdict
-from torch_sim.integrators import MDState
-
 # save
-torch.save(asdict(state), "checkpoint.pt")
+torch.save(state, "checkpoint.pt")
 
-# restore (weights_only=False needed for torch.Generator in PyTorch 2.6+)
-restored = MDState(**torch.load("checkpoint.pt", weights_only=False))
+# restore (weights_only=False needed to unpickle the state and its torch.Generator)
+restored = torch.load("checkpoint.pt", weights_only=False)
 ```
 
-This captures positions, momenta, forces, energy, cell, and the `torch.Generator` in a single file. Since `torch.save()` uses pickle, the generator is serialised automatically.
+This captures positions, momenta, forces, energy, cell, thermostat variables and the `torch.Generator` in a single file.
 
-> **Pickle caveat**: The `torch.Generator` object in the dict requires `weights_only=False` and may not unpickle across PyTorch versions. For portable checkpoints, save the tensors normally and extract the RNG state as a plain `uint8` tensor via `get_state()` — this loads with `weights_only=True` and is version-safe:
+`ts.integrate` initializes its integrator on every call. On a state returned by the same integrator, that continues the run: positions, momenta, the generator, Nosé-Hoover chains and barostat variables carry over, while `temperature`, `timestep` and the other settings come from the new call. Langevin runs continue bit-identically, the others to floating-point round-off (a few 1e-15 Å), since the initialization removes the center-of-mass momentum again. With an autobatcher, batches after the first get new seeds on each call, so a stochastic integrator continues with different noise.
+
+> **Pickle caveat**: The pickled state requires `weights_only=False` and may not unpickle across PyTorch or TorchSim versions. For portable checkpoints, save the tensors normally and extract the RNG state as a plain `uint8` tensor via `get_state()` — this loads with `weights_only=True` and is version-safe:
 
 ```python
 # save RNG state as a plain uint8 tensor (no pickle needed)
@@ -113,4 +108,4 @@ gen.set_state(torch.load("rng_state.pt", weights_only=True))
 state.rng = gen
 ```
 
-See the [reproducible restart tutorial](../../examples/tutorials/reproducible_restart_tutorial.py) for a complete worked example.
+See the [reproducible restart tutorial](../tutorials/reproducible_restart_tutorial.ipynb) for a complete worked example.

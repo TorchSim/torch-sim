@@ -1,6 +1,7 @@
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.12"
 # dependencies = [
+#   "ase",
 #   "matbench-discovery",
 #   "mp-api",
 #   "numpy",
@@ -18,32 +19,26 @@ Example:
         --source wbm --n-structures 100 --device cpu
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 import os
 import random
 import time
-from typing import TYPE_CHECKING, Any
-
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
+from typing import Any
 
 import numpy as np
 import torch
 
+import torch_sim as ts
 
-VALID_NL_BACKENDS = (
-    "torch_linked_cell",
-    "torch_n2",
-    "vesin",
-    "alchemi_n2",
-    "alchemi_cell",
-)
-DEFAULT_CUTOFF = 5.0
+
+NL_BACKENDS = {
+    "torch_linked_cell": ts.neighbors.torch_nl_linked_cell,
+    "torch_n2": ts.neighbors.torch_nl_n2,
+    "vesin": ts.neighbors.vesin_nl_ts,
+    "alchemi_n2": ts.neighbors.alchemiops_nl_n2,
+    "alchemi_cell": ts.neighbors.alchemiops_nl_cell_list,
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -66,28 +61,23 @@ def parse_args() -> argparse.Namespace:
         help="How many random structures to benchmark.",
     )
     parser.add_argument(
-        "--seed",
-        type=int,
-        default=0,
-        help="Random seed for reproducible sampling.",
+        "--seed", type=int, default=0, help="Random seed for reproducible sampling."
     )
     parser.add_argument(
         "--nl-backend",
-        choices=VALID_NL_BACKENDS,
+        choices=list(NL_BACKENDS),
         nargs="+",
-        default=list(VALID_NL_BACKENDS),
+        default=list(NL_BACKENDS),
         help="Neighbor-list backend(s) to benchmark. Defaults to all.",
     )
     parser.add_argument(
         "--cutoff",
         type=float,
-        default=DEFAULT_CUTOFF,
+        default=5.0,
         help="Neighbor-list cutoff radius in Angstrom.",
     )
     parser.add_argument(
-        "--device",
-        default="cpu",
-        help='Torch device, e.g. "cuda" or "cpu".',
+        "--device", default="cpu", help='Torch device, e.g. "cuda" or "cpu".'
     )
     parser.add_argument(
         "--dtype",
@@ -99,18 +89,20 @@ def parse_args() -> argparse.Namespace:
         "--n-repeats",
         type=int,
         default=7,
-        help="Number of timed repetitions (trimmed mean excluding min/max is reported).",
+        help="Timed repetitions (the mean, without min and max if more than 2).",
     )
     parsed_args = parser.parse_args()
     if parsed_args.n_structures <= 0:
         parser.error("--n-structures must be > 0")
     if parsed_args.cutoff <= 0:
         parser.error("--cutoff must be > 0")
+    if parsed_args.n_repeats < 1:
+        parser.error("--n-repeats must be >= 1")
     return parsed_args
 
 
-def _sample_mp_structures(n_structures: int, seed: int) -> list[dict[str, Any]]:
-    """Fetch random MP structures as pymatgen dicts."""
+def _sample_mp_structures(n_structures: int, seed: int) -> list[Any]:
+    """Fetch random MP structures as pymatgen Structures."""
     from mp_api.client import MPRester
 
     if not os.environ.get("MP_API_KEY"):
@@ -145,9 +137,7 @@ def _sample_mp_structures(n_structures: int, seed: int) -> list[dict[str, Any]]:
             all_fields=False,
         )
 
-    structure_by_id: dict[str, dict[str, Any]] = {}
-    for doc in structure_docs:
-        structure_by_id[str(doc.material_id)] = doc.structure.as_dict()
+    structure_by_id = {str(doc.material_id): doc.structure for doc in structure_docs}
 
     missing_ids = [mid for mid in sampled_material_ids if mid not in structure_by_id]
     if missing_ids:
@@ -158,168 +148,72 @@ def _sample_mp_structures(n_structures: int, seed: int) -> list[dict[str, Any]]:
     return [structure_by_id[mid] for mid in sampled_material_ids]
 
 
-def _sample_wbm_structures(n_structures: int, seed: int) -> list[dict[str, Any]]:
-    """Fetch random WBM structures as pymatgen dicts."""
+def _sample_wbm_structures(n_structures: int, seed: int) -> list[Any]:
+    """Fetch random WBM initial structures as ASE Atoms."""
     from matbench_discovery.data import DataFiles, ase_atoms_from_zip
-    from pymatgen.io.ase import AseAtomsAdaptor
 
-    wbm_zip_path = DataFiles.wbm_initial_atoms.path
-    all_atoms = ase_atoms_from_zip(wbm_zip_path)
-    if n_structures > len(all_atoms):
-        raise RuntimeError(
-            f"Requested {n_structures} structures, but WBM has {len(all_atoms)}"
-        )
-
+    all_atoms = ase_atoms_from_zip(DataFiles.wbm_initial_atoms.path)
     np_rng = np.random.default_rng(seed=seed)
     sampled_indices = np_rng.choice(len(all_atoms), size=n_structures, replace=False)
-    sampled_atoms = [all_atoms[int(idx)] for idx in sampled_indices.tolist()]
-    adaptor = AseAtomsAdaptor()
-    return [adaptor.get_structure(atoms).as_dict() for atoms in sampled_atoms]
-
-
-def load_public_structures(
-    source: str,
-    n_structures: int,
-    seed: int,
-) -> list[dict[str, Any]]:
-    """Load random structures from the requested public source."""
-    if source == "mp":
-        return _sample_mp_structures(n_structures=n_structures, seed=seed)
-    if source == "wbm":
-        return _sample_wbm_structures(n_structures=n_structures, seed=seed)
-    raise ValueError(f"Unsupported source: {source}")
-
-
-def _build_tensors(
-    structures: list[dict[str, Any]],
-    dtype: torch.dtype,
-    device: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Convert pymatgen structure dicts to (positions, cell, pbc, system_idx) tensors."""
-    from pymatgen.core import Structure
-
-    from torch_sim.io import structures_to_state
-
-    state = structures_to_state(
-        [Structure.from_dict(s) for s in structures],
-        device=torch.device(device),
-        dtype=dtype,
-    )
-    return state.positions, state.cell, state.pbc, state.system_idx
-
-
-def _get_nl_fn(backend: str) -> Callable:
-    """Return the neighbor-list function for the given backend name."""
-    if backend == "torch_linked_cell":
-        from torch_sim.neighbors.torch_nl import torch_nl_linked_cell
-
-        return torch_nl_linked_cell
-    if backend == "torch_n2":
-        from torch_sim.neighbors.torch_nl import torch_nl_n2
-
-        return torch_nl_n2
-    if backend == "vesin":
-        from torch_sim.neighbors.vesin import vesin_nl_ts
-
-        return vesin_nl_ts
-    if backend == "alchemi_n2":
-        from torch_sim.neighbors.alchemiops import alchemiops_nl_n2
-
-        return alchemiops_nl_n2
-    if backend == "alchemi_cell":
-        from torch_sim.neighbors.alchemiops import alchemiops_nl_cell_list
-
-        return alchemiops_nl_cell_list
-    raise ValueError(f"Unknown backend: {backend}")
+    return [all_atoms[idx] for idx in sampled_indices.tolist()]
 
 
 def _benchmark_backend(
-    backend: str,
-    positions: torch.Tensor,
-    cell: torch.Tensor,
-    pbc: torch.Tensor,
-    cutoff: float,
-    system_idx: torch.Tensor,
-    n_repeats: int,
-    device: str,
-) -> dict[str, Any] | None:
-    """Time one backend, returning None if it is unavailable."""
-    try:
-        nl_fn = _get_nl_fn(backend)
+    backend: str, state: ts.SimState, cutoff: float, n_repeats: int
+) -> dict[str, Any]:
+    """Time one backend, or record why it was skipped if it is unavailable."""
+    nl_fn = NL_BACKENDS[backend]
+    inputs = (state.positions, state.row_vector_cell, state.pbc, cutoff, state.system_idx)
+    try:  # warm-up call, raises ImportError if the backend's optional package is missing
+        nl_fn(*inputs)
     except ImportError as exc:
         return {"nl_backend": backend, "skipped": str(exc)}
-
-    n_atoms = positions.shape[0]
-    is_cuda = device.startswith("cuda")
-
-    nl_fn(positions, cell, pbc, cutoff, system_idx)
-    if is_cuda:
+    if state.device.type == "cuda":
         torch.cuda.synchronize()
 
     timings: list[float] = []
     for _ in range(n_repeats):
         t0 = time.perf_counter()
-        mapping, _, _ = nl_fn(positions, cell, pbc, cutoff, system_idx)
-        if is_cuda:
+        mapping, _, _ = nl_fn(*inputs)
+        if state.device.type == "cuda":
             torch.cuda.synchronize()
         timings.append(time.perf_counter() - t0)
 
-    sorted_timings = sorted(timings)
-    trimmed = sorted_timings[1:-1] if len(sorted_timings) > 2 else sorted_timings
+    trimmed = sorted(timings)[1:-1] if n_repeats > 2 else timings
     trimmed_mean_s = float(np.mean(trimmed))
     return {
         "nl_backend": backend,
         "n_pairs": int(mapping.shape[1]),
         "trimmed_mean_nl_s": round(trimmed_mean_s, 6),
-        "timings_s": [round(t, 6) for t in timings],
-        "atoms_per_s": round(n_atoms / trimmed_mean_s, 1) if trimmed_mean_s > 0 else 0,
+        "timings_s": [round(timing, 6) for timing in timings],
+        "atoms_per_s": round(state.n_atoms / trimmed_mean_s, 1),
     }
 
 
 def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     """Run benchmarks for all requested backends and return compact metrics."""
-    torch_dtype = torch.float64 if args.dtype == "float64" else torch.float32
-
+    sample = _sample_mp_structures if args.source == "mp" else _sample_wbm_structures
     wall_start = time.perf_counter()
-    structures = load_public_structures(
-        source=args.source,
-        n_structures=args.n_structures,
-        seed=args.seed,
-    )
+    structures = sample(n_structures=args.n_structures, seed=args.seed)
     load_s = time.perf_counter() - wall_start
 
-    positions, cell, pbc, system_idx = _build_tensors(
-        structures, dtype=torch_dtype, device=args.device
+    state = ts.initialize_state(
+        structures, device=torch.device(args.device), dtype=getattr(torch, args.dtype)
     )
-    cutoff = float(args.cutoff)
-    n_atoms = positions.shape[0]
-
-    backends = args.nl_backend if isinstance(args.nl_backend, list) else [args.nl_backend]
-    results = [
-        _benchmark_backend(
-            backend=b,
-            positions=positions,
-            cell=cell,
-            pbc=pbc,
-            cutoff=cutoff,
-            system_idx=system_idx,
-            n_repeats=args.n_repeats,
-            device=args.device,
-        )
-        for b in backends
-    ]
-
     return {
         "source": args.source,
         "n_structures": len(structures),
-        "n_atoms": n_atoms,
+        "n_atoms": state.n_atoms,
         "cutoff_angstrom": args.cutoff,
         "seed": args.seed,
         "device": args.device,
         "dtype": args.dtype,
         "n_repeats": args.n_repeats,
         "load_s": round(load_s, 3),
-        "backends": results,
+        "backends": [
+            _benchmark_backend(backend, state, args.cutoff, args.n_repeats)
+            for backend in args.nl_backend
+        ],
     }
 
 

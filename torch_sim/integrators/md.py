@@ -1,20 +1,16 @@
 """Core molecular dynamics state and operations."""
 
-import logging
-from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Annotated
+from dataclasses import dataclass, replace
+from typing import Annotated, Any, ClassVar
 
 import torch
 
 from torch_sim._duecredit import dcite
+from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
-from torch_sim.quantities import calc_kT
+from torch_sim.quantities import calc_kinetic_energy, calc_kT
 from torch_sim.state import SimState
 from torch_sim.units import MetalUnits, UnitAnnotation
-
-
-logger = logging.getLogger(__name__)
 
 
 # The metadata is the factor that converts the kwarg to internal units
@@ -30,50 +26,39 @@ InversePressureArg = Annotated[
 
 @dataclass(kw_only=True)
 class MDState(SimState):
-    """State information for molecular dynamics simulations.
+    """SimState with the momenta, potential energy and forces of an MD simulation.
 
-    This class represents the complete state of a molecular system being integrated
-    with molecular dynamics. It extends the base SimState class to include additional
-    attributes required for MD simulations, such as momenta, energy, and forces.
-    The class also provides computed properties like velocities.
+    Stochastic integrators draw from ``state.rng``, so the random stream advances
+    consistently across steps and can be serialised for reproducibility.
 
     Attributes:
-        positions (torch.Tensor): Particle positions [n_particles, n_dim]
-        masses (torch.Tensor): Particle masses [n_particles]
-        cell (torch.Tensor): Simulation cell matrix [n_systems, n_dim, n_dim]
-        pbc (torch.Tensor): Periodic axes of each system, shape [n_systems, 3]
-        system_idx (torch.Tensor): System indices [n_particles]
-        atomic_numbers (torch.Tensor): Atomic numbers [n_particles]
         momenta (torch.Tensor): Particle momenta [n_particles, n_dim]
-        energy (torch.Tensor): Potential energy of the system [n_systems]
+        energy (torch.Tensor): Potential energy of each system [n_systems]
         forces (torch.Tensor): Forces on particles [n_particles, n_dim]
-        rng (torch.Generator): RNG used by stochastic integrators (lazily
-            initialised via the ``rng`` property on ``SimState``).  Stored on
-            the state so that the random stream advances consistently across
-            steps and can be serialised for reproducibility.
-
-    Properties:
-        velocities (torch.Tensor): Particle velocities [n_particles, n_dim]
-        n_systems (int): Number of independent systems in the batch
-        device (torch.device): Device on which tensors are stored
-        dtype (torch.dtype): Data type of tensors
     """
 
     momenta: torch.Tensor
     energy: torch.Tensor
     forces: torch.Tensor
 
-    _atom_attributes = (
-        SimState._atom_attributes | {"momenta", "forces"}  # noqa: SLF001
-    )
-    _system_attributes = (
-        SimState._system_attributes | {"energy"}  # noqa: SLF001
-    )
+    _atom_attributes: ClassVar[set[str]] = {"momenta", "forces"}
+    _system_attributes: ClassVar[set[str]] = {"energy"}
+    # Whether the dynamics conserve each system's total momentum, so its momenta
+    # start without center-of-mass motion and temperatures skip those 3 DOF (see
+    # ``sample_momenta`` and ``momentum_conserving_dof``). False for Langevin, whose
+    # noise thermalizes the center-of-mass motion.
+    momentum_conserving: ClassVar[bool] = False
 
     @property
     def velocities(self) -> torch.Tensor:
         """Velocities from momenta and masses with shape [n_particles, n_dimensions]."""
         return self.momenta / self.masses.unsqueeze(-1)
+
+    def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
+        """Degrees of freedom per system, minus the COM DOF if momentum is conserved."""
+        if self.momentum_conserving:
+            return momentum_conserving_dof(self)
+        return super().get_number_of_degrees_of_freedom()
 
     def set_constrained_momenta(self, new_momenta: torch.Tensor) -> None:
         """Set new momenta, applying any constraints as needed."""
@@ -84,22 +69,11 @@ class MDState(SimState):
     def calc_temperature(
         self, units: MetalUnits = MetalUnits.temperature
     ) -> torch.Tensor:
-        """Calculate temperature from momenta, masses, and system indices.
-
-        Args:
-            units (MetalUnits): Units to return the temperature in
-
-        Returns:
-            torch.Tensor: Calculated temperature
-        """
+        """Temperature per system in ``units`` from the momenta and masses."""
         return self.calc_kT() / units.temperature
 
     def calc_kT(self) -> torch.Tensor:  # noqa: N802
-        """Calculate kT from momenta, masses, and system indices.
-
-        Returns:
-            torch.Tensor: Calculated kT in energy units
-        """
+        """Thermal energy per system in energy units from the momenta and masses."""
         return calc_kT(
             masses=self.masses,
             momenta=self.momenta,
@@ -115,12 +89,14 @@ def initialize_momenta(
     system_idx: torch.Tensor,
     kT: torch.Tensor,
     generator: torch.Generator | None = None,
+    remove_com: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Initialize particle momenta based on temperature.
 
     Generates random momenta for particles following the Maxwell-Boltzmann
     distribution at the specified temperature. The center of mass motion
-    is removed to prevent system drift.
+    is removed to prevent system drift, by default in every system with more
+    than one atom.
 
     Args:
         positions (torch.Tensor): Particle positions [n_particles, n_dim]
@@ -128,127 +104,198 @@ def initialize_momenta(
         system_idx (torch.Tensor): System indices [n_particles]
         kT (torch.Tensor): Temperature in energy units [n_systems]
         generator: Optional ``torch.Generator`` for reproducibility.
+        remove_com (torch.Tensor | None): Per-system bool mask of systems whose
+            center-of-mass momentum is removed [n_systems]
 
     Returns:
         torch.Tensor: Initialized momenta [n_particles, n_dim]
     """
-    device = positions.device
-    dtype = positions.dtype
-
     if kT.ndim > 0:
         kT = kT[system_idx]
-
-    # Generate random momenta from normal distribution
     momenta = torch.randn(
-        positions.shape, device=device, dtype=dtype, generator=generator
+        positions.shape,
+        device=positions.device,
+        dtype=positions.dtype,
+        generator=generator,
     ) * torch.sqrt(masses * kT).unsqueeze(-1)
 
-    systemwise_momenta = torch.zeros(
-        size=(int(system_idx[-1]) + 1, momenta.shape[1]), device=device, dtype=dtype
+    if remove_com is None:
+        remove_com = torch.bincount(system_idx) > 1
+    return remove_com_momentum(momenta, masses, system_idx, remove_com)
+
+
+def remove_com_momentum(
+    momenta: torch.Tensor,
+    masses: torch.Tensor,
+    system_idx: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    """Return momenta without the center-of-mass motion of the systems in ``mask``."""
+    n_systems = mask.shape[0]
+    total = _sum_per_system(momenta, system_idx, n_systems)
+    system_mass = _sum_per_system(masses, system_idx, n_systems)
+    com_velocity = torch.where(mask[:, None], total / system_mass[:, None], 0)
+    return momenta - masses[:, None] * com_velocity[system_idx]
+
+
+def sample_momenta(
+    state: SimState,
+    kT: torch.Tensor,
+    state_cls: type[MDState],
+    momenta: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Initial momenta of a ``state_cls`` state built from ``state``.
+
+    Takes ``momenta``, else ``state.momenta`` (e.g. from a previous run), else samples
+    them at ``kT`` from ``state.rng``. If ``state_cls`` conserves momentum, the
+    center-of-mass momentum is removed in systems that conserve it (see
+    ``conserves_momentum``), so their temperature's 3N - 3 DOF carry all the kinetic
+    energy, also when continuing from Langevin, which thermalizes it. The momenta
+    then go through the state's constraints like any momentum update, so e.g. atoms
+    fixed by ``FixAtoms`` start at rest while the mobile atoms keep their full
+    Maxwell-Boltzmann sample.
+    """
+    remove_com = conserves_momentum(state) & state_cls.momentum_conserving
+    if momenta is None:
+        momenta = getattr(state, "momenta", None)
+    if momenta is None:
+        momenta = initialize_momenta(
+            state.positions, state.masses, state.system_idx, kT, state.rng, remove_com
+        )
+    else:
+        momenta = remove_com_momentum(momenta, state.masses, state.system_idx, remove_com)
+    for constraint in state.constraints:
+        constraint.adjust_momenta(state, momenta)
+    return momenta
+
+
+def conserves_momentum(state: SimState) -> torch.Tensor:
+    """Per-system mask of systems whose dynamics conserve total momentum.
+
+    False where constraints already remove DOF: ``FixCom`` removes the center-of-mass
+    DOF itself, and fixed atoms pin the frame. Also False for single atoms, whose
+    momentum is their center-of-mass motion. Uses the base ``SimState`` count so
+    states that override it don't subtract twice.
+    """
+    dof = SimState.get_number_of_degrees_of_freedom(state)
+    n_atoms = state.n_atoms_per_system
+    return (dof == 3 * n_atoms) & (n_atoms > 1)
+
+
+def momentum_conserving_dof(state: SimState) -> torch.Tensor:
+    """Degrees of freedom per system, minus 3 center-of-mass DOF where conserved."""
+    dof = SimState.get_number_of_degrees_of_freedom(state)
+    return torch.where(conserves_momentum(state), dof - 3, dof)
+
+
+def _randn_for_state(
+    state: SimState, shape: torch.Size | tuple[int, ...]
+) -> torch.Tensor:
+    """Sample standard normal noise on the state's device/dtype using state RNG."""
+    return torch.randn(shape, device=state.device, dtype=state.dtype, generator=state.rng)
+
+
+def _kinetic_energy(state: SimState, momenta: torch.Tensor | None = None) -> torch.Tensor:
+    """Kinetic energy per system of ``momenta``, by default ``state.momenta``."""
+    return calc_kinetic_energy(
+        masses=state.masses,
+        momenta=state.momenta if momenta is None else momenta,
+        system_idx=state.system_idx,
+        n_systems=state.n_systems,
     )
 
-    # create 3 copies of system_idx
-    system_idx_3 = system_idx.view(-1, 1).repeat(1, 3)
-    bincount = torch.bincount(system_idx)
-    system_masses = torch.zeros_like(bincount, dtype=masses.dtype).scatter_add_(
-        0, system_idx, masses
-    )
-    com_velocities = torch.scatter_reduce(
-        systemwise_momenta,
-        dim=0,
-        index=system_idx_3,
-        src=momenta,
-        reduce="sum",
-    ) / system_masses.view(-1, 1)
 
-    return torch.where(
-        torch.repeat_interleave(bincount > 1, bincount).view(-1, 1),
-        momenta - masses.view(-1, 1) * com_velocities[system_idx],
-        momenta,
+def _per_atom(values: torch.Tensor, state: SimState) -> torch.Tensor:
+    """Map per-system values to atoms, leaving scalars as they are."""
+    return values[state.system_idx] if values.ndim > 0 else values
+
+
+def _init_md_state[T: MDState](
+    state_cls: type[T],
+    state: SimState,
+    model: ModelInterface,
+    kT: EnergyArg,
+    **fields: Any,
+) -> T:
+    """Build a ``state_cls`` from ``state`` with the model's output and momenta at kT.
+
+    The model's stress is stored too if ``state_cls`` has a ``stress`` field.
+    """
+    model_output = model(state)
+    if "stress" in state_cls.__dataclass_fields__:
+        fields["stress"] = model_output["stress"]
+    kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
+    md_state = state_cls.from_state(
+        state,
+        momenta=sample_momenta(state, kT, state_cls),
+        energy=model_output["energy"],
+        forces=model_output["forces"],
+        **fields,
     )
+    md_state.store_model_extras(model_output)
+    return md_state
+
+
+def _update_from_model[T: MDState](state: T, model: ModelInterface) -> T:
+    """Evaluate ``model`` and store its energy, forces, stress (if any) and extras."""
+    model_output = model(state)
+    state.energy = model_output["energy"]
+    state.forces = model_output["forces"]
+    if "stress" in state.__dataclass_fields__:
+        state.stress = model_output["stress"]
+    state.store_model_extras(model_output)
+    return state
 
 
 def momentum_step[T: MDState](state: T, dt: TimeArg) -> T:
-    """Update particle momenta using current forces.
-
-    This function performs the momentum update step of velocity Verlet integration
-    by applying forces over the timestep dt. It implements the equation:
-    p(t+dt) = p(t) + F(t) * dt
+    """Velocity Verlet momentum update p += F·dt.
 
     Args:
-        state (MDState): Current system state containing forces and momenta
-        dt (torch.Tensor): Integration timestep, either scalar or with shape [n_systems]
+        state: Current state with forces and momenta
+        dt: Integration timestep, scalar or [n_systems]
 
     Returns:
-        MDState: Updated state with new momenta after force application
-
+        MDState: State with updated momenta
     """
     dt = torch.as_tensor(dt, device=state.device, dtype=state.dtype)
-    if dt.ndim > 0:
-        dt = dt[state.system_idx].unsqueeze(-1)
-    new_momenta = state.momenta + state.forces * dt
-    state.set_constrained_momenta(new_momenta)
+    dt_atoms = _per_atom(dt, state).unsqueeze(-1)
+    state.set_constrained_momenta(state.momenta + state.forces * dt_atoms)
     return state
 
 
 def position_step[T: MDState](state: T, dt: TimeArg) -> T:
-    """Update particle positions using current velocities.
-
-    This function performs the position update step of velocity Verlet integration
-    by propagating particles according to their velocities over timestep dt.
-    It implements the equation: r(t+dt) = r(t) + v(t) * dt
+    """Velocity Verlet position update r += v·dt.
 
     Args:
-        state (MDState): Current system state containing positions and velocities
-        dt (torch.Tensor): Integration timestep, either scalar or with shape [n_systems]
+        state: Current state with positions and velocities
+        dt: Integration timestep, scalar or [n_systems]
 
     Returns:
-        MDState: Updated state with new positions after propagation
-
+        MDState: State with updated positions
     """
     dt = torch.as_tensor(dt, device=state.device, dtype=state.dtype)
-    if dt.ndim > 0:
-        dt = dt[state.system_idx].unsqueeze(-1)
-    new_positions = state.positions + state.velocities * dt
-    state.set_constrained_positions(new_positions)
+    dt_atoms = _per_atom(dt, state).unsqueeze(-1)
+    state.set_constrained_positions(state.positions + state.velocities * dt_atoms)
     return state
 
 
 def velocity_verlet_step[T: MDState](state: T, dt: TimeArg, model: ModelInterface) -> T:
-    """Perform one complete velocity Verlet integration step.
+    """One time-reversible, symplectic velocity Verlet step.
 
-    This function implements the velocity Verlet algorithm, which provides
-    time-reversible integration of the equations of motion. The integration
-    sequence is:
-    1. Half momentum update
-    2. Full position update
-    3. Force update
-    4. Half momentum update
+    Half momentum update, full position update, force update, half momentum update.
 
     Args:
-        state: Current system state containing positions, momenta, forces
-        dt: Integration timestep
-        model: Neural network model that computes energies and forces
+        state: Current state with positions, momenta and forces
+        dt: Integration timestep, scalar or [n_systems]
+        model: Model that computes energies and forces
 
     Returns:
-        Updated state after one complete velocity Verlet step
-
-    Notes:
-        - Time-reversible and symplectic integrator of second order accuracy
-        - Conserves energy in the absence of numerical errors
-        - Handles periodic boundary conditions if enabled in state
+        MDState: Updated state with new positions, momenta, forces and energy
     """
     dt = torch.as_tensor(dt, device=state.device, dtype=state.dtype)
-    dt_2 = dt / 2
-    state = momentum_step(state, dt_2)
+    state = momentum_step(state, dt / 2)
     state = position_step(state, dt)
-
-    model_output = model(state)
-
-    state.energy = model_output["energy"]
-    state.forces = model_output["forces"]
-    state.store_model_extras(model_output)
-    return momentum_step(state, dt_2)
+    return momentum_step(_update_from_model(state, model), dt / 2)
 
 
 @dataclass
@@ -264,8 +311,7 @@ class NoseHooverChain:
         momenta: Momenta of the chain thermostats. Shape: [n_systems, chain_length]
         masses: Masses of the chain thermostats. Shape: [n_systems, chain_length]
         tau: Thermostat relaxation time. Longer values give better stability
-            but worse temperature control. Shape: [n_systems] or scalar
-        kinetic_energy: Current kinetic energy of the coupled system. Shape: [n_systems]
+            but worse temperature control. Shape: [n_systems]
         degrees_of_freedom: Number of degrees of freedom per system. Shape: [n_systems]
     """
 
@@ -273,24 +319,19 @@ class NoseHooverChain:
     momenta: torch.Tensor
     masses: torch.Tensor
     tau: torch.Tensor
-    kinetic_energy: torch.Tensor
     degrees_of_freedom: torch.Tensor
-    system_idx: torch.Tensor | None = None
 
 
-@dataclass
-class NoseHooverChainFns:
-    """Collection of functions for operating on a Nose-Hoover chain.
-
-    Attributes:
-        initialize (Callable): Function to initialize the chain state
-        half_step (Callable): Function to perform half-step integration of chain
-        update_mass (Callable): Function to update the chain masses
-    """
-
-    initialize: Callable
-    half_step: Callable
-    update_mass: Callable
+def _chain_energy(
+    chain: NoseHooverChain, kT: torch.Tensor, dof: torch.Tensor
+) -> torch.Tensor:
+    """Energy of a Nose-Hoover chain, whose first link couples to ``dof`` DOF."""
+    energy = torch.square(chain.momenta[:, 0]) / (2 * chain.masses[:, 0])
+    energy += dof * kT * chain.positions[:, 0]
+    for idx in range(1, chain.positions.shape[1]):
+        kinetic = torch.square(chain.momenta[:, idx]) / (2 * chain.masses[:, idx])
+        energy += kinetic + kT * chain.positions[:, idx]
+    return energy
 
 
 #: Suzuki-Yoshida composition weights for higher-order symplectic integrators.
@@ -311,258 +352,181 @@ class NoseHooverChainFns:
 #:     - M. Tuckerman, *Statistical Mechanics: Theory and Molecular Simulation*,
 #:       Oxford University Press (2010). Section 4.11
 #:
-#: :type: dict[int, torch.Tensor]
-SUZUKI_YOSHIDA_WEIGHTS = {
-    1: torch.tensor([1.0]),
-    3: torch.tensor([0.828981543588751, -0.657963087177502, 0.828981543588751]),
-    5: torch.tensor(
-        [
-            0.2967324292201065,
-            0.2967324292201065,
-            -0.186929716880426,
-            0.2967324292201065,
-            0.2967324292201065,
-        ]
+#: :type: dict[int, tuple[float, ...]]
+SUZUKI_YOSHIDA_WEIGHTS = {  # Python floats: float32 tensors lost 1e-7 of each substep
+    1: (1.0,),
+    3: (0.828981543588751, -0.657963087177502, 0.828981543588751),
+    5: (
+        0.2967324292201065,
+        0.2967324292201065,
+        -0.186929716880426,
+        0.2967324292201065,
+        0.2967324292201065,
     ),
-    7: torch.tensor(
-        [
-            0.784513610477560,
-            0.235573213359357,
-            -1.17767998417887,
-            1.31518632068391,
-            -1.17767998417887,
-            0.235573213359357,
-            0.784513610477560,
-        ]
+    7: (
+        0.784513610477560,
+        0.235573213359357,
+        -1.17767998417887,
+        1.31518632068391,
+        -1.17767998417887,
+        0.235573213359357,
+        0.784513610477560,
     ),
 }
+
+
+def nose_hoover_chain_update_masses(
+    chain: NoseHooverChain, kT: torch.Tensor | float
+) -> NoseHooverChain:
+    """Return the chain with masses Q_j = kT·tau² for a (new) target kT.
+
+    Q_1 is also scaled by the degrees of freedom of the coupled system.
+    """
+    kT = torch.as_tensor(kT, device=chain.tau.device, dtype=chain.tau.dtype)
+    Q = (kT * torch.square(chain.tau)).unsqueeze(-1).repeat(1, chain.positions.shape[1])
+    Q[:, 0] *= chain.degrees_of_freedom
+    return replace(chain, masses=Q)
+
+
+def nose_hoover_chain_init(
+    degrees_of_freedom: torch.Tensor,
+    kT: torch.Tensor,
+    tau: torch.Tensor,
+    chain_length: int,
+) -> NoseHooverChain:
+    """Initialize a chain at rest for per-system DOF, kT and tau.
+
+    Args:
+        degrees_of_freedom: DOF of the coupled system [n_systems]
+        kT: Target temperature, scalar or [n_systems]
+        tau: Temperature equilibration timescale, scalar or [n_systems]. Larger
+            values give better stability but slower equilibration
+        chain_length: Number of thermostats in the chain
+    """
+    dtype = kT.dtype
+    n_systems = degrees_of_freedom.shape[0]
+    xi = torch.zeros((n_systems, chain_length), device=kT.device, dtype=dtype)
+    tau = torch.as_tensor(tau, device=xi.device, dtype=dtype).expand(n_systems)
+    dof = degrees_of_freedom.to(dtype)
+    chain = NoseHooverChain(xi, torch.zeros_like(xi), torch.ones_like(xi), tau, dof)
+    return nose_hoover_chain_update_masses(chain, kT)
+
+
+def _continue_chain(chain: NoseHooverChain, previous: NoseHooverChain) -> NoseHooverChain:
+    """``chain`` moving on from the positions and momenta of ``previous``.
+
+    Its kT, tau and DOF stay those of ``chain``, i.e. of the run that starts now. A
+    chain of another length cannot be continued and starts at rest.
+    """
+    if previous.positions.shape != chain.positions.shape:
+        return chain
+    return replace(
+        chain, positions=previous.positions.clone(), momenta=previous.momenta.clone()
+    )
+
+
+def _nose_hoover_chain_substep(
+    delta: torch.Tensor,
+    P: torch.Tensor,
+    KE: torch.Tensor,
+    chain: NoseHooverChain,
+    kT: torch.Tensor,
+    system_idx: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, NoseHooverChain]:
+    """Update the chain over per-system ``delta``, rescaling ``P`` and its energy KE."""
+    xi, Q, DOF = chain.positions, chain.masses, chain.degrees_of_freedom
+    p_xi = chain.momenta.clone()
+
+    delta_2 = delta / 2.0
+    delta_4 = delta_2 / 2.0
+    delta_8 = delta_4 / 2.0
+
+    M = xi.shape[1] - 1
+
+    # Update chain momenta backwards
+    if M > 0:
+        G = torch.square(p_xi[:, M - 1]) / Q[:, M - 1] - kT
+        p_xi[:, M] += delta_4 * G
+
+    for m in range(M - 1, 0, -1):
+        G = torch.square(p_xi[:, m - 1]) / Q[:, m - 1] - kT
+        scale = torch.exp(-delta_8 * p_xi[:, m + 1] / Q[:, m + 1])
+        p_xi[:, m] = scale * (scale * p_xi[:, m] + delta_4 * G)
+
+    # Update system coupling
+    G = 2.0 * KE - DOF * kT
+    scale = torch.exp(-delta_8 * p_xi[:, 1] / Q[:, 1]) if M > 0 else 1.0
+    p_xi[:, 0] = scale * (scale * p_xi[:, 0] + delta_4 * G)
+
+    # Rescale system momenta
+    scale = torch.exp(-delta_2 * p_xi[:, 0] / Q[:, 0])
+    KE = KE * torch.square(scale)
+
+    P = P * scale[system_idx].unsqueeze(-1)
+
+    # Update positions
+    xi = xi + delta_2.unsqueeze(-1) * p_xi / Q
+
+    # Update chain momenta forwards
+    G = 2.0 * KE - DOF * kT
+    for m in range(M):
+        scale = torch.exp(-delta_8 * p_xi[:, m + 1] / Q[:, m + 1])
+        p_xi[:, m] = scale * (scale * p_xi[:, m] + delta_4 * G)
+        G = torch.square(p_xi[:, m]) / Q[:, m] - kT
+    p_xi[:, M] += delta_4 * G
+
+    return P, KE, replace(chain, positions=xi, momenta=p_xi)
 
 
 @dcite("10.1063/1.463940")
 @dcite("10.2183/pjab.69.161")
 @dcite("10.1016/0375-9601(90)90092-3")
-def construct_nose_hoover_chain(  # noqa: C901 PLR0915
-    dt: TimeArg,
-    chain_length: int,
+def nose_hoover_chain_half_step(
+    P: torch.Tensor,
+    kinetic_energy: torch.Tensor,
+    chain: NoseHooverChain,
+    kT: torch.Tensor,
+    dt: torch.Tensor,
+    system_idx: torch.Tensor,
+    *,
     chain_steps: int,
     sy_steps: int,
-    tau: TimeArg,
-) -> NoseHooverChainFns:
-    """Creates functions to simulate a Nose-Hoover Chain thermostat.
+) -> tuple[torch.Tensor, NoseHooverChain]:
+    """Evolve a Nose-Hoover chain over dt/2 and rescale the momenta ``P`` it couples to.
 
-    Implements the direct translation method from Martyna et al. for thermal ensemble
-    sampling using Nose-Hoover chains. The chains are updated using a symmetric
-    splitting scheme with two half-steps per simulation step.
-
-    The integration uses a multi-timestep approach with Suzuki-Yoshida (SY) splitting:
-    - The chain evolution is split into nc substeps (chain_steps)
-    - Each substep is further split into sy_steps
-    - Each SY step has length δi = Δt*wi/nc where wi are the SY weights
+    Implements the direct translation method of Martyna et al. with a multi-timestep
+    Suzuki-Yoshida (SY) splitting: the chain evolution is split into ``chain_steps``
+    substeps, each split into ``sy_steps`` SY steps of length δi = Δt·wi/nc with SY
+    weights wi.
 
     Args:
-        dt: Simulation timestep
-        chain_length: Number of thermostats in the chain
+        P: Momenta coupled to the chain, rows indexed by ``system_idx``
+        kinetic_energy: Current kinetic energy of ``P`` per system [n_systems]
+        chain: Chain state with [n_systems, chain_length] variables
+        kT: Target temperature, scalar or [n_systems]
+        dt: Timestep of the enclosing integration step, scalar or [n_systems]
+        system_idx: System index of each row of ``P``
         chain_steps: Number of outer substeps for chain integration
-        sy_steps: Number of Suzuki-Yoshida steps (must be 1, 3, 5, or 7)
-        tau: Temperature equilibration timescale (in units of dt)
-            Larger values give better stability but slower equilibration
+        sy_steps: Number of Suzuki-Yoshida steps (1, 3, 5, or 7)
 
-    Returns:
-        NoseHooverChainFns containing:
-        - initialize: Function to create initial chain state
-        - half_step: Function to evolve chain for half timestep
-        - update_mass: Function to update chain masses
+    Raises:
+        ValueError: If ``chain_steps < 1`` or ``sy_steps`` is not 1, 3, 5 or 7
 
     References:
-        Martyna et al. "Nose-Hoover chains: the canonical ensemble via
-            continuous dynamics"
-        J. Chem. Phys. 97, 2635 (1992)
+        Martyna et al. "Nose-Hoover chains: the canonical ensemble via continuous
+        dynamics", J. Chem. Phys. 97, 2635 (1992)
     """
-
-    def init_fn(
-        degrees_of_freedom: torch.Tensor, KE: torch.Tensor, kT: torch.Tensor
-    ) -> NoseHooverChain:
-        """Initialize a Nose-Hoover chain state.
-
-        Args:
-            degrees_of_freedom: Number of degrees of freedom per system, shape [n_systems]
-            KE: Initial kinetic energy per system, shape [n_systems]
-            kT: Target temperature in energy units, shape [n_systems] or scalar
-
-        Returns:
-            Initial NoseHooverChain state
-        """
-        device = KE.device
-        dtype = KE.dtype
-
-        # Ensure n_systems is determined from KE shape
-        n_systems = KE.shape[0] if KE.dim() > 0 else 1
-
-        # Initialize chain variables with proper batch dimensions
-        xi = torch.zeros((n_systems, chain_length), dtype=dtype, device=device)
-        p_xi = torch.zeros((n_systems, chain_length), dtype=dtype, device=device)
-
-        # Broadcast tau to match n_systems
-        tau_batched = torch.as_tensor(tau, device=device, dtype=dtype)
-        if tau_batched.ndim == 0:
-            tau_batched = tau_batched.expand(n_systems)
-
-        # Ensure kT has proper batch dimension
-        kT_batched = torch.as_tensor(kT, device=device, dtype=dtype)
-        if kT_batched.ndim == 0:
-            kT_batched = kT_batched.expand(n_systems)
-
-        Q = (
-            kT_batched.unsqueeze(-1)
-            * torch.square(tau_batched).unsqueeze(-1)
-            * torch.ones((n_systems, chain_length), dtype=dtype, device=device)
+    if chain_steps < 1 or sy_steps not in SUZUKI_YOSHIDA_WEIGHTS:
+        raise ValueError(
+            f"Need chain_steps >= 1 and sy_steps in {set(SUZUKI_YOSHIDA_WEIGHTS)}, got "
+            f"{chain_steps=}, {sy_steps=}"
         )
-        Q[:, 0] *= degrees_of_freedom
-
-        return NoseHooverChain(xi, p_xi, Q, tau_batched, KE, degrees_of_freedom)
-
-    def substep_fn(
-        delta: torch.Tensor,
-        P: torch.Tensor,
-        state: NoseHooverChain,
-        kT: torch.Tensor,
-        system_idx: torch.Tensor,
-    ) -> tuple[torch.Tensor, NoseHooverChain, torch.Tensor]:
-        """Perform single update of chain parameters and rescale velocities.
-
-        Args:
-            delta: Integration timestep for this substep
-            P: System momenta to be rescaled
-            state: Current chain state
-            kT: Target temperature
-            system_idx: Index of the system being evolved
-
-        Returns:
-            Tuple of (rescaled momenta, updated chain state, temperature)
-        """
-        xi, p_xi, Q, KE, DOF = (
-            state.positions,
-            state.momenta,
-            state.masses,
-            state.kinetic_energy,
-            state.degrees_of_freedom,
+    n_systems = chain.positions.shape[0]
+    delta = torch.as_tensor(dt, device=P.device, dtype=P.dtype).expand(n_systems)
+    delta = delta / chain_steps
+    weights = SUZUKI_YOSHIDA_WEIGHTS[sy_steps]
+    for step in range(chain_steps * sy_steps):
+        P, kinetic_energy, chain = _nose_hoover_chain_substep(
+            delta * weights[step % sy_steps], P, kinetic_energy, chain, kT, system_idx
         )
-
-        delta_2 = delta / 2.0
-        delta_4 = delta_2 / 2.0
-        delta_8 = delta_4 / 2.0
-
-        M = chain_length - 1
-
-        # Ensure kT has proper batch dimension
-        kT_batched = torch.as_tensor(kT, device=KE.device, dtype=KE.dtype)
-        if kT_batched.ndim == 0:
-            kT_batched = kT_batched.expand(KE.shape[0])
-
-        # Update chain momenta backwards
-        if M > 0:
-            G = torch.square(p_xi[:, M - 1]) / Q[:, M - 1] - kT_batched
-            p_xi[:, M] += delta_4 * G
-
-        for m in range(M - 1, 0, -1):
-            G = torch.square(p_xi[:, m - 1]) / Q[:, m - 1] - kT_batched
-            scale = torch.exp(-delta_8 * p_xi[:, m + 1] / Q[:, m + 1])
-            p_xi[:, m] = scale * (scale * p_xi[:, m] + delta_4 * G)
-
-        # Update system coupling
-        G = 2.0 * KE - DOF * kT_batched
-        scale = torch.exp(-delta_8 * p_xi[:, 1] / Q[:, 1]) if M > 0 else 1.0
-        p_xi[:, 0] = scale * (scale * p_xi[:, 0] + delta_4 * G)
-
-        # Rescale system momenta
-        scale = torch.exp(-delta_2 * p_xi[:, 0] / Q[:, 0])
-        KE = KE * torch.square(scale)
-
-        # Apply scale to momenta - need to map from system to atom indices
-        atom_scale = scale[system_idx].unsqueeze(-1)
-        P = P * atom_scale
-
-        # Update positions
-        xi = xi + delta_2 * p_xi / Q
-
-        # Update chain momenta forwards
-        G = 2.0 * KE - DOF * kT_batched
-        for m in range(M):
-            scale = torch.exp(-delta_8 * p_xi[:, m + 1] / Q[:, m + 1])
-            p_xi[:, m] = scale * (scale * p_xi[:, m] + delta_4 * G)
-            G = torch.square(p_xi[:, m]) / Q[:, m] - kT_batched
-        p_xi[:, M] += delta_4 * G
-
-        return P, NoseHooverChain(xi, p_xi, Q, state.tau, KE, DOF), kT_batched
-
-    def half_step_chain_fn(
-        P: torch.Tensor,
-        state: NoseHooverChain,
-        kT: torch.Tensor,
-        system_idx: torch.Tensor,
-    ) -> tuple[torch.Tensor, NoseHooverChain]:
-        """Evolve chain for half timestep using multi-timestep integration.
-
-        Args:
-            P: System momenta to be rescaled
-            state: Current chain state
-            kT: Target temperature
-            system_idx: Index of the system being evolved
-
-        Returns:
-            Tuple of (rescaled momenta, updated chain state)
-        """
-        dt_tensor = torch.as_tensor(dt, device=P.device, dtype=P.dtype)
-        if chain_steps == 1 and sy_steps == 1:
-            P, state, _ = substep_fn(dt_tensor, P, state, kT, system_idx)
-            return P, state
-
-        delta = dt_tensor / chain_steps
-        weights = SUZUKI_YOSHIDA_WEIGHTS[sy_steps]
-
-        for step in range(chain_steps * sy_steps):
-            d = delta * weights[step % sy_steps]
-            P, state, _ = substep_fn(d, P, state, kT, system_idx)
-
-        return P, state
-
-    def update_chain_mass_fn(
-        chain_state: NoseHooverChain, kT: float | torch.Tensor
-    ) -> NoseHooverChain:
-        """Update chain masses to maintain target oscillation period.
-
-        Args:
-            chain_state: Current chain state
-            kT: Target temperature
-
-        Returns:
-            Updated chain state with new masses
-        """
-        device = chain_state.positions.device
-        dtype = chain_state.positions.dtype
-
-        # Get number of systems
-        n_systems = chain_state.kinetic_energy.shape[0]
-
-        # Ensure kT has proper batch dimension
-        kT_batched = torch.as_tensor(kT, device=device, dtype=dtype)
-        if kT_batched.ndim == 0:
-            kT_batched = kT_batched.expand(n_systems)
-
-        Q = (
-            kT_batched.unsqueeze(-1)
-            * torch.square(chain_state.tau).unsqueeze(-1)
-            * torch.ones((n_systems, chain_length), dtype=dtype, device=device)
-        )
-        Q[:, 0] *= chain_state.degrees_of_freedom
-
-        return NoseHooverChain(
-            chain_state.positions,
-            chain_state.momenta,
-            Q,
-            chain_state.tau,
-            chain_state.kinetic_energy,
-            chain_state.degrees_of_freedom,
-        )
-
-    return NoseHooverChainFns(init_fn, half_step_chain_fn, update_chain_mass_fn)
+    return P, chain

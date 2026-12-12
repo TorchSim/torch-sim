@@ -27,6 +27,7 @@ from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
 from torch_sim.integrators import (
     INTEGRATOR_REGISTRY,
     Integrator,
+    NVEState,
     NVTNoseHooverState,
     nve_init,
     nve_step,
@@ -108,7 +109,6 @@ PKG_DIR = os.path.dirname(__file__)
 ROOT = os.path.dirname(PKG_DIR)
 SCRIPTS_DIR = f"{ROOT}/examples"
 TORCH_SIM_CONFIG_DIR = Path.home() / ".torchsim"
-TORCH_SIM_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
 __version__ = version("torch-sim-atomistic")
 __all__ = [
@@ -130,6 +130,7 @@ __all__ = [
     "NPTLangevinAnisotropicState",
     "NPTLangevinIsotropicState",
     "NPTNoseHooverIsotropicState",
+    "NVEState",
     "NVTNoseHooverState",
     "OptimState",
     "Optimizer",

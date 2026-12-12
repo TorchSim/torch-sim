@@ -64,30 +64,23 @@ References:
         14.9 (2018): 4541-4552. https://doi.org/10.1021/acs.jctc.8b00515
 
 
-Examples:
-    >>> import torch_sim as ts
-    >>> state = ts.nvt_langevin_init(initial_state, model, kT=300.0 * units.temperature)
-    >>> for _ in range(1000):
-    ...     state = ts.nvt_langevin_step(
-    ...         state, model, dt=1e-3 * units.time, kT=300.0 * units.temperature
-    ...     )
+Example::
 
-Notes:
-    All integrators support batched operations for efficient parallel simulation
-    of multiple systems.
+    import torch_sim as ts
+    from torch_sim.units import MetalUnits as units
 
+    state = ts.nvt_langevin_init(initial_state, model, kT=300.0 * units.temperature)
+    for _ in range(1000):
+        state = ts.nvt_langevin_step(
+            state, model, dt=1e-3 * units.time, kT=300.0 * units.temperature
+        )
 
 """
 
 # ruff: noqa: F401
-import typing
 from collections.abc import Callable
-from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Final, Literal
-
-import torch_sim as ts
-from torch_sim.units import unit_factor_from_annotation
+from typing import Any, Final
 
 from .bxd import BoxedMDState, bxd_langevin_init, bxd_langevin_step
 from .md import (
@@ -116,7 +109,7 @@ from .npt import (
     npt_nose_hoover_isotropic_invariant,
     npt_nose_hoover_isotropic_step,
 )
-from .nve import nve_init, nve_step
+from .nve import NVEState, nve_init, nve_step
 from .nvt import (
     NVTNoseHooverState,
     nvt_langevin_init,
@@ -132,11 +125,8 @@ from .nvt import (
 class Integrator(StrEnum):
     """Enumeration of available molecular dynamics (MD) integrators.
 
-    Each member represents a different simulation ensemble or thermostat/barostat
-    scheme. These values are used as keys in :data:`INTEGRATOR_REGISTRY`
-    to select the corresponding initialization and stepping functions.
+    Keys of :data:`INTEGRATOR_REGISTRY`, which maps them to init and step functions:
 
-    Available options:
         - ``nve``: Constant energy (microcanonical) ensemble.
         - ``nvt_vrescale``: Velocity rescaling thermostat for constant temperature.
         - ``nvt_langevin``: Langevin thermostat for constant temperature.
@@ -153,12 +143,6 @@ class Integrator(StrEnum):
                 (uniform volume scaling, fixed cell shape).
         - ``npt_crescale_triclinic``: Triclinic C-Rescale barostat
                 (full cell flexibility, lengths and angles).
-
-    Example:
-        >>> integrator = Integrator.nvt_langevin
-        >>> print(integrator.value)
-        'nvt_langevin'
-
     """
 
     nve = "nve"
@@ -173,34 +157,9 @@ class Integrator(StrEnum):
     npt_crescale_triclinic = "npt_crescale_triclinic"
 
 
-#: Integrator registry - maps integrator names to (init_fn, step_fn) pairs.
+#: Maps each :class:`Integrator` to its ``(init_fn, step_fn)`` pair::
 #:
-#: This dictionary associates each :class:`Integrator` enum value with a pair
-#: of callables:
-#:
-#: - **init_fn**: A function used to initialize the integrator state.
-#: - **step_fn**: A function that advances the state by one simulation step.
-#:
-#: Example:
-#:
-#:     >>> init_fn, step_fn = INTEGRATOR_REGISTRY[Integrator.nvt_langevin]
-#:     >>> state = init_fn(...)
-#:     >>> new_state = step_fn(state, ...)
-#:
-#: The available integrators are:
-#:
-#: - ``Integrator.nve``: Velocity Verlet (microcanonical)
-#: - ``Integrator.nvt_vrescale``: V-Rescale thermostat
-#: - ``Integrator.nvt_langevin``: Langevin thermostat
-#: - ``Integrator.nvt_nose_hoover``: Nosé-Hoover thermostat
-#: - ``Integrator.bxd_langevin``: Langevin thermostat with BXDE energy boundaries
-#: - ``Integrator.npt_langevin_isotropic``: Isotropic Langevin barostat
-#: - ``Integrator.npt_langevin_anisotropic``: Anisotropic Langevin barostat
-#: - ``Integrator.npt_nose_hoover_isotropic``: Isotropic Nosé-Hoover barostat
-#: - ``Integrator.npt_crescale_isotropic``: Isotropic C-Rescale barostat
-#: - ``Integrator.npt_crescale_triclinic``: Triclinic C-Rescale barostat
-#:
-#: :type: dict[Integrator, tuple[Callable[..., Any], Callable[..., Any]]]
+#:     init_fn, step_fn = INTEGRATOR_REGISTRY[Integrator.nvt_langevin]
 INTEGRATOR_REGISTRY: Final[
     dict[Integrator, tuple[Callable[..., Any], Callable[..., Any]]]
 ] = {
@@ -226,42 +185,4 @@ INTEGRATOR_REGISTRY: Final[
         npt_crescale_init,
         npt_crescale_triclinic_step,
     ),
-}
-
-
-@dataclass(frozen=True, slots=True)
-class IntegratorKwargUnits:
-    """Metadata for integrator parameters carrying physical units.
-
-    ``factors`` maps each registered call channel to the factor that converts
-    that channel's parameter to internal units (multiply by it).
-    """
-
-    factors: tuple[tuple[Literal["init", "step"], float], ...]
-
-
-def _collect_unit_kwargs(integrator: Integrator) -> dict[str, IntegratorKwargUnits]:
-    """Read the unit-annotated kwargs off an integrator's init/step signatures."""
-    init_fn, step_fn = INTEGRATOR_REGISTRY[integrator]
-    unit_kwargs: dict[str, dict[Literal["init", "step"], float]] = {}
-    for channel, fn in (("init", init_fn), ("step", step_fn)):
-        hints = typing.get_type_hints(fn, include_extras=True)
-        for name, hint in hints.items():
-            if (factor := unit_factor_from_annotation(hint)) is None:
-                continue
-            unit_kwargs.setdefault(name, {})[channel] = factor
-    return {
-        name: IntegratorKwargUnits(tuple(channel_factors.items()))
-        for name, channel_factors in unit_kwargs.items()
-    }
-
-
-#: Unit-carrying kwargs of each integrator, derived at import time from the
-#: ``TimeArg``/``InverseTimeArg``/``PressureArg``/``InversePressureArg`` annotations
-#: on the registered init/step functions. :func:`torch_sim.runners.integrate` reads
-#: this to unit-convert kwargs.
-INTEGRATOR_KWARG_UNITS: Final[dict[Integrator, dict[str, IntegratorKwargUnits]]] = {
-    integrator: unit_kwargs
-    for integrator in Integrator
-    if (unit_kwargs := _collect_unit_kwargs(integrator))
 }

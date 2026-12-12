@@ -1,0 +1,189 @@
+# %%
+# /// script
+# dependencies = [
+#     "torch_sim_atomistic[mace, io]",
+#     "ipython",
+#     "pymatviz @ git+https://github.com/janosh/pymatviz",
+#     "seekpath",
+# ]
+# ///
+
+
+# %% [markdown]
+"""
+# Phonons
+
+This tutorial computes the phonon density of states (DOS) and band structure of
+diamond silicon with a MACE model and [Phonopy](https://phonopy.github.io/phonopy).
+Phonopy generates finite-displacement supercells; TorchSim evaluates the forces on all
+of them in a single batched model call and hands them back to Phonopy to build the
+force constants.
+
+The band structure needs `seekpath` and the plot needs `pymatviz`. When the `CI`
+environment variable is set, plotting is skipped.
+"""
+
+# %%
+import os
+
+import numpy as np
+import torch
+from ase.build import bulk
+from mace.calculators.foundations_models import mace_mp
+from phonopy import Phonopy
+from phonopy.phonon.mesh import Mesh
+
+import torch_sim as ts
+from torch_sim.models.mace import MaceModel
+
+
+SMOKE_TEST = os.getenv("CI") is not None
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+dtype = torch.float32
+
+
+# %% [markdown]
+"""
+## Structure Relaxation
+
+Phonon frequencies are only meaningful at a stationary point of the model's potential
+energy surface. In ideal diamond silicon the forces vanish by symmetry, but the
+experimental lattice constant is not the model's equilibrium one, so we relax the cell
+with FIRE. The Frechet cell filter with `hydrostatic_strain` scales the cell uniformly,
+keeping its cubic shape.
+"""
+
+# %%
+loaded_model = mace_mp(
+    model="medium-mpa-0",
+    return_raw_model=True,
+    default_dtype=str(dtype).removeprefix("torch."),
+    device=str(device),
+)
+model = MaceModel(
+    model=loaded_model,
+    device=device,
+    compute_forces=True,
+    compute_stress=True,
+    dtype=dtype,
+    enable_cueq=False,
+)
+
+final_state = ts.optimize(
+    system=bulk("Si", "diamond", a=5.431, cubic=True),
+    model=model,
+    optimizer=ts.Optimizer.fire,
+    # the default energy criterion stops on FIRE's first overshoot, short of the minimum
+    convergence_fn=ts.generate_force_convergence_fn(
+        force_tol=1e-3, include_cell_forces=True
+    ),
+    init_kwargs={"cell_filter": ts.CellFilter.frechet, "hydrostatic_strain": True},
+)
+lattice_constant = final_state.row_vector_cell[0, 0, 0].item()
+print(f"Relaxed lattice constant: {lattice_constant:.4f} A (start: 5.4310 A)")
+print(f"Final energy: {final_state.energy.item():.4f} eV")
+
+
+# %% [markdown]
+"""
+## Phonon DOS
+
+`ts.io.state_to_phonopy` converts the relaxed state into `PhonopyAtoms`. Phonopy then
+generates symmetry-reduced displaced supercells, which `ts.io.phonopy_to_state` packs
+into one batched `SimState` so a single model call returns the forces on every
+supercell.
+"""
+
+# %%
+atoms = ts.io.state_to_phonopy(final_state)[0]
+# 2x2x2 supercell; "F": face-centered primitive cell of the conventional cubic cell
+ph = Phonopy(atoms, supercell_matrix=2 * np.eye(3), primitive_matrix="F")
+
+ph.generate_displacements(distance=0.01)  # finite-difference displacement in Å
+supercells = ph.supercells_with_displacements
+if supercells is None:
+    raise ValueError("No supercells generated - check Phonopy settings")
+print(f"Number of displaced supercells: {len(supercells)}")
+
+state = ts.io.phonopy_to_state(supercells, device, dtype)
+results = model(state)
+
+# %% [markdown]
+"""
+The batched forces are concatenated over all atoms, so we split them back into one
+array per supercell before passing them to Phonopy to produce the force constants and
+integrate the DOS on a Gamma-centered 20x20x20 q-point mesh.
+"""
+
+# %%
+forces_per_cell = results["forces"].split([len(cell) for cell in supercells])
+ph.forces = [forces.detach().cpu().numpy() for forces in forces_per_cell]
+ph.produce_force_constants()
+
+ph.run_mesh([20, 20, 20], is_gamma_center=True)
+ph.run_total_dos()
+
+dos = ph.total_dos
+if dos is None or dos.frequency_points is None or dos.dos is None:
+    raise RuntimeError("Phonopy total DOS not computed")
+freq_points, dos_values = dos.frequency_points, dos.dos
+
+print(f"DOS sampled from {freq_points.min():.3f} to {freq_points.max():.3f} THz")
+print(f"DOS values range: {dos_values.min():.6f} to {dos_values.max():.6f}")
+
+# negative mode frequencies signal imaginary modes, i.e. a dynamically unstable
+# structure. Check the modes on the mesh, not the DOS grid, which phonopy pads below
+# the lowest mode
+if not isinstance(ph.mesh, Mesh):
+    raise TypeError(f"expected a phonopy Mesh, got {type(ph.mesh).__name__}")
+mode_freqs = ph.mesh.frequencies
+print(f"Mode frequencies: {mode_freqs.min():.3f} to {mode_freqs.max():.3f} THz")
+if mode_freqs.min() < -0.1:
+    print("WARNING: Imaginary modes detected (freq < -0.1 THz)")
+else:
+    print("No imaginary modes detected (all frequencies > -0.1 THz)")
+
+
+# %% [markdown]
+"""
+## Phonon Band Structure
+
+For the band structure we need a path through high-symmetry points of the Brillouin
+zone. Phonopy's `auto_band_structure` gets a labelled one from `seekpath`, samples it
+with up to 51 q-points per segment and diagonalizes the dynamical matrix at each.
+"""
+
+# %%
+ph.auto_band_structure(npoints=51)
+if ph.band_structure is None:
+    raise RuntimeError("phonopy returned no band structure")
+frequencies = ph.band_structure.frequencies
+print(f"Number of paths: {len(frequencies)}")
+print(f"Number of bands: {len(frequencies[0][0])}")
+
+
+# %% [markdown]
+"""
+## Visualization
+
+When run locally (the docs build has no `pymatviz` and skips this cell), `pymatviz`
+shows the band structure and the DOS side by side on a shared frequency axis.
+"""
+
+# %%
+if not SMOKE_TEST:
+    import pymatviz as pmv
+    from IPython.display import display
+
+    display(pmv.bands_and_dos(ph.band_structure, dos))
+
+
+# %% [markdown]
+"""
+## Summary
+
+We relaxed diamond silicon, computed forces for all displaced 2x2x2 supercells in one
+batched TorchSim call, and used Phonopy to obtain the force constants, phonon DOS and
+band structure. The same pattern scales to many materials at once by concatenating
+the displaced supercells of several structures into a single batch.
+"""

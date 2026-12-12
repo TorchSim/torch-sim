@@ -16,7 +16,10 @@ inverse squared lengths by ``UnitConversion.Ang_to_Bohr ** 2``.
 Notes:
     Both biases act on the raw Cartesian positions and ignore the cell, so they
     suit molecules and clusters (TorchSim's NVT integrators never wrap
-    positions). They contribute no stress.
+    positions). They contribute no stress. When using SumModel, turn off
+    per-atom energies on the base model: collective biases do not decompose
+    into atomic contributions. Disable autobatching with per-system parameters
+    or a reference history, since these depend on the input batch order.
 """
 
 from __future__ import annotations
@@ -25,13 +28,26 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from torch_sim.models.interface import ModelInterface
+from torch_sim.integrators.bxd import BoxedMDState
+from torch_sim.models.interface import _ADDITIVE_KEYS, ModelInterface
 
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from torch_sim.state import SimState
+
+
+def _check_energy_label(label: str) -> None:
+    """Extra outputs cannot overwrite a physical quantity used by SumModel."""
+    if (
+        not label
+        or label.startswith("_")
+        or label in _ADDITIVE_KEYS
+        or label in BoxedMDState.__dataclass_fields__
+        or hasattr(BoxedMDState, label)
+    ):
+        raise ValueError(f"Reserved energy_label {label!r}")
 
 
 class LogFermiWallModel(ModelInterface):
@@ -87,7 +103,13 @@ class LogFermiWallModel(ModelInterface):
             raise ValueError(
                 f"center must have shape [3] or [n_systems, 3], got {center.shape}"
             )
+        if not torch.isfinite(center).all():
+            raise ValueError("center must be finite")
         self.center = center.reshape(-1, 3)
+        self.requires_fixed_batch = any(
+            len(value) > 1 for value in (self.center, self.radius, self.k_wall, self.beta)
+        )
+        _check_energy_label(energy_label)
         self.energy_label = energy_label
 
     def forward(self, state: SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
@@ -112,7 +134,7 @@ class LogFermiWallModel(ModelInterface):
         energy = dist.new_zeros(n_systems).index_add(0, system_idx, atom_energy)
         # dV/dr = k_wall * beta * sigmoid(arg); an atom at the center feels no force
         d_energy_d_dist = k_wall * beta * torch.sigmoid(arg)
-        forces = -(d_energy_d_dist / dist.clamp_min(1e-12)).unsqueeze(-1) * dvec
+        forces = -(d_energy_d_dist / dist.masked_fill(dist == 0, 1)).unsqueeze(-1) * dvec
         return {"energy": energy, "forces": forces, self.energy_label: energy}
 
 
@@ -124,8 +146,8 @@ def _positive(
 ) -> torch.Tensor:
     """Return ``values`` as a 1D tensor, checking that all are positive."""
     tensor = torch.as_tensor(values, device=device, dtype=dtype).reshape(-1)
-    if not (tensor > 0).all():
-        raise ValueError(f"{name} must be positive, got {tensor.tolist()}")
+    if not tensor.numel() or not ((tensor > 0) & torch.isfinite(tensor)).all():
+        raise ValueError(f"{name} must be positive and finite, got {tensor.tolist()}")
     return tensor
 
 
@@ -181,19 +203,18 @@ class RMSDBiasModel(ModelInterface):
     visited basins and pushes the dynamics toward new structures.
 
     The first call stores the current structure as the only reference and
-    returns the bias there, ``k_push`` with zero forces. Every later call
-    evaluates the bias and then, unless ``update_interval`` is None, deposits
-    the current structure on every ``update_interval``-th call, keeping the
-    newest ``n_refs`` references.
-    TorchSim integrators call the model once per step plus once at
-    initialization, so calls count MD steps. The references belong to the
+    returns the bias there, ``k_push`` with zero forces. A new configuration
+    advances the deposition count. Consecutive evaluations of identical biased
+    positions (including a restart) do not. On a deposition step the newest
+    reference replaces the oldest if full, before computing the energy and
+    forces, so both describe the stored potential. The references belong to the
     first batch's biased atoms (their systems and atomic numbers): :meth:`reset`
     before reusing the model on another batch, and do not use it with
     autobatching, which re-chunks systems between calls.
 
-    Forces come from autograd with the Kabsch rotation held fixed. Where the
+    Analytic forces hold the Kabsch rotation fixed. Where the
     optimal rotation is unique, its derivative does not contribute (envelope
-    theorem) and the forces are exact. Keeping the SVD out of the backward pass
+    theorem) and the forces are exact. Avoiding differentiation through the SVD
     also keeps them finite where it is not: for a structure of three or more
     atoms on an exact line, any rotation about the line is optimal, the RMSD
     has a kink and the forces are one of its one-sided slopes. Any bend
@@ -206,7 +227,7 @@ class RMSDBiasModel(ModelInterface):
         alpha: Gaussian width in 1/Angstrom^2, positive, scalar or per system
             like ``k_push``.
         n_refs: Maximum number of stored references. Defaults to 10.
-        update_interval: Deposit a reference every this many calls after the
+        update_interval: Deposit a reference every this many changes after the
             seeding call, or None to keep only the seeding reference (a static
             bias). References should be far apart in time: deposited every
             step, they trail the trajectory by a few steps and the bias mostly
@@ -224,7 +245,7 @@ class RMSDBiasModel(ModelInterface):
         refs: Centered references [n_stored, n_biased_atoms, 3], or None
             before the first call. Saved with ``state_dict`` together with
             ``n_calls``, so a restarted run continues the same bias.
-        n_calls: Calls since seeding, which set the deposition phase.
+        n_calls: Configuration changes since seeding, which set the deposition phase.
     """
 
     def __init__(
@@ -254,10 +275,15 @@ class RMSDBiasModel(ModelInterface):
             raise TypeError(f"atom_mask must be a boolean tensor, got {atom_mask.dtype}")
         self.n_refs = n_refs
         self.update_interval = update_interval
-        self.atom_mask = atom_mask
+        self.atom_mask = (
+            None if atom_mask is None else atom_mask.to(self.device, copy=True)
+        )
+        _check_energy_label(energy_label)
         self.energy_label = energy_label
         self.refs: torch.Tensor | None = None
         self.n_calls = 0
+        self.requires_fixed_batch = True
+        self._last_positions: torch.Tensor | None = None
         # system and atomic number of each biased atom, and biased atoms per
         # system, in the batch the references belong to
         self._layout: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
@@ -265,12 +291,14 @@ class RMSDBiasModel(ModelInterface):
     def reset(self) -> None:
         """Drop all references so the next call seeds the bias again."""
         self.refs, self.n_calls, self._layout = None, 0, None
+        self._last_positions = None
 
     def get_extra_state(self) -> dict[str, Any]:
         """Save the references, their batch layout and the deposition phase."""
         system_idx, atomic_numbers, _ = self._layout or (None, None, None)
         return {
             "refs": self.refs,
+            "last_positions": self._last_positions,
             "system_idx": system_idx,
             "atomic_numbers": atomic_numbers,
             "n_calls": self.n_calls,
@@ -286,6 +314,8 @@ class RMSDBiasModel(ModelInterface):
             system_idx = system_idx.to(self._device)
             atomic_numbers = atomic_numbers.to(self._device)
             self._layout = (system_idx, atomic_numbers, torch.bincount(system_idx))
+        last = state["last_positions"]
+        self._last_positions = None if last is None else last.to(self.device, self.dtype)
         self.refs, self.n_calls = refs, state["n_calls"]
 
     def _biased(self, state: SimState) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -303,6 +333,8 @@ class RMSDBiasModel(ModelInterface):
         positions, system_idx = state.positions, state.system_idx
         atomic_numbers = state.atomic_numbers
         if self.atom_mask is not None:
+            if self.atom_mask.shape != system_idx.shape:
+                raise ValueError(f"atom_mask must have shape ({len(system_idx)},)")
             positions, system_idx = positions[self.atom_mask], system_idx[self.atom_mask]
             atomic_numbers = atomic_numbers[self.atom_mask]
         if self._layout is None:
@@ -328,49 +360,58 @@ class RMSDBiasModel(ModelInterface):
     def push_reference(self, state: SimState) -> None:
         """Store the current structure as a reference, keeping the newest ``n_refs``."""
         positions, system_idx, counts = self._biased(state)
-        ref = _centered(positions, system_idx, counts).unsqueeze(0)
+        self._store(positions, _centered(positions, system_idx, counts))
+
+    def _store(self, positions: torch.Tensor, centered: torch.Tensor) -> None:
+        """Append one reference, retaining a bounded history."""
+        self._last_positions = positions.clone()
+        ref = centered.unsqueeze(0)
         refs = ref if self.refs is None else torch.cat([self.refs, ref])
         self.refs = refs[-self.n_refs :]
 
+    @torch.no_grad()
     def forward(self, state: SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
-        """Return bias energies [n_systems] and forces [n_atoms, 3].
-
-        Deposits the current structure afterwards on deposition calls.
-        """
+        """Return bias energies [n_systems] and analytic forces [n_atoms, 3]."""
+        positions, system_idx, counts = self._biased(state)
+        current = _centered(positions, system_idx, counts)
+        n_systems = state.n_systems
+        k_push = _per_system(self.k_push.to(positions), n_systems, "k_push")
         if self.refs is None:
-            self.push_reference(state)
-            # at its own reference each system's bias is k_push, with zero force
-            k_push = self.k_push.to(state.positions)
-            energy = _per_system(k_push, state.n_systems, "k_push").clone()
+            self._store(positions, current)
+            energy = k_push.clone()
             forces = torch.zeros_like(state.positions)
             return {"energy": energy, "forces": forces, self.energy_label: energy}
 
-        positions, system_idx, counts = self._biased(state)
-        n_systems = state.n_systems
-        refs = self.refs.to(positions)
-        with torch.enable_grad():
-            positions = positions.detach().requires_grad_()
-            current = _centered(positions, system_idx, counts)
-            with torch.no_grad():
-                rot = _kabsch(current, refs, system_idx, n_systems)
-            diff = torch.einsum("rnij,nj->rni", rot[:, system_idx], current) - refs
-            sq_dist = diff.pow(2).sum(dim=-1)  # [n_refs, n_atoms]
-            msd = sq_dist.new_zeros(len(refs), n_systems).index_add(
-                1, system_idx, sq_dist
-            )
-            msd = msd / counts
-            k_push = _per_system(self.k_push.to(msd), n_systems, "k_push")
-            alpha = _per_system(self.alpha.to(msd), n_systems, "alpha")
-            energy = (k_push * torch.exp(-alpha * msd)).sum(dim=0)
-            (grad,) = torch.autograd.grad(energy.sum(), positions)
+        if (
+            self.update_interval is not None
+            and self._last_positions is not None
+            and not torch.equal(positions, self._last_positions)
+        ):
+            self.n_calls += 1
+            if self.n_calls % self.update_interval == 0:
+                self._store(positions, current)
+            else:
+                self._last_positions = positions.clone()
 
+        refs = self.refs.to(positions)
+        rotation = _kabsch(current, refs, system_idx, n_systems)[:, system_idx]
+        diff = torch.einsum("rnij,nj->rni", rotation, current) - refs
+        sq_dist = diff.square().sum(dim=-1)
+        msd = (
+            sq_dist.new_zeros(len(refs), n_systems).index_add(1, system_idx, sq_dist)
+            / counts
+        )
+        alpha = _per_system(self.alpha.to(msd), n_systems, "alpha")
+        terms = k_push * torch.exp(-alpha * msd)
+        energy = terms.sum(dim=0)
+        # At the optimal rotation its derivative drops out. Rotate each residual
+        # back and subtract the centroid contribution of the selected atoms.
+        direction = torch.einsum("rnij,rni->rnj", rotation, diff)
+        weights = (2 * alpha * terms / counts)[:, system_idx, None]
+        selected = _centered((weights * direction).sum(0), system_idx, counts)
         if self.atom_mask is None:
-            forces = -grad
+            forces = selected
         else:
             forces = torch.zeros_like(state.positions)
-            forces[self.atom_mask] = -grad
-        self.n_calls += 1
-        if self.update_interval is not None and self.n_calls % self.update_interval == 0:
-            self.push_reference(state)
-        energy = energy.detach()
+            forces[self.atom_mask] = selected
         return {"energy": energy, "forces": forces, self.energy_label: energy}

@@ -42,7 +42,6 @@ continues its run. Use with :func:`~torch_sim.runners.integrate`::
 """
 
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 
@@ -119,7 +118,7 @@ def velocity_inversion(
     inv_mass = 1 / masses.unsqueeze(-1)
     f_dot_v = batched_vdot(forces, momenta * inv_mass, system_idx, n_systems=n_systems)
     f_minv_f = batched_vdot(forces, forces * inv_mass, system_idx, n_systems=n_systems)
-    scale = 2 * f_dot_v / f_minv_f.clamp_min(1e-30)
+    scale = 2 * f_dot_v / f_minv_f.masked_fill(f_minv_f == 0, 1)
     return momenta - scale[system_idx].unsqueeze(-1) * forces
 
 
@@ -128,12 +127,28 @@ def _restore(mask: torch.Tensor, old: torch.Tensor, new: torch.Tensor) -> torch.
     return torch.where(mask.reshape(-1, *[1] * (old.ndim - 1)), old, new)
 
 
+def _raise_nonfinite_energy(energy: torch.Tensor) -> None:
+    """Identify invalid systems on initialization or after a trial step."""
+    bad = torch.nonzero(~torch.isfinite(energy)).flatten().tolist()
+    raise ValueError(
+        f"system(s) {bad} reached the non-finite energies {energy[bad].tolist()}"
+    )
+
+
+def _raise_below_floor(below: torch.Tensor) -> None:
+    """Identify invalid initial states, including after a model refresh."""
+    raise ValueError(
+        f"system(s) {torch.nonzero(below).flatten().tolist()} start below "
+        "their energy floor. Was the model changed?"
+    )
+
+
 def bxd_langevin_init(
     state: SimState,
     model: ModelInterface,
     *,
     kT: EnergyArg,
-    **_kwargs: Any,
+    dt: TimeArg | None = None,
 ) -> BoxedMDState:
     """Initialize a BXDE Langevin state.
 
@@ -148,6 +163,7 @@ def bxd_langevin_init(
     Args:
         state: State to initialize.
         model: Energy and force model.
+        dt: Runner timestep. Only the step function uses it.
         kT: Temperature in energy units for the initial momenta, scalar or
             [n_systems].
 
@@ -158,14 +174,14 @@ def bxd_langevin_init(
         ValueError: If a continued system's energy is below its floor, e.g.
             because the model changed.
     """
+    del dt  # supplied by integrate, the thermostat does not use it at init
     md_state = nvt_langevin_init(state, model, kT=kT)
+    if not md_state.energy.isfinite().all():
+        _raise_nonfinite_energy(md_state.energy)
     if isinstance(state, BoxedMDState):
         fields = {name: getattr(state, name).clone() for name in _BXD_FIELDS}
         if (below := md_state.energy < fields["energy_floor"]).any():
-            raise ValueError(
-                f"system(s) {torch.nonzero(below).flatten().tolist()} start below "
-                "their energy floor; was the model changed?"
-            )
+            _raise_below_floor(below)
     else:
         no_floor = torch.full_like(md_state.energy, -torch.inf)
         counts = torch.zeros_like(md_state.energy, dtype=torch.long)
@@ -227,22 +243,26 @@ def bxd_langevin_step(
         1 / (100 * dt) if gamma is None else gamma, device=device, dtype=dtype
     )
     prev_positions, prev_momenta = state.positions, state.momenta
-    prev_forces, prev_energy = state.forces, state.energy
-    prev_extras = {**state.system_extras}, {**state.atom_extras}
+    prev_forces, prev_energy = state.forces.clone(), state.energy.clone()
+    # Calculator output buffers may be reused on the trial step.
+    prev_extras = (
+        {key: value.clone() for key, value in state.system_extras.items()},
+        {key: value.clone() for key, value in state.atom_extras.items()},
+    )
 
     # both Langevin helpers update the state in place and return it
     nvt_langevin_step(state, model, dt=dt, kT=kT, gamma=gamma)
     reject = state.energy < state.energy_floor
-    # one host sync per step covers both checks
-    non_finite, any_reject = torch.stack(
-        [~torch.isfinite(state.energy).all(), reject.any()]
+    # One host sync per step covers validation and rejection.
+    # A runner can refresh the model on an existing state without reinitializing.
+    below = prev_energy < state.energy_floor
+    non_finite, any_reject, invalid_start = torch.stack(
+        [~torch.isfinite(state.energy).all(), reject.any(), below.any()]
     ).tolist()
+    if invalid_start:
+        _raise_below_floor(below)
     if non_finite:
-        bad = torch.nonzero(~torch.isfinite(state.energy)).flatten().tolist()
-        raise ValueError(
-            f"system(s) {bad} reached the non-finite energies "
-            f"{state.energy[bad].tolist()}"
-        )
+        _raise_nonfinite_energy(state.energy)
     if any_reject:
         atom_reject = reject[state.system_idx]
         state.positions = _restore(atom_reject, prev_positions, state.positions)

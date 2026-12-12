@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -28,14 +29,20 @@ from torch_sim.enhanced_sampling.skewencoder import (
 )
 from torch_sim.integrators.md import MDState
 from torch_sim.models.interface import ModelInterface
+from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
 
 
 PAIRS = torch.tensor([[0, 1], [0, 2], [1, 2]], device=DEVICE)
 
 
-def _config(**kwargs: object) -> SkewencoderConfig:
-    settings = {"input_dim": 3, "hidden_dims": (8, 4), "max_epochs": 5, "batch_size": 16}
+def _config(**kwargs: Any) -> SkewencoderConfig:
+    settings: dict[str, Any] = {
+        "input_dim": 3,
+        "hidden_dims": (8, 4),
+        "max_epochs": 5,
+        "batch_size": 16,
+    }
     return SkewencoderConfig(**settings | kwargs)
 
 
@@ -55,6 +62,12 @@ def test_pair_distance_descriptor() -> None:
     for bad in (torch.tensor([0, 1]), torch.zeros(0, 2), torch.zeros(2, 3)):
         with pytest.raises(ValueError, match="n_pairs"):
             PairDistanceDescriptor(bad)
+    for bad in (torch.tensor([[0.2, 0.3]]), torch.tensor([[-1, 2]])):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            PairDistanceDescriptor(bad)
+    assert torch.equal(
+        PairDistanceDescriptor(PAIRS)(positions.expand(2, -1, -1)), dist.expand(2, -1)
+    )
     with pytest.raises(ValueError, match="two different atoms"):
         PairDistanceDescriptor(torch.tensor([[0, 1], [2, 2]]))
 
@@ -84,6 +97,16 @@ def test_wall_energy_and_forces(
         offset=offset,
         energy_label="PE_custom",
     )
+    with pytest.raises(ValueError, match="Wall parameters"):
+        LoxodynamicsWallModel(
+            encoder,
+            descriptor,
+            mu=mu,
+            sigma=sigma,
+            skewness=torch.nan,
+            kappa=kappa,
+            offset=offset,
+        )
     out = wall(water_state)
     violation = max(sigma + offset - skew_value * (latent - mu), 0.0)
     assert out["energy"].item() == pytest.approx(kappa * violation**2, rel=1e-12)
@@ -188,7 +211,9 @@ def test_run_loxodynamics(  # noqa: PLR0915
     stale: list[float] = []
     real_step = loxodynamics.nvt_langevin_step
 
-    def checked_step(state: MDState, step_model: ModelInterface, **kwargs) -> MDState:
+    def checked_step(
+        state: MDState, step_model: ModelInterface, **kwargs: Any
+    ) -> MDState:
         out = step_model(state)
         stale.append((state.forces - out["forces"]).abs().max().item())
         stale.append((state.energy - out["energy"]).abs().max().item())
@@ -199,7 +224,9 @@ def test_run_loxodynamics(  # noqa: PLR0915
     training_sets: list[tuple[int, int]] = []
     real_fit = Skewencoder.fit
 
-    def spy_fit(self, global_x, local_x, **kwargs) -> SkewencoderTrainingReport:
+    def spy_fit(
+        self: Skewencoder, global_x: torch.Tensor, local_x: torch.Tensor, **kwargs: Any
+    ) -> SkewencoderTrainingReport:
         training_sets.append((len(global_x), len(local_x)))
         return real_fit(self, global_x, local_x, **kwargs)
 
@@ -208,13 +235,13 @@ def test_run_loxodynamics(  # noqa: PLR0915
     n_checks = []
     real_check = loxodynamics._check_stiffness
 
-    def counting_check(*args) -> None:
+    def counting_check(*args: Any) -> None:
         n_checks.append(1)
         real_check(*args)
 
     monkeypatch.setattr(loxodynamics, "_check_stiffness", counting_check)
     kappa, offset = 0.1, 0.5
-    settings = {
+    settings: dict[str, Any] = {
         "n_steps": 200,
         "segment_steps": 50,
         "timestep": 0.0005,
@@ -303,7 +330,7 @@ def test_run_loxodynamics_reports_like_integrate(
 ) -> None:
     """Frames land on the cadence plus the last step; extras are readable at step 0."""
     filename = tmp_path / "lox.h5"
-    reporter_kwargs = {
+    reporter_kwargs: dict[str, Any] = {
         "filenames": filename,
         "state_frequency": 10,
         # wall extras exist from step 0 on, NaN before the first wall
@@ -325,8 +352,8 @@ def test_run_loxodynamics_reports_like_integrate(
         skewencoder_config=_config(),
         trajectory_reporter=trajectory_reporter,
     )
-    if not as_dict:  # finished like integrate's reporters
-        assert not trajectory_reporter.trajectories[0]._file.isopen
+    if isinstance(trajectory_reporter, TrajectoryReporter):
+        assert not trajectory_reporter.trajectories[0].is_open
     with TorchSimTrajectory(filename, mode="r") as traj:
         assert traj.get_steps("positions").tolist() == [0, 10, 20, 25]
         assert traj.get_steps("cv").tolist() == list(range(26))
@@ -347,20 +374,34 @@ def test_run_loxodynamics_reports_like_integrate(
         ({"n_steps": 4}, "shorter than the unbiased segment"),
         ({"skewencoder_config": _config(input_dim=4)}, "input_dim"),
         ({"state": "two"}, "single system"),
+        ({"atomic": True}, "per-atom energies"),
+        ({"wall_offset": torch.inf}, "wall_offset"),
+        ({"temperature": -1}, "temperature"),
+        ({"timestep": 0}, "timestep"),
+        ({"gamma": -1}, "gamma"),
         ({"kappa": 1e4}, "beyond the integrator's stability limit"),
         ({"kappa": -1.0}, "kappa=-1.0 must be positive"),
         ({"kappa": float("nan")}, "kappa=nan must be positive"),
     ],
 )
 def test_run_loxodynamics_rejects_bad_input(
-    water_state: ts.SimState, kwargs: dict, match: str
+    water_state: ts.SimState, kwargs: dict, match: str, tmp_path: Path
 ) -> None:
     """Invalid budgets, buffers, configs and batches fail; so does a too stiff wall."""
     state = water_state
     if kwargs.pop("state", None):
         state = ts.io.atoms_to_state([molecule("H2O")] * 2, DEVICE, DTYPE)
-    model = HarmonicModel(state.positions.clone())
-    settings = {
+    model = (
+        LennardJonesModel(device=DEVICE, dtype=DTYPE, per_atom_energies=True)
+        if kwargs.pop("atomic", False)
+        else HarmonicModel(state.positions.clone())
+    )
+    reporter = (
+        TrajectoryReporter(filenames=tmp_path / "failed.h5", state_frequency=1)
+        if "kappa" in kwargs
+        else None
+    )
+    settings: dict[str, Any] = {
         "n_steps": 20,
         "segment_steps": 5,
         "timestep": 0.0005,
@@ -369,7 +410,15 @@ def test_run_loxodynamics_rejects_bad_input(
         "skewencoder_config": _config(),
     }
     with pytest.raises(ValueError, match=match):
-        run_loxodynamics(state, model, PairDistanceDescriptor(PAIRS), **settings | kwargs)
+        run_loxodynamics(
+            state,
+            model,
+            PairDistanceDescriptor(PAIRS),
+            trajectory_reporter=reporter,
+            **settings | kwargs,
+        )
+    if reporter is not None:
+        assert not reporter.trajectories[0].is_open
 
 
 def test_run_loxodynamics_float32_is_reproducible(
@@ -379,7 +428,9 @@ def test_run_loxodynamics_float32_is_reproducible(
     n_local: list[int] = []
     real_fit = Skewencoder.fit
 
-    def spy_fit(self, global_x, local_x, **kwargs) -> SkewencoderTrainingReport:
+    def spy_fit(
+        self: Skewencoder, global_x: torch.Tensor, local_x: torch.Tensor, **kwargs: Any
+    ) -> SkewencoderTrainingReport:
         n_local.append(len(local_x))
         return real_fit(self, global_x, local_x, **kwargs)
 
@@ -424,6 +475,7 @@ def test_run_loxodynamics_float32_is_reproducible(
 def test_run_loxodynamics_moves_the_state_to_the_model() -> None:
     """A state on another device than the model and descriptor runs on theirs."""
     state = ts.io.atoms_to_state([molecule("H2O")], DEVICE, torch.float32)
+    assert OTHER_DEVICE is not None
     model = HarmonicModel(state.positions, device=OTHER_DEVICE, dtype=torch.float32)
     result = run_loxodynamics(
         state,

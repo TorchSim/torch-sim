@@ -21,15 +21,20 @@ from torch import nn
 
 # fewest samples with a nonzero skewness: that of one or two samples is always zero
 MIN_SKEWNESS_SAMPLES = 3
-# activations that map each hidden unit on its own and build without arguments
-_ELEMENTWISE_ACTIVATIONS = frozenset(nn.modules.activation.__all__) - {
-    "GLU",
-    "LogSoftmax",
-    "MultiheadAttention",
-    "Softmax",
-    "Softmax2d",
-    "Softmin",
-    "Threshold",
+# The wall must give identical forces on repeated evaluations of a configuration.
+_ELEMENTWISE_ACTIVATIONS = {
+    "CELU",
+    "ELU",
+    "GELU",
+    "LeakyReLU",
+    "Mish",
+    "ReLU",
+    "SELU",
+    "SiLU",
+    "Sigmoid",
+    "Softplus",
+    "Softsign",
+    "Tanh",
 }
 
 
@@ -77,6 +82,13 @@ class SkewencoderConfig:
         for name in ("input_dim", "max_epochs", "patience"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name}={getattr(self, name)} must be >= 1")
+        if any(width < 1 for width in self.hidden_dims):
+            raise ValueError("hidden_dims must contain positive widths")
+        if not 0 < self.learning_rate < math.inf:
+            raise ValueError("learning_rate must be finite and positive")
+        for name in ("alpha", "weight_decay", "min_delta"):
+            if not 0 <= getattr(self, name) < math.inf:
+                raise ValueError(f"{name} must be finite and nonnegative")
         if self.batch_size < MIN_SKEWNESS_SAMPLES:
             raise ValueError(f"{self.batch_size=} must be >= {MIN_SKEWNESS_SAMPLES}")
 
@@ -100,8 +112,13 @@ def skewness(values: torch.Tensor) -> torch.Tensor:
     Returns:
         Scalar skewness; ``c`` are the values minus their mean.
     """
-    centered = values.flatten() - values.mean()
-    return centered.pow(3).mean() / centered.pow(2).mean().clamp_min(1e-12).pow(1.5)
+    # Shift first so a constant float32 input centers exactly to zero.
+    shifted = values.flatten() - values.flatten()[0]
+    centered = shifted - shifted.mean()
+    scale = centered.abs().amax().detach()
+    normalized = centered / scale.masked_fill(scale == 0, 1)
+    variance = normalized.square().mean()
+    return normalized.pow(3).mean() / variance.masked_fill(variance == 0, 1).pow(1.5)
 
 
 @dataclass
@@ -174,6 +191,7 @@ class Skewencoder(nn.Module):
         skew_loss = nn.functional.softplus(-skewness(self(local_x)).pow(2))
         return reconstruction + self.config.alpha * skew_loss, reconstruction, skew_loss
 
+    @torch.enable_grad()
     def fit(
         self,
         global_x: torch.Tensor,
@@ -205,6 +223,17 @@ class Skewencoder(nn.Module):
                 latent value (to round-off), which leaves no range to scale.
         """
         cfg = self.config
+        for name, samples in (("global_x", global_x), ("local_x", local_x)):
+            if (
+                samples.ndim != 2
+                or samples.shape[-1] != cfg.input_dim
+                or not samples.numel()
+            ):
+                raise ValueError(
+                    f"{name} must have shape (n_samples >= 1, {cfg.input_dim})"
+                )
+            if not torch.isfinite(samples).all():
+                raise ValueError(f"{name} must be finite")
         n_global, n_local = len(global_x), len(local_x)
         if n_local < MIN_SKEWNESS_SAMPLES:
             raise ValueError(f"{n_local=} must be >= {MIN_SKEWNESS_SAMPLES}")
@@ -233,6 +262,8 @@ class Skewencoder(nn.Module):
                 optimizer.step()
             with torch.no_grad():
                 epoch_loss = self.loss(global_x, local_x)[0].item()
+            if not math.isfinite(epoch_loss):
+                raise ValueError("Non-finite skewencoder loss")
             if best_loss - epoch_loss > cfg.min_delta:
                 best_loss, n_stale = epoch_loss, 0
             else:

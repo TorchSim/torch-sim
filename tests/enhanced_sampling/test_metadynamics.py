@@ -105,7 +105,10 @@ def _rmsd_oracle(
     cur = (current - current.mean(dim=0)).cpu().numpy()
     for ref in refs:
         ref_c = (ref - ref.mean(dim=0)).cpu().numpy()
-        _, rssd = Rotation.align_vectors(ref_c, cur)
+        if len(cur) == 2:  # the optimal rotation is nonunique, the distance is unique
+            rssd = abs(np.linalg.norm(cur) - np.linalg.norm(ref_c))
+        else:
+            rssd = Rotation.align_vectors(ref_c, cur)[1]
         energy += k_push * np.exp(-alpha * rssd**2 / len(cur))
     return energy
 
@@ -117,7 +120,7 @@ def test_rmsd_energy_matches_independent_alignment() -> None:
     mask[[0, 2, 9]] = False
     k_push, alpha = [0.3, 0.1], [1.3, 0.5]
     bias = RMSDBiasModel(
-        k_push, alpha, n_refs=5, update_interval=1, atom_mask=mask, device=DEVICE
+        k_push, alpha, n_refs=5, update_interval=None, atom_mask=mask, device=DEVICE
     )
     seq = [_perturbed(base, seed) for seed in range(3)]
     # the mirror image of ethanol cannot be rotated onto it: an alignment that
@@ -125,7 +128,7 @@ def test_rmsd_energy_matches_independent_alignment() -> None:
     mirrored = _perturbed(base, 3)
     mirrored.positions[:, 0] *= -1
     for state in seq:
-        bias(state)
+        bias.push_reference(state)
     out = bias(mirrored)
 
     refs = [state.positions[mask] for state in seq]
@@ -166,7 +169,8 @@ def test_rmsd_forces_match_finite_differences(
     bias(base)
     bias.push_reference(_perturbed(base, 1))
     state = _perturbed(base, 2, scale=0.1)
-    forces = bias(state)["forces"]
+    with torch.inference_mode():
+        forces = bias(state)["forces"]
     if mask_first:
         assert forces[0].abs().max() == 0  # masked atom feels no bias
     else:  # all three CO2 atoms carry a bias force
@@ -224,19 +228,33 @@ def test_rmsd_deposition_schedule(
         ]
     )
     torch.testing.assert_close(bias.refs, expected, rtol=0, atol=1e-15)
+    # A repeat evaluation, even with a full history, must see the same potential.
+    saved_calls = bias.n_calls
+    repeat = bias(states[-1])
+    assert bias.n_calls == saved_calls
+    if n_refs == 1 and update_interval == 1:
+        torch.testing.assert_close(
+            repeat["forces"], torch.zeros_like(repeat["forces"]), atol=1e-14, rtol=0
+        )
     # state_dict carries the references and the deposition phase
     restored = RMSDBiasModel(
         0.1, 1.0, n_refs=n_refs, update_interval=update_interval, device=DEVICE
     )
     restored.load_state_dict(bias.state_dict())
+    torch.testing.assert_close(restored(states[-1]), repeat, rtol=0, atol=0)
+    assert restored.n_calls == saved_calls
     for probe in (_perturbed(base, 100 + idx) for idx in range(update_interval or 1)):
         torch.testing.assert_close(restored(probe), bias(probe), rtol=0, atol=0)
     assert restored.n_calls == bias.n_calls
+    assert restored.refs is not None
     assert torch.equal(restored.refs, bias.refs)
     # a model keeping fewer references loads only the newest
     newest = RMSDBiasModel(0.1, 1.0, n_refs=1, update_interval=1, device=DEVICE)
     newest.load_state_dict(bias.state_dict())
+    assert newest.refs is not None
     assert torch.equal(newest.refs, bias.refs[-1:])
+    newest(_perturbed(base, 201))
+    assert newest.n_calls == bias.n_calls + 1
 
 
 @needs_other_device
@@ -256,11 +274,16 @@ def test_rmsd_restart_on_another_device() -> None:
 
 
 def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
-    """Non-boolean masks, masks biasing < 2 atoms in a system, a new batch without
-    reset and counts < 1."""
+    """Reject invalid selections, changed layouts and invalid deposition counts."""
     state = _states("CH3CH2OH", "H2O")
     with pytest.raises(TypeError, match="atom_mask must be a boolean tensor"):
-        RMSDBiasModel(0.1, 1.0, update_interval=1, atom_mask=torch.ones(3, dtype=int))
+        RMSDBiasModel(
+            0.1, 1.0, update_interval=1, atom_mask=torch.ones(3, dtype=torch.long)
+        )
+    with pytest.raises(ValueError, match="atom_mask must have shape"):
+        RMSDBiasModel(
+            0.1, 1, update_interval=1, atom_mask=torch.ones(3, dtype=torch.bool)
+        )(state)
     for n_water_atoms in (0, 1):
         mask = state.system_idx == 0
         mask[9 : 9 + n_water_atoms] = True  # ethanol has 9 atoms
@@ -292,9 +315,9 @@ def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
         assert model(_states("H2O"))["energy"].item() == pytest.approx(0.1, abs=1e-12)
     torch.testing.assert_close(bias(moved), fresh(moved), rtol=0, atol=0)
 
-    for kwargs in ({"n_refs": 0}, {"update_interval": 0}):
+    for n_refs, interval in ((0, 1), (10, 0)):
         with pytest.raises(ValueError, match="must be >= 1"):
-            RMSDBiasModel(0.1, 1.0, **{"update_interval": 1} | kwargs)
+            RMSDBiasModel(0.1, 1.0, n_refs=n_refs, update_interval=interval)
     with pytest.raises(TypeError, match="update_interval"):
         RMSDBiasModel(0.1, 1.0)  # ty: ignore[missing-argument]
 
@@ -302,6 +325,20 @@ def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
 @pytest.mark.parametrize(
     ("make_model", "match"),
     [
+        *[
+            (
+                lambda label=label: RMSDBiasModel(
+                    1, 1, update_interval=None, energy_label=label
+                ),
+                "energy_label",
+            )
+            for label in ("forces", "positions", "momenta", "_rng", "energy_floor")
+        ],
+        (
+            lambda: LogFermiWallModel(1, k_wall=0.1, beta=4, energy_label="stress"),
+            "energy_label",
+        ),
+        (lambda: LogFermiWallModel(1, k_wall=torch.inf, beta=4), "k_wall"),
         (lambda: RMSDBiasModel(0.1, -1.0, update_interval=1), "alpha must be positive"),
         (lambda: RMSDBiasModel(-0.1, 1.0, update_interval=1), "k_push must be positive"),
         (
@@ -350,7 +387,7 @@ def test_bias_parameters_are_validated(make_model: Callable, match: str) -> None
     ],
     ids=["wall", "rmsd"],
 )
-def test_batched_matches_single_systems(make_model) -> None:
+def test_batched_matches_single_systems(make_model: Callable[[], ModelInterface]) -> None:
     """A batch gives each system the energy and forces it gets on its own, in the
     state's dtype."""
     moves = [_perturbed(_states("CH3CH2OH", "H2O", "CO2"), seed) for seed in range(3)]
@@ -381,9 +418,10 @@ def test_nvt_with_wall_and_rmsd_bias(ethanol_state: ts.SimState) -> None:
     wall = LogFermiWallModel(radius=1.5, k_wall=0.3, beta=10.0, device=DEVICE)
     bias = RMSDBiasModel(0.1, 1.5, update_interval=2, device=DEVICE)
     ethanol_state.rng = 0
+    model = SumModel(lj_model, wall, bias)
     final = ts.integrate(
         system=ethanol_state,
-        model=SumModel(lj_model, wall, bias),
+        model=model,
         integrator=ts.Integrator.nvt_langevin,
         n_steps=10,
         timestep=0.001,
@@ -398,3 +436,52 @@ def test_nvt_with_wall_and_rmsd_bias(ethanol_state: ts.SimState) -> None:
         final.energy,
         lj_model(final)["energy"] + final.log_fermi_wall_energy + final.rmsd_bias_energy,
     )
+    bias.reset()
+    resumed = ethanol_state
+    for _ in range(2):
+        resumed = ts.integrate(
+            resumed,
+            model,
+            integrator=ts.Integrator.nvt_langevin,
+            n_steps=5,
+            timestep=0.001,
+            temperature=300,
+        )
+    assert bias.n_calls == 10
+    for name in ("positions", "momenta", "energy", "forces"):
+        assert torch.equal(getattr(resumed, name), getattr(final, name)), name
+
+
+@pytest.mark.parametrize("history", [False, True])
+def test_bias_requires_original_batch(*, history: bool) -> None:
+    """Autobatching must never apply a different system's wall or references."""
+    wall = LogFermiWallModel(
+        1.0 if history else [0.4, 1.8], k_wall=0.1, beta=4, device=DEVICE
+    )
+    model = (
+        SumModel(wall, RMSDBiasModel(0.4, 2.0, update_interval=2, device=DEVICE))
+        if history
+        else wall
+    )
+    batcher = ts.BinningAutoBatcher(
+        model, memory_scales_with="n_atoms", max_memory_scaler=25
+    )
+    with pytest.raises(ValueError, match="autobatch"):
+        ts.integrate(
+            _states("H2O", "CH3CH2OH"),
+            model,
+            integrator=ts.Integrator.nvt_langevin,
+            n_steps=0,
+            timestep=0.001,
+            temperature=300,
+            autobatcher=batcher,
+        )
+    for state, autobatch in ((_states("H2O", "CH3CH2OH"), False), (_states("H2O"), True)):
+        with pytest.raises(ValueError, match="original system order"):
+            ts.optimize(
+                state,
+                model,
+                optimizer=ts.Optimizer.fire,
+                max_steps=0,
+                autobatcher=autobatch,
+            )

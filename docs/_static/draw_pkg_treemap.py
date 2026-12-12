@@ -9,7 +9,7 @@ Run with `uv run docs/_static/draw_pkg_treemap.py`
 
 import os
 
-import pymatviz as pmv  # ty: ignore[import-not-found]
+import pymatviz as pmv
 
 
 module_dir = os.path.dirname(__file__)

@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 import torch
 from ase.build import molecule
@@ -27,7 +29,7 @@ def test_unbiased_steps_match_integrate(
     water_state = water_state.to(dtype=dtype)
     model = HarmonicModel(water_state.positions.clone() + 0.2, k=2.0, dtype=dtype)
     # values whose unit conversions round differently in float32 if reordered
-    settings = {"timestep": 0.003, "temperature": 123.4, "gamma": 20.0}
+    settings: dict[str, Any] = {"timestep": 0.003, "temperature": 123.4, "gamma": 20.0}
     if start == "stale_md_state":
         # momenta to keep, but energy and forces as if from another model
         water_state.rng = 0
@@ -41,7 +43,7 @@ def test_unbiased_steps_match_integrate(
     torch.manual_seed(0)
     if runner == "bxd_langevin":
         # with window_steps > n_steps no window ever closes, so no floor is placed
-        ts.integrate(
+        returned = ts.integrate(
             system,
             model,
             integrator=ts.Integrator.bxd_langevin,
@@ -51,7 +53,7 @@ def test_unbiased_steps_match_integrate(
             **settings,
         )
     else:
-        run_loxodynamics(
+        returned = run_loxodynamics(
             system,
             model,
             PairDistanceDescriptor(torch.tensor([[0, 1], [0, 2], [1, 2]], device=DEVICE)),
@@ -62,6 +64,7 @@ def test_unbiased_steps_match_integrate(
             trajectory_reporter=reporter,
             **settings,
         )
+        returned = returned.final_state
     # the caller's state is copied, not advanced or reseeded
     assert torch.equal(water_state.positions, input_state.positions)
     rng, input_rng = water_state.rng, input_state.rng
@@ -71,6 +74,7 @@ def test_unbiased_steps_match_integrate(
     expected = ts.integrate(
         system, model, integrator=ts.Integrator.nvt_langevin, n_steps=12, **settings
     )
+    assert torch.equal(returned.rng.get_state(), expected.rng.get_state())
     energy = reporter.states[0].energy.item()
     assert energy == pytest.approx(0.36, rel=10 * torch.finfo(dtype).eps)
     final = reporter.states[-1]
