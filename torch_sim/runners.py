@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+import numpy as np
 import torch
 from tqdm import tqdm
 
@@ -573,7 +574,19 @@ def _batch_init_kwargs(
     }
 
     def select(name: str, value: object) -> object:
+        if isinstance(value, np.ndarray):
+            value = torch.as_tensor(value, device=states.device)
         if (scope := kwarg_scopes.get(name)) is None:
+            n_entries = (
+                len(value) if isinstance(value, torch.Tensor | list | tuple) else 0
+            )
+            if n_entries > 1 and n_entries in {states.n_systems, states.n_groups}:
+                raise TypeError(
+                    f"{name} has one value per system or group, but the init function "
+                    "doesn't annotate it as PerSystemArg or PerGroupArg (from "
+                    "torch_sim.optimizers.state), so it can't follow its systems into "
+                    "the batches the state is initialized in"
+                )
             return value
         idx, n_values = batch_idx[scope]
         if isinstance(value, list | tuple):  # e.g. one cell filter per system

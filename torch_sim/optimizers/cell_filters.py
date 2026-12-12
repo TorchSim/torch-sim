@@ -17,13 +17,13 @@ import torch
 import torch_sim.math as tsm
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers.state import (
+    PER_SYSTEM,
     BFGSState,
     FireState,
     GradientDescentState,
     LBFGSState,
     OptimState,
     PerSystemArg,
-    ScopeAnnotation,
 )
 from torch_sim.state import DeformGradMixin, SimState
 
@@ -151,11 +151,12 @@ class CellStrain(_PerSystemOption):
 
     full = 0  # any deformation
     hydrostatic = 1  # isotropic scaling only, ASE's hydrostatic_strain
-    constant_volume = 2  # volume-preserving deformations only, ASE's constant_volume
+    # volume-preserving deformations only, ASE's constant_volume: exactly with the
+    # Frechet filter, to first order in the strain step with the unit filter (as in ASE)
+    constant_volume = 2
     fixed = 3  # none, so the system relaxes its positions in a fixed cell
 
 
-PER_SYSTEM = ScopeAnnotation("per-system")
 # One option for all systems or one per system
 CellFilterArg = Annotated[CellFilter | str | Sequence[CellFilter | str], PER_SYSTEM]
 CellStrainArg = Annotated[CellStrain | str | Sequence[CellStrain | str], PER_SYSTEM]
@@ -168,7 +169,7 @@ def cell_filter_settings(
     cell_factor: PerSystemArg | None = None,
     cell_strain: CellStrainArg = CellStrain.full,
     scalar_pressure: PerSystemArg = 0.0,
-    frechet_method: str | None = None,
+    frechet_method: str = "SPS",
 ) -> dict[str, Any]:
     """The cell filter settings a cell optimizer state stores.
 
@@ -184,7 +185,8 @@ def cell_filter_settings(
         cell_strain: A :class:`CellStrain` or its name, for all systems or per system
         scalar_pressure: Target pressure in eV/Å³
         frechet_method: Algorithm for the Frechet derivative of the matrix exponential
-            (``"SPS"`` or ``"blockEnlarge"``), needs a system with a Frechet filter
+            that Frechet systems use, ``"SPS"`` or ``"BE"``. A state without Frechet
+            systems stores it too, e.g. a batch of an autobatched mixed run.
 
     Returns:
         The state attributes ``cell_filter``, ``cell_factor``, ``pressure``,
@@ -192,8 +194,8 @@ def cell_filter_settings(
     """
     n_systems, device, dtype = state.n_systems, state.device, state.dtype
     cell_filters = CellFilter.per_system(cell_filter, state, "cell_filter")
-    if frechet_method is not None and not (cell_filters == CellFilter.frechet).any():
-        raise TypeError("frechet_method needs a system with a Frechet cell filter")
+    if frechet_method not in {"SPS", "BE"}:
+        raise ValueError(f"frechet_method must be 'SPS' or 'BE', got {frechet_method!r}")
 
     def per_system(
         name: str, value: float | torch.Tensor, tensor_dtype: torch.dtype
@@ -264,7 +266,7 @@ def deform_grad(reference_cell: torch.Tensor, current_cell: torch.Tensor) -> tor
 def _frechet_cell_forces(
     deform_grad_log: torch.Tensor,
     ucf_cell_grad: torch.Tensor,
-    frechet_method: str | None = None,
+    frechet_method: str = "SPS",
 ) -> torch.Tensor:
     """Compute cell forces via the Frechet derivative of the matrix exponential.
 
@@ -276,7 +278,7 @@ def _frechet_cell_forces(
         ucf_cell_grad: Cell gradient in deformation-gradient space,
             shape (n_systems, 3, 3).
         frechet_method: Algorithm for computing the Frechet derivative. One of
-            ``"SPS"`` (default) or ``"blockEnlarge"``.
+            ``"SPS"`` (default) or ``"BE"``.
 
     Returns:
         Cell forces in log-space, shape (n_systems, 3, 3).
@@ -302,7 +304,7 @@ def _unit_cell_forces(
     virial: torch.Tensor,
     deform_grad: torch.Tensor,
     cell_strain: torch.Tensor,
-    _frechet_method: str | None,
+    _frechet_method: str,
 ) -> torch.Tensor:
     """Cell forces of unit-filter systems, before the division by cell_factor."""
     # Like ASE's np.linalg.solve(deform_grad, virial.T).T, which ASE's UnitCellFilter
@@ -314,7 +316,7 @@ def _log_cell_forces(
     virial: torch.Tensor,
     deform_grad: torch.Tensor,
     cell_strain: torch.Tensor,
-    frechet_method: str | None,
+    frechet_method: str,
 ) -> torch.Tensor:
     """Cell forces of Frechet-filter systems, before the division by cell_factor."""
     # Projecting the virial equals ASE's projection of the log-space cell forces:
@@ -476,7 +478,7 @@ class CellOptimState(OptimState, DeformGradMixin):
     cell_factor: torch.Tensor
     pressure: torch.Tensor
     cell_strain: torch.Tensor
-    frechet_method: str | None
+    frechet_method: str
     cell_positions: torch.Tensor
     cell_forces: torch.Tensor
 

@@ -7,7 +7,7 @@ relaxation is a per-system cell filter setting of the optimizer states.
 
 from collections.abc import Callable
 from enum import StrEnum
-from typing import Any, Final, Literal, get_args
+from typing import Any, Final, Literal
 
 from torch_sim.optimizers.bfgs import bfgs_init, bfgs_step
 from torch_sim.optimizers.cell_filters import (  # noqa: F401
@@ -33,7 +33,6 @@ from torch_sim.optimizers.state import (  # noqa: F401
 
 
 FireFlavor = Literal["vv_fire", "ase_fire"]
-vv_fire_key, ase_fire_key = get_args(FireFlavor)
 
 
 class Optimizer(StrEnum):

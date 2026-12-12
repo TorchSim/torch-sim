@@ -518,7 +518,7 @@ def test_optimizer_invalid_fire_flavor(
     lj_model: ModelInterface,
     ar_supercell_sim_state: SimState,
 ) -> None:
-    """fire_init with an invalid fire_flavor raises ValueError."""
+    """An invalid fire_flavor raises, given to fire_init or written onto the state."""
     with pytest.raises(ValueError, match="Unknown fire_flavor"):
         ts.fire_init(
             ar_supercell_sim_state,
@@ -526,6 +526,10 @@ def test_optimizer_invalid_fire_flavor(
             cell_filter=cell_filter,
             fire_flavor="invalid_flavor",  # ty: ignore[invalid-argument-type]
         )
+    state = ts.fire_init(ar_supercell_sim_state, lj_model, cell_filter=cell_filter)
+    state.fire_flavor = "vv"  # ty: ignore[invalid-assignment]
+    with pytest.raises(ValueError, match=r"Unknown state.fire_flavor='vv'"):
+        ts.fire_step(state, lj_model)
 
 
 def test_fire_ase_negative_power_branch(
@@ -864,14 +868,19 @@ def test_batch_mixes_cell_filter_settings(
             init_fn(systems[0], lj_model, cell_filter=bogus)
     with pytest.raises(ValueError, match="cell_filter must have 1 values, got 2"):
         init_fn(systems[0], lj_model, cell_filter=per_system["cell_filter"])
-    with pytest.raises(TypeError, match="frechet_method needs a system with a Frechet"):
-        init_fn(systems[0], lj_model, cell_filter="unit", frechet_method="SPS")
+    # a state without Frechet systems takes a frechet_method too, as a batch of a mixed
+    # autobatched run does, and concatenates with the default
+    unit_only = init_fn(
+        systems[0], lj_model, **init_kwargs, cell_filter="unit", frechet_method="SPS"
+    )
+    assert unit_only.frechet_method == singles[1].frechet_method == "SPS"
+    ts.concatenate_states([unit_only, singles[1]])
+    with pytest.raises(ValueError, match="frechet_method must be 'SPS' or 'BE'"):
+        init_fn(
+            systems[1], lj_model, cell_filter="frechet", frechet_method="blockEnlarge"
+        )
     other_method = init_fn(  # differs from singles[1] only in frechet_method
-        systems[1],
-        lj_model,
-        **init_kwargs,
-        cell_filter="frechet",
-        frechet_method="blockEnlarge",
+        systems[1], lj_model, **init_kwargs, cell_filter="frechet", frechet_method="BE"
     )
     with pytest.raises(ValueError, match="states with different frechet_method"):
         ts.concatenate_states([singles[1], other_method])

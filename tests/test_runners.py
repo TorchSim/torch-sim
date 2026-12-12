@@ -600,6 +600,30 @@ def test_optimize_per_system_kwargs_follow_their_systems(
     assert torch.equal(final_state.max_step, max_step)
     with pytest.raises(ValueError, match="dt_start must have"):
         ts.optimize(state, lj_model, optimizer=ts.Optimizer.fire, dt_start=torch.ones(4))
+    from_numpy = ts.optimize(  # numpy arrays follow their systems like tensors
+        state,
+        lj_model,
+        optimizer=ts.Optimizer.fire,
+        max_steps=1,
+        cell_filter=cell_filters,
+        cell_factor=cell_factor.numpy(),
+    )
+    assert torch.equal(from_numpy.cell_factor.flatten(), cell_factor)
+
+    # values of unannotated kwargs can't follow their systems, so they raise
+    def custom_init(
+        state: SimState, model: LennardJonesModel, *, dt_start: torch.Tensor
+    ) -> ts.optimizers.FireState:
+        return ts.fire_init(state, model, dt_start=dt_start)
+
+    with pytest.raises(TypeError, match="doesn't annotate it as PerSystemArg"):
+        ts.optimize(
+            state,
+            lj_model,
+            optimizer=(custom_init, ts.fire_step),
+            max_steps=1,
+            dt_start=torch.full((state.n_systems,), 0.01, device=DEVICE, dtype=DTYPE),
+        )
 
 
 def test_optimize_with_autobatcher(

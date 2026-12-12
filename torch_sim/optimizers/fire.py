@@ -130,7 +130,9 @@ def fire_step(
     """
     if state.fire_flavor == "vv_fire":
         return _vv_fire_step(state, model)
-    return _ase_fire_step(state, model)
+    if state.fire_flavor == "ase_fire":
+        return _ase_fire_step(state, model)
+    raise ValueError(f"Unknown {state.fire_flavor=}, must be 'vv_fire' or 'ase_fire'")
 
 
 def _eps(dtype: torch.dtype) -> float:

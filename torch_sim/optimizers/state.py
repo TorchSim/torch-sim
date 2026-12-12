@@ -18,8 +18,9 @@ class ScopeAnnotation:
 
 # A scalar for all systems (or optimizer groups), or a tensor with one value for each.
 # ts.optimize initializes states in batches and hands each batch its own values.
-PerSystemArg = Annotated[float | torch.Tensor, ScopeAnnotation("per-system")]
-PerGroupArg = Annotated[float | torch.Tensor, ScopeAnnotation("per-group")]
+PER_SYSTEM, PER_GROUP = ScopeAnnotation("per-system"), ScopeAnnotation("per-group")
+PerSystemArg = Annotated[float | torch.Tensor, PER_SYSTEM]
+PerGroupArg = Annotated[float | torch.Tensor, PER_GROUP]
 
 
 def scope_from_annotation(hint: object) -> str | None:
