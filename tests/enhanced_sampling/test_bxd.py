@@ -1,3 +1,4 @@
+from itertools import groupby, pairwise
 from typing import Any
 
 import pytest
@@ -8,6 +9,7 @@ import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
 from tests.enhanced_sampling.conftest import HarmonicModel, RecordingReporter
 from torch_sim.constraints import Constraint, FixAtoms, FixCom
+from torch_sim.enhanced_sampling import LogFermiWallModel
 from torch_sim.integrators import bxd
 from torch_sim.integrators.bxd import (
     BoxedMDState,
@@ -29,31 +31,20 @@ def _bxd(state: ts.SimState, model: ModelInterface, **kwargs: Any) -> BoxedMDSta
     )
 
 
-def _longest_streaks(flags: torch.Tensor) -> list[int]:
-    """Longest run of True per column of flags [n_steps, n_columns]."""
-    longest = []
-    for column in flags.T.tolist():
-        best = current = 0
-        for flag in column:
-            current = current + 1 if flag else 0
-            best = max(best, current)
-        longest.append(best)
-    return longest
-
-
-def test_velocity_inversion_is_an_elastic_reflection() -> None:
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_velocity_inversion_is_an_elastic_reflection(dtype: torch.dtype) -> None:
     """Per system: flips F.v, keeps kinetic energy, is an involution, no-op for F=0."""
     gen = torch.Generator().manual_seed(0)
-    momenta, forces = torch.randn(2, 9, 3, generator=gen, dtype=DTYPE)
-    forces[4:6] *= 1e-16  # the force direction is independent of its scale
+    momenta, forces = torch.randn(2, 9, 3, generator=gen, dtype=dtype)
+    forces[4:6] *= 1e-25  # the force direction is independent of its scale
     forces[6:] = 0  # the third system feels no force
-    masses = torch.rand(9, generator=gen, dtype=DTYPE) + 0.5
+    masses = torch.rand(9, generator=gen, dtype=dtype) + 0.5
     system_idx = torch.tensor([0] * 4 + [1] * 2 + [2] * 3)
     inv_mass = 1 / masses.unsqueeze(-1)
     reflected = velocity_inversion(momenta, forces, masses, system_idx, 3)
 
     def per_system(values: torch.Tensor) -> torch.Tensor:
-        return torch.zeros(3, dtype=DTYPE).index_add(0, system_idx, values.sum(-1))
+        return torch.zeros(3, dtype=dtype).index_add(0, system_idx, values.sum(-1))
 
     def f_dot_v(mom: torch.Tensor) -> torch.Tensor:
         return per_system(forces * mom * inv_mass)
@@ -61,13 +52,19 @@ def test_velocity_inversion_is_an_elastic_reflection() -> None:
     torch.testing.assert_close(
         f_dot_v(reflected)[:2],
         -f_dot_v(momenta)[:2],
-        rtol=32 * torch.finfo(DTYPE).eps,
+        rtol=32 * torch.finfo(dtype).eps,
         atol=0,
     )
     kinetic = per_system(momenta.pow(2) * inv_mass)
-    torch.testing.assert_close(per_system(reflected.pow(2) * inv_mass), kinetic)
+    tol = 32 * torch.finfo(dtype).eps
     torch.testing.assert_close(
-        velocity_inversion(reflected, forces, masses, system_idx, 3), momenta
+        per_system(reflected.pow(2) * inv_mass), kinetic, rtol=tol, atol=0
+    )
+    torch.testing.assert_close(
+        velocity_inversion(reflected, forces, masses, system_idx, 3),
+        momenta,
+        rtol=tol,
+        atol=tol,
     )
     assert torch.equal(reflected[6:], momenta[6:])
 
@@ -110,7 +107,7 @@ def test_bxd_ratchets_the_floor(
     # an undone step reports the restored positions, which thus repeat
     n_repeats = sum(
         torch.equal(prev.positions, cur.positions)
-        for prev, cur in zip(reporter.states, reporter.states[1:], strict=False)
+        for prev, cur in pairwise(reporter.states)
     )
     assert final.n_rejected.item() == n_repeats >= 1
     floors = torch.cat([state.energy_floor for state in reporter.states]).unique()
@@ -127,30 +124,33 @@ def test_bxd_ratchets_the_floor(
     # integrating the state again continues its run under the same floor
     resumed = bxd_langevin_init(final, harmonic_model, kT=0.03)
     for name in bxd._BXD_FIELDS:
-        assert torch.equal(getattr(resumed, name), getattr(final, name)), name
+        actual, expected = getattr(resumed, name), getattr(final, name)
+        assert torch.equal(actual, expected), name
+        assert actual.data_ptr() != expected.data_ptr(), name
     final.rng = 3
     more = _bxd(final, harmonic_model, n_steps=20, window_steps=window_steps)
     assert more.energy_floor.item() >= final.energy_floor.item()
     assert more.n_floors.item() >= final.n_floors.item()
     assert more.n_rejected.item() >= final.n_rejected.item()
     assert isinstance(harmonic_model, HarmonicModel)
-    below = final.clone()
-    below.energy = below.energy_floor - 1
-    with pytest.raises(ValueError, match="start below"):
-        bxd_langevin_step(
-            below, harmonic_model, dt=0.01, kT=0.03, window_steps=window_steps
-        )
+    for key, value in (
+        ("energy", final.energy_floor.item() - 1),
+        ("energy", torch.nan),
+        ("energy_floor", torch.nan),
+    ):
+        invalid = final.clone()
+        getattr(invalid, key).fill_(value)
+        with pytest.raises(ValueError, match="start below"):
+            bxd_langevin_step(
+                invalid, harmonic_model, dt=0.01, kT=0.03, window_steps=window_steps
+            )
     shallower = HarmonicModel(harmonic_model.centers, k=0.1)
     with pytest.raises(ValueError, match=r"system\(s\) \[0\] start below"):
         _bxd(final, shallower, n_steps=1, window_steps=window_steps)
 
 
 def test_bxd_keeps_moving_at_a_floor() -> None:
-    """Undone steps keep the thermostat on, so no replica freezes at its floor.
-
-    Without the O-step on undone steps, replicas of this stiff, bound system sat
-    on a floor for 215 to 1026 consecutive steps of 1500.
-    """
+    """The thermostat prevents long rejection streaks at a stiff floor."""
     state = ts.io.atoms_to_state([molecule("CH3CH2OH")] * 3, DEVICE, DTYPE)
     model = HarmonicModel(state.positions.clone(), k=2.0)
     frames: list[torch.Tensor] = []
@@ -176,7 +176,8 @@ def test_bxd_keeps_moving_at_a_floor() -> None:
     per_system = torch.stack(
         [repeated[:, state.system_idx == idx].all(dim=-1) for idx in range(3)], dim=-1
     )
-    assert max(_longest_streaks(per_system)) < 100
+    for column in per_system.T.tolist():
+        assert max(sum(group) for _, group in groupby(column)) < 100
     assert (final.n_floors >= 30).all()
 
 
@@ -297,3 +298,13 @@ def test_bxd_batched_matches_single_systems() -> None:
             )
         for attr in ("window_len", "n_floors", "n_rejected"):
             assert getattr(alone, attr).item() == getattr(batched, attr)[idx].item()
+
+    # No thermal noise at 0 K. Only the friction differs between systems.
+    wall = LogFermiWallModel(100, k_wall=0.1, beta=10, device=DEVICE)
+    batcher = ts.BinningAutoBatcher(
+        wall, memory_scales_with="n_atoms", max_memory_scaler=9
+    )
+    settings.update(n_steps=1, gamma=batch.positions.new_tensor([0, 100, 5]))
+    expected = _bxd(batch, wall, **settings)
+    actual = _bxd(batch, wall, autobatcher=batcher, **settings)
+    assert torch.equal(actual.momenta, expected.momenta)

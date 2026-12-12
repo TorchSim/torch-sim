@@ -113,7 +113,8 @@ def skewness(values: torch.Tensor) -> torch.Tensor:
         Scalar skewness; ``c`` are the values minus their mean.
     """
     # Shift first so a constant float32 input centers exactly to zero.
-    shifted = values.flatten() - values.flatten()[0]
+    values = values.flatten()
+    shifted = values - values[0]
     centered = shifted - shifted.mean()
     scale = centered.abs().amax().detach()
     normalized = centered / scale.masked_fill(scale == 0, 1)
@@ -130,6 +131,8 @@ class SkewencoderTrainingReport:
     loss: float
     reconstruction_loss: float
     skew_loss: float
+    local_mean: float
+    local_std: float
     local_skewness: float
 
 
@@ -188,7 +191,13 @@ class Skewencoder(nn.Module):
         reconstruction = nn.functional.mse_loss(
             self.decoder(self.encoder(target)), target
         )
-        skew_loss = nn.functional.softplus(-skewness(self(local_x)).pow(2))
+        return self._loss_terms(reconstruction, skewness(self(local_x)))
+
+    def _loss_terms(
+        self, reconstruction: torch.Tensor, skew: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Combine reconstruction error and the local skewness penalty."""
+        skew_loss = nn.functional.softplus(-skew.square())
         return reconstruction + self.config.alpha * skew_loss, reconstruction, skew_loss
 
     @torch.enable_grad()
@@ -222,6 +231,8 @@ class Skewencoder(nn.Module):
                 trained encoder maps all global samples to one
                 latent value (to round-off), which leaves no range to scale.
         """
+        # Training samples are observations, even if a descriptor used autograd.
+        global_x, local_x = global_x.detach(), local_x.detach()
         cfg = self.config
         for name, samples in (("global_x", global_x), ("local_x", local_x)):
             if (
@@ -251,17 +262,18 @@ class Skewencoder(nn.Module):
         while n_epochs < cfg.max_epochs and n_stale < cfg.patience:
             n_epochs += 1
             perm = torch.randperm(n_global, device=device, generator=generator)
-            for start in range(0, n_global, cfg.batch_size):
+            for batch in perm.split(cfg.batch_size):
                 local_idx = torch.randperm(n_local, device=device, generator=generator)
                 loss, _, _ = self.loss(
-                    global_x[perm[start : start + cfg.batch_size]],
+                    global_x[batch],
                     local_x[local_idx[: cfg.batch_size]],
                 )
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
             with torch.no_grad():
-                epoch_loss = self.loss(global_x, local_x)[0].item()
+                loss, reconstruction, _ = self.loss(global_x, local_x)
+                epoch_loss = loss.item()
             if not math.isfinite(epoch_loss):
                 raise ValueError("Non-finite skewencoder loss")
             if best_loss - epoch_loss > cfg.min_delta:
@@ -270,8 +282,8 @@ class Skewencoder(nn.Module):
                 n_stale += 1
         with torch.no_grad():
             latent = self.encoder(self.standardize(global_x))
-            center = (latent.max() + latent.min()) / 2
-            half_range = (latent.max() - latent.min()) / 2
+            low, high = torch.aminmax(latent)
+            center, half_range = (high + low) / 2, (high - low) / 2
             # the raw latent is O(1), so extremes that agree to within the
             # round-off of an O(1) number carry no direction to scale up
             if half_range <= torch.finfo(latent.dtype).eps ** 0.5 * (1 + center.abs()):
@@ -281,13 +293,17 @@ class Skewencoder(nn.Module):
                 )
             self.latent_center.copy_(center)
             self.latent_half_range.copy_(half_range)
-            loss, reconstruction, skew_loss = self.loss(global_x, local_x)
-            local_skewness = skewness(self(local_x))
+            # Rescaling the latent leaves the last epoch's reconstruction unchanged.
+            local = self(local_x).flatten()
+            skew = skewness(local)
+            loss, reconstruction, skew_loss = self._loss_terms(reconstruction, skew)
         return SkewencoderTrainingReport(
             n_epochs=n_epochs,
             stopped_early=n_stale >= cfg.patience,
             loss=loss.item(),
             reconstruction_loss=reconstruction.item(),
             skew_loss=skew_loss.item(),
-            local_skewness=local_skewness.item(),
+            local_mean=local.mean().item(),
+            local_std=local.std(unbiased=False).item(),
+            local_skewness=skew.item(),
         )

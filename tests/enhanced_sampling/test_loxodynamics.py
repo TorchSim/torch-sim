@@ -87,26 +87,19 @@ def test_wall_energy_and_forces(
     with torch.no_grad():
         latent = encoder(descriptor(water_state.positions).unsqueeze(0)).item()
     mu, sigma, kappa = latent + 0.3, 0.2, 2.0
-    wall = LoxodynamicsWallModel(
-        encoder,
-        descriptor,
-        mu=mu,
-        sigma=sigma,
-        skewness=skew_value,
-        kappa=kappa,
-        offset=offset,
-        energy_label="PE_custom",
-    )
+    params: dict[str, Any] = {
+        "mu": mu,
+        "sigma": sigma,
+        "skewness": skew_value,
+        "kappa": kappa,
+        "offset": offset,
+    }
+    wall = LoxodynamicsWallModel(encoder, descriptor, **params, energy_label="PE_custom")
+    with pytest.raises(ValueError, match="match the encoder"):
+        LoxodynamicsWallModel(encoder, descriptor, **params, dtype=torch.float32)
+    params["skewness"] = torch.nan
     with pytest.raises(ValueError, match="Wall parameters"):
-        LoxodynamicsWallModel(
-            encoder,
-            descriptor,
-            mu=mu,
-            sigma=sigma,
-            skewness=torch.nan,
-            kappa=kappa,
-            offset=offset,
-        )
+        LoxodynamicsWallModel(encoder, descriptor, **params)
     out = wall(water_state)
     violation = max(sigma + offset - skew_value * (latent - mu), 0.0)
     assert out["energy"].item() == pytest.approx(kappa * violation**2, rel=1e-12)
@@ -118,6 +111,7 @@ def test_wall_energy_and_forces(
     )
     if violation == 0:
         assert out["forces"].abs().max() == 0
+    assert wall.float().dtype == torch.float32
 
 
 def test_wall_stays_bounded_as_sigma_vanishes(
@@ -155,8 +149,7 @@ def test_stiffness_check_at_the_stability_limit(
     *,
     accepted: bool,
 ) -> None:
-    """A wall passes the check just below omega * dt = 2 and fails just above, unless
-    the frames lie past it, where it exerts no force."""
+    """Only active frames with omega * dt >= 2 exceed the stability limit."""
     descriptor = PairDistanceDescriptor(PAIRS)
     positions = water_state.positions.flatten()
     with torch.no_grad():
@@ -192,6 +185,22 @@ def test_stiffness_check_at_the_stability_limit(
             loxodynamics._check_stiffness(wall, frames, water_state.masses, dt)
 
 
+@pytest.fixture
+def training_sets(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """Record the global and local sample counts for every fitted wall."""
+    sizes: list[tuple[int, int]] = []
+    real_fit = Skewencoder.fit
+
+    def spy_fit(
+        self: Skewencoder, global_x: torch.Tensor, local_x: torch.Tensor, **kwargs: Any
+    ) -> SkewencoderTrainingReport:
+        sizes.append((len(global_x), len(local_x)))
+        return real_fit(self, global_x, local_x, **kwargs)
+
+    monkeypatch.setattr(Skewencoder, "fit", spy_fit)
+    return sizes
+
+
 @pytest.mark.parametrize(
     ("sample_stride", "capacity", "n_local", "n_global"),
     [(1, 1000, 50, [50, 100, 150]), (2, 60, 25, [25, 50, 60])],
@@ -204,6 +213,7 @@ def test_run_loxodynamics(  # noqa: PLR0915
     capacity: int,
     n_local: int,
     n_global: list[int],
+    training_sets: list[tuple[int, int]],
 ) -> None:
     """Segments, sampling, buffer cap, training sets, wall wiring and reporting."""
     model = HarmonicModel(water_state.positions.clone(), k=2.0)
@@ -220,17 +230,6 @@ def test_run_loxodynamics(  # noqa: PLR0915
         return real_step(state, step_model, **kwargs)
 
     monkeypatch.setattr(loxodynamics, "nvt_langevin_step", checked_step)
-    # the encoder trains on the newest segment's samples and the capped buffer
-    training_sets: list[tuple[int, int]] = []
-    real_fit = Skewencoder.fit
-
-    def spy_fit(
-        self: Skewencoder, global_x: torch.Tensor, local_x: torch.Tensor, **kwargs: Any
-    ) -> SkewencoderTrainingReport:
-        training_sets.append((len(global_x), len(local_x)))
-        return real_fit(self, global_x, local_x, **kwargs)
-
-    monkeypatch.setattr(Skewencoder, "fit", spy_fit)
     # every new wall is checked against the stability limit
     n_checks = []
     real_check = loxodynamics._check_stiffness
@@ -286,10 +285,10 @@ def test_run_loxodynamics(  # noqa: PLR0915
         latent = result.skewencoder(
             descriptors[[idx for idx in sampled if idx >= 100][:n_local]]
         )
-    assert last.mu == pytest.approx(latent.mean().item(), rel=1e-12)
-    assert last.sigma == pytest.approx(latent.std(unbiased=False).item(), rel=1e-12)
+    assert last.local_mean == pytest.approx(latent.mean().item(), rel=1e-12)
+    assert last.local_std == pytest.approx(latent.std(unbiased=False).item(), rel=1e-12)
     # the skewness, whose sign orients the wall, is that of the same latent
-    assert last.skewness == pytest.approx(skewness(latent).item(), rel=1e-12)
+    assert last.local_skewness == pytest.approx(skewness(latent).item(), rel=1e-12)
     # the wall's extras are NaN until the first wall is up
     for state in reporter.states[:51]:
         assert state.loxodynamics_cv.isnan().all()
@@ -298,8 +297,10 @@ def test_run_loxodynamics(  # noqa: PLR0915
     wall_energies = []
     for step, state in enumerate(reporter.states[51:], start=51):
         it = result.iterations[(step - 1) // 50 - 1]
-        sign = 1.0 if it.skewness >= 0 else -1.0
-        depth = it.sigma + offset - sign * (state.loxodynamics_cv.item() - it.mu)
+        sign = 1.0 if it.local_skewness >= 0 else -1.0
+        depth = (
+            it.local_std + offset - sign * (state.loxodynamics_cv.item() - it.local_mean)
+        )
         wall_energies.append(state.loxodynamics_wall_energy.item())
         assert wall_energies[-1] == pytest.approx(
             kappa * max(depth, 0) ** 2, rel=1e-12, abs=1e-15
@@ -313,9 +314,9 @@ def test_run_loxodynamics(  # noqa: PLR0915
     wall = LoxodynamicsWallModel(
         result.skewencoder,
         descriptor,
-        mu=last.mu,
-        sigma=last.sigma,
-        skewness=last.skewness,
+        mu=last.local_mean,
+        sigma=last.local_std,
+        skewness=last.local_skewness,
         kappa=kappa,
         offset=offset,
     )
@@ -325,8 +326,9 @@ def test_run_loxodynamics(  # noqa: PLR0915
 
 
 @pytest.mark.parametrize("as_dict", [False, True], ids=["reporter", "dict"])
+@pytest.mark.parametrize("single_atom", [False, True])
 def test_run_loxodynamics_reports_like_integrate(
-    water_state: ts.SimState, tmp_path: Path, *, as_dict: bool
+    water_state: ts.SimState, tmp_path: Path, *, as_dict: bool, single_atom: bool
 ) -> None:
     """Frames land on the cadence plus the last step; extras are readable at step 0."""
     filename = tmp_path / "lox.h5"
@@ -339,13 +341,33 @@ def test_run_loxodynamics_reports_like_integrate(
     trajectory_reporter = (
         reporter_kwargs if as_dict else TrajectoryReporter(**reporter_kwargs)
     )
-    water_state.rng = 0
-    run_loxodynamics(
-        water_state,
-        HarmonicModel(water_state.positions.clone(), k=2.0),
-        PairDistanceDescriptor(PAIRS),
+    state = (
+        ts.io.atoms_to_state([molecule("H")], DEVICE, DTYPE)
+        if single_atom
+        else water_state
+    )
+    state.rng = 0
+    buffer = state.positions.new_empty(3)
+
+    def coordinates(positions: torch.Tensor) -> torch.Tensor:
+        return positions[0] if positions.requires_grad else buffer.copy_(positions[0])
+
+    result = run_loxodynamics(
+        state,
+        HarmonicModel(state.positions.clone(), k=2.0)
+        if single_atom
+        else LennardJonesModel(
+            sigma=0.5,
+            epsilon=0.01,
+            cutoff=4,
+            retain_graph=True,
+            device=DEVICE,
+            dtype=DTYPE,
+        ),
+        coordinates if single_atom else PairDistanceDescriptor(PAIRS),
         n_steps=25,
-        segment_steps=10,
+        initial_unbiased_steps=23 if single_atom else 10,
+        segment_steps=2 if single_atom else 10,
         timestep=0.0005,
         temperature=300.0,
         kappa=1e-3,
@@ -358,9 +380,12 @@ def test_run_loxodynamics_reports_like_integrate(
         assert traj.get_steps("positions").tolist() == [0, 10, 20, 25]
         assert traj.get_steps("cv").tolist() == list(range(26))
         cv = traj.get_array("cv").flatten()
-    # the first wall acts from step 11 on
-    assert np.isnan(cv[:11]).all()
-    assert np.isfinite(cv[11:]).all()
+    first = 24 if single_atom else 11
+    assert np.isnan(cv[:first]).all()
+    assert np.isfinite(cv[first:]).all()
+    assert cv[-1] == result.final_state.loxodynamics_cv.item()
+    assert not result.final_state.positions.requires_grad
+    assert not result.final_state.energy.requires_grad
 
 
 @pytest.mark.parametrize(
@@ -422,19 +447,9 @@ def test_run_loxodynamics_rejects_bad_input(
 
 
 def test_run_loxodynamics_float32_is_reproducible(
-    monkeypatch: pytest.MonkeyPatch,
+    training_sets: list[tuple[int, int]],
 ) -> None:
-    """A float32 run is fixed by state.rng alone and leaves the global RNG alone."""
-    n_local: list[int] = []
-    real_fit = Skewencoder.fit
-
-    def spy_fit(
-        self: Skewencoder, global_x: torch.Tensor, local_x: torch.Tensor, **kwargs: Any
-    ) -> SkewencoderTrainingReport:
-        n_local.append(len(local_x))
-        return real_fit(self, global_x, local_x, **kwargs)
-
-    monkeypatch.setattr(Skewencoder, "fit", spy_fit)
+    """A float32 run depends on state.rng alone and preserves the global RNG."""
     # an indexed device, which SumModel tells apart from the unindexed one
     device = torch.device("cpu:0")
     state = ts.io.atoms_to_state([molecule("H2O")], device, torch.float32)
@@ -465,7 +480,7 @@ def test_run_loxodynamics_float32_is_reproducible(
         assert torch.equal(replay.skewencoder.state_dict()[key], value), key
     # a 10-step unbiased segment, then 5-step segments, in both runs
     assert len(result.iterations) == 2
-    assert n_local == [10, 5] * 2
+    assert training_sets == [(10, 10), (15, 5)] * 2
     assert result.global_descriptors.dtype == torch.float32
     assert result.final_state.positions.dtype == torch.float32
     assert next(result.skewencoder.parameters()).dtype == torch.float32

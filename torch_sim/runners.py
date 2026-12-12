@@ -19,7 +19,9 @@ from torch_sim.autobatching import (
     _sorted_by_index,
 )
 from torch_sim.integrators import INTEGRATOR_REGISTRY, Integrator
+from torch_sim.integrators.bxd import bxd_langevin_step
 from torch_sim.integrators.md import MDState
+from torch_sim.integrators.nvt import nvt_langevin_step
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import (
@@ -86,12 +88,11 @@ def _configure_reporter(
 
 def _require_reorderable_model(model: ModelInterface) -> None:
     """Reject order-dependent potentials before splitting or retiring systems."""
-    for component in model.modules():
-        if isinstance(component, ModelInterface) and component.requires_fixed_batch:
-            raise ValueError(
-                f"{type(component).__name__} depends on the original system order. "
-                "Disable autobatching or optimize systems individually."
-            )
+    if model.requires_fixed_batch:
+        raise ValueError(
+            f"{type(model).__name__} depends on the original system order. "
+            "Disable autobatching or optimize systems individually."
+        )
 
 
 def _configure_batches_iterator(
@@ -337,7 +338,7 @@ def _progress_bar(
     return tqdm(total=total, **{"desc": desc, "disable": None, **pbar_kwargs})
 
 
-def integrate[T: SimState](  # noqa: C901
+def integrate[T: SimState](  # noqa: C901, PLR0915
     system: StateLike,
     model: ModelInterface,
     *,
@@ -464,6 +465,18 @@ def integrate[T: SimState](  # noqa: C901
                 state=batch_state, model=model, kT=batch_kT[0], dt=dt, **init_kwargs
             )
 
+            # Friction is per system for the Langevin integrators. A custom
+            # integrator may use the same kwarg name for something else.
+            batch_step_kwargs = integrator_kwargs
+            gamma = integrator_kwargs.get("gamma")
+            if (
+                system_indices
+                and (step_func is nvt_langevin_step or step_func is bxd_langevin_step)
+                and isinstance(gamma, torch.Tensor)
+                and gamma.shape == (initial_state.n_systems,)
+            ):
+                batch_step_kwargs = {**integrator_kwargs, "gamma": gamma[system_indices]}
+
             # point the reporter at the files of the batch's systems
             if (
                 autobatcher
@@ -491,7 +504,7 @@ def integrate[T: SimState](  # noqa: C901
                     model=model,
                     dt=dt,
                     kT=batch_kT[step - initial_step],
-                    **integrator_kwargs,
+                    **batch_step_kwargs,
                 )
 
                 if trajectory_reporter:

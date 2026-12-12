@@ -1,30 +1,14 @@
 """Boxed molecular dynamics in energy space (BXDE) as a Langevin integrator.
 
-BXDE (Shannon et al., 10.1021/acs.jctc.8b00515) drives a system into
-high-energy regions by ratcheting up a reflective lower bound on its potential
-energy. :func:`bxd_langevin_step` runs one BAOAB Langevin step per system and
-then, per system:
+BXDE (Shannon et al., 10.1021/acs.jctc.8b00515) ratchets up a reflective
+floor on each system's potential energy. After ``window_steps`` accepted
+steps, the next record high sets the floor to the previous maximum and
+opens a new window. Equality with the floor is allowed.
 
-1. Tracks the window's maximum potential energy over accepted steps.
-2. Once ``window_steps`` steps of the window are accepted (BXDE's ``i_samp``),
-   the next step that beats that maximum places a new lower boundary (the
-   *floor*) at it and opens a new window.
-3. Undoes a step that would drop the energy below the floor: positions,
-   forces, energy and model extras return to their values before the step,
-   the restored momenta get a Langevin O-step (friction and noise, as in the
-   middle of BAOAB) and then their component along the energy gradient is
-   reversed. An energy equal to the floor is allowed.
-
-The O-step on undone steps keeps the thermostat acting on a system pinned at
-its floor. Without it, the restored momenta are rethermalized only through the
-noise of further rejected trial steps: on stiff potentials, once the velocity
-component along the gradient drops below the force's half-kick, both the
-reflected and the unreflected momenta cross the floor again and a system can
-stay frozen for thousands of steps.
-
-As in the reference implementation (ChemDyME's BXD integrators), every undone
-step reverses that component, also when the previous reversal already pointed
-it uphill and the force or the noise carried the system across again.
+A trial below the floor restores the system, applies the Langevin O-step
+to its original momenta and reflects them along the energy gradient. The
+thermostat keeps acting even through consecutive rejections, when the
+force's half-kick alone can send either sign of the velocity below the floor.
 
 The boundaries live on the state, so integrating a :class:`BoxedMDState` again
 continues its run. Use with :func:`~torch_sim.runners.integrate`::
@@ -42,11 +26,18 @@ continues its run. Use with :func:`~torch_sim.runners.integrate`::
 """
 
 from dataclasses import dataclass
+from typing import ClassVar
 
 import torch
 
-from torch_sim.integrators.md import EnergyArg, InverseTimeArg, MDState, TimeArg
-from torch_sim.integrators.nvt import _ou_step, nvt_langevin_init, nvt_langevin_step
+from torch_sim.integrators.md import (
+    EnergyArg,
+    InverseTimeArg,
+    MDState,
+    TimeArg,
+    _init_md_state,
+)
+from torch_sim.integrators.nvt import _ou_step, nvt_langevin_step
 from torch_sim.math import batched_vdot
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState
@@ -81,7 +72,7 @@ class BoxedMDState(MDState):
     n_floors: torch.Tensor
     n_rejected: torch.Tensor
 
-    _system_attributes = MDState._system_attributes | set(_BXD_FIELDS)  # noqa: SLF001
+    _system_attributes: ClassVar[set[str]] = set(_BXD_FIELDS)
 
 
 def velocity_inversion(
@@ -115,6 +106,12 @@ def velocity_inversion(
     Returns:
         Reflected momenta [n_atoms, 3]. A system without force keeps its momenta.
     """
+    # Reflection depends only on direction. Normalize before squaring so a
+    # weak wall force still reflects in float32 even when its square vanishes.
+    peak = forces.new_zeros(n_systems).scatter_reduce_(
+        0, system_idx, forces.abs().amax(dim=-1), "amax"
+    )
+    forces = forces / peak.masked_fill(peak == 0, 1)[system_idx, None]
     inv_mass = 1 / masses.unsqueeze(-1)
     f_dot_v = batched_vdot(forces, momenta * inv_mass, system_idx, n_systems=n_systems)
     f_minv_f = batched_vdot(forces, forces * inv_mass, system_idx, n_systems=n_systems)
@@ -127,20 +124,26 @@ def _restore(mask: torch.Tensor, old: torch.Tensor, new: torch.Tensor) -> torch.
     return torch.where(mask.reshape(-1, *[1] * (old.ndim - 1)), old, new)
 
 
-def _raise_nonfinite_energy(energy: torch.Tensor) -> None:
-    """Identify invalid systems on initialization or after a trial step."""
-    bad = torch.nonzero(~torch.isfinite(energy)).flatten().tolist()
-    raise ValueError(
-        f"system(s) {bad} reached the non-finite energies {energy[bad].tolist()}"
-    )
-
-
-def _raise_below_floor(below: torch.Tensor) -> None:
-    """Identify invalid initial states, including after a model refresh."""
-    raise ValueError(
-        f"system(s) {torch.nonzero(below).flatten().tolist()} start below "
-        "their energy floor. Was the model changed?"
-    )
+def _check_trial(state: BoxedMDState, initial: torch.Tensor) -> tuple[torch.Tensor, bool]:
+    """Check the starting floor and trial energy with one host sync."""
+    below = ~(initial.isfinite() & (initial >= state.energy_floor))
+    reject = state.energy < state.energy_floor
+    bad = ~state.energy.isfinite()
+    invalid, nonfinite, rejected = torch.stack(
+        [below.any(), bad.any(), reject.any()]
+    ).tolist()
+    if nonfinite:
+        indices = bad.nonzero().flatten().tolist()
+        raise ValueError(
+            f"system(s) {indices} reached the non-finite energies "
+            f"{state.energy[indices].tolist()}"
+        )
+    if invalid:
+        raise ValueError(
+            f"system(s) {below.nonzero().flatten().tolist()} start below "
+            "their floor or have invalid starting energies or floors"
+        )
+    return reject, rejected
 
 
 def bxd_langevin_init(
@@ -150,49 +153,25 @@ def bxd_langevin_init(
     kT: EnergyArg,
     dt: TimeArg | None = None,
 ) -> BoxedMDState:
-    """Initialize a BXDE Langevin state.
+    """Refresh energy and forces, preserving existing momenta and BXDE windows.
 
-    Like :func:`~torch_sim.integrators.nvt.nvt_langevin_init`: energy and
-    forces come from ``model``, an :class:`MDState` keeps its momenta and other
-    states get Maxwell-Boltzmann ones. A :class:`BoxedMDState` also keeps its
-    boundaries and windows, so integrating it again continues its run; other
-    states start without a boundary.
-
-    To seed the RNG set ``state.rng = seed`` before calling.
-
-    Args:
-        state: State to initialize.
-        model: Energy and force model.
-        dt: Runner timestep. Only the step function uses it.
-        kT: Temperature in energy units for the initial momenta, scalar or
-            [n_systems].
-
-    Returns:
-        BoxedMDState: The initialized state.
-
-    Raises:
-        ValueError: If a continued system's energy is below its floor, e.g.
-            because the model changed.
+    Set ``state.rng`` to seed the Maxwell-Boltzmann draw at ``kT`` for a state
+    without momenta. A resumed system must still lie at or above its floor.
     """
-    del dt  # supplied by integrate, the thermostat does not use it at init
-    md_state = nvt_langevin_init(state, model, kT=kT)
-    if not md_state.energy.isfinite().all():
-        _raise_nonfinite_energy(md_state.energy)
-    if isinstance(state, BoxedMDState):
-        fields = {name: getattr(state, name).clone() for name in _BXD_FIELDS}
-        if (below := md_state.energy < fields["energy_floor"]).any():
-            _raise_below_floor(below)
-    else:
-        no_floor = torch.full_like(md_state.energy, -torch.inf)
-        counts = torch.zeros_like(md_state.energy, dtype=torch.long)
+    del dt  # supplied by integrate, used only in the step
+    fields = {}
+    if not isinstance(state, BoxedMDState):
+        size = (state.n_systems,)
         fields = {
-            "energy_floor": no_floor,
-            "window_max": no_floor.clone(),
-            "window_len": counts,
-            "n_floors": counts.clone(),
-            "n_rejected": counts.clone(),
+            "energy_floor": state.positions.new_full(size, -torch.inf),
+            "window_max": state.positions.new_full(size, -torch.inf),
+            "window_len": state.system_idx.new_zeros(size, dtype=torch.long),
+            "n_floors": state.system_idx.new_zeros(size, dtype=torch.long),
+            "n_rejected": state.system_idx.new_zeros(size, dtype=torch.long),
         }
-    return BoxedMDState.from_state(md_state, **fields)
+    boxed = _init_md_state(BoxedMDState, state, model, kT, **fields)
+    _check_trial(boxed, boxed.energy)
+    return boxed
 
 
 def bxd_langevin_step(
@@ -206,16 +185,12 @@ def bxd_langevin_step(
 ) -> BoxedMDState:
     """Take one BXDE Langevin step for every system.
 
-    Without a floor this is exactly
-    :func:`~torch_sim.integrators.nvt.nvt_langevin_step`. Floors bound the
-    model's total energy, bias included, so combine BXDE only with static biases
-    such as :class:`~torch_sim.enhanced_sampling.metadynamics.LogFermiWallModel`:
-    each deposit of a history-dependent bias such as
-    :class:`~torch_sim.enhanced_sampling.metadynamics.RMSDBiasModel` lifts the
-    energy, which ratchets the floors up and then undoes the very descents the
-    bias drives. Every step calls ``model`` once, undone steps included. A step
-    that undoes any system draws extra O-step noise from ``state.rng`` for every
-    atom, so a system's later noise depends on its batch-mates' undone steps.
+    Uses the standard NVT Langevin step until a floor is crossed. Floors
+    include all biases, so only use static potentials. Depositing new hills
+    lifts the floor and can reverse the motion they were meant to drive.
+    Each trial evaluates the model once. If any system crosses its floor,
+    the extra thermostat step draws noise for the whole batch. Rejections
+    can therefore change the random stream of neighboring systems.
 
     Args:
         state: Current state.
@@ -233,15 +208,8 @@ def bxd_langevin_step(
     Raises:
         ValueError: If ``window_steps < 1`` or a system's energy is not finite.
     """
-    if window_steps < 1:
+    if not isinstance(window_steps, int) or window_steps < 1:
         raise ValueError(f"{window_steps=} must be >= 1")
-    device, dtype = model.device, model.dtype
-    dt = torch.as_tensor(dt, device=device, dtype=dtype)
-    kT = torch.as_tensor(kT, device=device, dtype=dtype)
-    # resolved here, as nvt_langevin_step does, so undone steps use the same gamma
-    gamma = torch.as_tensor(
-        1 / (100 * dt) if gamma is None else gamma, device=device, dtype=dtype
-    )
     prev_positions, prev_momenta = state.positions, state.momenta
     prev_forces, prev_energy = state.forces.clone(), state.energy.clone()
     # Calculator output buffers may be reused on the trial step.
@@ -252,17 +220,7 @@ def bxd_langevin_step(
 
     # both Langevin helpers update the state in place and return it
     nvt_langevin_step(state, model, dt=dt, kT=kT, gamma=gamma)
-    reject = state.energy < state.energy_floor
-    # One host sync per step covers validation and rejection.
-    # A runner can refresh the model on an existing state without reinitializing.
-    below = prev_energy < state.energy_floor
-    non_finite, any_reject, invalid_start = torch.stack(
-        [~torch.isfinite(state.energy).all(), reject.any(), below.any()]
-    ).tolist()
-    if invalid_start:
-        _raise_below_floor(below)
-    if non_finite:
-        _raise_nonfinite_energy(state.energy)
+    reject, any_reject = _check_trial(state, prev_energy)
     if any_reject:
         atom_reject = reject[state.system_idx]
         state.positions = _restore(atom_reject, prev_positions, state.positions)
@@ -280,13 +238,16 @@ def bxd_langevin_step(
                 extras[key] = _restore(mask, old, extras[key])
         accepted_momenta = state.momenta
         state.momenta = _restore(atom_reject, prev_momenta, state.momenta)
-        # keep the thermostat on the restored momenta (noise is drawn for every
-        # atom but used only for the undone systems), then reflect them along
-        # the restored forces projected like a momentum onto the constraints
-        # (e.g. zero on fixed atoms), so they stay constrained and F.v flips at
-        # constant kinetic energy
+        # Apply the thermostat before reflecting along the constrained force.
+        dt = torch.as_tensor(dt, device=state.device, dtype=state.dtype)
+        kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
+        gamma = torch.as_tensor(
+            1 / (100 * dt) if gamma is None else gamma,
+            device=state.device,
+            dtype=state.dtype,
+        )
         _ou_step(state, dt, kT, gamma)
-        direction = state.forces.clone()
+        direction = state.forces.clone() if state.constraints else state.forces
         for constraint in state.constraints:
             constraint.adjust_momenta(state, direction)
         reflected = velocity_inversion(

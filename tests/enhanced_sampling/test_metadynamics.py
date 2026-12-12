@@ -1,5 +1,6 @@
 import io
 from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 import pytest
@@ -42,9 +43,11 @@ def test_wall_energy_and_forces(
     """Wall energy follows the log-Fermi formula and forces are its gradient."""
     state = _states("CH3CH2OH", "H2O")
     state.positions = state.positions + state.positions.new_tensor([1.0, -0.5, 0.3])
+    radii = state.positions.new_tensor(radius)
     wall = LogFermiWallModel(
-        radius=radius, k_wall=k_wall, beta=beta, center=center, device=DEVICE
+        radius=radii, k_wall=k_wall, beta=beta, center=center, device=DEVICE
     )
+    radii.zero_()  # validated parameters are snapshots
     out = wall(state)
 
     positions = state.positions.clone().requires_grad_()
@@ -152,12 +155,8 @@ def test_rmsd_energy_matches_independent_alignment() -> None:
 def test_rmsd_forces_match_finite_differences(
     names: tuple[str, ...], *, mask_first: bool
 ) -> None:
-    """Forces are -dE/dx for every coordinate and zero on masked atoms.
-
-    The structures are perturbed, so CO2 is bent: an exactly linear CO2 has a
-    kink in its RMSD, where finite differences and forces disagree. All three CO2
-    atoms stay biased, since any two atoms are collinear.
-    """
+    """Forces are -dE/dx on a bent molecule and zero on masked atoms."""
+    # An exactly linear CO2 has an RMSD kink. Keep all three atoms and bend it.
     base = _states(*names)
     mask = torch.ones(base.n_atoms, dtype=torch.bool, device=DEVICE)
     mask[0] = not mask_first
@@ -294,6 +293,8 @@ def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
 
     bias = RMSDBiasModel(0.1, 1.0, update_interval=1, device=DEVICE)
     bias(state)
+    state.positions[0, 0] += 0.1
+    assert bias(state)["energy"][1].item() == pytest.approx(0.2, rel=0, abs=1e-15)
     # fewer atoms, the same 12 atoms split 6 + 6, the systems swapped and
     # another molecule of water's size
     for names in (
@@ -315,66 +316,81 @@ def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
         assert model(_states("H2O"))["energy"].item() == pytest.approx(0.1, abs=1e-12)
     torch.testing.assert_close(bias(moved), fresh(moved), rtol=0, atol=0)
 
-    for n_refs, interval in ((0, 1), (10, 0)):
+    mask = torch.tensor([False, True, True, False, False], device=DEVICE)
+    original, changed = [
+        RMSDBiasModel(1, 1, update_interval=1, atom_mask=selection, device=DEVICE)
+        for selection in (mask, mask.roll(1))
+    ]
+    original(_states("CH4"))
+    with pytest.raises(ValueError, match="atom_mask"):
+        changed.load_state_dict(original.state_dict())
+    for n_refs, interval in ((0, 1), (10, 0), (1.5, 1), (1, float("nan"))):
         with pytest.raises(ValueError, match="must be >= 1"):
-            RMSDBiasModel(0.1, 1.0, n_refs=n_refs, update_interval=interval)
+            RMSDBiasModel(0.1, 1.0, n_refs=n_refs, update_interval=interval)  # ty: ignore[invalid-argument-type]
     with pytest.raises(TypeError, match="update_interval"):
         RMSDBiasModel(0.1, 1.0)  # ty: ignore[missing-argument]
 
 
 @pytest.mark.parametrize(
-    ("make_model", "match"),
+    "label",
     [
-        *[
-            (
-                lambda label=label: RMSDBiasModel(
-                    1, 1, update_interval=None, energy_label=label
-                ),
-                "energy_label",
-            )
-            for label in ("forces", "positions", "momenta", "_rng", "energy_floor")
-        ],
-        (
-            lambda: LogFermiWallModel(1, k_wall=0.1, beta=4, energy_label="stress"),
-            "energy_label",
-        ),
-        (lambda: LogFermiWallModel(1, k_wall=torch.inf, beta=4), "k_wall"),
-        (lambda: RMSDBiasModel(0.1, -1.0, update_interval=1), "alpha must be positive"),
-        (lambda: RMSDBiasModel(-0.1, 1.0, update_interval=1), "k_push must be positive"),
-        (
-            lambda: RMSDBiasModel([0.1, float("nan")], 1.0, update_interval=1),
-            "k_push must be positive",
-        ),
-        (lambda: LogFermiWallModel(1.0, k_wall=-0.3, beta=4.0), "k_wall must be"),
-        (lambda: LogFermiWallModel(1.0, k_wall=0.3, beta=[4.0, 0.0]), "beta must be"),
-        (lambda: LogFermiWallModel(0.0, k_wall=0.3, beta=4.0), "radius must be"),
-        *[
-            (
-                lambda center=center: LogFermiWallModel(
-                    1.0, k_wall=0.3, beta=4.0, center=center
-                ),
-                r"center must have shape \[3\] or \[n_systems, 3\]",
-            )
-            for center in ([0, 0, 0, 9, 9, 9], torch.zeros(1, 2, 3))
-        ],
-        (
-            lambda: RMSDBiasModel([0.1, 0.2], 1.0, update_interval=1, device=DEVICE)(
-                _states("H2O")
-            ),
-            "k_push has 2 values",
-        ),
-        (
-            lambda: LogFermiWallModel([1.0, 2.0], k_wall=0.3, beta=4.0, device=DEVICE)(
-                _states("H2O")
-            ),
-            "radius has 2 values for 1 systems",
-        ),
+        "forces",
+        "positions",
+        "momenta",
+        "_rng",
+        "energy_floor",
+        "charge",
+        "partial_charges",
     ],
 )
-def test_bias_parameters_are_validated(make_model: Callable, match: str) -> None:
-    """Non-positive widths and strengths and misshapen per-system values raise."""
+def test_reserved_bias_label(label: str) -> None:
+    """A bias energy cannot overwrite state, model inputs or integrated quantities."""
+    with pytest.raises(ValueError, match="energy_label"):
+        RMSDBiasModel(1, 1, update_interval=None, energy_label=label)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"k_push": torch.ones(1, 2)}, "one-dimensional"),
+        ({"alpha": -1}, "alpha must be positive"),
+        ({"k_push": -0.1}, "k_push must be positive"),
+        ({"k_push": [0.1, torch.nan]}, "k_push must be positive"),
+        ({"k_push": [0.1, 0.2]}, "k_push has 2 values"),
+    ],
+)
+def test_invalid_bias(kwargs: dict, match: str) -> None:
+    """Gaussian heights and widths must be positive finite scalars per system."""
+    settings: dict[str, Any] = {
+        "k_push": 0.1,
+        "alpha": 1.0,
+        "update_interval": 1,
+        "device": DEVICE,
+    }
     with pytest.raises(ValueError, match=match):
-        make_model()
+        RMSDBiasModel(**settings | kwargs)(_states("H2O"))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"energy_label": "stress"}, "energy_label"),
+        ({"k_wall": torch.inf}, "k_wall"),
+        ({"k_wall": -0.3}, "k_wall must be"),
+        ({"beta": [4, 0]}, "beta must be"),
+        ({"radius": 0}, "radius must be"),
+        ({"radius": [1, 2]}, "radius has 2 values for 1 systems"),
+        *[
+            ({"center": center}, r"center must have shape \[3\] or \[n_systems, 3\]")
+            for center in ([0, 0, 0, 9, 9, 9], torch.zeros(1, 2, 3))
+        ],
+    ],
+)
+def test_invalid_wall(kwargs: dict, match: str) -> None:
+    """Each system needs a single center, strength, steepness and radius."""
+    settings: dict[str, Any] = {"radius": 1, "k_wall": 0.3, "beta": 4, "device": DEVICE}
+    with pytest.raises(ValueError, match=match):
+        LogFermiWallModel(**settings | kwargs)(_states("H2O"))
 
 
 @pytest.mark.parametrize(
@@ -453,7 +469,9 @@ def test_nvt_with_wall_and_rmsd_bias(ethanol_state: ts.SimState) -> None:
 
 
 @pytest.mark.parametrize("history", [False, True])
-def test_bias_requires_original_batch(*, history: bool) -> None:
+def test_bias_requires_original_batch(
+    monkeypatch: pytest.MonkeyPatch, *, history: bool
+) -> None:
     """Autobatching must never apply a different system's wall or references."""
     wall = LogFermiWallModel(
         1.0 if history else [0.4, 1.8], k_wall=0.1, beta=4, device=DEVICE
@@ -463,6 +481,8 @@ def test_bias_requires_original_batch(*, history: bool) -> None:
         if history
         else wall
     )
+    # Dataclass models can be unhashable. The guard must not traverse modules().
+    monkeypatch.setattr(type(model), "__hash__", None)
     batcher = ts.BinningAutoBatcher(
         model, memory_scales_with="n_atoms", max_memory_scaler=25
     )

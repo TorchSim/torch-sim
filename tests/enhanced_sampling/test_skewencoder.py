@@ -140,15 +140,20 @@ def test_fit(
         return real_loss(self, global_x, local_x)
 
     monkeypatch.setattr(Skewencoder, "loss", spy_loss)
-    report = model.fit(global_x, local_x, generator=torch.Generator().manual_seed(1))
+    # Non-leaf inputs may have a graph that cannot be replayed across minibatches.
+    samples = global_x.requires_grad_() * 1.0
+    report = model.fit(
+        samples, local_x.requires_grad_(), generator=torch.Generator().manual_seed(1)
+    )
+    assert global_x.grad is local_x.grad is None
+    assert not any(buffer.requires_grad for buffer in model.buffers())
     assert adam_kwargs == [{"lr": 0.01, "weight_decay": 0.02}]
     # Adam updates every weight, the decoder's included
     for key, value in model.named_parameters():
         assert not torch.equal(value, initial[key]), key
     # each epoch: 4 steps on 16 global and 16 local samples, then the full sets
-    # for early stopping; the full sets once more for the report
-    epoch = [(16, 16)] * 4 + [(64, 20)]
-    assert loss_sizes == epoch * n_epochs + [(64, 20)]
+    # for early stopping and the report
+    assert loss_sizes == ([(16, 16)] * 4 + [(64, 20)]) * n_epochs
 
     torch.testing.assert_close(model.mean, global_x.mean(dim=0), rtol=0, atol=0)
     torch.testing.assert_close(model.std, global_x.std(dim=0, unbiased=False))
@@ -172,7 +177,10 @@ def test_fit(
             recon.item(),
             skew_loss.item(),
         )
-        assert report.local_skewness == skewness(model(local_x)).item()
+        local = model(local_x)
+        assert report.local_mean == local.mean().item()
+        assert report.local_std == local.std(unbiased=False).item()
+        assert report.local_skewness == skewness(local).item()
     if n_epochs == 12:
         # an untrained encoder with the same standardization reconstructs worse
         torch.manual_seed(0)
