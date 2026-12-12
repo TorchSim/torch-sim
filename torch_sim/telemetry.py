@@ -66,6 +66,7 @@ def configure_logging(
     """
     global _configured  # noqa: PLW0603
     log_file = Path(log_file) if log_file is not None else _DEFAULT_LOG_FILE
+    log_file.parent.mkdir(parents=True, exist_ok=True)
 
     root = logging.getLogger()
     root.handlers.clear()

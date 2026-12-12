@@ -47,10 +47,9 @@ def metatomic_model(metatomic_module: AtomisticModel) -> MetatomicModel:
     return MetatomicModel(model=metatomic_module, device=DEVICE)
 
 
-def test_metatomic_initialization() -> None:
-    model = MetatomicModel(model=get_upet(model="pet-mad"), device=DEVICE)
-    assert model.device == DEVICE
-    assert model.dtype == torch.float32
+def test_metatomic_initialization(metatomic_model: MetatomicModel) -> None:
+    assert metatomic_model.device == DEVICE
+    assert metatomic_model.dtype == torch.float32
 
 
 # Remove once metatomic-torchsim ships per-system pbc and the extra requires that release
@@ -69,14 +68,11 @@ test_metatomic_consistency = _needs_upstream_pbc(
         sim_state_names=tuple(SIMSTATE_GENERATORS.keys()),
         energy_atol=ModelTolerance.LOOSE,
         dtype=torch.float32,
-        device=DEVICE,
     )
 )
 
 test_metatomic_model_outputs = _needs_upstream_pbc(
     make_validate_model_outputs_test(
-        model_fixture_name="metatomic_model",
-        dtype=torch.float32,
-        device=DEVICE,
+        model_fixture_name="metatomic_model", dtype=torch.float32
     )
 )

@@ -1,13 +1,12 @@
-import itertools
 import sys
 from collections.abc import Callable
+from types import FunctionType
 from typing import Any
 
 import numpy as np
 import pytest
 import torch
 from ase import Atoms
-from ase.build import molecule
 from pymatgen.core import Lattice, Structure
 
 import torch_sim as ts
@@ -52,10 +51,8 @@ def test_atoms_to_state_mixed_pbc(si_atoms: Atoms, benzene_atoms: Atoms) -> None
         np.testing.assert_array_equal(converted.pbc, original.pbc)
 
 
-def test_structures_to_state_mixed_pbc(si_structure: Any) -> None:
+def test_structures_to_state_mixed_pbc(si_structure: Structure) -> None:
     """Structures with different pbc convert to per-system pbc and round-trip."""
-    from pymatgen.core import Lattice, Structure
-
     slab = Structure(
         Lattice(si_structure.lattice.matrix, pbc=(True, True, False)),
         [site.specie for site in si_structure],
@@ -96,8 +93,6 @@ def test_state_export_preserves_custom_masses(
         expected_masses.append([4.5])
 
     state = ts.io.atoms_to_state(atoms_list if batched else atoms_list[0], DEVICE, DTYPE)
-    if to_backend is ts.io.state_to_phonopy:
-        pytest.importorskip("phonopy")
     exported_atoms = to_backend(state)
 
     assert len(exported_atoms) == len(expected_masses)
@@ -107,6 +102,44 @@ def test_state_export_preserves_custom_masses(
     torch.testing.assert_close(round_trip_state.masses, state.masses)
 
 
+# (to_state, from_state) converters of each backend that supports extras maps
+EXTRAS_BACKENDS: dict[str, tuple[Callable[..., SimState], Callable[..., list]]] = {
+    "ase": (ts.io.atoms_to_state, ts.io.state_to_atoms),
+    "pymatgen": (ts.io.structures_to_state, ts.io.state_to_structures),
+}
+
+
+def make_system(backend: str, species: list[str], **props: float) -> Atoms | Structure:
+    """ASE Atoms or pymatgen Structure with system props and site tags 1, 2, ..."""
+    tags = np.arange(1.0, len(species) + 1)
+    frac_coords = np.outer(tags, [0.2, 0, 0])
+    if backend == "ase":
+        atoms = Atoms(
+            species,
+            scaled_positions=frac_coords,
+            cell=3 * np.eye(3),
+            pbc=True,
+            info=props,
+        )
+        atoms.arrays["my_tags"] = tags
+        return atoms
+    return Structure(
+        Lattice.cubic(3.0),
+        species,
+        frac_coords,
+        site_properties={"my_tags": tags.tolist()},
+        properties=props,
+    )
+
+
+def get_extras(system: Atoms | Structure) -> tuple[dict, dict]:
+    """System and site properties of an ASE Atoms or pymatgen Structure."""
+    if isinstance(system, Atoms):
+        return system.info, system.arrays
+    return system.properties, system.site_properties
+
+
+@pytest.mark.parametrize("backend", EXTRAS_BACKENDS)
 @pytest.mark.parametrize(
     ("system_extras_map", "atom_extras_map", "expected_sys", "expected_atom"),
     [
@@ -114,14 +147,14 @@ def test_state_export_preserves_custom_masses(
         pytest.param(
             {"charge": "charge", "spin": "spin"},
             None,
-            {"charge": 3.0, "spin": 2.0},
+            {"charge": [3.0, -1.0], "spin": [2.0, 0.5]},
             {},
             id="system-extras-identity-map",
         ),
         pytest.param(
             {"total_charge": "charge"},
             None,
-            {"total_charge": 3.0},
+            {"total_charge": [3.0, -1.0]},
             {},
             id="system-extras-rename",
         ),
@@ -129,109 +162,101 @@ def test_state_export_preserves_custom_masses(
             None,
             {"site_tags": "my_tags"},
             {},
-            {"site_tags": [1.0, 2.0, 3.0]},
+            {"site_tags": [1.0, 2.0, 3.0, 1.0]},
             id="atom-extras-rename",
+        ),
+        pytest.param(
+            {"charge": "missing"}, {"tags": "missing"}, {}, {}, id="missing-key-skipped"
         ),
     ],
 )
 def test_extras_map_import(
+    backend: str,
     system_extras_map: dict[str, str] | None,
     atom_extras_map: dict[str, str] | None,
-    expected_sys: dict[str, float],
+    expected_sys: dict[str, list[float]],
     expected_atom: dict[str, list[float]],
 ) -> None:
-    """test how system_extras_map and atom_extras_map control which keys are
-    read and how they are renamed on import.
+    """Extras maps select and rename the per-system values of ASE/pymatgen keys;
+    missing keys are skipped rather than defaulting to zero.
     """
-    mol = molecule("H2O")
-    mol.info["charge"] = 3.0
-    mol.info["spin"] = 2.0
-    mol.arrays["my_tags"] = np.array([1.0, 2.0, 3.0])
-    state = ts.io.atoms_to_state(
-        [mol],
+    to_state, _ = EXTRAS_BACKENDS[backend]
+    systems = [
+        make_system(backend, ["O", "H", "H"], charge=3.0, spin=2.0),
+        make_system(backend, ["Fe"], charge=-1.0, spin=0.5),
+    ]
+    state = to_state(
+        systems,
         DEVICE,
         DTYPE,
         system_extras_map=system_extras_map,
         atom_extras_map=atom_extras_map,
     )
-    if not expected_sys and not expected_atom:
-        assert not state.system_extras
-        assert not state.atom_extras
-    for key, val in expected_sys.items():
-        assert getattr(state, key)[0].item() == val
-    for key, vals in expected_atom.items():
-        assert getattr(state, key).shape == (len(vals),)
+    assert state.system_extras.keys() == expected_sys.keys()
+    assert state.atom_extras.keys() == expected_atom.keys()
+    for key, vals in (expected_sys | expected_atom).items():
+        assert getattr(state, key).tolist() == vals
 
 
-def test_extras_map_missing_key_skipped() -> None:
-    """Missing ASE keys are silently skipped rather than defaulting to zero."""
-    mol = molecule("H2O")
-    state = ts.io.atoms_to_state(
-        [mol], DEVICE, DTYPE, system_extras_map={"charge": "charge"}
-    )
-    assert not state.system_extras
-
-
-def test_extras_map_multi_system() -> None:
-    """System extras work across multiple systems with correct per-system values."""
-    mol1, mol2 = molecule("H2O"), molecule("CH4")
-    mol1.info["charge"] = 1.0
-    mol2.info["charge"] = -1.0
-    state = ts.io.atoms_to_state(
-        [mol1, mol2], DEVICE, DTYPE, system_extras_map={"charge": "charge"}
-    )
-    assert state.charge.shape == (2,)
-    assert state.charge[0].item() == 1.0
-    assert state.charge[1].item() == -1.0
-
-
-def test_extras_map_export_roundtrip() -> None:
-    """System and atom extras round-trip through state_to_atoms with rename."""
-    mol = molecule("H2O")
-    mol.info["charge"] = 5.0
-    mol.arrays["my_tags"] = np.array([1.0, 2.0, 3.0])
+@pytest.mark.parametrize("backend", EXTRAS_BACKENDS)
+def test_extras_map_export_roundtrip(backend: str) -> None:
+    """System and atom extras round-trip through export with rename."""
+    to_state, from_state = EXTRAS_BACKENDS[backend]
     sys_map = {"total_charge": "charge"}
     atom_map = {"site_tags": "my_tags"}
-    state = ts.io.atoms_to_state(
-        [mol], DEVICE, DTYPE, system_extras_map=sys_map, atom_extras_map=atom_map
+    systems = [
+        make_system(backend, ["O", "H", "H"], charge=5.0),
+        make_system(backend, ["Fe", "Fe"], charge=-2.0),
+    ]
+    state = to_state(
+        systems, DEVICE, DTYPE, system_extras_map=sys_map, atom_extras_map=atom_map
     )
-    atoms = ts.io.state_to_atoms(
-        state, system_extras_map=sys_map, atom_extras_map=atom_map
-    )
-    assert atoms[0].info["charge"] == 5.0
-    np.testing.assert_allclose(atoms[0].arrays["my_tags"], [1.0, 2.0, 3.0])
-    atoms_no_map = ts.io.state_to_atoms(state)
-    assert "charge" not in atoms_no_map[0].info
+    exported = from_state(state, system_extras_map=sys_map, atom_extras_map=atom_map)
+    for system, charge, tags in zip(
+        exported, [5.0, -2.0], [[1.0, 2.0, 3.0], [1.0, 2.0]], strict=True
+    ):
+        system_props, site_props = get_extras(system)
+        assert system_props["charge"] == charge
+        np.testing.assert_allclose(site_props["my_tags"], tags)
+    system_props_no_map, _ = get_extras(from_state(state)[0])
+    assert "charge" not in system_props_no_map
+
+    # an extra that only some of the systems hold is skipped on import
+    del get_extras(systems[1])[0]["charge"]
+    partial = to_state(systems, DEVICE, DTYPE, system_extras_map=sys_map)
+    assert partial.system_extras == {}
 
 
 @pytest.mark.parametrize(
-    ("sim_state_name", "conversion_functions"),
-    list(
-        itertools.product(
-            [
-                "ar_supercell_sim_state",
-                "si_sim_state",
-                "ti_sim_state",
-                "sio2_sim_state",
-                "fe_supercell_sim_state",
-                "cu_sim_state",
-                "ar_double_sim_state",
-                "mixed_double_sim_state",
-            ],
-            [
-                (ts.io.state_to_atoms, ts.io.atoms_to_state),
-                (ts.io.state_to_structures, ts.io.structures_to_state),
-                (ts.io.state_to_phonopy, ts.io.phonopy_to_state),
-            ],
-        )
-    ),
+    "sim_state_name",
+    [
+        "ar_supercell_sim_state",
+        "si_sim_state",
+        "ti_sim_state",
+        "sio2_sim_state",
+        "fe_supercell_sim_state",
+        "cu_sim_state",
+        "ar_double_sim_state",
+        "mixed_double_sim_state",
+    ],
+)
+@pytest.mark.parametrize(
+    ("to_format_fn", "from_format_fn"),
+    [
+        (ts.io.state_to_atoms, ts.io.atoms_to_state),
+        (ts.io.state_to_structures, ts.io.structures_to_state),
+        (ts.io.state_to_phonopy, ts.io.phonopy_to_state),
+    ],
+    ids=["ase", "pymatgen", "phonopy"],
 )
 def test_state_round_trip(
-    sim_state_name: str, conversion_functions: tuple, request: pytest.FixtureRequest
+    sim_state_name: str,
+    to_format_fn: Callable[[SimState], list[Any]],
+    from_format_fn: Callable[..., SimState],
+    request: pytest.FixtureRequest,
 ) -> None:
     """Test round-trip conversion from SimState through various formats and back."""
     sim_state: SimState = request.getfixturevalue(sim_state_name)
-    to_format_fn, from_format_fn = conversion_functions
     assert sim_state.system_idx is not None
     uniq_systems = torch.unique(sim_state.system_idx)
     intermediate_format = to_format_fn(sim_state)
@@ -243,109 +268,12 @@ def test_state_round_trip(
     assert torch.all(sim_state.atomic_numbers == round_trip_state.atomic_numbers)
     assert torch.all(sim_state.system_idx == round_trip_state.system_idx)
     assert torch.equal(sim_state.pbc, round_trip_state.pbc)
-    if isinstance(intermediate_format[0], Atoms):
-        assert torch.allclose(sim_state.masses, round_trip_state.masses)
-
-
-@pytest.mark.parametrize(
-    ("system_extras_map", "atom_extras_map", "expected_sys", "expected_atom"),
-    [
-        pytest.param(None, None, {}, {}, id="no-extras-by-default"),
-        pytest.param(
-            {"charge": "charge", "spin": "spin"},
-            None,
-            {"charge": 3.0, "spin": 2.0},
-            {},
-            id="system-extras-identity-map",
-        ),
-        pytest.param(
-            {"total_charge": "charge"},
-            None,
-            {"total_charge": 3.0},
-            {},
-            id="system-extras-rename",
-        ),
-        pytest.param(
-            None,
-            {"site_tags": "my_tags"},
-            {},
-            {"site_tags": [1.0, 2.0]},
-            id="atom-extras-rename",
-        ),
-    ],
-)
-def test_extras_map_import_pymatgen(
-    system_extras_map: dict[str, str] | None,
-    atom_extras_map: dict[str, str] | None,
-    expected_sys: dict[str, float],
-    expected_atom: dict[str, list[float]],
-) -> None:
-    """test how system_extras_map and atom_extras_map control which keys are
-    read and how they are renamed on import from pymatgen Structures.
-    """
-    struct = Structure(Lattice.cubic(3.0), ["Si", "Si"], [[0, 0, 0], [0.5, 0.5, 0.5]])
-    struct.properties["charge"] = 3.0
-    struct.properties["spin"] = 2.0
-    struct.add_site_property("my_tags", [1.0, 2.0])
-    state = ts.io.structures_to_state(
-        [struct],
-        DEVICE,
-        DTYPE,
-        system_extras_map=system_extras_map,
-        atom_extras_map=atom_extras_map,
+    # pymatgen structures carry no masses, and its standard masses differ from ASE's
+    # by up to 2.5e-5 (relative, for O) among these elements
+    rtol = 1e-4 if isinstance(intermediate_format[0], Structure) else 1e-12
+    torch.testing.assert_close(
+        round_trip_state.masses, sim_state.masses, rtol=rtol, atol=0
     )
-    if not expected_sys and not expected_atom:
-        assert not state.system_extras
-        assert not state.atom_extras
-    for key, val in expected_sys.items():
-        assert getattr(state, key)[0].item() == val
-    for key, vals in expected_atom.items():
-        assert getattr(state, key).shape == (len(vals),)
-
-
-def test_extras_map_missing_key_skipped_pymatgen() -> None:
-    """Missing pymatgen keys are silently skipped rather than defaulting to zero."""
-    struct = Structure(Lattice.cubic(3.0), ["Si"], [[0, 0, 0]])
-    state = ts.io.structures_to_state(
-        [struct], DEVICE, DTYPE, system_extras_map={"charge": "charge"}
-    )
-    assert not state.system_extras
-
-
-def test_extras_map_multi_system_pymatgen() -> None:
-    """System extras work across multiple structures with correct per-system values."""
-    struct1 = Structure(Lattice.cubic(3.0), ["Si"], [[0, 0, 0]])
-    struct2 = Structure(Lattice.cubic(4.0), ["Fe"], [[0, 0, 0]])
-    struct1.properties["charge"] = 1.0
-    struct2.properties["charge"] = -1.0
-    state = ts.io.structures_to_state(
-        [struct1, struct2],
-        DEVICE,
-        DTYPE,
-        system_extras_map={"charge": "charge"},
-    )
-    assert state.charge.shape == (2,)
-    assert state.charge[0].item() == 1.0
-    assert state.charge[1].item() == -1.0
-
-
-def test_extras_map_export_roundtrip_pymatgen() -> None:
-    """System and atom extras round-trip through state_to_structures with rename."""
-    struct = Structure(Lattice.cubic(3.0), ["Si", "Si"], [[0, 0, 0], [0.5, 0.5, 0.5]])
-    struct.properties["charge"] = 5.0
-    struct.add_site_property("my_tags", [1.0, 2.0])
-    sys_map = {"total_charge": "charge"}
-    atom_map = {"site_tags": "my_tags"}
-    state = ts.io.structures_to_state(
-        [struct], DEVICE, DTYPE, system_extras_map=sys_map, atom_extras_map=atom_map
-    )
-    structures = ts.io.state_to_structures(
-        state, system_extras_map=sys_map, atom_extras_map=atom_map
-    )
-    assert structures[0].properties["charge"] == 5.0
-    np.testing.assert_allclose(structures[0].site_properties["my_tags"], [1.0, 2.0])
-    structures_no_map = ts.io.state_to_structures(state)
-    assert "charge" not in structures_no_map[0].properties
 
 
 def test_structures_to_state_disordered() -> None:
@@ -362,55 +290,36 @@ def test_structures_to_state_disordered() -> None:
 
 
 @pytest.mark.parametrize(
-    ("monkeypatch_modules", "func", "args", "match"),
+    ("modules", "package", "to_backend", "from_backend"),
     [
-        (
-            ["ase", "ase.data"],
-            ts.io.state_to_atoms,
-            (None,),
-            "ASE is required for state_to_atoms",
-        ),
-        (
-            ["ase", "ase.data"],
-            ts.io.atoms_to_state,
-            (None, None, None),
-            "ASE is required for atoms_to_state",
-        ),
+        (["ase", "ase.data"], "ASE", ts.io.state_to_atoms, ts.io.atoms_to_state),
         (
             ["phonopy", "phonopy.structure", "phonopy.structure.atoms"],
+            "Phonopy",
             ts.io.state_to_phonopy,
-            (None,),
-            "Phonopy is required for state_to_phonopy",
-        ),
-        (
-            ["phonopy", "phonopy.structure", "phonopy.structure.atoms"],
             ts.io.phonopy_to_state,
-            (None, None, None),
-            "Phonopy is required for phonopy_to_state",
         ),
         (
             ["pymatgen", "pymatgen.core", "pymatgen.core.structure"],
+            "Pymatgen",
             ts.io.state_to_structures,
-            (None,),
-            "Pymatgen is required for state_to_structures",
-        ),
-        (
-            ["pymatgen", "pymatgen.core", "pymatgen.core.structure"],
             ts.io.structures_to_state,
-            (None, None, None),
-            "Pymatgen is required for structures_to_state",
         ),
     ],
+    ids=["ase", "phonopy", "pymatgen"],
 )
 def test_import_errors(
     monkeypatch: pytest.MonkeyPatch,
-    monkeypatch_modules: list[str],
-    func: Any,
-    args: tuple,
-    match: str,
+    modules: list[str],
+    package: str,
+    to_backend: FunctionType,
+    from_backend: FunctionType,
 ) -> None:
     """All IO functions raise ImportError when their backend is unavailable."""
-    for mod in monkeypatch_modules:
+    for mod in modules:
         monkeypatch.setitem(sys.modules, mod, None)
-    with pytest.raises(ImportError, match=match):
-        func(*args)
+    for func, args in ((to_backend, (None,)), (from_backend, (None, None, None))):
+        with pytest.raises(
+            ImportError, match=f"{package} is required for {func.__name__}"
+        ):
+            func(*args)

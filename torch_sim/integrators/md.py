@@ -412,6 +412,19 @@ def nose_hoover_chain_init(
     return nose_hoover_chain_update_masses(chain, kT)
 
 
+def _continue_chain(chain: NoseHooverChain, previous: NoseHooverChain) -> NoseHooverChain:
+    """``chain`` moving on from the positions and momenta of ``previous``.
+
+    Its kT, tau and DOF stay those of ``chain``, i.e. of the run that starts now. A
+    chain of another length cannot be continued and starts at rest.
+    """
+    if previous.positions.shape != chain.positions.shape:
+        return chain
+    return replace(
+        chain, positions=previous.positions.clone(), momenta=previous.momenta.clone()
+    )
+
+
 def _nose_hoover_chain_substep(
     delta: torch.Tensor,
     P: torch.Tensor,

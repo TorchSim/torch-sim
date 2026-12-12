@@ -1,4 +1,6 @@
 import math
+from dataclasses import dataclass
+from typing import ClassVar
 
 import numpy as np
 import pytest
@@ -7,6 +9,7 @@ from pymatgen.core import Structure
 
 import torch_sim as ts
 from tests.conftest import DEVICE
+from torch_sim.integrators import MDState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.monte_carlo import (
     SwapMCState,
@@ -144,35 +147,70 @@ def test_metropolis_criterion_statistics() -> None:
 
 
 class _SpeciesFieldModel(ModelInterface):
-    """Energy sum_i Z_i * x_i per system, so swaps change the energy by a known amount.
+    """Energy sum_i Z_i * x_i^2 per system, so swaps change the energy by a known amount.
 
     A species-blind model like single-species LJ makes every swap a free move that is
-    always accepted.
+    always accepted. Forces and stress depend on the positions, so a swap changes them.
     """
 
     def __init__(self) -> None:
         super().__init__()
         self._device, self._dtype = DEVICE, torch.float64
-        self._compute_forces, self._compute_stress = False, False
+        self._compute_forces, self._compute_stress = True, True
 
     def forward(self, state: ts.SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
-        site_energies = state.atomic_numbers * state.positions[:, 0]
+        x_coords = state.positions[:, 0]
+        site_energies = state.atomic_numbers * x_coords**2
         energy = torch.zeros(state.n_systems, device=DEVICE, dtype=torch.float64)
         energy = energy.index_add(0, state.system_idx, site_energies)
-        return {"energy": energy, "energies": site_energies}
+        forces = torch.zeros_like(state.positions)
+        forces[:, 0] = -2 * state.atomic_numbers * x_coords
+        virial = torch.zeros(state.n_systems, 3, 3, device=DEVICE, dtype=torch.float64)
+        virial = virial.index_add(
+            0, state.system_idx, torch.einsum("ai,aj->aij", state.positions, forces)
+        )
+        stress = -virial / state.volume.view(-1, 1, 1)
+        return {
+            "energy": energy,
+            "forces": forces,
+            "stress": stress,
+            "energies": site_energies,
+        }
 
 
+@dataclass(kw_only=True)
+class _SwapMDState(SwapMCState, MDState):
+    """Swap MC state that also stores forces and stress, as hybrid MD/MC runs do."""
+
+    stress: torch.Tensor
+    _system_attributes: ClassVar[set[str]] = {"stress"}
+
+
+@pytest.mark.parametrize("with_forces", [False, True])
 @pytest.mark.parametrize(
     ("kT", "accept_all", "reject_any"), [(1e-9, False, True), (1e9, True, False)]
 )
 def test_monte_carlo_integration(
-    batched_diverse_state: ts.SimState, *, kT: float, accept_all: bool, reject_any: bool
+    batched_diverse_state: ts.SimState,
+    *,
+    kT: float,
+    accept_all: bool,
+    reject_any: bool,
+    with_forces: bool,
 ) -> None:
-    """Swap MC permutes positions within systems and tracks the energy it accepts."""
+    """Swap MC permutes positions within systems and tracks the outputs it accepts."""
     model = _SpeciesFieldModel()
     rng = torch.Generator(device=DEVICE).manual_seed(42)
     mc_state = swap_mc_init(state=batched_diverse_state, model=model)
     assert isinstance(mc_state, SwapMCState)
+    if with_forces:
+        initial = model(mc_state)
+        mc_state = _SwapMDState.from_state(
+            mc_state,
+            momenta=torch.zeros_like(mc_state.positions),
+            forces=initial["forces"],
+            stress=initial["stress"],
+        )
     n_atoms, system_idx = mc_state.n_atoms, mc_state.system_idx
     identity = torch.arange(n_atoms, device=DEVICE)
     assert torch.equal(mc_state.last_permutation, identity)
@@ -187,11 +225,20 @@ def test_monte_carlo_integration(
         assert torch.equal(permutation.sort().values, identity)
         assert torch.equal(system_idx[permutation], system_idx)
         # accepted systems hold swapped positions, rejected ones their old positions,
-        # and the stored energy and per-atom extras are those of the positions kept
+        # and the stored outputs are those of the positions kept: the same operations
+        # on the same positions, so they agree to a few ulp of values up to ~100
         assert torch.equal(mc_state.positions, old_positions[permutation])
         fresh = model(mc_state)
-        torch.testing.assert_close(mc_state.energy, fresh["energy"])
-        torch.testing.assert_close(mc_state.energies, fresh["energies"])
+        keys = (
+            ("energy", "energies", "forces", "stress")
+            if with_forces
+            else ("energy", "energies")
+        )
+        for key in keys:
+            torch.testing.assert_close(
+                getattr(mc_state, key), fresh[key], rtol=1e-12, atol=1e-12, msg=key
+            )
+        assert hasattr(mc_state, "forces") == with_forces
         accepted = ts.math._sum_per_system(
             (permutation != identity).long(), system_idx, mc_state.n_systems
         )

@@ -4,7 +4,7 @@ import traceback
 
 import pytest
 
-from tests.conftest import DEVICE, DTYPE, ignore_import_warnings
+from tests.conftest import DEVICE, ignore_import_warnings
 from tests.models.conftest import make_validate_model_outputs_test
 
 
@@ -47,9 +47,5 @@ test_fairchem_uma_model_outputs = pytest.mark.xfail(
     pytest.mark.skipif(
         _IMPORT_ERROR is not None or get_token() is None,
         reason="Requires HuggingFace authentication for UMA model access",
-    )(
-        make_validate_model_outputs_test(
-            model_fixture_name="eqv2_uma_model_pbc", device=DEVICE, dtype=DTYPE
-        )
-    )
+    )(make_validate_model_outputs_test(model_fixture_name="eqv2_uma_model_pbc"))
 )

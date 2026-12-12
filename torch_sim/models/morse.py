@@ -1,13 +1,4 @@
-"""Morse potential model.
-
-Thin wrapper around :class:`~torch_sim.models.pair_potential.PairPotentialModel` with
-the :func:`morse_pair` energy function baked in.
-
-Example::
-
-    model = MorseModel(sigma=2.55, epsilon=0.436, alpha=1.359, cutoff=6.0)
-    results = model(sim_state)
-"""
+"""Morse potential model."""
 
 from __future__ import annotations
 
@@ -24,6 +15,7 @@ def morse_pair(
     dr: torch.Tensor,
     zi: torch.Tensor,  # noqa: ARG001
     zj: torch.Tensor,  # noqa: ARG001
+    *,
     sigma: torch.Tensor | float = 1.0,
     epsilon: torch.Tensor | float = 5.0,
     alpha: torch.Tensor | float = 5.0,
@@ -51,6 +43,7 @@ def morse_pair_force(
     dr: torch.Tensor,
     zi: torch.Tensor,  # noqa: ARG001
     zj: torch.Tensor,  # noqa: ARG001
+    *,
     sigma: torch.Tensor | float = 1.0,
     epsilon: torch.Tensor | float = 5.0,
     alpha: torch.Tensor | float = 5.0,
@@ -116,7 +109,7 @@ class MorseModel(PairPotentialModel):
             epsilon: Well depth / dissociation energy. Defaults to 5.0.
             alpha: Width parameter. Defaults to 5.0.
             device: Device for computations. Defaults to CPU.
-            dtype: Floating-point dtype. Defaults to torch.float32.
+            dtype: Floating-point dtype. Defaults to torch.float64.
             compute_forces: Whether to compute atomic forces. Defaults to True.
             compute_stress: Whether to compute the stress tensor. Defaults to False.
             per_atom_energies: Whether to return per-atom energies. Defaults to False.

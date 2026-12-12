@@ -9,7 +9,7 @@ from ase.build import bulk
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE, make_left_handed
-from torch_sim.integrators import initialize_momenta, npt
+from torch_sim.integrators import NVTNoseHooverState, initialize_momenta, npt
 from torch_sim.integrators.md import (
     SUZUKI_YOSHIDA_WEIGHTS,
     MDState,
@@ -492,6 +492,19 @@ def test_nvt_nose_hoover(
     _assert_stable_run(state, energies, temperatures, temp_tol=100.0)
     _assert_invariant_conserved(invariants, max_drift=5e-5)  # 1e-5 here
 
+    # initializing a Nose-Hoover state again continues its chain with the new settings
+    assert isinstance(state, NVTNoseHooverState)
+    assert state.chain.momenta.abs().min() > 0
+    continued = ts.nvt_nose_hoover_init(state, lj_model, dt=DT, kT=KT, tau=50 * DT)
+    assert torch.equal(continued.chain.positions, state.chain.positions)
+    assert torch.equal(continued.chain.momenta, state.chain.momenta)
+    torch.testing.assert_close(continued.chain.tau, 5 * state.chain.tau)
+    # which a chain of another length cannot do
+    longer = ts.nvt_nose_hoover_init(state, lj_model, dt=DT, kT=KT, chain_length=5)
+    assert longer.chain.positions.shape == longer.chain.momenta.shape == (2, 5)
+    assert not longer.chain.positions.any()
+    assert not longer.chain.momenta.any()
+
 
 def test_npt_nose_hoover(
     ar_double_sim_state: ts.SimState, shell_safe_lj_model: LennardJonesModel
@@ -522,6 +535,14 @@ def test_npt_nose_hoover(
     # NPT allows more energy and invariant fluctuation than NVT due to volume changes
     _assert_stable_run(state, energies, temperatures, temp_tol=100.0, max_energy_std=2.0)
     _assert_invariant_conserved(invariants, max_drift=1.5e-4)  # 3e-5 here
+
+    # another integrator starts from the state's current cell at rest, though its
+    # state has a reference cell too
+    assert not torch.allclose(state.reference_cell, state.cell)
+    langevin_state = ts.npt_langevin_isotropic_init(state, lj_model, dt=DT, kT=KT)
+    assert torch.equal(langevin_state.reference_cell, state.cell)
+    assert not langevin_state.cell_positions.any()
+    assert not langevin_state.cell_velocities.any()
 
 
 @pytest.mark.parametrize(

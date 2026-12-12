@@ -14,7 +14,7 @@ The module handles:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -24,9 +24,95 @@ from torch_sim._duecredit import dcite
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Mapping, Sequence
+
     from ase import Atoms
     from phonopy.structure.atoms import PhonopyAtoms
     from pymatgen.core import Structure
+
+
+def _numpy(tensor: torch.Tensor) -> np.ndarray:
+    return tensor.detach().cpu().numpy()
+
+
+def _systems(state: ts.SimState) -> Iterator[tuple[int, np.ndarray]]:
+    """Yield the index and atom mask of each system in a state."""
+    system_idx = _numpy(state.system_idx)
+    for sys_idx in np.unique(system_idx):
+        yield sys_idx, system_idx == sys_idx
+
+
+def _extras_of_system(
+    state: ts.SimState,
+    sys_idx: int,
+    mask: np.ndarray,
+    system_extras_map: dict[str, str] | None,
+    atom_extras_map: dict[str, str] | None,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """A system's mapped system and atom extras, keyed by their external names."""
+    system_extras = {
+        key: _numpy(state.system_extras[ts_key][sys_idx])
+        for ts_key, key in (system_extras_map or {}).items()
+        if ts_key in state.system_extras
+    }
+    atom_extras = {
+        key: _numpy(state.atom_extras[ts_key][mask])
+        for ts_key, key in (atom_extras_map or {}).items()
+        if ts_key in state.atom_extras
+    }
+    return system_extras, atom_extras
+
+
+def _gather_extras(
+    sources: Sequence[Mapping[str, Any]],
+    extras_map: dict[str, str] | None,
+    combine: Callable[[list[Any]], np.ndarray],
+    device: torch.device | None,
+    dtype: torch.dtype | None,
+) -> dict[str, torch.Tensor]:
+    """Combine the mapped extras that every source holds into tensors."""
+    extras: dict[str, torch.Tensor] = {}
+    for ts_key, key in (extras_map or {}).items():
+        values = [source.get(key) for source in sources]
+        if all(value is not None for value in values):
+            extras[ts_key] = torch.tensor(combine(values), dtype=dtype, device=device)
+    return extras
+
+
+def _batched_state(
+    *,
+    positions: list[Any],
+    masses: list[Any],
+    atomic_numbers: list[Any],
+    cells: list[Any],
+    pbc: list[Any],
+    device: torch.device | None,
+    dtype: torch.dtype | None,
+    system_props: Sequence[Mapping[str, Any]] = (),
+    atom_props: Sequence[Mapping[str, Any]] = (),
+    system_extras_map: dict[str, str] | None = None,
+    atom_extras_map: dict[str, str] | None = None,
+) -> ts.SimState:
+    """Batch per-system arrays (cells as column vectors) into one SimState."""
+    atoms_per_system = torch.tensor([len(pos) for pos in positions], device=device)
+    return ts.SimState(
+        positions=torch.tensor(np.concatenate(positions), dtype=dtype, device=device),
+        masses=torch.tensor(np.concatenate(masses), dtype=dtype, device=device),
+        cell=torch.tensor(np.stack(cells), dtype=dtype, device=device),
+        pbc=torch.tensor(np.array(pbc), dtype=torch.bool, device=device),
+        atomic_numbers=torch.tensor(
+            np.concatenate(atomic_numbers), dtype=torch.int, device=device
+        ),
+        system_idx=torch.repeat_interleave(
+            torch.arange(len(positions), device=device), atoms_per_system
+        ),
+        _system_extras=_gather_extras(
+            system_props, system_extras_map, np.array, device, dtype
+        ),
+        _atom_extras=_gather_extras(
+            atom_props, atom_extras_map, np.concatenate, device, dtype
+        ),
+    )
 
 
 @dcite(
@@ -67,47 +153,25 @@ def state_to_atoms(
     except ImportError:
         raise ImportError("ASE is required for state_to_atoms conversion") from None
 
-    # Convert tensors to numpy arrays on CPU
-    positions = state.positions.detach().cpu().numpy()
-    masses = state.masses.detach().cpu().numpy()
-    cell = state.cell.detach().cpu().numpy()  # Shape: (n_systems, 3, 3)
-    atomic_numbers = state.atomic_numbers.detach().cpu().numpy()
-    system_indices = state.system_idx.detach().cpu().numpy()
-    pbc_np = state.pbc.detach().cpu().numpy()  # Shape: (n_systems, 3)
+    positions, masses = _numpy(state.positions), _numpy(state.masses)
+    cell, pbc = _numpy(state.cell), _numpy(state.pbc)
+    atomic_numbers = _numpy(state.atomic_numbers)
 
     atoms_list = []
-    for sys_idx in np.unique(system_indices):
-        mask = system_indices == sys_idx
-        system_positions = positions[mask]
-        system_numbers = atomic_numbers[mask]
-        system_cell = cell[sys_idx].T  # Transpose for ASE convention
-
-        # Convert atomic numbers to chemical symbols
-        symbols = [chemical_symbols[z] for z in system_numbers]
-
-        pbc_for_sys = tuple(pbc_np[sys_idx].tolist())
+    for sys_idx, mask in _systems(state):
         atoms = Atoms(
-            symbols=symbols,
-            positions=system_positions,
+            symbols=[chemical_symbols[z] for z in atomic_numbers[mask]],
+            positions=positions[mask],
             masses=masses[mask],
-            cell=system_cell,
-            pbc=pbc_for_sys,
+            cell=cell[sys_idx].T,  # ASE cells hold row vectors
+            pbc=tuple(pbc[sys_idx].tolist()),
         )
-
-        if system_extras_map:
-            for ts_key, ase_key in system_extras_map.items():
-                if ts_key in state.system_extras:
-                    val = state.system_extras[ts_key][sys_idx].detach().cpu().numpy()
-                    atoms.info[ase_key] = val
-
-        if atom_extras_map:
-            for ts_key, ase_key in atom_extras_map.items():
-                if ts_key in state.atom_extras:
-                    val = state.atom_extras[ts_key][mask].detach().cpu().numpy()
-                    atoms.arrays[ase_key] = val
-
+        system_extras, atom_extras = _extras_of_system(
+            state, sys_idx, mask, system_extras_map, atom_extras_map
+        )
+        atoms.info.update(system_extras)
+        atoms.arrays.update(atom_extras)
         atoms_list.append(atoms)
-
     return atoms_list
 
 
@@ -150,50 +214,24 @@ def state_to_structures(
             "Pymatgen is required for state_to_structures conversion"
         ) from None
 
-    # Convert tensors to numpy arrays on CPU
-    positions = state.positions.detach().cpu().numpy()
-    cell = state.cell.detach().cpu().numpy()  # Shape: (n_systems, 3, 3)
-    atomic_numbers = state.atomic_numbers.detach().cpu().numpy()
-    system_indices = state.system_idx.detach().cpu().numpy()
+    positions, cell, pbc = _numpy(state.positions), _numpy(state.cell), _numpy(state.pbc)
+    atomic_numbers = _numpy(state.atomic_numbers)
 
-    # Get unique system indices and counts
-    uniq_systems = np.unique(system_indices)
     structures: list[Structure] = []
-
-    for uniq_sys_idx in uniq_systems:
-        # Get mask for current system
-        mask = system_indices == uniq_sys_idx
-        system_positions = positions[mask]
-        system_numbers = atomic_numbers[mask]
-        system_cell = cell[uniq_sys_idx].T  # Transpose for conventional form
-
-        # Create species list from atomic numbers
-        species = [Element.from_Z(z) for z in system_numbers]
-
-        # Create structure for this system
-        pbc_row = state.pbc[uniq_sys_idx].tolist()
-        pbc_tup = (bool(pbc_row[0]), bool(pbc_row[1]), bool(pbc_row[2]))
-        struct = Structure(
-            lattice=Lattice(system_cell, pbc=pbc_tup),
-            species=species,
-            coords=system_positions,
+    for sys_idx, mask in _systems(state):
+        struct = Structure(  # lattice rows are vectors
+            lattice=Lattice(cell[sys_idx].T, pbc=tuple(pbc[sys_idx].tolist())),
+            species=[Element.from_Z(z) for z in atomic_numbers[mask]],
+            coords=positions[mask],
             coords_are_cartesian=True,
         )
-
-        if system_extras_map:
-            for ts_key, pmg_key in system_extras_map.items():
-                if ts_key in state.system_extras:
-                    val = state.system_extras[ts_key][uniq_sys_idx].detach().cpu().numpy()
-                    struct.properties[pmg_key] = val
-
-        if atom_extras_map:
-            for ts_key, pmg_key in atom_extras_map.items():
-                if ts_key in state.atom_extras:
-                    val = state.atom_extras[ts_key][mask].detach().cpu().numpy()
-                    struct.add_site_property(pmg_key, val)
-
+        system_extras, atom_extras = _extras_of_system(
+            state, sys_idx, mask, system_extras_map, atom_extras_map
+        )
+        struct.properties.update(system_extras)
+        for key, val in atom_extras.items():
+            struct.add_site_property(key, val)
         structures.append(struct)
-
     return structures
 
 
@@ -229,34 +267,20 @@ def state_to_phonopy(state: ts.SimState) -> list[PhonopyAtoms]:
     except ImportError:
         raise ImportError("Phonopy is required for state_to_phonopy conversion") from None
 
-    # Convert tensors to numpy arrays on CPU
-    positions = state.positions.detach().cpu().numpy()
-    cell = state.cell.detach().cpu().numpy()  # Shape: (n_systems, 3, 3)
-    atomic_numbers = state.atomic_numbers.detach().cpu().numpy()
-    masses = state.masses.detach().cpu().numpy()
-    system_indices = state.system_idx.detach().cpu().numpy()
+    positions, masses = _numpy(state.positions), _numpy(state.masses)
+    cell, atomic_numbers = _numpy(state.cell), _numpy(state.atomic_numbers)
 
-    phonopy_atoms_list: list[PhonopyAtoms] = []
-    for sys_idx in np.unique(system_indices):
-        mask = system_indices == sys_idx
-        system_positions = positions[mask]
-        system_numbers = atomic_numbers[mask]
-        system_cell = cell[sys_idx].T  # Transpose for Phonopy convention
-
-        # Convert atomic numbers to chemical symbols
-        symbols = [chemical_symbols[z] for z in system_numbers]
-
-        # Note: pbc is not used in the init since it's always assumed to be true
-        # https://github.com/phonopy/phonopy/blob/develop/phonopy/structure/atoms.py#L140
-        phonopy_atoms = PhonopyAtoms(
-            symbols=symbols,
-            positions=system_positions,
-            cell=system_cell,
+    # pbc is not passed since phonopy always assumes it
+    # https://github.com/phonopy/phonopy/blob/develop/phonopy/structure/atoms.py#L140
+    return [
+        PhonopyAtoms(
+            symbols=[chemical_symbols[z] for z in atomic_numbers[mask]],
+            positions=positions[mask],
+            cell=cell[sys_idx].T,  # phonopy cells hold row vectors
             masses=masses[mask],
         )
-        phonopy_atoms_list.append(phonopy_atoms)
-
-    return phonopy_atoms_list
+        for sys_idx, mask in _systems(state)
+    ]
 
 
 @dcite(
@@ -302,62 +326,18 @@ def atoms_to_state(
         raise ImportError("ASE is required for atoms_to_state conversion") from None
 
     atoms_list = [atoms] if isinstance(atoms, Atoms) else atoms
-
-    # Stack all properties in one go
-    positions = torch.tensor(
-        np.concatenate([at.positions for at in atoms_list]), dtype=dtype, device=device
-    )
-    masses = torch.tensor(
-        np.concatenate([at.get_masses() for at in atoms_list]), dtype=dtype, device=device
-    )
-    atomic_numbers = torch.tensor(
-        np.concatenate([at.get_atomic_numbers() for at in atoms_list]),
-        dtype=torch.int,
+    return _batched_state(
+        positions=[at.positions for at in atoms_list],
+        masses=[at.get_masses() for at in atoms_list],
+        atomic_numbers=[at.get_atomic_numbers() for at in atoms_list],
+        cells=[at.cell.array.T for at in atoms_list],  # ASE cells hold row vectors
+        pbc=[at.pbc for at in atoms_list],
         device=device,
-    )
-    cell = torch.tensor(  # Transpose cell from ASE convention to TorchSim convention
-        np.stack([at.cell.array.T for at in atoms_list]), dtype=dtype, device=device
-    )
-
-    # Create system indices using repeat_interleave
-    atoms_per_system = torch.tensor([len(at) for at in atoms_list], device=device)
-    system_idx = torch.repeat_interleave(
-        torch.arange(len(atoms_list), device=device), atoms_per_system
-    )
-
-    pbc = torch.tensor(
-        np.stack([at.pbc for at in atoms_list]), dtype=torch.bool, device=device
-    )
-
-    system_extras: dict[str, torch.Tensor] = {}
-    if system_extras_map:
-        for ts_key, ase_key in system_extras_map.items():
-            vals = [at.info.get(ase_key) for at in atoms_list]
-            non_none = [v for v in vals if v is not None]
-            if len(non_none) == len(vals):
-                system_extras[ts_key] = torch.tensor(
-                    np.array(non_none), dtype=dtype, device=device
-                )
-
-    atom_extras: dict[str, torch.Tensor] = {}
-    if atom_extras_map:
-        for ts_key, ase_key in atom_extras_map.items():
-            arrays = [at.arrays.get(ase_key) for at in atoms_list]
-            non_none = [a for a in arrays if a is not None]
-            if len(non_none) == len(arrays):
-                atom_extras[ts_key] = torch.tensor(
-                    np.concatenate(non_none), dtype=dtype, device=device
-                )
-
-    return ts.SimState(
-        positions=positions,
-        masses=masses,
-        cell=cell,
-        pbc=pbc,
-        atomic_numbers=atomic_numbers,
-        system_idx=system_idx,
-        _system_extras=system_extras,
-        _atom_extras=atom_extras,
+        dtype=dtype,
+        system_props=[at.info for at in atoms_list],
+        atom_props=[at.arrays for at in atoms_list],
+        system_extras_map=system_extras_map,
+        atom_extras_map=atom_extras_map,
     )
 
 
@@ -409,68 +389,23 @@ def structures_to_state(
 
     struct_list = [structure] if isinstance(structure, Structure) else structure
 
-    # Check that structures are not disordered
-    for s in struct_list:
-        if not s.is_ordered:
-            raise ValueError("Disordered structures are not supported")
+    if not all(struct.is_ordered for struct in struct_list):
+        raise ValueError("Disordered structures are not supported")
 
-    # Stack all properties
-    cell = torch.tensor(
-        np.stack([s.lattice.matrix.T for s in struct_list]), dtype=dtype, device=device
-    )
-    positions = torch.tensor(
-        np.concatenate([s.cart_coords for s in struct_list]), dtype=dtype, device=device
-    )
-    masses = torch.tensor(
-        np.concatenate([[site.specie.atomic_mass for site in s] for s in struct_list]),
+    return _batched_state(
+        positions=[struct.cart_coords for struct in struct_list],
+        masses=[[site.specie.atomic_mass for site in struct] for struct in struct_list],
+        atomic_numbers=[
+            [site.specie.number for site in struct] for struct in struct_list
+        ],
+        cells=[struct.lattice.matrix.T for struct in struct_list],
+        pbc=[struct.pbc for struct in struct_list],
+        device=device,
         dtype=dtype,
-        device=device,
-    )
-    atomic_numbers = torch.tensor(
-        np.concatenate([[site.specie.number for site in s] for s in struct_list]),
-        dtype=torch.int,
-        device=device,
-    )
-
-    # Create system indices
-    atoms_per_system = torch.tensor([len(s) for s in struct_list], device=device)
-    system_idx = torch.repeat_interleave(
-        torch.arange(len(struct_list), device=device), atoms_per_system
-    )
-
-    pbc = torch.tensor(
-        np.array([s.pbc for s in struct_list]), dtype=torch.bool, device=device
-    )
-
-    system_extras: dict[str, torch.Tensor] = {}
-    if system_extras_map:
-        for ts_key, pmg_key in system_extras_map.items():
-            vals = [at.properties.get(pmg_key) for at in struct_list]
-            non_none = [v for v in vals if v is not None]
-            if len(non_none) == len(vals):
-                system_extras[ts_key] = torch.tensor(
-                    np.array(non_none), dtype=dtype, device=device
-                )
-
-    atom_extras: dict[str, torch.Tensor] = {}
-    if atom_extras_map:
-        for ts_key, pmg_key in atom_extras_map.items():
-            arrays = [at.site_properties.get(pmg_key) for at in struct_list]
-            non_none = [a for a in arrays if a is not None]
-            if len(non_none) == len(arrays):
-                atom_extras[ts_key] = torch.tensor(
-                    np.concatenate(non_none), dtype=dtype, device=device
-                )
-
-    return ts.SimState(
-        positions=positions,
-        masses=masses,
-        cell=cell,
-        pbc=pbc,
-        atomic_numbers=atomic_numbers,
-        system_idx=system_idx,
-        _system_extras=system_extras,
-        _atom_extras=atom_extras,
+        system_props=[struct.properties for struct in struct_list],
+        atom_props=[struct.site_properties for struct in struct_list],
+        system_extras_map=system_extras_map,
+        atom_extras_map=atom_extras_map,
     )
 
 
@@ -513,50 +448,12 @@ def phonopy_to_state(
     phonopy_atoms_list = (
         [phonopy_atoms] if isinstance(phonopy_atoms, PhonopyAtoms) else phonopy_atoms
     )
-
-    # Stack all properties in one go
-    positions = torch.tensor(
-        np.concatenate([at.positions for at in phonopy_atoms_list]),
+    return _batched_state(
+        positions=[at.positions for at in phonopy_atoms_list],
+        masses=[at.masses for at in phonopy_atoms_list],
+        atomic_numbers=[at.numbers for at in phonopy_atoms_list],
+        cells=[at.cell.T for at in phonopy_atoms_list],
+        pbc=[(True, True, True)] * len(phonopy_atoms_list),  # PhonopyAtoms has no pbc
+        device=device,
         dtype=dtype,
-        device=device,
-    )
-    masses = torch.tensor(
-        np.concatenate([at.masses for at in phonopy_atoms_list]),
-        dtype=dtype,
-        device=device,
-    )
-    atomic_numbers = torch.tensor(
-        np.concatenate([a.numbers for a in phonopy_atoms_list]),
-        dtype=torch.int,
-        device=device,
-    )
-    cell = torch.tensor(
-        np.stack([at.cell.T for at in phonopy_atoms_list]),
-        dtype=dtype,
-        device=device,
-    )
-
-    # Create system indices using repeat_interleave
-    atoms_per_system = torch.tensor(
-        [len(at) for at in phonopy_atoms_list],
-        device=device,
-    )
-    system_idx = torch.repeat_interleave(
-        torch.arange(len(phonopy_atoms_list), device=device), atoms_per_system
-    )
-
-    """
-    NOTE: PhonopyAtoms does not have pbc attribute for Supercells assume True
-    Verify consistent pbc
-    if not all(all(at.pbc) == all(phonopy_atoms_lst[0].pbc) for at in phonopy_atoms_lst):
-        raise ValueError("All systems must have the same periodic boundary conditions")
-    """
-
-    return ts.SimState(
-        positions=positions,
-        masses=masses,
-        cell=cell,
-        pbc=True,
-        atomic_numbers=atomic_numbers,
-        system_idx=system_idx,
     )

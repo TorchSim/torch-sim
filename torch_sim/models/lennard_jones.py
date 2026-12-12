@@ -1,13 +1,4 @@
-"""Lennard-Jones 12-6 potential model.
-
-Thin wrapper around :class:`~torch_sim.models.pair_potential.PairPotentialModel` with
-the :func:`lennard_jones_pair` energy function baked in.
-
-Example::
-
-    model = LennardJonesModel(sigma=3.405, epsilon=0.0104, cutoff=8.5)
-    results = model(sim_state)
-"""
+"""Lennard-Jones 12-6 potential model."""
 
 from __future__ import annotations
 
@@ -24,6 +15,7 @@ def lennard_jones_pair(
     dr: torch.Tensor,
     zi: torch.Tensor,  # noqa: ARG001
     zj: torch.Tensor,  # noqa: ARG001
+    *,
     sigma: torch.Tensor | float = 1.0,
     epsilon: torch.Tensor | float = 1.0,
 ) -> torch.Tensor:
@@ -41,7 +33,8 @@ def lennard_jones_pair(
     Returns:
         Pair energies, shape [n_pairs].
     """
-    idr6 = (sigma / dr).pow(6)
+    # coincident atoms get zero energy, computed at dr=1 to keep its gradient finite
+    idr6 = (sigma / torch.where(dr > 0, dr, torch.ones_like(dr))).pow(6)
     idr12 = idr6 * idr6
     energy = 4.0 * epsilon * (idr12 - idr6)
     return torch.where(dr > 0, energy, torch.zeros_like(energy))
@@ -49,6 +42,9 @@ def lennard_jones_pair(
 
 def lennard_jones_pair_force(
     dr: torch.Tensor,
+    zi: torch.Tensor,  # noqa: ARG001
+    zj: torch.Tensor,  # noqa: ARG001
+    *,
     sigma: torch.Tensor | float = 1.0,
     epsilon: torch.Tensor | float = 1.0,
 ) -> torch.Tensor:
@@ -58,6 +54,8 @@ def lennard_jones_pair_force(
 
     Args:
         dr: Pairwise distances, shape [n_pairs].
+        zi: Atomic numbers of first atoms (unused, for interface compatibility).
+        zj: Atomic numbers of second atoms (unused, for interface compatibility).
         sigma: Length scale. Defaults to 1.0.
         epsilon: Energy scale. Defaults to 1.0.
 
@@ -74,7 +72,7 @@ def lennard_jones_pair_force(
 class LennardJonesModel(PairPotentialModel):
     """Lennard-Jones 12-6 pair potential model.
 
-    Convenience subclass that fixes the pair function to :func:`lj_pair` so the
+    Convenience subclass that fixes the pair function to :func:`lennard_jones_pair` so the
     caller only needs to supply ``sigma`` and ``epsilon``.
 
     Example::
@@ -110,7 +108,7 @@ class LennardJonesModel(PairPotentialModel):
             sigma: Length scale parameter. Defaults to 1.0.
             epsilon: Energy scale parameter. Defaults to 1.0.
             device: Device for computations. Defaults to CPU.
-            dtype: Floating-point dtype. Defaults to torch.float32.
+            dtype: Floating-point dtype. Defaults to torch.float64.
             compute_forces: Whether to compute atomic forces. Defaults to True.
             compute_stress: Whether to compute the stress tensor. Defaults to False.
             per_atom_energies: Whether to return per-atom energies. Defaults to False.
@@ -135,7 +133,3 @@ class LennardJonesModel(PairPotentialModel):
             reduce_to_half_list=True,
             retain_graph=retain_graph,
         )
-
-
-# Keep old name as alias for backward compatibility
-UnbatchedLennardJonesModel = LennardJonesModel

@@ -31,7 +31,6 @@ from ase.build import bulk
 from mace.calculators.foundations_models import mace_mp
 
 import torch_sim as ts
-from torch_sim.elastic import get_bravais_type
 from torch_sim.models.mace import MaceModel
 
 
@@ -60,37 +59,29 @@ mace_model = MaceModel(model=mace, device=device, dtype=dtype, compute_forces=Tr
 fmax = 0.05  # force convergence threshold in eV/Å
 prng = np.random.Generator(np.random.PCG64(seed=42))
 
+
+def rattled(atoms):
+    atoms.positions += 0.1 * prng.normal(size=atoms.positions.shape)
+    return atoms
+
+
 # %% [markdown]
 """
 Outside of CI we relax 100 initial structures from the WBM dataset (via
-`matbench-discovery`), falling back to rattled aluminum supercells if that package is
-missing. The smoke test uses one rattled Al cell and one rattled Fe supercell.
+`matbench-discovery`). The smoke test uses one rattled Al cell and one rattled Fe
+supercell.
 """
 
 # %%
-if not SMOKE_TEST:
-    try:
-        from matbench_discovery.data import DataFiles, ase_atoms_from_zip
-
-        n_structures_to_relax = 100
-        ase_atoms_list = ase_atoms_from_zip(
-            DataFiles.wbm_initial_atoms.path, limit=n_structures_to_relax
-        )
-    except ImportError:
-        print("matbench_discovery not available, using synthetic structures")
-        n_structures_to_relax = 10
-        ase_atoms_list = []
-        for _ in range(n_structures_to_relax):
-            atoms = bulk("Al", "fcc", a=4.05).repeat((2, 2, 2))
-            atoms.positions += 0.1 * prng.normal(size=atoms.positions.shape)
-            ase_atoms_list.append(atoms)
+if SMOKE_TEST:
+    ase_atoms_list = [
+        rattled(bulk("Al", "fcc", a=4.05)),
+        rattled(bulk("Fe", "bcc", a=2.86).repeat((2, 2, 2))),
+    ]
 else:
-    n_structures_to_relax = 2
-    al_atoms = bulk("Al", "fcc", a=4.05)
-    al_atoms.positions += 0.1 * prng.normal(size=al_atoms.positions.shape)
-    fe_atoms = bulk("Fe", "bcc", a=2.86).repeat((2, 2, 2))
-    fe_atoms.positions += 0.1 * prng.normal(size=fe_atoms.positions.shape)
-    ase_atoms_list = [al_atoms, fe_atoms]
+    from matbench_discovery.data import DataFiles, ase_atoms_from_zip
+
+    ase_atoms_list = ase_atoms_from_zip(DataFiles.wbm_initial_atoms.path, limit=100)
 
 print(f"Relaxing {len(ase_atoms_list):,} structures")
 
@@ -98,7 +89,11 @@ print(f"Relaxing {len(ase_atoms_list):,} structures")
 """
 We initialize FIRE with a Frechet cell filter for all structures, then hand the state
 to the autobatcher. `max_memory_scaler` caps the batch size; leaving it as `None`
-lets TorchSim estimate the limit from available GPU memory.
+lets TorchSim estimate the limit from available GPU memory. A CPU has no such limit
+to probe, so there we allow batches four times the size of the largest structure.
+Since the cell relaxes too, the convergence check
+includes the cell forces: a symmetric crystal at the wrong volume has zero atomic
+forces.
 """
 
 # %%
@@ -108,12 +103,18 @@ fire_states = ts.fire_init(
     cell_filter=ts.CellFilter.frechet,
 )
 
-batcher = ts.autobatching.InFlightAutoBatcher(
+memory_scalers = ts.autobatching.calculate_memory_scalers(
+    fire_states, "n_atoms_x_density"
+)
+batcher = ts.InFlightAutoBatcher(
     model=mace_model,
     memory_scales_with="n_atoms_x_density",
-    max_memory_scaler=1000 if SMOKE_TEST else None,
+    max_memory_scaler=None if device.type == "cuda" else 4 * max(memory_scalers),
+    max_iterations=100,  # give up on a structure after 1000 FIRE steps
 )
-converge_max_force = ts.runners.generate_force_convergence_fn(force_tol=fmax)
+converge_max_force = ts.generate_force_convergence_fn(
+    force_tol=fmax, include_cell_forces=True
+)
 
 # %% [markdown]
 """
@@ -179,14 +180,12 @@ model = MaceModel(
     enable_cueq=False,
 )
 
-struct = bulk("Cu", "fcc", a=3.58, cubic=True).repeat((2, 2, 2))
+struct = bulk("Cu", "fcc", a=3.58, cubic=True).repeat(1 if SMOKE_TEST else 2)
 
 # %%
 fmax = 1e-3
 state = ts.io.atoms_to_state(atoms=struct, device=device, dtype=dtype_elastic)
-state = ts.fire_init(
-    state=state, model=model, scalar_pressure=0.0, cell_filter=ts.CellFilter.frechet
-)
+state = ts.fire_init(state=state, model=model, cell_filter=ts.CellFilter.frechet)
 
 unit_conv = ts.units.UnitConversion
 for step in range(300):
@@ -214,7 +213,7 @@ Voigt notation per system of the state, converted here from eV/Å³ to GPa.
 """
 
 # %%
-bravais_type = get_bravais_type(state)
+bravais_type = ts.elastic.get_bravais_type(state)
 print(f"Bravais lattice type: {bravais_type}")
 
 elastic_tensors = ts.elastic.calculate_elastic_tensor(
@@ -222,9 +221,10 @@ elastic_tensors = ts.elastic.calculate_elastic_tensor(
 )
 elastic_tensor = elastic_tensors[0] * unit_conv.eV_per_Ang3_to_GPa
 
-elastic_tensor_np = elastic_tensor.detach().cpu().numpy()
 print("Elastic tensor (GPa):")
-print("\n".join("  ".join(f"{val:10.4f}" for val in row) for row in elastic_tensor_np))
+print(
+    "\n".join("  ".join(f"{val:10.4f}" for val in row) for row in elastic_tensor.tolist())
+)
 
 # %% [markdown]
 """

@@ -14,9 +14,7 @@ import torch_sim as ts
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from ase.atoms import Atoms
-from tests.conftest import DEVICE, MACE_WARNINGS, ignore_import_warnings
+from tests.conftest import DEVICE, DTYPE, MACE_WARNINGS, ignore_import_warnings
 from tests.models.conftest import (
     make_model_calculator_consistency_test,
     make_validate_model_outputs_test,
@@ -42,21 +40,12 @@ pytestmark = [
     *warning_marks,
 ]
 
-DTYPE = torch.float64
 MAX_RETRIES = 3
 RETRY_DELAY = 45 + random.randint(0, 15)  # noqa: S311
 
 
 def _download_with_retry(fn: Callable, **kwargs: Any) -> Any:
-    """Retry until the function returns a value or the maximum number of retries
-    is reached.
-
-    Args:
-        fn: The function to retry.
-        **kwargs: The arguments to pass to the function.
-    Returns:
-        The value returned by the function.
-    """
+    """Call ``fn(**kwargs)``, retrying with growing delays on download errors."""
     for attempt in range(MAX_RETRIES):
         try:
             return fn(**kwargs)
@@ -109,26 +98,37 @@ test_mace_consistency = make_model_calculator_consistency_test(
     model_fixture_name="ts_mace_model",
     calculator_fixture_name="ase_mace_calculator",
     sim_state_names=tuple(SIMSTATE_BULK_GENERATORS.keys()),
-    dtype=DTYPE,
 )
 
 test_mace_model_outputs = make_validate_model_outputs_test(
-    model_fixture_name="ts_mace_model", device=DEVICE, dtype=DTYPE
+    model_fixture_name="ts_mace_model"
 )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    ("raw_model_name", "state_name"),
+    [("raw_mace_mp", "si_sim_state"), ("raw_mace_off", "benzene_sim_state")],
+)
 def test_mace_dtype_working(
-    si_atoms: Atoms, raw_mace_mp: torch.nn.Module, dtype: torch.dtype
+    raw_model_name: str,
+    state_name: str,
+    dtype: torch.dtype,
+    request: pytest.FixtureRequest,
 ) -> None:
+    """MaceModel returns finite float32 and float64 outputs of the requested dtype."""
     model = MaceModel(
-        model=raw_mace_mp,
+        model=request.getfixturevalue(raw_model_name),
         device=DEVICE,
         dtype=dtype,
         compute_forces=True,
     )
-    state = ts.io.atoms_to_state([si_atoms], DEVICE, dtype)
-    model.forward(state)
+    state = request.getfixturevalue(state_name).to(DEVICE, dtype)
+    output = model.forward(state)
+    assert output["energy"].dtype == output["forces"].dtype == dtype
+    assert output["forces"].shape == state.positions.shape
+    assert torch.isfinite(output["energy"]).all()
+    assert torch.isfinite(output["forces"]).all()
 
 
 @pytest.fixture
@@ -156,33 +156,12 @@ test_mace_off_consistency = make_model_calculator_consistency_test(
     model_fixture_name="ts_mace_off_model",
     calculator_fixture_name="ase_mace_off_calculator",
     sim_state_names=tuple(SIMSTATE_MOLECULE_GENERATORS.keys()),
-    dtype=DTYPE,
 )
-
-
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_mace_off_dtype_working(
-    benzene_sim_state: ts.SimState,
-    raw_mace_off: torch.nn.Module,
-    dtype: torch.dtype,
-) -> None:
-    model = MaceModel(
-        model=raw_mace_off,
-        device=DEVICE,
-        dtype=dtype,
-        compute_forces=True,
-    )
-    model.forward(benzene_sim_state.to(DEVICE, dtype))
 
 
 @pytest.mark.parametrize(
     ("charge", "spin"),
-    [
-        (0.0, 0.0),
-        (1.0, 1.0),
-        (-1.0, 0.0),
-        (0.0, 2.0),
-    ],
+    [(0.0, 0.0), (1.0, 1.0), (-1.0, 0.0), (0.0, 2.0)],
 )
 def test_mace_charge_spin(
     benzene_sim_state: ts.SimState,
@@ -217,6 +196,4 @@ def test_mace_charge_spin(
     result = model.forward(benzene_sim_state)
     assert "energy" in result
     assert result["energy"].shape == (1,)
-    if model.compute_forces:
-        assert "forces" in result
-        assert result["forces"].shape == benzene_sim_state.positions.shape
+    assert result["forces"].shape == benzene_sim_state.positions.shape

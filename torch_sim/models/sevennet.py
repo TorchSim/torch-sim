@@ -7,33 +7,18 @@ References:
     - SevenNet Models Package: https://github.com/MDIL-SNU/SevenNet
 """
 
-import traceback
-import warnings
-from typing import Any
+from torch_sim.models.interface import _ImportFailedModel, _warn_import_failure
 
 
 try:
     from sevenn.torchsim import SevenNetModel
-
 except ImportError as exc:
-    warnings.warn(f"SevenNet import failed: {traceback.format_exc()}", stacklevel=2)
+    _warn_import_failure("SevenNet")
 
-    from torch_sim.models.interface import ModelInterface
+    class SevenNetModel(_ImportFailedModel):
+        """Placeholder that raises the SevenNet ImportError when used."""
 
-    class SevenNetModel(ModelInterface):
-        """Dummy SevenNet model wrapper for torch-sim to enable safe imports.
-
-        NOTE: This class is a placeholder when `sevenn` is not installed.
-        It raises an ImportError if accessed.
-        """
-
-        def __init__(self, *_args: Any, _err: ImportError = exc, **_kwargs: Any) -> None:
-            """Dummy init for type checking."""
-            raise _err
-
-        def forward(self, *_args: Any, **_kwargs: Any) -> Any:
-            """Unreachable — __init__ always raises."""
-            raise NotImplementedError
+        import_error = exc
 
 
 __all__ = ["SevenNetModel"]
