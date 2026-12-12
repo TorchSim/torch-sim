@@ -70,6 +70,10 @@ def test_wall_negligible_inside_and_restoring_outside() -> None:
     """Atoms well inside feel nothing; atoms outside are pulled back to the center."""
     state = _states("CH3CH2OH")
     wall = LogFermiWallModel(radius=10.0, k_wall=0.5, beta=20.0, device=DEVICE)
+    atom = _states("H")
+    output = wall(atom)
+    atom.store_model_extras(output)
+    assert atom.system_extras["log_fermi_wall_energy"] is output["energy"]
     inside = wall(state)
     # beta * (r - radius) <= -150 for every atom, so exp(-150) bounds the energy
     assert inside["energy"].item() < 1e-60
@@ -341,6 +345,8 @@ def test_rmsd_rejects_bad_masks_batches_and_settings() -> None:
         "energy_floor",
         "charge",
         "partial_charges",
+        "loxodynamics_cv",
+        "loxodynamics_wall_energy",
     ],
 )
 def test_reserved_bias_label(label: str) -> None:

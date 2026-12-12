@@ -336,7 +336,9 @@ def test_run_loxodynamics_reports_like_integrate(
         "filenames": filename,
         "state_frequency": 10,
         # wall extras exist from step 0 on, NaN before the first wall
-        "prop_calculators": {1: {"cv": lambda state: state.loxodynamics_cv}},
+        "prop_calculators": {
+            1: {"cv": lambda state: state.system_extras["loxodynamics_cv"]}
+        },
     }
     trajectory_reporter = (
         reporter_kwargs if as_dict else TrajectoryReporter(**reporter_kwargs)
@@ -383,9 +385,14 @@ def test_run_loxodynamics_reports_like_integrate(
     first = 24 if single_atom else 11
     assert np.isnan(cv[:first]).all()
     assert np.isfinite(cv[first:]).all()
-    assert cv[-1] == result.final_state.loxodynamics_cv.item()
-    assert not result.final_state.positions.requires_grad
-    assert not result.final_state.energy.requires_grad
+    final = result.final_state
+    assert cv.dtype == np.float32
+    assert cv[-1] == np.float32(final.loxodynamics_cv.item())
+    for key in ("loxodynamics_cv", "loxodynamics_wall_energy"):
+        assert key not in final.atom_extras
+        assert final.system_extras[key].isfinite().all()
+    assert not final.positions.requires_grad
+    assert not final.energy.requires_grad
 
 
 @pytest.mark.parametrize(

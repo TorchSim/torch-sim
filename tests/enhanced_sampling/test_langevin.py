@@ -17,11 +17,15 @@ from torch_sim.integrators.nvt import nvt_langevin_init
 
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
 @pytest.mark.parametrize("start", ["sim_state", "stale_md_state", "ase_atoms"])
-@pytest.mark.parametrize("runner", ["bxd_langevin", "loxodynamics"])
+@pytest.mark.parametrize(
+    ("runner", "stride"),
+    [("bxd_langevin", 1), ("loxodynamics", 1), ("loxodynamics", 6), ("loxodynamics", 13)],
+)
 def test_unbiased_steps_match_integrate(
     water_state: ts.SimState,
     reporter: RecordingReporter,
     runner: str,
+    stride: int,
     dtype: torch.dtype,
     start: str,
 ) -> None:
@@ -59,11 +63,15 @@ def test_unbiased_steps_match_integrate(
             PairDistanceDescriptor(torch.tensor([[0, 1], [0, 2], [1, 2]], device=DEVICE)),
             n_steps=12,
             segment_steps=12,
+            sample_stride=stride,
+            global_buffer_capacity=max(1, 12 // stride),
             kappa=1.0,
             skewencoder_config=SkewencoderConfig(input_dim=3, hidden_dims=(4,)),
             trajectory_reporter=reporter,
             **settings,
         )
+        assert not returned.iterations
+        assert returned.global_descriptors.shape == (12 // stride, 3)
         returned = returned.final_state
     # the caller's state is copied, not advanced or reseeded
     assert torch.equal(water_state.positions, input_state.positions)

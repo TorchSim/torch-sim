@@ -61,6 +61,10 @@ class SystemExtras(StrEnum):
     EXTERNAL_H_FIELD = "external_H_field"
     MAGNETIC_SUSCEPTIBILITY = "magnetic_susceptibility"
     TOTAL_MAGNETIZATION = "total_magnetization"
+    LOG_FERMI_WALL_ENERGY = "log_fermi_wall_energy"
+    RMSD_BIAS_ENERGY = "rmsd_bias_energy"
+    LOXODYNAMICS_WALL_ENERGY = "loxodynamics_wall_energy"
+    LOXODYNAMICS_CV = "loxodynamics_cv"
 
 
 class BravaisType(StrEnum):

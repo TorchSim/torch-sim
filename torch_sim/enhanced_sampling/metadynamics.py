@@ -51,6 +51,7 @@ _RESERVED = {
 class _BiasModel(ModelInterface):
     """Bias with analytic forces, a labeled energy and no stress."""
 
+    _default_label: str
     _compute_forces, _compute_stress = True, False
     _memory_scales_with = "n_atoms"
 
@@ -61,7 +62,7 @@ class _BiasModel(ModelInterface):
         if (
             not label
             or label.startswith("_")
-            or label in _RESERVED
+            or (label in _RESERVED and label != self._default_label)
             or hasattr(BoxedMDState, label)
         ):
             raise ValueError(f"Reserved energy_label {label!r}")
@@ -94,6 +95,8 @@ class LogFermiWallModel(_BiasModel):
         dtype: Floating-point dtype. Defaults to torch.float64.
     """
 
+    _default_label = SystemExtras.LOG_FERMI_WALL_ENERGY.value
+
     def __init__(
         self,
         radius: float | Sequence[float] | torch.Tensor,
@@ -101,7 +104,7 @@ class LogFermiWallModel(_BiasModel):
         k_wall: float | Sequence[float] | torch.Tensor,
         beta: float | Sequence[float] | torch.Tensor,
         center: torch.Tensor | Sequence[float] | Sequence[Sequence[float]] | None = None,
-        energy_label: str = "log_fermi_wall_energy",
+        energy_label: str = _default_label,
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
     ) -> None:
@@ -245,6 +248,7 @@ class RMSDBiasModel(_BiasModel):
     """
 
     requires_fixed_batch = True
+    _default_label = SystemExtras.RMSD_BIAS_ENERGY.value
     refs: torch.Tensor | None
     _last_positions: torch.Tensor | None
     _layout: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
@@ -257,7 +261,7 @@ class RMSDBiasModel(_BiasModel):
         n_refs: int = 10,
         update_interval: int | None,
         atom_mask: torch.Tensor | None = None,
-        energy_label: str = "rmsd_bias_energy",
+        energy_label: str = _default_label,
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
     ) -> None:

@@ -39,6 +39,7 @@ from torch_sim.runners import (
 )
 from torch_sim.state import detach_state_graph
 from torch_sim.trajectory import TrajectoryReporter
+from torch_sim.typing import SystemExtras
 from torch_sim.units import UnitSystem
 
 
@@ -48,8 +49,6 @@ if TYPE_CHECKING:
     from torch_sim.integrators.md import MDState
     from torch_sim.state import SimState
     from torch_sim.typing import StateLike
-
-_WALL_ENERGY_LABEL = "loxodynamics_wall_energy"
 
 
 class PairDistanceDescriptor(torch.nn.Module):
@@ -108,6 +107,8 @@ class LoxodynamicsWallModel(_BiasModel):
             Defaults to "loxodynamics_wall_energy".
     """
 
+    _default_label = SystemExtras.LOXODYNAMICS_WALL_ENERGY.value
+
     def __init__(
         self,
         skewencoder: Skewencoder,
@@ -120,7 +121,7 @@ class LoxodynamicsWallModel(_BiasModel):
         offset: float,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
-        energy_label: str = _WALL_ENERGY_LABEL,
+        energy_label: str = _default_label,
     ) -> None:
         """Build the wall from a trained encoder and latent statistics."""
         param = next(skewencoder.parameters())
@@ -146,8 +147,6 @@ class LoxodynamicsWallModel(_BiasModel):
         self.sign = 1.0 if skewness >= 0 else -1.0
         self.kappa = kappa
         self.offset = offset
-        if energy_label == "loxodynamics_cv":
-            raise ValueError("Reserved energy_label 'loxodynamics_cv'")
 
     @ModelInterface.dtype.getter
     def dtype(self) -> torch.dtype:
@@ -179,7 +178,7 @@ class LoxodynamicsWallModel(_BiasModel):
             "energy": energy,
             "forces": -grad,
             self.energy_label: energy,
-            "loxodynamics_cv": latent,
+            SystemExtras.LOXODYNAMICS_CV.value: latent,
         }
 
 
@@ -221,13 +220,15 @@ def _check_budget(**counts: int) -> None:
     if bad := {key: val for key, val in counts.items() if val < 1}:
         raise ValueError(f"must be >= 1: {bad}")
     n_steps, n_initial = counts["n_steps"], counts["initial_unbiased_steps"]
+    if n_steps < n_initial:
+        raise ValueError(f"{n_steps=} is shorter than the unbiased segment ({n_initial})")
+    if n_steps == n_initial:
+        return  # No wall to train.
     if counts["global_buffer_capacity"] < MIN_SKEWNESS_SAMPLES:
         raise ValueError(
             f"global_buffer_capacity={counts['global_buffer_capacity']} must hold at "
             f"least {MIN_SKEWNESS_SAMPLES} samples"
         )
-    if n_steps < n_initial:
-        raise ValueError(f"{n_steps=} is shorter than the unbiased segment ({n_initial})")
     segment = counts["segment_steps"]
     shortest = min(n_initial, segment) if n_steps > n_initial + segment else n_initial
     n_samples = shortest // counts["sample_stride"]
@@ -394,12 +395,8 @@ def run_loxodynamics(  # noqa: C901, PLR0915
         if skewencoder_config.input_dim != n_desc:
             raise ValueError(f"{skewencoder_config.input_dim=} != {n_desc} descriptors")
         # reporters can read the wall's extras from step 0 on; NaN marks "no wall yet"
-        state.store_model_extras(
-            {
-                key: torch.full_like(state.energy, torch.nan)
-                for key in (_WALL_ENERGY_LABEL, "loxodynamics_cv")
-            }
-        )
+        for key in (SystemExtras.LOXODYNAMICS_WALL_ENERGY, SystemExtras.LOXODYNAMICS_CV):
+            state.system_extras[key.value] = torch.full_like(state.energy, torch.nan)
         if isinstance(trajectory_reporter, dict):
             reporter = stack.enter_context(
                 _configure_reporter(
@@ -480,6 +477,10 @@ def run_loxodynamics(  # noqa: C901, PLR0915
     return LoxodynamicsResult(
         final_state=state,
         iterations=iterations,
-        global_descriptors=torch.stack(list(global_samples)),
+        global_descriptors=(
+            torch.stack(list(global_samples))
+            if global_samples
+            else sample.new_empty((0, n_desc))
+        ),
         skewencoder=skewencoder,
     )
