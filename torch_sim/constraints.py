@@ -492,10 +492,12 @@ class FixCom(SystemConstraint):
     - Adjusting forces to remove net force
     - Removing 3 degrees of freedom (center of mass translation)
 
-    The constraint is applied to all atoms in the system.
+    The constraint is applied to all atoms in the system. Like ASE's ``FixCom`` it
+    keeps no reference position: every constrained position update leaves the center
+    of mass where the state's current positions have it. A cell change that scales
+    the atoms, as cell filters and the C-rescale barostats make, therefore carries
+    the center of mass along at constant fractional coordinates.
     """
-
-    coms: torch.Tensor | None = None
 
     def get_removed_dof(self, state: SimState) -> torch.Tensor:
         """Fixing the center of mass removes 3 degrees of freedom per system."""
@@ -512,7 +514,7 @@ class FixCom(SystemConstraint):
         return rows
 
     def adjust_positions(self, state: SimState, new_positions: torch.Tensor) -> None:
-        """Adjust positions to maintain center of mass position.
+        """Shift the new positions to the center of mass of the state's positions.
 
         Args:
             state: Current simulation state
@@ -520,12 +522,11 @@ class FixCom(SystemConstraint):
         """
         masses = state.masses.unsqueeze(-1)
         by_system = (state.system_idx, state.n_systems)
-        system_mass = _sum_per_system(masses, *by_system)
-        if self.coms is None:
-            mass_moment = _sum_per_system(masses * state.positions, *by_system)
-            self.coms = mass_moment / system_mass
-        new_com = _sum_per_system(masses * new_positions, *by_system) / system_mass
-        new_positions += self._constrained_rows(self.coms - new_com)[state.system_idx]
+        mass_moment = _sum_per_system(
+            masses * (state.positions - new_positions), *by_system
+        )
+        com_shift = mass_moment / _sum_per_system(masses, *by_system)
+        new_positions += self._constrained_rows(com_shift)[state.system_idx]
 
     def adjust_momenta(self, state: SimState, momenta: torch.Tensor) -> None:
         """Remove center of mass velocity from momenta.
@@ -559,17 +560,6 @@ class FixCom(SystemConstraint):
     def __repr__(self) -> str:
         """String representation of the constraint."""
         return f"FixCom(system_idx={self.system_idx})"
-
-    def to(
-        self,
-        device: torch.device | None = None,
-        dtype: torch.dtype | None = None,
-    ) -> Self:
-        """Return a copy with tensors moved to *device*/*dtype*."""
-        new = type(self)(self.system_idx.to(device=device))
-        if self.coms is not None:
-            new.coms = self.coms.to(device=device, dtype=dtype)
-        return new
 
 
 def count_degrees_of_freedom(

@@ -15,12 +15,19 @@ from ase.build.bulk import bulk
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
 from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
-from torch_sim.integrators.md import MDState, NoseHooverChain, TimeArg
+from torch_sim.integrators.md import (
+    MDState,
+    NoseHooverChain,
+    PerSystemPressureVectorArg,
+    TimeArg,
+)
 from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.models.pair_potential import PairPotentialModel
 from torch_sim.properties.correlations import VelocityAutoCorrelation
-from torch_sim.runners import _unit_kwargs
+from torch_sim.runners import _prepare_batch_kwargs, _unit_kwargs
 from torch_sim.state import SimState
 from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
+from torch_sim.typing import PerSystemArg, ScopeAnnotation, scope_from_annotation
 
 
 if TYPE_CHECKING:
@@ -100,7 +107,7 @@ def test_integrate_converts_init_kwarg(
         n_steps=1,
         temperature=100.0,
         timestep=0.002,
-        init_kwargs={"tau": tau},
+        tau=tau,
     )
     expected = tau * ts.units.MetalUnits.time
     assert torch.allclose(final.chain.tau, torch.full_like(final.chain.tau, expected))
@@ -183,7 +190,6 @@ def test_integrate_double_nvt_multiple_temperatures(
         integrator=ts.Integrator.nvt_langevin,
         n_steps=n_steps,
         timestep=0.001,  # ps
-        init_kwargs={},
     )
     batcher = ts.autobatching.BinningAutoBatcher(
         model=lj_model,
@@ -197,6 +203,8 @@ def test_integrate_double_nvt_multiple_temperatures(
     # (n_systems, n_steps) is the wrong way around
     with pytest.raises(ValueError, match="first dimension must be n_steps"):
         integrate(temperature=temperatures.T, autobatcher=batcher)
+    with pytest.raises(ValueError, match="second dimension"):
+        integrate(temperature=torch.ones(n_steps, 3), autobatcher=batcher)
     # even without steps, the state is initialized at a temperature
     with pytest.raises(ValueError, match="Temperature must not be empty"):
         integrate(temperature=temperatures[:0], n_steps=0)
@@ -221,6 +229,11 @@ def test_integrate_double_nvt_multiple_temperatures(
         (temps, False, per_system),
         (temps.expand(2, 2), False, per_system),
         (schedule, False, [(n_ar + n_si, row) for row in schedule.tolist()]),
+        (
+            schedule[:, :1],
+            one_per_batch,
+            [(n_ar, [100.0]), (n_ar, [300.0]), (n_si, [100.0]), (n_si, [300.0])],
+        ),
         # each batch steps through its own system's column of the schedule
         (
             schedule,
@@ -290,17 +303,19 @@ DETERMINISTIC_INTEGRATORS = (
 
 
 @pytest.mark.parametrize(
-    ("integrator", "autobatched"),
+    ("integrator", "autobatched", "final_temperature"),
     [
-        *((integrator, False) for integrator in ts.Integrator),
+        *((integrator, False, 80) for integrator in ts.Integrator),
+        *((integrator, False, 120) for integrator in DETERMINISTIC_INTEGRATORS),
         # an autobatcher seeds its later batches anew on every call, so there only
         # integrators that draw no noise continue the same run
-        *((integrator, True) for integrator in DETERMINISTIC_INTEGRATORS),
+        *((integrator, True, 80) for integrator in DETERMINISTIC_INTEGRATORS),
     ],
 )
 def test_integrate_continues_its_own_state(
     integrator: ts.Integrator,
     autobatched: bool,  # noqa: FBT001
+    final_temperature: int,
     ar_double_sim_state: SimState,
     lj_model: LennardJonesModel,
 ) -> None:
@@ -316,16 +331,16 @@ def test_integrate_continues_its_own_state(
         {"external_pressure": 0.0} if integrator.startswith("npt") else {}
     )
 
-    def run(*chunks: int) -> SimState:
+    def run(*chunks: tuple[int, int | list[int]]) -> SimState:
         state = ar_double_sim_state.clone()
         state.rng = 0
-        for n_steps in chunks:
+        for n_steps, temperature in chunks:
             state = ts.integrate(
                 state,
                 lj_model,
                 integrator=integrator,
                 n_steps=n_steps,
-                temperature=80,
+                temperature=temperature,
                 timestep=0.002,
                 autobatcher=one_system_per_batch if autobatched else False,
                 **step_kwargs,
@@ -341,19 +356,391 @@ def test_integrate_continues_its_own_state(
                     tensors[f"{name}.{field}"] = tensor
         return tensors
 
-    resumed, uninterrupted = float_tensors(run(10, 10)), float_tensors(run(20))
+    resumed = float_tensors(run((10, 80), (10, final_temperature)))
+    schedule = 80 if final_temperature == 80 else [80] * 10 + [final_temperature] * 10
+    uninterrupted = float_tensors(run((20, schedule)))
     assert {"positions.", "momenta.", "cell."} <= resumed.keys() == uninterrupted.keys()
     for name, expected in uninterrupted.items():
-        # not bit-identical: a momentum-conserving integrator removes the center-of-mass
-        # momentum again when it continues, which costs round-off (relative 1e-14
-        # after 100 steps). A thermostat or barostat that restarts is off by 1e-3.
+        # Refreshing model outputs must preserve the dynamic state exactly.
+        assert torch.equal(resumed[name], expected), name
+
+
+def test_integrate_refreshes_forces_on_resume(
+    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel
+) -> None:
+    """The first half kick after editing a resumed state uses the current forces."""
+    state = ts.nve_init(ar_supercell_sim_state, lj_model, kT=0.01)
+    state.positions[0, 0] += 0.4
+    expected = state.clone()
+    expected.forces = lj_model(expected)["forces"]
+    ts.nve_step(expected, lj_model, dt=0.002 * ts.units.MetalUnits.time)
+    actual = ts.integrate(
+        state,
+        lj_model,
+        integrator=ts.Integrator.nve,
+        n_steps=1,
+        temperature=80,
+        timestep=0.002,
+    )
+    assert torch.equal(actual.positions, expected.positions)
+    assert torch.equal(actual.momenta, expected.momenta)
+
+
+def test_integrate_resume_keeps_init_settings_and_rejects_new_ones(
+    ar_double_sim_state: SimState, lj_model: LennardJonesModel
+) -> None:
+    """A resumed state keeps its init settings, takes new step settings, and raises
+    for init settings, which used to reset omitted ones to their defaults."""
+    kwargs: dict[str, Any] = {
+        "integrator": ts.Integrator.npt_langevin_isotropic,
+        "n_steps": 2,
+        "temperature": 80,
+        "timestep": 0.002,
+    }
+    first = ts.integrate(
+        ar_double_sim_state, lj_model, alpha=7.0, external_pressure=0.0, **kwargs
+    )
+    expected_alpha = torch.full_like(first.alpha, 7.0 / ts.units.MetalUnits.time)
+    torch.testing.assert_close(first.alpha, expected_alpha, rtol=1e-15, atol=0)
+    resumed = ts.integrate(first, lj_model, external_pressure=1.0, **kwargs)
+    assert torch.equal(resumed.alpha, first.alpha)
+    with pytest.raises(ValueError, match=r"so \['alpha'\] can't be applied to it"):
+        ts.integrate(first, lj_model, alpha=7.0, external_pressure=0.0, **kwargs)
+    # another integrator's state starts a new run with the given settings
+    nve_state = ts.integrate(
+        ar_double_sim_state,
+        lj_model,
+        integrator=ts.Integrator.nve,
+        n_steps=2,
+        temperature=80,
+        timestep=0.002,
+    )
+    restarted = ts.integrate(
+        nve_state, lj_model, alpha=3.0, external_pressure=0.0, **kwargs
+    )
+    expected_alpha = torch.full_like(first.alpha, 3.0 / ts.units.MetalUnits.time)
+    torch.testing.assert_close(restarted.alpha, expected_alpha, rtol=1e-15, atol=0)
+    # only the exact state type resumes: an NVEState is an MDState subclass, so
+    # nvt_langevin, whose init builds a plain MDState, initializes it
+    langevin = ts.integrate(
+        nve_state,
+        lj_model,
+        integrator=ts.Integrator.nvt_langevin,
+        n_steps=1,
+        temperature=80,
+        timestep=0.002,
+    )
+    assert type(langevin) is MDState
+    nose = ts.nvt_nose_hoover_init(ar_double_sim_state, lj_model, kT=0.01, dt=0.1)
+    original_tau = nose.chain.tau[1].item()
+    nose.chain.tau[0] = 2 * original_tau
+    assert nose.chain.tau[1] == original_tau
+    with pytest.raises(ValueError, match="chain"):
+        nose.chain = nose[0].chain
+
+
+_PRESSURES = torch.tensor([[0.0, 1.0, 2.0], [1.0, 3.0, 4.0], [2.0, 4.0, 5.0]])
+
+
+@pytest.mark.parametrize("max_memory_scaler", [100, 35])  # one bin, or two
+@pytest.mark.parametrize(
+    ("integrator", "pressure", "shared"),
+    [  # three systems, so a shared value of one system's shape has a dim of 3 as well
+        (ts.Integrator.npt_crescale_isotropic, _PRESSURES[0], False),
+        (ts.Integrator.npt_langevin_anisotropic, _PRESSURES[0], True),
+        (ts.Integrator.npt_langevin_anisotropic, _PRESSURES[:1], True),
+        (ts.Integrator.npt_langevin_anisotropic, _PRESSURES, False),
+        (ts.Integrator.npt_crescale_triclinic, _PRESSURES[0], False),
+        (ts.Integrator.npt_crescale_triclinic, _PRESSURES, True),
+        (ts.Integrator.npt_crescale_triclinic, _PRESSURES[None], True),
+        (
+            ts.Integrator.npt_crescale_triclinic,
+            _PRESSURES * torch.arange(1, 4)[:, None, None],
+            False,
+        ),
+    ],
+)
+def test_integrate_per_system_kwargs_follow_their_systems(
+    lj_model: LennardJonesModel,
+    max_memory_scaler: float,
+    integrator: ts.Integrator,
+    pressure: torch.Tensor,
+    *,
+    shared: bool,
+) -> None:
+    """Per-system init (tau_p) and step (external_pressure) settings reach their own
+    systems, also when the autobatcher reorders them in one bin or splits them, and
+    a pressure of one system's shape reaches every system."""
+    systems = [
+        bulk("Ar", "fcc", a=5.26, cubic=True).repeat(reps) for reps in (2, 1, (2, 1, 1))
+    ]
+    state = ts.io.atoms_to_state(systems, device=DEVICE, dtype=DTYPE)
+    n_atoms = state.n_atoms_per_system.tolist()
+    tau_p = torch.tensor([0.1, 0.2, 0.3], dtype=DTYPE)
+    pressure = pressure.to(DTYPE) * 1e-4
+    init_fn, step_fn = ts.INTEGRATOR_REGISTRY[integrator]
+    pressure_by_n_atoms: dict[int, list[float]] = {}
+    one_value = shared and pressure.shape[:1] != (1,)
+    value_shape = pressure.shape if one_value else pressure.shape[1:]
+
+    @functools.wraps(step_fn)
+    def recording_step(state: SimState, model: LennardJonesModel, **kwargs: Any) -> Any:
+        batch_pressure = kwargs["external_pressure"] / ts.units.MetalUnits.pressure
+        if shared:  # passed through unsliced
+            assert batch_pressure.shape == pressure.shape
+            batch_pressure = batch_pressure.reshape(value_shape).expand(
+                state.n_systems, *value_shape
+            )
+        for system_n_atoms, system_pressure in zip(
+            state.n_atoms_per_system.tolist(), batch_pressure, strict=True
+        ):
+            pressure_by_n_atoms[system_n_atoms] = system_pressure.tolist()
+        return step_fn(state, model, **kwargs)
+
+    init_kwargs: dict[str, Any] = {"tau_p": tau_p} if "crescale" in integrator else {}
+    batcher = BinningAutoBatcher(
+        lj_model, memory_scales_with="n_atoms", max_memory_scaler=max_memory_scaler
+    )
+    final = ts.integrate(
+        state,
+        lj_model,
+        integrator=(init_fn, recording_step),
+        n_steps=1,
+        temperature=80,
+        timestep=0.002,
+        autobatcher=batcher,
+        external_pressure=pressure,
+        **init_kwargs,
+    )
+    if "crescale" in integrator:
         torch.testing.assert_close(
-            resumed[name],
-            expected,
-            rtol=1e-10,
-            atol=1e-12,
-            msg=functools.partial("{}: {}".format, name),
+            final.tau_p / ts.units.MetalUnits.time, tau_p, rtol=1e-15, atol=0
         )
+    per_system = (
+        pressure.reshape(value_shape).expand(3, *value_shape) if shared else pressure
+    )
+    expected = dict(zip(n_atoms, per_system.tolist(), strict=True))
+    assert pressure_by_n_atoms.keys() == expected.keys()
+    for key, values in expected.items():
+        np.testing.assert_allclose(pressure_by_n_atoms[key], values, rtol=1e-14, atol=0)
+
+
+def test_batch_kwargs_reads_lists_like_tensors(si_sim_state: SimState) -> None:
+    """A list of one system's ndim is shared like a tensor, one more dim is per system,
+    and a hint with conflicting scope annotations raises."""
+    states = ts.concatenate_states([si_sim_state] * 3)
+    scopes = {"pressure": ScopeAnnotation("per-system", value_ndim=1)}
+    shared = [1.0, 2.0, 3.0]
+    for value in (shared, torch.tensor(shared)):
+        batch = _prepare_batch_kwargs({"pressure": value}, scopes, states)([2, 0])
+        assert batch["pressure"].tolist() == shared
+    rows = [[1.0] * 3, [2.0] * 3, [3.0] * 3]
+    batch = _prepare_batch_kwargs({"pressure": rows}, scopes, states)([2, 0])
+    assert batch["pressure"].tolist() == [rows[2], rows[0]]
+    for shared_value in (torch.tensor(1.0), np.array(1.0)):
+        assert (
+            _prepare_batch_kwargs({"scale": shared_value}, {}, states)([2, 0])["scale"]
+            == 1
+        )
+    global_scope = {"axes": ScopeAnnotation("global")}
+    assert (
+        _prepare_batch_kwargs({"axes": shared}, global_scope, states)([2, 0])["axes"]
+        == shared
+    )
+    with pytest.raises(TypeError, match="conflicting scopes"):
+        scope_from_annotation(PerSystemArg | PerSystemPressureVectorArg)
+
+
+@pytest.mark.parametrize("required_by", ["builtin", "init", "step"])
+def test_integrate_checks_required_kwargs_before_writing(
+    ar_double_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
+    required_by: str,
+) -> None:
+    """Missing required settings raise before opening files, including with **kwargs."""
+
+    def requires_pressure(
+        state: SimState,
+        model: LennardJonesModel,
+        *,
+        external_pressure: float,
+        **kwargs: Any,
+    ) -> NoReturn:
+        del state, model, external_pressure, kwargs
+        raise AssertionError("Should fail before calling the integrator")
+
+    integrators = {
+        "builtin": ts.Integrator.npt_langevin_isotropic,
+        "init": (requires_pressure, ts.nve_step),
+        "step": (ts.nve_init, requires_pressure),
+    }
+    filename = tmp_path / "md.h5"
+    filename.write_bytes(b"earlier run")
+    with pytest.raises(TypeError, match=r"requires \['external_pressure'\]"):
+        ts.integrate(
+            ar_double_sim_state,
+            lj_model,
+            integrator=integrators[required_by],
+            n_steps=0,
+            temperature=80,
+            timestep=0.002,
+            trajectory_reporter={"filenames": filename, "state_frequency": 1},
+        )
+    assert filename.read_bytes() == b"earlier run"
+
+
+@pytest.mark.parametrize("max_memory_scaler", [25, 9])
+@pytest.mark.parametrize(
+    "integrator", [ts.Integrator.nvt_nose_hoover, ts.Integrator.npt_nose_hoover_isotropic]
+)
+def test_integrate_atom_inputs_follow_reordered_systems(
+    max_memory_scaler: int, integrator: ts.Integrator
+) -> None:
+    """Nosé-Hoover momenta follow their systems into reordered or split bins, and the
+    energy is that of the state's own species."""
+    atoms = bulk("Ar", "fcc", a=5.26, cubic=True)
+    state = ts.io.atoms_to_state([atoms, atoms.repeat((2, 1, 1))], DEVICE, DTYPE)
+    momenta = (
+        torch.arange(state.n_atoms * 3, device=DEVICE, dtype=DTYPE).view(-1, 3).square()
+    )
+    numbers = torch.arange(1, state.n_atoms + 1, device=DEVICE)
+    state.atomic_numbers = numbers
+    model = PairPotentialModel(
+        pair_fn=lambda distances, first, second: (first + second) * distances.square(),
+        cutoff=4.0,
+        device=DEVICE,
+        dtype=DTYPE,
+        compute_stress=True,
+    )
+    kwargs: dict[str, Any] = {
+        "integrator": integrator,
+        "n_steps": 0,
+        "temperature": 80,
+        "timestep": [0.001, 0.004],  # a list of per-system timesteps
+        "momenta": momenta,
+    }
+    if integrator == ts.Integrator.npt_nose_hoover_isotropic:
+        kwargs["external_pressure"] = 0.0
+    expected = ts.integrate(state, model, **kwargs)
+    batcher = BinningAutoBatcher(
+        model, memory_scales_with="n_atoms", max_memory_scaler=max_memory_scaler
+    )
+    actual = ts.integrate(state, model, **kwargs, autobatcher=batcher)
+    assert torch.equal(actual.atomic_numbers, numbers)
+    assert torch.equal(actual.momenta, expected.momenta)
+    assert torch.equal(actual.energy, model(actual)["energy"])
+    chain = "thermostat" if integrator.startswith("npt") else "chain"
+    assert torch.equal(getattr(actual, chain).tau, getattr(expected, chain).tau)
+
+
+@pytest.mark.parametrize(
+    ("integrator", "kwargs", "match"),
+    [
+        (
+            ts.Integrator.nvt_langevin,
+            {"gama": 1.0},
+            r"Unexpected integrator kwargs \['gama'\]",
+        ),
+        (ts.Integrator.nve, {"state": None}, "Pass state to integrate as system"),
+        (ts.Integrator.nve, {"gamma": 1.0}, r"Unexpected integrator kwargs \['gamma'\]"),
+        (ts.Integrator.nvt_langevin, {"kT": 1.0}, "Pass kT to integrate as temperature"),
+        (ts.Integrator.nvt_langevin, {"dt": 1.0}, "Pass dt to integrate as timestep"),
+    ],
+)
+def test_integrate_rejects_unknown_and_reserved_kwargs(
+    ar_supercell_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    integrator: ts.Integrator,
+    kwargs: dict[str, Any],
+    match: str,
+) -> None:
+    """Kwargs no init or step takes raise, and dt/kT come from timestep/temperature."""
+    with pytest.raises(TypeError, match=match):
+        ts.integrate(
+            ar_supercell_sim_state,
+            lj_model,
+            integrator=integrator,
+            n_steps=1,
+            temperature=100.0,
+            timestep=0.002,
+            **kwargs,
+        )
+
+
+@pytest.mark.parametrize("autobatcher", [True, False])
+@pytest.mark.parametrize(
+    ("integrator", "settings", "match"),
+    [
+        (
+            ts.Integrator.nvt_langevin,
+            {"gamma": [1.0, 2.0, 3.0]},
+            r"gamma must have one of the shapes \[\(\), \(1,\), \(2,\)\], got \(3,\)",
+        ),
+        (
+            ts.Integrator.nvt_langevin,
+            {"gamma": torch.ones(1, 2)},
+            r"gamma must have one of the shapes .* got \(1, 2\)",
+        ),
+        (
+            ts.Integrator.npt_crescale_triclinic,
+            {"external_pressure": torch.zeros(2, 2)},
+            "external_pressure",
+        ),
+        (
+            ts.Integrator.npt_langevin_anisotropic,
+            {"external_pressure": torch.zeros(2)},
+            "external_pressure",
+        ),
+    ],
+)
+def test_invalid_integrator_lengths(
+    integrator: ts.Integrator,
+    settings: dict[str, Any],
+    match: str,
+    ar_double_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
+    *,
+    autobatcher: bool,
+) -> None:
+    """Invalid friction or pressure shapes fail before opening the trajectory."""
+    filename = tmp_path / "md.h5"
+    filename.write_bytes(b"earlier run")
+    with pytest.raises(ValueError, match=match):
+        ts.integrate(
+            ar_double_sim_state,
+            lj_model,
+            integrator=integrator,
+            n_steps=1,
+            temperature=80,
+            timestep=0.002,
+            **settings,
+            autobatcher=BinningAutoBatcher(
+                lj_model, memory_scales_with="n_atoms", max_memory_scaler=10000
+            )
+            if autobatcher
+            else False,
+            trajectory_reporter={"filenames": [filename, tmp_path / "other.h5"]},
+        )
+    assert filename.read_bytes() == b"earlier run"
+
+
+def test_integrate_routes_kwargs_to_init_and_step(
+    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel
+) -> None:
+    """chain_length goes to the init and external_pressure to the step of NPT."""
+    final = ts.integrate(
+        ar_supercell_sim_state,
+        lj_model,
+        integrator=ts.Integrator.npt_nose_hoover_isotropic,
+        n_steps=1,
+        temperature=100.0,
+        timestep=0.002,
+        chain_length=4,
+        external_pressure=0.0,
+    )
+    assert final.barostat.positions.shape[-1] == 4
 
 
 @pytest.fixture
@@ -516,7 +903,7 @@ def test_optimize_fire(
         optimizer=ts.Optimizer.fire,
         convergence_fn=convergence_fn,
         trajectory_reporter=reporter,
-        init_kwargs={"cell_filter": ts.CellFilter.unit},
+        cell_filter=ts.CellFilter.unit,
     )
 
     with TorchSimTrajectory(traj_file) as traj:
@@ -557,7 +944,7 @@ def test_batched_optimize_fire(
         convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-5),
         trajectory_reporter=reporter,
         max_steps=500,
-        init_kwargs={"cell_filter": ts.CellFilter.unit},
+        cell_filter=ts.CellFilter.unit,
     )
 
     assert torch.all(final_state.forces.abs() < 1e-4)
@@ -565,32 +952,110 @@ def test_batched_optimize_fire(
 
 @pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")
 @pytest.mark.parametrize("group_idx", [[0, 1, 2], [0, 0, 1]])
-def test_optimize_per_system_init_kwargs_follow_their_systems(
+def test_optimize_per_system_kwargs_follow_their_systems(
     si_sim_state: SimState,
     ar_supercell_sim_state: SimState,
     lj_model: LennardJonesModel,
     group_idx: list[int],
 ) -> None:
-    """Per-system and per-group init tensors reach their systems, although the state
-    is initialized in memory-sorted batches."""
+    """Per-system and per-group tensors reach their systems and stay with them, although
+    the state is initialized in memory-sorted batches."""
     state = ts.concatenate_states([si_sim_state, ar_supercell_sim_state, si_sim_state])
     state.group_idx = torch.tensor(group_idx, device=DEVICE)
     cell_factor = torch.tensor([10.0, 20.0, 30.0], device=DEVICE, dtype=DTYPE)
     dt_start = torch.tensor([0.01, 0.02, 0.03], device=DEVICE, dtype=DTYPE)
     dt_start = dt_start[: state.n_groups]
+    max_step = 2 * dt_start
+    cell_filters = [ts.CellFilter.unit, ts.CellFilter.frechet, ts.CellFilter.unit]
     final_state = ts.optimize(
         state,
         lj_model,
         optimizer=ts.Optimizer.fire,
         max_steps=1,
-        init_kwargs={
-            "cell_filter": ts.CellFilter.unit,
-            "cell_factor": cell_factor,
-            "dt_start": dt_start,
-        },
+        cell_filter=cell_filters,
+        cell_factor=cell_factor,
+        dt_start=dt_start,
+        max_step=max_step,
     )
+    assert final_state.cell_filter.tolist() == [
+        ts.CellFilter.unit,
+        ts.CellFilter.frechet,
+        ts.CellFilter.unit,
+    ]
     assert torch.equal(final_state.cell_factor.flatten(), cell_factor)
     assert torch.equal(final_state.dt, dt_start)  # FIRE's first step keeps dt
+    assert torch.equal(final_state.max_step, max_step)
+    with pytest.raises(ValueError, match="dt_start must have"):
+        ts.optimize(state, lj_model, optimizer=ts.Optimizer.fire, dt_start=torch.ones(4))
+    from_numpy = ts.optimize(  # numpy arrays follow their systems like tensors
+        state,
+        lj_model,
+        optimizer=ts.Optimizer.fire,
+        max_steps=1,
+        cell_filter=np.array([option.name for option in cell_filters]),
+        cell_factor=cell_factor.numpy(),
+        max_step=[0.3],
+    )
+    assert torch.equal(from_numpy.cell_factor.flatten(), cell_factor)
+    assert torch.equal(from_numpy.cell_filter, final_state.cell_filter)
+    assert from_numpy.max_step.tolist() == [0.3] * state.n_groups
+    # a leading dim of 1 is shared by all groups, and a (1, n) row, which used to be
+    # reshaped into the order of the batch it reached, raises
+    shared = ts.optimize(
+        state,
+        lj_model,
+        optimizer=ts.Optimizer.fire,
+        max_steps=1,
+        max_step=torch.tensor([0.3], device=DEVICE, dtype=DTYPE),
+    )
+    assert shared.max_step.tolist() == [0.3] * state.n_groups
+    with pytest.raises(
+        ValueError, match=r"max_step must have \d values.*got shape \(1, \d\)"
+    ):
+        ts.optimize(state, lj_model, optimizer=ts.Optimizer.fire, max_step=max_step[None])
+
+    # values of unannotated kwargs can't follow their systems, so they raise
+    def custom_init(
+        state: SimState, model: LennardJonesModel, *, dt_start: torch.Tensor
+    ) -> ts.optimizers.FireState:
+        return ts.fire_init(state, model, dt_start=dt_start)
+
+    with pytest.raises(TypeError, match="doesn't annotate it as PerSystemArg"):
+        ts.optimize(
+            state,
+            lj_model,
+            optimizer=(custom_init, ts.fire_step),
+            max_steps=1,
+            dt_start=torch.full((state.n_systems,), 0.01, device=DEVICE, dtype=DTYPE),
+        )
+
+
+def test_optimize_reused_energy_buffer(
+    ar_supercell_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An energy buffer reused by a calculator must not trigger false convergence."""
+    state = ar_supercell_sim_state
+    state.positions[0, 0] += 0.4
+    buffer = torch.empty(1, dtype=state.dtype, device=state.device)
+    forward = lj_model.forward
+
+    def reuse_energy(state: SimState) -> dict[str, torch.Tensor]:
+        output = forward(state)
+        output["energy"] = buffer.copy_(output["energy"])
+        return output
+
+    monkeypatch.setattr(lj_model, "forward", reuse_energy)
+    with pytest.warns(UserWarning, match="reached the maximum"):
+        ts.optimize(
+            state,
+            lj_model,
+            optimizer=ts.Optimizer.gradient_descent,
+            max_steps=2,
+            steps_between_swaps=2,
+            convergence_fn=ts.generate_energy_convergence_fn(energy_tol=1e-12),
+        )
 
 
 def test_optimize_with_autobatcher(
@@ -613,7 +1078,7 @@ def test_optimize_with_autobatcher(
             optimizer=ts.Optimizer.fire,
             convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
             autobatcher=autobatcher,
-            init_kwargs={"cell_filter": ts.CellFilter.unit},
+            cell_filter=ts.CellFilter.unit,
         )
         assert_moved_in_order(final_states, ar_fe_ar_states)
 
@@ -649,7 +1114,7 @@ def test_optimize_with_autobatcher_and_reporting(
         model=lj_model,
         optimizer=ts.Optimizer.fire,
         convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
-        init_kwargs={"cell_filter": ts.CellFilter.unit},
+        cell_filter=ts.CellFilter.unit,
     )
     final_states = optimize(
         triple_state.clone(), trajectory_reporter=reporter, autobatcher=autobatcher
@@ -1100,40 +1565,30 @@ FIRE_OPT = ts.Optimizer.fire
 
 @pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")
 @pytest.mark.parametrize(
-    (
-        "first_init_kwargs",
-        "second_optimizer",
-        "second_init_kwargs",
-        "expected_type",
-        "reinit",
-    ),
+    ("first_kwargs", "second_optimizer", "second_kwargs", "expected_type", "reinit"),
     [
         pytest.param(None, FIRE_OPT, None, FIRE, False, id="resume-fire"),
-        pytest.param(FRECHET, FIRE_OPT, FRECHET, CELL_FIRE, False, id="resume-cell"),
-        pytest.param(FRECHET, FIRE_OPT, None, CELL_FIRE, False, id="resume-no-kwargs"),
-        pytest.param(
-            None, FIRE_OPT, {"dt_start": 0.05}, FIRE, False, id="keep-initial-values"
-        ),
-        pytest.param(None, FIRE_OPT, FRECHET, CELL_FIRE, True, id="add-cell-filter"),
-        pytest.param(UNIT, FIRE_OPT, FRECHET, CELL_FIRE, True, id="switch-cell-filter"),
-        *(
-            pytest.param(
-                FRECHET, FIRE_OPT, FRECHET | change, CELL_FIRE, True, id=f"change-{key}"
-            )
-            for change in (
-                {"scalar_pressure": 0.1},
-                {"hydrostatic_strain": True},
-                {"constant_volume": True},
-                {"cell_factor": 5.0},
-                {"frechet_method": "BE"},
-            )
-            for key in change
-        ),
-        pytest.param(
-            FRECHET, FIRE_OPT, {"cell_filter": None}, FIRE, True, id="drop-cell-filter"
-        ),
+        pytest.param(FRECHET, FIRE_OPT, None, CELL_FIRE, False, id="resume-cell"),
         pytest.param(
             None, ts.Optimizer.bfgs, None, ts.optimizers.BFGSState, True, id="to-bfgs"
+        ),
+        pytest.param(
+            None,
+            ts.Optimizer.bfgs,
+            FRECHET,
+            ts.optimizers.CellBFGSState,
+            True,
+            id="to-cell-bfgs",
+        ),
+        *(  # settings for a state of the same optimizer are ambiguous, so they raise
+            pytest.param(first, FIRE_OPT, second, ValueError, False, id=name)
+            for name, first, second in (
+                ("same-filter", FRECHET, FRECHET),
+                ("add-filter", None, FRECHET),
+                ("drop-filter", FRECHET, {"cell_filter": None}),
+                ("change-setting", None, {"max_step": 0.1}),
+                ("seed-dt", None, {"dt_start": 0.05}),
+            )
         ),
     ],
 )
@@ -1142,22 +1597,18 @@ def test_optimize_from_optimizer_state(
     lj_model: LennardJonesModel,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    first_init_kwargs: dict | None,
+    first_kwargs: dict | None,
     second_optimizer: ts.Optimizer,
-    second_init_kwargs: dict | None,
+    second_kwargs: dict | None,
     expected_type: type,
     reinit: bool,
 ) -> None:
-    """optimize continues an optimizer state unless the requested init differs."""
+    """optimize resumes its own optimizer's states, rejects settings for them and
+    initializes other states, also after SimState.from_state."""
     expanded = ar_supercell_sim_state.clone()
     expanded.set_cell(1.05 * expanded.cell, scale_atoms=True)
-    first = ts.optimize(
-        expanded,
-        lj_model,
-        optimizer=ts.Optimizer.fire,
-        max_steps=20,
-        init_kwargs=first_init_kwargs,
-    )
+    run = functools.partial(ts.optimize, model=lj_model, max_steps=20)
+    first = run(expanded, optimizer=FIRE_OPT, **(first_kwargs or {}))
     init_fn, step_fn = ts.optimizers.OPTIM_REGISTRY[second_optimizer]
     n_init_calls = 0
 
@@ -1169,27 +1620,25 @@ def test_optimize_from_optimizer_state(
     monkeypatch.setitem(
         ts.optimizers.OPTIM_REGISTRY, second_optimizer, (counting_init, step_fn)
     )
-    second = ts.optimize(
-        first,
-        lj_model,
-        optimizer=second_optimizer,
-        max_steps=20,
-        init_kwargs=second_init_kwargs,
-    )
+    if expected_type is ValueError:
+        with pytest.raises(ValueError, match="resumes with the settings it stores"):
+            run(first, optimizer=second_optimizer, **(second_kwargs or {}))
+        assert n_init_calls == 0
+        # starting over from a plain state applies the settings
+        restarted = run(
+            SimState.from_state(first),
+            optimizer=second_optimizer,
+            **(second_kwargs or {}),
+        )
+        assert n_init_calls > 0
+        assert isinstance(restarted, ts.optimizers.FireState)
+        return
+    second = run(first, optimizer=second_optimizer, **(second_kwargs or {}))
     assert type(second) is expected_type
     assert (n_init_calls > 0) == reinit
-    if isinstance(second, ts.optimizers.CellFireState):  # requested settings hold
-        kwargs = second_init_kwargs or first_init_kwargs or {}
-        filter_funcs = ts.optimizers.cell_filters.get_cell_filter(kwargs["cell_filter"])
-        assert second.cell_filter == filter_funcs
-        assert second.hydrostatic_strain == kwargs.get("hydrostatic_strain", False)
-        assert second.constant_volume == kwargs.get("constant_volume", False)
-        pressure = kwargs.get("scalar_pressure", 0.0)
-        eye = torch.eye(3, device=DEVICE, dtype=DTYPE)
-        assert (second.pressure == pressure * eye).all()
-        cell_factor = kwargs.get("cell_factor", ar_supercell_sim_state.n_atoms)
-        assert second.cell_factor.flatten().tolist() == [cell_factor]
-        assert second.frechet_method == kwargs.get("frechet_method")
+    if isinstance(second, ts.optimizers.CellOptimState):  # the filter it was run with
+        kwargs = second_kwargs or first_kwargs or {}
+        assert second.cell_filter.tolist() == [kwargs["cell_filter"]]
 
 
 @pytest.mark.parametrize(
@@ -1244,7 +1693,7 @@ def test_readme_example(lj_model: LennardJonesModel, tmp_path: Path) -> None:
         model=lj_model,
         optimizer=ts.Optimizer.fire,
         # autobatcher left off for the CPU-based LJ model in this test
-        init_kwargs={"cell_filter": ts.CellFilter.frechet},
+        cell_filter=ts.CellFilter.frechet,
     )
 
     assert relaxed_state.energy.shape == (final_state.n_systems,)

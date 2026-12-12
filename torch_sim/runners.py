@@ -4,11 +4,13 @@ import contextlib
 import inspect
 import logging
 import sys
+import typing
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+import numpy as np
 import torch
 from tqdm import tqdm
 
@@ -19,7 +21,8 @@ from torch_sim.autobatching import (
     _sorted_by_index,
 )
 from torch_sim.integrators import INTEGRATOR_REGISTRY, Integrator
-from torch_sim.integrators.md import MDState
+from torch_sim.integrators.md import MDState, _update_from_model
+from torch_sim.integrators.npt import _check_system_shape
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import (
@@ -27,17 +30,24 @@ from torch_sim.optimizers import (
     BFGSState,
     CellBFGSState,
     CellFireState,
+    CellGradientDescentState,
     CellLBFGSState,
     CellOptimState,
     FireState,
+    GradientDescentState,
     LBFGSState,
     Optimizer,
     OptimState,
 )
-from torch_sim.optimizers.cell_filters import _setup_cell_factor, get_cell_filter
-from torch_sim.state import _CANONICAL_MODEL_KEYS, SimState, detach_state_graph
+from torch_sim.optimizers.cell_filters import cell_filter_settings
+from torch_sim.state import (
+    _CANONICAL_MODEL_KEYS,
+    SimState,
+    _atom_indices,
+    detach_state_graph,
+)
 from torch_sim.trajectory import TrajectoryReporter
-from torch_sim.typing import StateLike
+from torch_sim.typing import ScopeAnnotation, StateLike, scope_from_annotation
 from torch_sim.units import UnitSystem, unit_factor_from_annotation
 
 
@@ -116,7 +126,7 @@ def _configure_batches_iterator(
 
 # State types each registered optimizer's init returns, without and with a cell filter
 _OPTIM_STATE_TYPES: dict[Optimizer, tuple[type[OptimState], type[CellOptimState]]] = {
-    Optimizer.gradient_descent: (OptimState, CellOptimState),
+    Optimizer.gradient_descent: (GradientDescentState, CellGradientDescentState),
     Optimizer.fire: (FireState, CellFireState),
     Optimizer.lbfgs: (LBFGSState, CellLBFGSState),
     Optimizer.bfgs: (BFGSState, CellBFGSState),
@@ -124,48 +134,166 @@ _OPTIM_STATE_TYPES: dict[Optimizer, tuple[type[OptimState], type[CellOptimState]
 
 
 def _resumes_optimizer_state(
-    state: SimState, optimizer: Optimizer, init_kwargs: dict[str, Any] | None
+    state: SimState, optimizer: Optimizer, optimizer_kwargs: dict[str, Any]
 ) -> bool:
-    """Whether ``optimize`` continues from ``state`` instead of re-initializing.
+    """Whether ``optimize`` continues from ``state`` instead of initializing it.
 
-    It continues only if ``state`` is what this optimizer's init would build with
-    ``init_kwargs`` (state type, cell filter and the settings it stores), so
-    chunked runs keep their velocities/Hessians, while e.g. adding a cell filter in a
-    second relaxation stage, changing the pressure or switching optimizers
-    re-initializes. Without ``init_kwargs`` any state of this optimizer continues.
-    Other init kwargs (e.g. FIRE's ``dt_start``, BFGS's ``max_step``) keep the
-    state's values when continuing: pass ``SimState.from_state(state)`` to
-    re-initialize with new ones.
+    A state of this optimizer resumes with the settings it stores, so chunked runs keep
+    their velocities and Hessians. Settings given along with it raise instead of being
+    matched against the stored ones. Any other state, plain or another optimizer's,
+    is initialized with ``optimizer_kwargs``.
+
+    Raises:
+        ValueError: If ``state`` is this optimizer's state and settings are given
     """
-    plain_type, cell_type = _OPTIM_STATE_TYPES[optimizer]
-    if not init_kwargs:
-        return type(state) in {plain_type, cell_type}
-    if (cell_filter := init_kwargs.get("cell_filter")) is None:
-        return type(state) is plain_type
-    if type(state) is not cell_type or state.cell_filter != get_cell_filter(cell_filter):
+    if type(state) not in _OPTIM_STATE_TYPES[optimizer]:
         return False
-    # the cell filter settings the state stores, with the filter inits' defaults
-    eye = torch.eye(3, device=state.device, dtype=state.dtype)
-    pressure = init_kwargs.get("scalar_pressure", 0.0) * eye
-    cell_factor = init_kwargs.get("cell_factor")
-    cell_factor = _setup_cell_factor(state, cell_factor, state.device, state.dtype)
-    return (
-        bool((state.pressure == pressure).all())
-        and bool((state.cell_factor == cell_factor).all())
-        and state.hydrostatic_strain == init_kwargs.get("hydrostatic_strain", False)
-        and state.constant_volume == init_kwargs.get("constant_volume", False)
-        and state.frechet_method == init_kwargs.get("frechet_method")
-    )
+    if optimizer_kwargs:
+        raise ValueError(
+            f"A {type(state).__name__} resumes with the settings it stores, so "
+            f"{sorted(optimizer_kwargs)} can't be applied to it. Pass no optimizer "
+            "settings to resume it, or SimState.from_state(state) to initialize it "
+            "with new ones"
+        )
+    return True
 
 
 def _unit_kwargs(func: Callable[..., Any]) -> dict[str, float]:
     """Map the unit-annotated kwargs of an integrator function to their unit factors.
 
     Reads ``TimeArg``/``InverseTimeArg``/``PressureArg``/``InversePressureArg``
-    annotations, including through ``functools.partial`` and decorators. String
-    annotations (``from __future__ import annotations``) are evaluated in the
-    function's globals; names imported only under ``TYPE_CHECKING`` can't carry a
-    unit and are skipped, quoted or not (lazy annotations on Python 3.14+).
+    annotations as :func:`_annotations` resolves them.
+    """
+    return {
+        name: factor
+        for name, hint in _annotations(func).items()
+        if (factor := unit_factor_from_annotation(hint)) is not None
+    }
+
+
+def _accepted(kwargs: dict[str, Any], func: Callable[..., Any]) -> dict[str, Any]:
+    """The kwargs ``func`` takes, all of them if it takes ``**kwargs``."""
+    params = inspect.signature(func).parameters
+    if any(param.kind is param.VAR_KEYWORD for param in params.values()):
+        return dict(kwargs)
+    return {key: val for key, val in kwargs.items() if key in params}
+
+
+def _resolve_integrator(
+    integrator: Integrator | tuple[Callable[..., Any], Callable[..., Any]],
+    state: SimState,
+    kwargs: dict[str, Any],
+) -> tuple[Callable[..., Any], Callable[..., Any], dict[str, Any], dict[str, Any]]:
+    """Look up ``ts.integrate``'s functions and split its kwargs between them.
+
+    Checks for missing and unexpected kwargs before any model call. An integrator that
+    continues a run refreshes model outputs and keeps the dynamic variables.
+    """
+    if isinstance(integrator, Integrator):
+        init_func, step_func = INTEGRATOR_REGISTRY[integrator]
+    elif (
+        isinstance(integrator, tuple)
+        and len(integrator) == 2
+        and all(map(callable, integrator))
+    ):
+        init_func, step_func = integrator
+    else:
+        raise ValueError(
+            f"integrator must be key from Integrator or a tuple of "
+            f"(init_func, step_func), got {type(integrator)}"
+        )
+    replacements = {"dt": "timestep", "kT": "temperature", "state": "system"}
+    if reserved := sorted(kwargs.keys() & replacements.keys()):
+        raise TypeError(
+            "Pass "
+            + ", ".join(f"{key} to integrate as {replacements[key]}" for key in reserved)
+        )
+    init_kwargs, step_kwargs = _accepted(kwargs, init_func), _accepted(kwargs, step_func)
+    if unknown := sorted(kwargs.keys() - init_kwargs.keys() - step_kwargs.keys()):
+        init_name, step_name = (
+            getattr(fn, "__name__", fn) for fn in (init_func, step_func)
+        )
+        raise TypeError(
+            f"Unexpected integrator kwargs {unknown}: neither {init_name} nor "
+            f"{step_name} takes them"
+        )
+
+    # a registered integrator continues a state of the type its init builds
+    resume = isinstance(integrator, Integrator) and (
+        type(state) is typing.get_type_hints(init_func)["return"]
+    )
+    if resume and init_kwargs:
+        raise ValueError(
+            f"A {type(state).__name__} continues its run with the init settings it "
+            f"stores, so {sorted(init_kwargs)} can't be applied to it. Write a stored "
+            "setting where the state keeps it, in internal units (e.g. state.tau_p or "
+            "state.chain.tau.fill_(0.5 * ts.units.MetalUnits.time)), or pass "
+            "SimState.from_state(state) to start a new run."
+        )
+    _check_required_kwargs(step_func, step_kwargs)
+    if resume:
+        return _update_from_model, step_func, init_kwargs, step_kwargs
+    _check_required_kwargs(init_func, init_kwargs)
+    return init_func, step_func, init_kwargs, step_kwargs
+
+
+def _integrator_batch_kwargs(
+    func: Callable[..., Any],
+    kwargs: dict[str, Any],
+    state: SimState,
+    *,
+    batching: bool,
+) -> Callable[[list[int]], dict[str, Any]]:
+    """Convert to internal units and check shapes before opening any files."""
+    scopes = _kwarg_scopes(func)
+    for name, factor in _unit_kwargs(func).items():
+        if (value := kwargs.get(name)) is not None:
+            tensor = torch.as_tensor(value, dtype=state.dtype, device=state.device)
+            if (scope := scopes.get(name)) and scope.scope == "per-system":
+                _check_system_shape(name, tensor, state.n_systems, scope.value_ndim)
+            kwargs[name] = tensor * factor
+    return _prepare_batch_kwargs(kwargs, scopes, state, batching=batching)
+
+
+def _check_required_kwargs(func: Callable[..., Any], kwargs: dict[str, Any]) -> None:
+    """Raise if ``func`` requires a kwarg that neither integrate nor the caller passes.
+
+    Runs before any model call or trajectory write, so a call missing e.g.
+    ``external_pressure`` fails before it touches the reporter's files.
+    """
+    params = inspect.signature(func).parameters.values()
+    missing = sorted(
+        param.name
+        for param in params
+        if param.kind in {param.KEYWORD_ONLY, param.POSITIONAL_OR_KEYWORD}
+        and param.default is param.empty
+        and param.name not in {"state", "model", "dt", "kT", *kwargs}
+    )
+    if missing:
+        name = getattr(func, "__name__", func)
+        raise TypeError(f"{name} requires {missing}, pass them to integrate")
+
+
+def _kwarg_scopes(func: Callable[..., Any]) -> dict[str, ScopeAnnotation]:
+    """Map the kwargs of an init or step that take per-system or per-group values.
+
+    Reads ``PerSystemArg``/``PerGroupArg`` annotations as :func:`_annotations`
+    resolves them.
+    """
+    return {
+        name: scope
+        for name, hint in _annotations(func).items()
+        if (scope := scope_from_annotation(hint)) is not None
+    }
+
+
+def _annotations(func: Callable[..., Any]) -> dict[str, object]:
+    """The parameter annotations of a function that can be resolved.
+
+    Looks through ``functools.partial`` and decorators. String annotations
+    (``from __future__ import annotations``) are evaluated in the function's globals;
+    names imported only under ``TYPE_CHECKING`` can't carry metadata and are skipped,
+    quoted or not (lazy annotations on Python 3.14+).
     """
     func_globals = getattr(inspect.unwrap(getattr(func, "func", func)), "__globals__", {})
     if sys.version_info >= (3, 14):
@@ -174,7 +302,7 @@ def _unit_kwargs(func: Callable[..., Any]) -> dict[str, float]:
         sig = inspect.signature(func, annotation_format=annotationlib.Format.FORWARDREF)
     else:
         sig = inspect.signature(func)
-    factors: dict[str, float] = {}
+    hints: dict[str, object] = {}
     for name, param in sig.parameters.items():
         hint = param.annotation
         if isinstance(hint, str):
@@ -182,9 +310,8 @@ def _unit_kwargs(func: Callable[..., Any]) -> dict[str, float]:
                 hint = eval(hint, func_globals)  # noqa: S307
             except (NameError, AttributeError):
                 continue
-        if (factor := unit_factor_from_annotation(hint)) is not None:
-            factors[name] = factor
-    return factors
+        hints[name] = hint
+    return hints
 
 
 def _resumed_steps(trajectory_reporter: TrajectoryReporter | None) -> list[int]:
@@ -240,10 +367,16 @@ def _normalize_temperature_tensor(
         )
 
     if temps.numel() == 1:
-        # A single value
-        return temps.expand(n_steps)
+        return temps.reshape(()).expand(n_steps)
 
-    if temps.ndim == 1 and temps.shape[0] == initial_state.n_systems == n_steps:
+    if temps.ndim == 2:
+        if temps.shape[0] != n_steps:
+            raise ValueError("Temperature's first dimension must be n_steps.")
+        if temps.shape[1] not in {1, initial_state.n_systems}:
+            raise ValueError("Temperature's second dimension must be 1 or n_systems.")
+        return temps.expand(n_steps, initial_state.n_systems)
+
+    if temps.shape[0] == initial_state.n_systems == n_steps:
         msg = (
             "n_systems is equal to n_steps. Interpreting temperature array of length "
             "n_systems as temperatures for each system, broadcasted over steps."
@@ -252,16 +385,12 @@ def _normalize_temperature_tensor(
         logger.warning(msg)
         return temps.unsqueeze(0).expand(n_steps, -1)  # (n_steps, n_systems)
 
-    if temps.shape[0] == initial_state.n_systems and initial_state.n_systems != n_steps:
-        if temps.ndim == 2:
-            raise ValueError(
-                "If temperature tensor is 2D, first dimension must be n_steps."
-            )
+    if temps.shape[0] == initial_state.n_systems:
         # Interpret as single-step multi-system temperatures → broadcast over steps
         return temps.unsqueeze(0).expand(n_steps, -1)  # (n_steps, n_systems)
 
     if temps.shape[0] == n_steps:
-        return temps  # already good: (n_steps,) or (n_steps, n_systems)
+        return temps
 
     raise ValueError(
         f"Temperature length ({temps.shape[0]}) must be either:\n"
@@ -343,18 +472,27 @@ def integrate[T: SimState](  # noqa: C901
     integrator: Integrator | tuple[Callable[..., T], Callable[..., T]],
     n_steps: int,
     temperature: float | list | torch.Tensor,
-    timestep: float,
+    timestep: float | torch.Tensor,
     trajectory_reporter: TrajectoryReporter | dict | None = None,
     autobatcher: BinningAutoBatcher | bool = False,
     pbar: bool | dict[str, Any] = False,
-    init_kwargs: dict[str, Any] | None = None,
     **integrator_kwargs: Any,
 ) -> T:
     """Simulate a system using a model and integrator.
 
-    A state returned by an earlier call with the same integrator continues that run:
-    its momenta, thermostat and barostat variables and random stream carry over,
-    while ``temperature``, ``timestep`` and the kwargs are those of the new call.
+    Each kwarg goes to the integrator function that takes it, the init (e.g. ``tau_p``,
+    ``chain_length``) or the step (e.g. ``external_pressure``, ``gamma``), and a kwarg
+    neither takes raises. Settings that take one value per system follow their systems
+    into the autobatcher's batches.
+
+    A state returned by an earlier call with the same integrator continues that run
+    without running the init again: its momenta, thermostat and barostat variables,
+    init settings and random stream carry over, so two calls of n steps match one of
+    2n. ``temperature``, ``timestep`` and the step kwargs are those of the new call,
+    while init kwargs raise: write a stored setting on the state instead, in internal
+    units, e.g. ``state.tau_p = 0.5 * ts.units.MetalUnits.time``. Defaults derived
+    from the timestep (e.g. ``tau_p``) keep the first call's timestep, and resuming
+    re-evaluates the model, so positions edited between calls take effect.
     With an autobatcher, batches after the first get new random seeds on each call,
     so a stochastic integrator then continues with different noise.
 
@@ -372,16 +510,15 @@ def integrate[T: SimState](  # noqa: C901
             1D array of length n_steps: used for each step
             1D array of length n_systems: used for each system
             2D array of shape (n_steps, n_systems): used for each step and system.
-        timestep (float): Integration time step
+            A single column shares the schedule across all systems.
+        timestep: Integration time step in ps, shared or one per system
         trajectory_reporter (TrajectoryReporter | dict | None): Optional reporter for
             tracking trajectory. If a dict, will be passed to the TrajectoryReporter
             constructor.
         autobatcher (BinningAutoBatcher | bool): Optional autobatcher to use
         pbar (bool | dict[str, Any], optional): Show a progress bar. If a dict is given,
             it's passed to `tqdm` as kwargs.
-        init_kwargs (dict[str, Any], optional): Additional keyword arguments for
-            integrator init function.
-        **integrator_kwargs: Additional keyword arguments for integrator step function
+        **integrator_kwargs: Settings of the integrator's init or step function
 
     Returns:
         T: Final state after integration
@@ -401,33 +538,38 @@ def integrate[T: SimState](  # noqa: C901
             n_steps,
             integrator,
         )
-        dtype, device = initial_state.dtype, initial_state.device
         # at least one step's temperature, so n_steps=0 can still initialize the state
-        kTs = _normalize_temperature_tensor(temperature, max(n_steps, 1), initial_state)
-        kTs = kTs * unit_system.temperature
+        kTs = (
+            _normalize_temperature_tensor(temperature, max(n_steps, 1), initial_state)
+            * unit_system.temperature
+        )
 
-        if isinstance(integrator, Integrator):
-            init_func, step_func = INTEGRATOR_REGISTRY[integrator]
-        elif (
-            isinstance(integrator, tuple)
-            and len(integrator) == 2
-            and all(map(callable, integrator))
-        ):
-            init_func, step_func = integrator
-        else:
-            raise ValueError(
-                f"integrator must be key from Integrator or a tuple of "
-                f"(init_func, step_func), got {type(integrator)}"
+        init_func, step_func, init_kwargs, step_kwargs = _resolve_integrator(
+            integrator, initial_state, integrator_kwargs
+        )
+        dt = (
+            torch.as_tensor(
+                timestep, dtype=initial_state.dtype, device=initial_state.device
             )
-
-        # Convert unit-carrying kwargs to internal units per the init/step annotations
-        init_kwargs = {} if init_kwargs is None else init_kwargs.copy()
-        dt = torch.as_tensor(timestep * unit_system.time, dtype=dtype, device=device)
-        for kwargs, func in ((init_kwargs, init_func), (integrator_kwargs, step_func)):
-            for key, factor in _unit_kwargs(func).items():
-                if kwargs.get(key) is not None:
-                    kwargs[key] = kwargs[key] * factor
-
+            * unit_system.time
+        )
+        if dt.shape not in {(), (1,), (initial_state.n_systems,)}:
+            raise ValueError(
+                f"timestep must be scalar or have {initial_state.n_systems} entries"
+            )
+        init_keys, step_keys = (
+            _accepted({"dt": dt, "kT": None}, func).keys()
+            for func in (init_func, step_func)
+        )
+        init_for_batch, step_for_batch = (
+            _integrator_batch_kwargs(
+                func,
+                kwargs,
+                initial_state,
+                batching=bool(autobatcher),
+            )
+            for kwargs, func in ((init_kwargs, init_func), (step_kwargs, step_func))
+        )
         batch_iterator = _configure_batches_iterator(
             initial_state, model, autobatcher=autobatcher
         )
@@ -459,9 +601,15 @@ def integrate[T: SimState](  # noqa: C901
                 if (system_indices and len(kTs.shape) == 2)
                 else kTs
             )
+            batch_dt = dt[system_indices] if system_indices and dt.numel() > 1 else dt
+            inputs = {"dt": batch_dt, "kT": batch_kT[0]}
             state = init_func(
-                state=batch_state, model=model, kT=batch_kT[0], dt=dt, **init_kwargs
+                state=batch_state,
+                model=model,
+                **{key: inputs[key] for key in init_keys},
+                **init_for_batch(system_indices),
             )
+            batch_step_kwargs = step_for_batch(system_indices)
 
             # point the reporter at the files of the batch's systems
             if (
@@ -485,12 +633,12 @@ def integrate[T: SimState](  # noqa: C901
             for step in tqdm(
                 range(initial_step, initial_step + n_steps), **inner_pbar_kwargs
             ):
+                inputs["kT"] = batch_kT[step - initial_step]
                 state = step_func(
                     state=state,
                     model=model,
-                    dt=dt,
-                    kT=batch_kT[step - initial_step],
-                    **integrator_kwargs,
+                    **{key: inputs[key] for key in step_keys},
+                    **batch_step_kwargs,
                 )
 
                 if trajectory_reporter:
@@ -543,34 +691,103 @@ def _configure_in_flight_autobatcher(
     )
 
 
-def _batch_init_kwargs(
-    init_kwargs: dict[str, Any], states: SimState, system_indices: list[int]
-) -> dict[str, Any]:
-    """Select a batch's entries of the per-system and per-group tensors in init_kwargs.
+def _batch_value(
+    value: Any, scope: ScopeAnnotation | None, states: SimState
+) -> tuple[str | None, Any]:
+    """Normalize arrays and identify which entries a batch needs, if any."""
+    if scope and scope.scope == "global":
+        return None, value
+    if isinstance(value, np.ndarray):
+        value = value.tolist() if value.dtype.kind in "OSU" else torch.as_tensor(value)
+    if scope and scope.scope == "per-atom" and value is not None:
+        return scope.scope, torch.as_tensor(value, device=states.device)
+    if scope and scope.value_ndim and isinstance(value, list | tuple):
+        value = torch.as_tensor(value, dtype=states.dtype, device=states.device)
+    if isinstance(value, torch.Tensor):
+        if (
+            value.ndim == 0
+            or (scope and value.ndim == scope.value_ndim)
+            or len(value) == 1
+        ):
+            return None, value
+    elif isinstance(value, list | tuple):
+        if len(value) == 1:
+            return None, value[0] if scope else value
+    else:
+        return None, value
+    return scope.scope if scope else "unannotated", value
 
-    Batches hold whole optimizer groups, in an order of their own, so a tensor with one
-    value per system or group of ``states`` has to follow its systems into the batch.
+
+def _prepare_batch_kwargs(
+    kwargs: dict[str, Any],
+    kwarg_scopes: dict[str, ScopeAnnotation],
+    states: SimState,
+    *,
+    batching: bool = True,
+) -> Callable[[list[int]], dict[str, Any]]:
+    """Validate settings once, then select each batch in its own system order.
+
+    Scalars, a single system's shape and a leading dimension of one are shared.
+    Atom inputs always track the atoms of their system.
     """
-    system_idx = torch.as_tensor(system_indices, device=states.device)
-    group_idx = torch.unique_consecutive(states.group_idx[system_idx])
+    sizes = {
+        "per-system": states.n_systems,
+        "per-group": states.n_groups,
+        "per-atom": states.n_atoms,
+    }
+    shared: dict[str, Any] = {}
+    indexed: dict[str, tuple[str, Any]] = {}
+    for name, raw_value in kwargs.items():
+        scope, value = _batch_value(raw_value, kwarg_scopes.get(name), states)
+        if (
+            scope == "unannotated"
+            and batching
+            and len(value) in {states.n_systems, states.n_groups}
+        ):
+            raise TypeError(
+                f"{name} has one value per system or group, but the function it "
+                "goes to doesn't annotate it as PerSystemArg or PerGroupArg. "
+                "Use ScopeAnnotation('global') for a shared sequence."
+            )
+        if scope in sizes:
+            if len(value) != sizes[scope]:
+                raise ValueError(
+                    f"{name} must have {sizes[scope]} values, got {len(value)}"
+                )
+            if batching:
+                indexed[name] = (scope, value)
+                continue
+        shared[name] = value
 
-    def select(value: object) -> object:
-        if not isinstance(value, torch.Tensor) or value.ndim == 0:
-            return value
-        if len(value) == states.n_systems:
-            return value[system_idx.to(value.device)]
-        if len(value) == states.n_groups:
-            return value[group_idx.to(value.device)]
-        return value
+    def select(system_indices: list[int]) -> dict[str, Any]:
+        if not indexed:
+            return shared
+        indices = {"per-system": torch.as_tensor(system_indices, device=states.device)}
+        selected = shared.copy()
+        for name, (scope, value) in indexed.items():
+            if scope not in indices:
+                system_idx = indices["per-system"]
+                indices[scope] = (
+                    _atom_indices(states, system_idx)
+                    if scope == "per-atom"
+                    else torch.unique_consecutive(states.group_idx[system_idx])
+                )
+            idx = indices[scope]
+            selected[name] = (
+                value[idx.to(value.device)]
+                if isinstance(value, torch.Tensor)
+                else [value[entry] for entry in idx.tolist()]
+            )
+        return selected
 
-    return {key: select(value) for key, value in init_kwargs.items()}
+    return select
 
 
 def _chunked_apply[T: SimState](
     fn: Callable[..., T],
     states: SimState,
     model: ModelInterface,
-    init_kwargs: Any,
+    init_kwargs: dict[str, Any],
     **batcher_kwargs: Any,
 ) -> tuple[T, float | None]:
     """Apply a function to a state in autobatched chunks, so large inputs fit in memory.
@@ -579,7 +796,8 @@ def _chunked_apply[T: SimState](
         fn (Callable): The state function to apply
         states (SimState): The states to apply the function to
         model (ModelInterface): The model to use for the autobatcher
-        init_kwargs (Any): Unpacked into state init function.
+        init_kwargs (dict[str, Any]): Unpacked into state init function. Tensors of
+            kwargs annotated ``PerSystemArg``/``PerGroupArg`` are sliced to each batch.
         **batcher_kwargs: Additional keyword arguments for the autobatcher
 
     Returns:
@@ -589,6 +807,9 @@ def _chunked_apply[T: SimState](
     """
     autobatcher = BinningAutoBatcher(model=model, **batcher_kwargs)
     autobatcher.load_states(states)
+    # optimizer inits forward their extra kwargs to the cell filter init
+    kwarg_scopes = _kwarg_scopes(cell_filter_settings) | _kwarg_scopes(fn)
+    init_for_batch = _prepare_batch_kwargs(init_kwargs, kwarg_scopes, states)
 
     # The bins are held until all are done. Models such as UMA return a graph-carrying
     # energy, so without detaching, each held bin would pin its forward graph until
@@ -598,7 +819,7 @@ def _chunked_apply[T: SimState](
             fn(
                 model=model,
                 state=system,
-                **_batch_init_kwargs(init_kwargs, states, system_indices),
+                **init_for_batch(system_indices),
             )
         )
         for system, system_indices in autobatcher
@@ -673,7 +894,6 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     trajectory_reporter: TrajectoryReporter | dict | None = None,
     autobatcher: InFlightAutoBatcher | bool = False,
     pbar: bool | dict[str, Any] = False,
-    init_kwargs: dict[str, Any] | None = None,
     **optimizer_kwargs: Any,
 ) -> T:
     """Optimize a system using a model and optimizer.
@@ -705,13 +925,14 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         pbar (bool | dict[str, Any], optional): Show a progress bar over the systems,
             in an interactive shell. If a dict is given, it's passed to `tqdm` as
             kwargs.
-        init_kwargs (dict[str, Any], optional): Additional keyword arguments for optimizer
-            init function. An optimizer state ``system`` is not re-initialized if
-            it's what this optimizer's init would build: its own state type, with a
-            cell filter only if init_kwargs set one (any cell filter state if no
-            init_kwargs are given). Custom (init, step) tuples continue from any
-            optimizer state unless init_kwargs are given.
-        **optimizer_kwargs: Additional keyword arguments for optimizer step function
+        **optimizer_kwargs: Keyword arguments for the optimizer's init function, which
+            stores every setting on the state (e.g. ``cell_filter``, ``fire_flavor``,
+            ``max_step``). Settings that take one value per system or optimizer group
+            may be tensors in the order of ``system``. A ``system`` that is already
+            this optimizer's state resumes with its stored settings, and passing
+            settings with it raises: initialize ``SimState.from_state(system)``
+            instead. Custom (init, step) tuples continue from any optimizer state
+            unless kwargs are given.
 
     Returns:
         T: Optimized system state
@@ -762,9 +983,9 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         )
 
         if isinstance(optimizer, Optimizer):
-            resume = _resumes_optimizer_state(initial_state, optimizer, init_kwargs)
+            resume = _resumes_optimizer_state(initial_state, optimizer, optimizer_kwargs)
         else:
-            resume = isinstance(initial_state, OptimState) and not init_kwargs
+            resume = isinstance(initial_state, OptimState) and not optimizer_kwargs
         if resume:
             state = initial_state
         else:
@@ -778,7 +999,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                 init_fn,
                 initial_state,
                 model,
-                init_kwargs=init_kwargs or {},
+                init_kwargs=optimizer_kwargs,
                 max_memory_scaler=autobatcher.max_memory_scaler,
                 memory_scales_with=autobatcher.memory_scales_with,
                 cutoff=autobatcher.cutoff,
@@ -852,8 +1073,8 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                 if (step[active_og_sys_idx] > max_steps).any():
                     break
                 if hasattr(state, "energy"):
-                    last_energy = state.energy
-                state = step_fn(state=state, model=model, **optimizer_kwargs)
+                    last_energy = state.energy.clone()  # models may reuse output buffers
+                state = step_fn(state=state, model=model)
                 stepped = True
 
                 if trajectory_reporter:

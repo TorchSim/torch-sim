@@ -10,6 +10,7 @@ from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.quantities import calc_kinetic_energy, calc_kT
 from torch_sim.state import SimState
+from torch_sim.typing import PER_SYSTEM, ScopeAnnotation
 from torch_sim.units import MetalUnits, UnitAnnotation
 
 
@@ -22,6 +23,17 @@ PressureArg = Annotated[float | torch.Tensor, UnitAnnotation(MetalUnits.pressure
 InversePressureArg = Annotated[
     float | torch.Tensor, UnitAnnotation(1 / MetalUnits.pressure)
 ]
+# a scalar for all systems or one value per system, which ts.integrate hands each batch
+PerSystemTimeArg = Annotated[TimeArg, PER_SYSTEM]
+PerSystemInverseTimeArg = Annotated[InverseTimeArg, PER_SYSTEM]
+PerSystemPressureArg = Annotated[PressureArg, PER_SYSTEM]
+PerSystemInversePressureArg = Annotated[InversePressureArg, PER_SYSTEM]
+# an (x, y, z) pressure, shared or one per system
+PerSystemPressureVectorArg = Annotated[
+    PressureArg, ScopeAnnotation("per-system", value_ndim=1)
+]
+# a scalar pressure or (3, 3) stress, shared or one per system
+PerSystemStressArg = Annotated[PressureArg, ScopeAnnotation("per-system", value_ndim=2)]
 
 
 @dataclass(kw_only=True)
@@ -206,8 +218,10 @@ def _kinetic_energy(state: SimState, momenta: torch.Tensor | None = None) -> tor
 
 
 def _per_atom(values: torch.Tensor, state: SimState) -> torch.Tensor:
-    """Map per-system values to atoms, leaving scalars as they are."""
-    return values[state.system_idx] if values.ndim > 0 else values
+    """Map per-system values to atoms, leaving shared ones (scalar or [1]) as they are."""
+    if values.ndim == 0 or values.shape == (1,):
+        return values.reshape(())
+    return values[state.system_idx]
 
 
 def _init_md_state[T: MDState](
@@ -406,7 +420,7 @@ def nose_hoover_chain_init(
     dtype = kT.dtype
     n_systems = degrees_of_freedom.shape[0]
     xi = torch.zeros((n_systems, chain_length), device=kT.device, dtype=dtype)
-    tau = torch.as_tensor(tau, device=xi.device, dtype=dtype).expand(n_systems)
+    tau = torch.as_tensor(tau, device=xi.device, dtype=dtype).expand(n_systems).clone()
     dof = degrees_of_freedom.to(dtype)
     chain = NoseHooverChain(xi, torch.zeros_like(xi), torch.ones_like(xi), tau, dof)
     return nose_hoover_chain_update_masses(chain, kT)

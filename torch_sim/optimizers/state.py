@@ -1,7 +1,7 @@
 """Optimizer state classes."""
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 import torch
 
@@ -40,16 +40,51 @@ class OptimState(SimState):
 class FireState(OptimState):
     """State class for FIRE optimization.
 
-    Extends OptimState with FIRE-specific parameters for velocity-based optimization.
+    Extends OptimState with the velocities, the adaptive timestep ``dt``, mixing
+    parameter ``alpha`` and downhill step count ``n_pos`` of each optimizer group, and
+    with the FIRE settings, which ``fire_init`` documents.
     """
 
     velocities: torch.Tensor
     dt: torch.Tensor
     alpha: torch.Tensor
     n_pos: torch.Tensor
+    dt_max: torch.Tensor
+    n_min: torch.Tensor
+    f_inc: torch.Tensor
+    f_dec: torch.Tensor
+    alpha_start: torch.Tensor
+    f_alpha: torch.Tensor
+    max_step: torch.Tensor
+    fire_flavor: Literal["vv_fire", "ase_fire"]
 
     _atom_attributes: ClassVar[set[str]] = {"velocities"}
-    _group_attributes: ClassVar[set[str]] = {"dt", "alpha", "n_pos"}
+    _group_attributes: ClassVar[set[str]] = {
+        "dt",
+        "alpha",
+        "n_pos",
+        "dt_max",
+        "n_min",
+        "f_inc",
+        "f_dec",
+        "alpha_start",
+        "f_alpha",
+        "max_step",
+    }
+    _global_attributes: ClassVar[set[str]] = {"fire_flavor"}
+
+
+@dataclass(kw_only=True)
+class GradientDescentState(OptimState):
+    """State class for gradient descent.
+
+    Attributes:
+        pos_lr: Learning rate of the atomic positions [n_systems]
+    """
+
+    pos_lr: torch.Tensor
+
+    _system_attributes: ClassVar[set[str]] = {"pos_lr"}
 
 
 @dataclass(kw_only=True)
@@ -63,38 +98,15 @@ class BFGSState(OptimState):
         hessian: Hessian matrix [n_systems, dim, dim] where dim = 3*max_atoms
             for position-only or 3*max_atoms + 9 with cell filter.
             May be padded when systems have different sizes.
-        prev_forces: Previous-step forces [n_atoms, 3]. For cell filter,
-            these are scaled forces (forces @ deform_grad) for ASE compatibility.
-        prev_positions: Previous-step positions [n_atoms, 3]. For cell filter,
-            these are fractional coordinates for ASE compatibility.
         alpha: Initial Hessian scale (stiffness) [n_systems]
         max_step: Maximum step size per atom [n_systems]
-        n_iter: Per-system iteration counter [n_systems] (int32)
-        atom_idx_in_system: Index of each atom within its system [n_atoms]
-        max_atoms: Atoms per system [n_systems] - used for size-binned eigendecomp
     """
 
     hessian: torch.Tensor
-    prev_forces: torch.Tensor
-    prev_positions: torch.Tensor
     alpha: torch.Tensor
     max_step: torch.Tensor
-    n_iter: torch.Tensor
-    atom_idx_in_system: torch.Tensor
-    max_atoms: torch.Tensor
 
-    _atom_attributes: ClassVar[set[str]] = {
-        "prev_forces",
-        "prev_positions",
-        "atom_idx_in_system",
-    }
-    _system_attributes: ClassVar[set[str]] = {
-        "hessian",
-        "alpha",
-        "max_step",
-        "n_iter",
-        "max_atoms",
-    }
+    _system_attributes: ClassVar[set[str]] = {"hessian", "alpha", "max_step"}
     # Attributes that need padding when concatenating different-sized systems
     _padded_system_attributes: ClassVar[set[str]] = {"hessian"}
 
@@ -109,10 +121,6 @@ class LBFGSState(OptimState):
     systems via `system_idx`.
 
     Attributes:
-        prev_forces: Previous-step forces [n_atoms, 3]. For cell filter,
-            these are scaled forces (forces @ deform_grad) for ASE compatibility.
-        prev_positions: Previous-step positions [n_atoms, 3]. For cell filter,
-            these are fractional coordinates for ASE compatibility.
         s_history: Displacement history [n_systems, h, max_atoms, 3] per-system.
             For cell filter: [n_systems, h, max_atoms + 3, 3] to include cell DOFs.
             May be padded when systems have different sizes.
@@ -120,34 +128,28 @@ class LBFGSState(OptimState):
             For cell filter: [n_systems, h, max_atoms + 3, 3] to include cell DOFs.
             May be padded when systems have different sizes.
         step_size: Per-system fixed step size [n_systems]
-        alpha: Initial inverse Hessian scale (stiffness) [n_systems]
-        n_iter: Per-system iteration counter [n_systems] (int32)
-        max_atoms: Atoms per system [n_systems] - used for size-binned operations
+        alpha: Stiffness of the fixed H0 = 1/alpha, NaN where H0 is instead rescaled
+            every step from the curvature of the newest history pair [n_systems]
+        max_step: Cap on the largest atom (or cell row) displacement [n_systems]
+        max_history: Number of (s, y) pairs kept
+        curvature_eps: Pairs with curvature ⟨y, s⟩ at or below this are skipped
     """
 
-    prev_forces: torch.Tensor
-    prev_positions: torch.Tensor
     s_history: torch.Tensor
     y_history: torch.Tensor
     step_size: torch.Tensor
     alpha: torch.Tensor
-    n_iter: torch.Tensor
-    max_atoms: torch.Tensor  # [S] atoms per system for padding support
+    max_step: torch.Tensor
+    max_history: int
+    curvature_eps: float
 
-    _atom_attributes: ClassVar[set[str]] = {
-        "prev_forces",
-        "prev_positions",
-    }
     _system_attributes: ClassVar[set[str]] = {
         "step_size",
         "alpha",
-        "n_iter",
-        "max_atoms",
+        "max_step",
         "s_history",
         "y_history",
     }
+    _global_attributes: ClassVar[set[str]] = {"max_history", "curvature_eps"}
     # Attributes that need padding when concatenating different-sized systems
     _padded_system_attributes: ClassVar[set[str]] = {"s_history", "y_history"}
-
-
-# there's no GradientDescentState, it's the same as OptimState

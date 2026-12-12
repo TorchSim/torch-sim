@@ -197,11 +197,11 @@ simple and robust but usually needs more steps than FIRE or the quasi-Newton met
 state = perturbed_state()
 initial_results = model(state)
 
-state = ts.gradient_descent_init(state=state, model=model)
+state = ts.gradient_descent_init(state=state, model=model, pos_lr=0.01)
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: energies {energies(state.energy)} eV")
-    state = ts.gradient_descent_step(state=state, model=model, pos_lr=0.01)
+    state = ts.gradient_descent_step(state=state, model=model)
 
 print_relaxation(initial_results, state)
 
@@ -214,8 +214,9 @@ So far only positions moved. Passing a `cell_filter` to an optimizer's init func
 also relaxes the cell against the stress until the target `scalar_pressure` (default 0)
 is reached. `ts.CellFilter.unit` treats the deformation gradient as extra degrees of
 freedom scaled by `cell_factor` (default: number of atoms per system).
-`hydrostatic_strain=True` would restrict the cell to isotropic scaling and
-`constant_volume=True` would keep its volume fixed. With gradient descent, the cell gets
+`cell_strain` picks which deformations the cell may undergo: `"full"` (default),
+`"hydrostatic"` (isotropic scaling only), `"constant_volume"` or `"fixed"`. Like
+`cell_filter`, it can take one value per system. With gradient descent, the cell gets
 its own learning rate `cell_lr`.
 """
 
@@ -223,11 +224,13 @@ its own learning rate `cell_lr`.
 state = perturbed_state()
 initial_results = model(state)
 
-state = ts.gradient_descent_init(state=state, model=model, cell_filter=ts.CellFilter.unit)
+state = ts.gradient_descent_init(
+    state=state, model=model, pos_lr=0.01, cell_lr=0.1, cell_filter=ts.CellFilter.unit
+)
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: pressures {pressures(state.stress)} GPa")
-    state = ts.gradient_descent_step(state=state, model=model, pos_lr=0.01, cell_lr=0.1)
+    state = ts.gradient_descent_step(state=state, model=model)
 
 print_relaxation(initial_results, state)
 
@@ -285,11 +288,13 @@ Hessian guess to `1/alpha`, matching ASE's `LBFGS(alpha=70.0, damping=1.0)`.
 state = perturbed_state()
 initial_results = model(state)
 
-state = ts.lbfgs_init(state=state, model=model, alpha=70.0, step_size=1.0)
+state = ts.lbfgs_init(
+    state=state, model=model, alpha=70.0, step_size=1.0, max_history=100
+)
 for step in range(n_steps):
     if step % 100 == 0:
         print(f"Step {step}: energies {energies(state.energy)} eV")
-    state = ts.lbfgs_step(state=state, model=model, max_history=100)
+    state = ts.lbfgs_step(state=state, model=model)
 
 print_relaxation(initial_results, state)
 

@@ -106,7 +106,8 @@ time_runs(
         system=structures,
         model=model,
         optimizer=ts.Optimizer.fire,
-        init_kwargs={"cell_filter": ts.CellFilter.frechet, "hydrostatic_strain": True},
+        cell_filter=ts.CellFilter.frechet,
+        cell_strain=ts.CellStrain.hydrostatic,
         max_steps=RELAX_STEPS,
         convergence_fn=ts.generate_force_convergence_fn(
             force_tol=1e-3, include_cell_forces=True
