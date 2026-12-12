@@ -7,7 +7,7 @@ import torch
 from ase.build import bulk
 
 import torch_sim as ts
-from tests.conftest import DTYPE
+from tests.conftest import DTYPE, md_init
 from torch_sim.constraints import (
     Constraint,
     FixAtoms,
@@ -539,7 +539,7 @@ def test_md_init_samples_momenta_through_constraints(
     """Fixed atoms start at rest, mobile ones keep their sample without COM removal."""
     cu_sim_state.constraints = [FixAtoms(atom_idx=[0, 1])]
     cu_sim_state.rng = 7
-    momenta = init_fn(cu_sim_state, lj_model, kT=KT, dt=DT).momenta
+    momenta = md_init(init_fn, state=cu_sim_state, model=lj_model, kT=KT, dt=DT).momenta
     assert torch.all(momenta[:2] == 0)
     raw = initialize_momenta(
         cu_sim_state.positions,

@@ -10,6 +10,7 @@ from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.quantities import calc_kinetic_energy, calc_kT
 from torch_sim.state import SimState
+from torch_sim.typing import PER_SYSTEM
 from torch_sim.units import MetalUnits, UnitAnnotation
 
 
@@ -22,6 +23,11 @@ PressureArg = Annotated[float | torch.Tensor, UnitAnnotation(MetalUnits.pressure
 InversePressureArg = Annotated[
     float | torch.Tensor, UnitAnnotation(1 / MetalUnits.pressure)
 ]
+# a scalar for all systems or one value per system, which ts.integrate hands each batch
+PerSystemTimeArg = Annotated[TimeArg, PER_SYSTEM]
+PerSystemInverseTimeArg = Annotated[InverseTimeArg, PER_SYSTEM]
+PerSystemPressureArg = Annotated[PressureArg, PER_SYSTEM]
+PerSystemInversePressureArg = Annotated[InversePressureArg, PER_SYSTEM]
 
 
 @dataclass(kw_only=True)

@@ -1,7 +1,8 @@
 """Types used across TorchSim."""
 
+from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal, Self, Union, overload
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, Union, get_args, overload
 
 import torch
 
@@ -12,6 +13,36 @@ if TYPE_CHECKING:
     from pymatgen.core import Structure
 
     from torch_sim.state import SimState
+
+
+@dataclass(frozen=True)
+class ScopeAnnotation:
+    """Marks an init argument that takes one value per system or group."""
+
+    scope: Literal["per-system", "per-group"]
+
+
+# A scalar for all systems (or optimizer groups), or a tensor with one value for each.
+# ts.optimize and ts.integrate initialize states in batches and hand each batch its
+# own values.
+PER_SYSTEM, PER_GROUP = ScopeAnnotation("per-system"), ScopeAnnotation("per-group")
+PerSystemArg = Annotated[float | torch.Tensor, PER_SYSTEM]
+PerGroupArg = Annotated[float | torch.Tensor, PER_GROUP]
+
+
+def scope_from_annotation(hint: object) -> str | None:
+    """Return the scope of an annotation, including optional annotations."""
+    scopes: set[str] = {
+        meta.scope
+        for meta in getattr(hint, "__metadata__", ())
+        if isinstance(meta, ScopeAnnotation)
+    }
+    for argument in get_args(hint):
+        if (scope := scope_from_annotation(argument)) is not None:
+            scopes.add(scope)
+    if len(scopes) > 1:
+        raise TypeError(f"Annotation {hint!r} contains multiple scopes")
+    return next(iter(scopes), None)
 
 
 class Coerced[Get, Set]:

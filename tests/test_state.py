@@ -16,6 +16,7 @@ from torch_sim.integrators.npt import (
     NPTNoseHooverIsotropicState,
 )
 from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
+from torch_sim.models.interface import ModelInterface
 from torch_sim.monte_carlo import SwapMCState
 from torch_sim.optimizers.state import BFGSState, FireState, LBFGSState, OptimState
 from torch_sim.state import (
@@ -966,7 +967,6 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
             "s_history": torch.zeros(1, history, n_atoms, 3),
             "y_history": torch.zeros(1, history, n_atoms, 3),
             "step_size": torch.tensor([0.1]),
-            "dynamic_h0": torch.tensor([False]),
             "alpha": torch.ones(1),
             "max_step": torch.tensor([0.2]),
             "max_history": history,
@@ -1061,3 +1061,29 @@ def test_single_atom_system_extras_stay_per_system(via: str) -> None:
     assert set(o_atom.atom_extras) == {"custom"}
     info = o_atom.to_atoms(system_extras_map={"charge": "charge", "spin": "spin"})[0].info
     assert info == {"charge": 0.0, "spin": 3.0}
+
+
+@pytest.mark.parametrize(
+    ("init_fn", "scope"), [(ts.fire_init, "per group"), (ts.lbfgs_init, "per system")]
+)
+def test_setting_a_sized_attribute_broadcasts_scalars_and_checks_length(
+    ar_double_sim_state: ts.SimState,
+    lj_model: ModelInterface,
+    init_fn: typing.Callable[..., ts.OptimState],
+    scope: str,
+) -> None:
+    """state.max_step = 0.1 sets it for every group or system, a wrong length raises."""
+    state = init_fn(ar_double_sim_state, lj_model)
+    n_values = len(state.max_step)
+    assert n_values == 2
+    for value in (0.1, torch.tensor(0.1, dtype=state.dtype)):
+        state.max_step = value
+        assert state.max_step.dtype == state.dtype
+        assert state.max_step.tolist() == [0.1] * n_values
+    for n_wrong in (1, 3):
+        with pytest.raises(
+            ValueError, match=f"max_step takes one value {scope}, so its leading dim"
+        ):
+            state.max_step = torch.full((n_wrong,), 0.1, dtype=state.dtype)
+    state.max_step = torch.tensor([0.1, 0.2], dtype=state.dtype)  # right length
+    assert state.max_step.tolist() == [0.1, 0.2]

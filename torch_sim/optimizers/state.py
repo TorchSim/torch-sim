@@ -1,41 +1,11 @@
 """Optimizer state classes."""
 
-import typing
 from dataclasses import dataclass
-from typing import Annotated, ClassVar, Literal
+from typing import ClassVar, Literal
 
 import torch
 
 from torch_sim.state import SimState
-
-
-@dataclass(frozen=True)
-class ScopeAnnotation:
-    """Marks an optimizer init argument that takes one value per system or group."""
-
-    scope: Literal["per-system", "per-group"]
-
-
-# A scalar for all systems (or optimizer groups), or a tensor with one value for each.
-# ts.optimize initializes states in batches and hands each batch its own values.
-PER_SYSTEM, PER_GROUP = ScopeAnnotation("per-system"), ScopeAnnotation("per-group")
-PerSystemArg = Annotated[float | torch.Tensor, PER_SYSTEM]
-PerGroupArg = Annotated[float | torch.Tensor, PER_GROUP]
-
-
-def scope_from_annotation(hint: object) -> str | None:
-    """Return the scope of an annotation, including optional annotations."""
-    scopes: set[str] = {
-        meta.scope
-        for meta in getattr(hint, "__metadata__", ())
-        if isinstance(meta, ScopeAnnotation)
-    }
-    for argument in typing.get_args(hint):
-        if (scope := scope_from_annotation(argument)) is not None:
-            scopes.add(scope)
-    if len(scopes) > 1:
-        raise TypeError(f"Annotation {hint!r} contains multiple scopes")
-    return next(iter(scopes), None)
 
 
 @dataclass(kw_only=True)
@@ -158,9 +128,8 @@ class LBFGSState(OptimState):
             For cell filter: [n_systems, h, max_atoms + 3, 3] to include cell DOFs.
             May be padded when systems have different sizes.
         step_size: Per-system fixed step size [n_systems]
-        dynamic_h0: Whether the initial inverse Hessian H0 is rescaled every step from
-            the curvature of the newest history pair, instead of fixed [n_systems]
-        alpha: Stiffness of the fixed H0 = 1/alpha, NaN where H0 is dynamic [n_systems]
+        alpha: Stiffness of the fixed H0 = 1/alpha, NaN where H0 is instead rescaled
+            every step from the curvature of the newest history pair [n_systems]
         max_step: Cap on the largest atom (or cell row) displacement [n_systems]
         max_history: Number of (s, y) pairs kept
         curvature_eps: Pairs with curvature ⟨y, s⟩ at or below this are skipped
@@ -169,7 +138,6 @@ class LBFGSState(OptimState):
     s_history: torch.Tensor
     y_history: torch.Tensor
     step_size: torch.Tensor
-    dynamic_h0: torch.Tensor
     alpha: torch.Tensor
     max_step: torch.Tensor
     max_history: int
@@ -177,7 +145,6 @@ class LBFGSState(OptimState):
 
     _system_attributes: ClassVar[set[str]] = {
         "step_size",
-        "dynamic_h0",
         "alpha",
         "max_step",
         "s_history",

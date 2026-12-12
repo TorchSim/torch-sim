@@ -1116,21 +1116,23 @@ def test_lbfgs_history_is_capped(
         ts.lbfgs_init(sim_state, lj_model, max_step=torch.ones(2, dtype=DTYPE))
 
 
-def test_lbfgs_dynamic_h0_is_a_flag_not_a_small_alpha(
+def test_lbfgs_dynamic_h0_is_a_nan_alpha_not_a_small_alpha(
     ar_supercell_sim_state: SimState, lj_model: ModelInterface
 ) -> None:
-    """Only alpha=None rescales H0 dynamically, any alpha fixes it at 1/alpha, and
-    systems of either kind batch together."""
+    """Only a NaN alpha rescales H0 dynamically, any positive alpha fixes it at
+    1/alpha, and systems of either kind batch together."""
     sim_state = _perturbed(ar_supercell_sim_state)
     dynamic = ts.lbfgs_init(sim_state, lj_model)
-    assert dynamic.dynamic_h0.tolist() == [True]
-    assert dynamic.alpha.isnan().all()
+    assert dynamic.alpha.isnan().tolist() == [True]
     # alpha below 1e-6 used to count as dynamic: a first step along the forces, here
     # of 0.18 A. As a fixed H0 = 1e7 A^2/eV, the step runs into the 0.2 A max_step cap.
     soft = ts.lbfgs_init(sim_state, lj_model, alpha=1e-7)
-    assert soft.dynamic_h0.tolist() == [False]
-    with pytest.raises(ValueError, match="alpha must be positive, got 0"):
+    assert soft.alpha.isnan().tolist() == [False]
+    with pytest.raises(ValueError, match="alpha must be positive or NaN"):
         ts.lbfgs_init(sim_state, lj_model, alpha=0.0)
+    two = ts.concatenate_states([sim_state, sim_state.clone()])
+    with pytest.raises(ValueError, match="alpha must be positive or NaN"):
+        ts.lbfgs_init(two, lj_model, alpha=torch.tensor([70.0, -1.0], dtype=DTYPE))
 
     singles = [dynamic, soft]
     batched = ts.concatenate_states([single.clone() for single in singles])
@@ -1222,3 +1224,26 @@ def test_cell_optimization_is_independent_of_cell_handedness(
     torch.testing.assert_close(final["left"].volume, final["right"].volume)
     torch.testing.assert_close(final["left"].energy, final["right"].energy)
     torch.testing.assert_close(final["left"].positions, final["right"].positions)
+
+
+def test_lbfgs_alpha_mixes_dynamic_and_fixed_h0_through_init(
+    ar_supercell_sim_state: SimState, lj_model: ModelInterface
+) -> None:
+    """A NaN entry of alpha makes that system's H0 dynamic, in a batch as alone."""
+    sim_state = _perturbed(ar_supercell_sim_state)
+    both = ts.concatenate_states([sim_state, sim_state.clone()])
+    mixed = ts.lbfgs_init(
+        both, lj_model, alpha=torch.tensor([torch.nan, 70.0], dtype=DTYPE)
+    )
+    assert mixed.alpha.isnan().tolist() == [True, False]
+    singles = [
+        ts.lbfgs_init(sim_state, lj_model),
+        ts.lbfgs_init(sim_state, lj_model, alpha=70.0),
+    ]
+    for _ in range(3):
+        mixed = ts.lbfgs_step(mixed, lj_model)
+        singles = [ts.lbfgs_step(single, lj_model) for single in singles]
+    positions = torch.cat([single.positions for single in singles])
+    # the two kinds take different steps, so the mix isn't trivially one of them
+    assert (singles[0].positions - singles[1].positions).abs().max() > 1e-3
+    torch.testing.assert_close(mixed.positions, positions, rtol=0, atol=0)

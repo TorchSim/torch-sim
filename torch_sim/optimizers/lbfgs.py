@@ -24,8 +24,9 @@ from torch_sim.optimizers.cell_filters import (
     _update_from_model,
     check_filter_kwargs,
 )
-from torch_sim.optimizers.state import LBFGSState, PerSystemArg
+from torch_sim.optimizers.state import LBFGSState
 from torch_sim.state import SimState
+from torch_sim.typing import PerSystemArg
 
 
 if TYPE_CHECKING:
@@ -69,7 +70,8 @@ def lbfgs_init(
         step_size: Fixed per-system step length (damping factor).
         alpha: Initial inverse Hessian stiffness guess (ASE parameter).
             If provided (e.g. 70.0), fixes H0 = 1/alpha for all steps (ASE-style).
-            If None (default), H0 is updated dynamically (Standard L-BFGS).
+            If None (default), H0 is updated dynamically (Standard L-BFGS). A tensor
+            with one value per system can mix both, with NaN marking dynamic H0.
         max_step: Cap on the largest atom (or cell row) displacement per iteration,
             a scalar or one value per system.
         max_history: Number of (s, y) pairs retained for the two-loop recursion.
@@ -105,8 +107,8 @@ def lbfgs_init(
         dtype=model.dtype,
         name="alpha",
     )
-    if alpha is not None and not (alpha_t > 0).all():
-        raise ValueError(f"alpha must be positive, got {alpha}")
+    if not (alpha_t.isnan() | (alpha_t > 0)).all():
+        raise ValueError(f"alpha must be positive or NaN (dynamic H0), got {alpha}")
     device, dtype = model.device, model.dtype
     n_systems = state.n_systems  # S
     counts = state.n_atoms_per_system  # [S]
@@ -129,7 +131,6 @@ def lbfgs_init(
         step_size=_broadcast_param(
             step_size, n_systems, device=device, dtype=dtype, name="step_size"
         ),
-        dynamic_h0=torch.full((n_systems,), alpha is None, device=device),
         alpha=alpha_t,
         max_step=_broadcast_param(
             max_step, n_systems, device=device, dtype=dtype, name="max_step"
@@ -169,7 +170,7 @@ def lbfgs_step(  # noqa: PLR0915
         Updated LBFGSState after one optimization step
 
     Notes:
-        - Where `state.dynamic_h0` (Standard mode), $H_0$ varies at each step based
+        - Where `state.alpha` is NaN (Standard mode), $H_0$ varies at each step based
           on the curvature of the most recent history pair.
         - Elsewhere (ASE mode), the initial inverse Hessian estimate is fixed at
           $H_0 = 1/\alpha$.
@@ -241,7 +242,7 @@ def lbfgs_step(  # noqa: PLR0915
         gamma_dynamic = torch.ones((n_systems,), device=device, dtype=dtype)  # [S]
 
     # Fixed gamma (ASE style: 1/alpha) unless H0 is dynamic
-    gamma = torch.where(state.dynamic_h0, gamma_dynamic, 1.0 / state.alpha)  # [S]
+    gamma = torch.where(state.alpha.isnan(), gamma_dynamic, 1.0 / state.alpha)  # [S]
     z = gamma.view(-1, 1, 1) * q  # [S, M_ext, 3]
 
     # Second loop (from oldest to newest)

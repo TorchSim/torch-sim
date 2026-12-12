@@ -1,4 +1,5 @@
 import contextlib
+import inspect
 import os
 import warnings
 from collections.abc import Callable, Generator
@@ -173,3 +174,9 @@ def make_left_handed(state: ts.SimState) -> ts.SimState:
     cell[:, :, 2] *= -1
     left.cell = cell
     return left
+
+
+def md_init(init_fn: Callable[..., Any], **kwargs: Any) -> Any:
+    """Call an integrator init with the kwargs it takes (nve_init has no dt)."""
+    params = inspect.signature(init_fn).parameters
+    return init_fn(**{key: val for key, val in kwargs.items() if key in params})

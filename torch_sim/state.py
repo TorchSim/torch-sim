@@ -274,6 +274,8 @@ class SimState:
     _system_attributes: ClassVar[set[str]] = {"cell", "pbc", "group_idx"}
     _group_attributes: ClassVar[set[str]] = set()
     _global_attributes: ClassVar[set[str]] = {"_rng"}
+    # per-system and per-group settings whose writes __setattr__ checks
+    _sized_attributes: ClassVar[dict[str, str]] = {}
 
     @property
     def rng(self) -> torch.Generator:
@@ -338,7 +340,32 @@ class SimState:
                 n_groups = _validate_group_idx(value, self.n_systems)
                 self._check_group_attributes(n_groups)
                 object.__setattr__(self, "_n_groups", n_groups)
+        elif (scope := self._sized_attributes.get(name)) and (
+            "_n_groups" in self.__dict__
+        ):
+            value = self._sized_value(name, value, scope)
         super().__setattr__(name, value)
+
+    def _sized_value(self, name: str, value: object, scope: str) -> object:
+        """Check a per-system or per-group tensor attribute written after init.
+
+        A scalar is broadcast like the value it replaces, and a tensor must have one
+        entry per system or group along its leading dim. Tensors keep their dtype.
+        Reads only shapes, so it doesn't synchronize with the device.
+        """
+        n_values = self.cell.shape[0] if scope == "per-system" else self.n_groups
+        old = self.__dict__.get(name)
+        if isinstance(old, torch.Tensor) and (
+            not isinstance(value, torch.Tensor) or value.ndim == 0
+        ):
+            value = torch.as_tensor(value, dtype=old.dtype, device=old.device)
+            return value.expand(n_values, *old.shape[1:]).clone()
+        if isinstance(value, torch.Tensor) and value.ndim > 0 and len(value) != n_values:
+            raise ValueError(
+                f"{name} takes one value {scope.replace('-', ' ')}, so its leading dim "
+                f"must be {n_values}, got shape {tuple(value.shape)}"
+            )
+        return value
 
     def __post_init__(self) -> None:  # noqa: C901
         """Initialize the SimState and validate the arguments."""
@@ -850,6 +877,12 @@ class SimState:
         for scope in SCOPE_SETS.values():
             merged = set().union(*(vars(base).get(scope, ()) for base in cls.__mro__))
             setattr(cls, scope, merged)
+        cls._sized_attributes = {
+            name: scope
+            for scope in ("per-system", "per-group")
+            for name in getattr(cls, SCOPE_SETS[scope])
+            if name not in {"cell", "pbc", "group_idx"}
+        }
         cls._assert_no_tensor_attributes_can_be_none()
         cls._assert_all_attributes_have_defined_scope()
         super().__init_subclass__(**kwargs)

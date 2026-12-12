@@ -100,7 +100,7 @@ def test_integrate_converts_init_kwarg(
         n_steps=1,
         temperature=100.0,
         timestep=0.002,
-        init_kwargs={"tau": tau},
+        tau=tau,
     )
     expected = tau * ts.units.MetalUnits.time
     assert torch.allclose(final.chain.tau, torch.full_like(final.chain.tau, expected))
@@ -183,7 +183,6 @@ def test_integrate_double_nvt_multiple_temperatures(
         integrator=ts.Integrator.nvt_langevin,
         n_steps=n_steps,
         timestep=0.001,  # ps
-        init_kwargs={},
     )
     batcher = ts.autobatching.BinningAutoBatcher(
         model=lj_model,
@@ -344,16 +343,183 @@ def test_integrate_continues_its_own_state(
     resumed, uninterrupted = float_tensors(run(10, 10)), float_tensors(run(20))
     assert {"positions.", "momenta.", "cell."} <= resumed.keys() == uninterrupted.keys()
     for name, expected in uninterrupted.items():
-        # not bit-identical: a momentum-conserving integrator removes the center-of-mass
-        # momentum again when it continues, which costs round-off (relative 1e-14
-        # after 100 steps). A thermostat or barostat that restarts is off by 1e-3.
-        torch.testing.assert_close(
-            resumed[name],
-            expected,
-            rtol=1e-10,
-            atol=1e-12,
-            msg=functools.partial("{}: {}".format, name),
+        # bit-identical: the second call skips the init, so nothing is recomputed
+        assert torch.equal(resumed[name], expected), name
+
+
+@pytest.mark.parametrize("integrator", DETERMINISTIC_INTEGRATORS)
+def test_integrate_resume_with_new_temperature_matches_a_schedule(
+    integrator: ts.Integrator, ar_double_sim_state: SimState, lj_model: LennardJonesModel
+) -> None:
+    """Resuming at a new temperature is one run with that temperature schedule."""
+    kwargs: dict[str, Any] = {
+        "integrator": integrator,
+        "timestep": 0.002,
+        **({"external_pressure": 0.0} if integrator.startswith("npt") else {}),
+    }
+    state = ar_double_sim_state.clone()
+    state.rng = 0
+    first = ts.integrate(state, lj_model, n_steps=10, temperature=80, **kwargs)
+    resumed = ts.integrate(first, lj_model, n_steps=10, temperature=120, **kwargs)
+    state = ar_double_sim_state.clone()
+    state.rng = 0
+    scheduled = ts.integrate(
+        state, lj_model, n_steps=20, temperature=[80] * 10 + [120] * 10, **kwargs
+    )
+    for attr in ("positions", "momenta", "cell"):
+        assert torch.equal(getattr(resumed, attr), getattr(scheduled, attr)), attr
+
+
+def test_integrate_resume_keeps_init_settings_and_rejects_new_ones(
+    ar_double_sim_state: SimState, lj_model: LennardJonesModel
+) -> None:
+    """A resumed state keeps its init settings, takes new step settings, and raises
+    for init settings, which used to reset omitted ones to their defaults."""
+    kwargs: dict[str, Any] = {
+        "integrator": ts.Integrator.npt_langevin_isotropic,
+        "n_steps": 2,
+        "temperature": 80,
+        "timestep": 0.002,
+    }
+    first = ts.integrate(
+        ar_double_sim_state, lj_model, alpha=7.0, external_pressure=0.0, **kwargs
+    )
+    expected_alpha = torch.full_like(first.alpha, 7.0 / ts.units.MetalUnits.time)
+    torch.testing.assert_close(first.alpha, expected_alpha, rtol=1e-15, atol=0)
+    resumed = ts.integrate(first, lj_model, external_pressure=1.0, **kwargs)
+    assert torch.equal(resumed.alpha, first.alpha)
+    with pytest.raises(ValueError, match=r"so \['alpha'\] can't be applied to it"):
+        ts.integrate(first, lj_model, alpha=7.0, external_pressure=0.0, **kwargs)
+    # another integrator's state starts a new run with the given settings
+    nve_state = ts.integrate(
+        ar_double_sim_state,
+        lj_model,
+        integrator=ts.Integrator.nve,
+        n_steps=2,
+        temperature=80,
+        timestep=0.002,
+    )
+    restarted = ts.integrate(
+        nve_state, lj_model, alpha=3.0, external_pressure=0.0, **kwargs
+    )
+    expected_alpha = torch.full_like(first.alpha, 3.0 / ts.units.MetalUnits.time)
+    torch.testing.assert_close(restarted.alpha, expected_alpha, rtol=1e-15, atol=0)
+
+
+@pytest.mark.parametrize("max_memory_scaler", [100, 35])  # one bin, or two
+def test_integrate_per_system_kwargs_follow_their_systems(
+    lj_model: LennardJonesModel, max_memory_scaler: float
+) -> None:
+    """Per-system init (tau_p) and step (external_pressure) settings reach their own
+    systems, also when the autobatcher reorders them in one bin or splits them."""
+    systems = [
+        bulk("Ar", "fcc", a=5.26, cubic=True).repeat(reps) for reps in (2, 1, (2, 1, 1))
+    ]
+    state = ts.io.atoms_to_state(systems, device=DEVICE, dtype=DTYPE)
+    n_atoms = state.n_atoms_per_system.tolist()
+    tau_p = torch.tensor([0.1, 0.2, 0.3], dtype=DTYPE)
+    pressure = torch.tensor([0.0, 1.0, 5.0], dtype=DTYPE)
+    init_fn, step_fn = ts.INTEGRATOR_REGISTRY[ts.Integrator.npt_crescale_isotropic]
+    pressure_by_n_atoms: dict[int, float] = {}
+
+    @functools.wraps(step_fn)
+    def recording_step(state: SimState, model: LennardJonesModel, **kwargs: Any) -> Any:
+        for system_n_atoms, system_pressure in zip(
+            state.n_atoms_per_system.tolist(),
+            kwargs["external_pressure"] / ts.units.MetalUnits.pressure,
+            strict=True,
+        ):
+            pressure_by_n_atoms[system_n_atoms] = system_pressure.item()
+        return step_fn(state, model, **kwargs)
+
+    batcher = BinningAutoBatcher(
+        lj_model, memory_scales_with="n_atoms", max_memory_scaler=max_memory_scaler
+    )
+    final = ts.integrate(
+        state,
+        lj_model,
+        integrator=(init_fn, recording_step),
+        n_steps=1,
+        temperature=80,
+        timestep=0.002,
+        autobatcher=batcher,
+        tau_p=tau_p,
+        external_pressure=pressure,
+    )
+    torch.testing.assert_close(
+        final.tau_p / ts.units.MetalUnits.time, tau_p, rtol=1e-15, atol=0
+    )
+    expected = dict(zip(n_atoms, pressure.tolist(), strict=True))
+    assert pressure_by_n_atoms == pytest.approx(expected, rel=1e-15, abs=0)
+
+
+def test_integrate_checks_required_kwargs_before_writing(
+    ar_double_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
+) -> None:
+    """A missing step setting raises before the reporter wipes its files."""
+    filename = tmp_path / "md.h5"
+    filename.write_bytes(b"earlier run")
+    with pytest.raises(TypeError, match=r"requires \['external_pressure'\]"):
+        ts.integrate(
+            ar_double_sim_state,
+            lj_model,
+            integrator=ts.Integrator.npt_langevin_isotropic,
+            n_steps=0,
+            temperature=80,
+            timestep=0.002,
+            trajectory_reporter={"filenames": filename, "state_frequency": 1},
         )
+    assert filename.read_bytes() == b"earlier run"
+
+
+@pytest.mark.parametrize(
+    ("integrator", "kwargs", "match"),
+    [
+        (
+            ts.Integrator.nvt_langevin,
+            {"gama": 1.0},
+            r"Unexpected integrator kwargs \['gama'\]",
+        ),
+        (ts.Integrator.nve, {"gamma": 1.0}, r"Unexpected integrator kwargs \['gamma'\]"),
+        (ts.Integrator.nvt_langevin, {"kT": 1.0}, r"Pass \['kT'\] to integrate"),
+        (ts.Integrator.nvt_langevin, {"dt": 1.0}, r"Pass \['dt'\] to integrate"),
+    ],
+)
+def test_integrate_rejects_unknown_and_reserved_kwargs(
+    ar_supercell_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    integrator: ts.Integrator,
+    kwargs: dict[str, Any],
+    match: str,
+) -> None:
+    """Kwargs no init or step takes raise, and dt/kT come from timestep/temperature."""
+    with pytest.raises(TypeError, match=match):
+        ts.integrate(
+            ar_supercell_sim_state,
+            lj_model,
+            integrator=integrator,
+            n_steps=1,
+            temperature=100.0,
+            timestep=0.002,
+            **kwargs,
+        )
+
+
+def test_integrate_routes_kwargs_to_init_and_step(
+    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel
+) -> None:
+    """chain_length goes to the init and external_pressure to the step of NPT."""
+    final = ts.integrate(
+        ar_supercell_sim_state,
+        lj_model,
+        integrator=ts.Integrator.npt_nose_hoover_isotropic,
+        n_steps=1,
+        temperature=100.0,
+        timestep=0.002,
+        chain_length=4,
+        external_pressure=0.0,
+    )
+    assert final.barostat.positions.shape[-1] == 4
 
 
 @pytest.fixture

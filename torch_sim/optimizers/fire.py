@@ -16,8 +16,9 @@ from torch_sim.optimizers.cell_filters import (
     _update_from_model,
     check_filter_kwargs,
 )
-from torch_sim.optimizers.state import FireState, PerGroupArg
+from torch_sim.optimizers.state import FireState
 from torch_sim.state import SimState
+from torch_sim.typing import PerGroupArg
 
 
 if TYPE_CHECKING:

@@ -17,15 +17,14 @@ import torch
 import torch_sim.math as tsm
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers.state import (
-    PER_SYSTEM,
     BFGSState,
     FireState,
     GradientDescentState,
     LBFGSState,
     OptimState,
-    PerSystemArg,
 )
 from torch_sim.state import DeformGradMixin, SimState
+from torch_sim.typing import PER_SYSTEM, PerSystemArg
 
 
 MAX_LOG_DEFORM = 2.0

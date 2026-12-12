@@ -1,16 +1,17 @@
 """Implementations of NVT integrators."""
 
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import torch
 
 from torch_sim._duecredit import dcite
 from torch_sim.integrators.md import (
     EnergyArg,
-    InverseTimeArg,
     MDState,
     NoseHooverChain,
+    PerSystemInverseTimeArg,
+    PerSystemTimeArg,
     TimeArg,
     _chain_energy,
     _continue_chain,
@@ -58,7 +59,6 @@ def nvt_langevin_init(
     model: ModelInterface,
     *,
     kT: EnergyArg,
-    **_kwargs: Any,
 ) -> MDState:
     """Initialize an NVT Langevin state with the model's energy and forces.
 
@@ -84,7 +84,7 @@ def nvt_langevin_step[T: MDState](
     *,
     dt: TimeArg,
     kT: EnergyArg,
-    gamma: InverseTimeArg | None = None,
+    gamma: PerSystemInverseTimeArg | None = None,
 ) -> T:
     r"""Perform one complete Langevin dynamics integration step using the BAOAB scheme.
 
@@ -191,11 +191,10 @@ def nvt_nose_hoover_init(
     *,
     kT: EnergyArg,
     dt: TimeArg,
-    tau: TimeArg | None = None,
+    tau: PerSystemTimeArg | None = None,
     chain_length: int = 3,
     momenta: torch.Tensor | None = None,
     atomic_numbers: torch.Tensor | None = None,
-    **_kwargs: Any,
 ) -> NVTNoseHooverState:
     """Initialize the NVT Nose-Hoover state.
 
@@ -218,8 +217,6 @@ def nvt_nose_hoover_init(
         chain_length: Number of thermostats in Nose-Hoover chain (default: 3)
         momenta: Initial momenta, sampled from Maxwell-Boltzmann if None
         atomic_numbers: Atomic numbers, defaulting to the state's
-        **_kwargs: Ignored, so step arguments such as ``external_pressure`` can be
-            passed along
 
     Returns:
         Initialized NVTNoseHooverState with positions, momenta, forces,
@@ -412,7 +409,6 @@ def nvt_vrescale_init(
     model: ModelInterface,
     *,
     kT: EnergyArg,
-    **_kwargs: Any,
 ) -> NVTVRescaleState:
     """Initialize an NVT state for canonical sampling through velocity rescaling.
 
@@ -438,7 +434,7 @@ def nvt_vrescale_step(
     *,
     dt: TimeArg,
     kT: EnergyArg,
-    tau: TimeArg | None = None,
+    tau: PerSystemTimeArg | None = None,
 ) -> NVTVRescaleState:
     r"""Perform one complete V-Rescale (CSVR) dynamics integration step.
 

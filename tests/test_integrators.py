@@ -8,7 +8,7 @@ import torch
 from ase.build import bulk
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE, make_left_handed
+from tests.conftest import DEVICE, DTYPE, make_left_handed, md_init
 from torch_sim.integrators import NVTNoseHooverState, initialize_momenta, npt
 from torch_sim.integrators.md import (
     SUZUKI_YOSHIDA_WEIGHTS,
@@ -344,7 +344,9 @@ def test_initial_temperature_matches_target(
     kT = temperature * MetalUnits.temperature
     if from_langevin:  # momenta with COM motion
         state = ts.nvt_langevin_init(state, lj_model, kT=kT)
-    md_state = init_fn(state, lj_model, kT=kT, dt=0.004 * MetalUnits.time)
+    md_state = md_init(
+        init_fn, state=state, model=lj_model, kT=kT, dt=0.004 * MetalUnits.time
+    )
 
     n_dof = 3 * len(atoms) - (3 if conserves_momentum else 0)
     assert md_state.get_number_of_degrees_of_freedom().tolist() == [n_dof] * n_sys
@@ -453,8 +455,8 @@ def test_thermostat_holds_temperature(
 ) -> None:
     """Each integrator holds 300 K with stable energies and consistent strain cells."""
     ar_double_sim_state.rng = 42
-    state = init_fn(
-        state=ar_double_sim_state, model=lj_model, dt=dt, kT=KT, **init_kwargs
+    state = md_init(
+        init_fn, state=ar_double_sim_state, model=lj_model, dt=dt, kT=KT, **init_kwargs
     )
     if strain_shape is not None:
         assert state.cell_positions.shape == strain_shape
@@ -602,8 +604,13 @@ def test_multi_kt(
     """Per-system kT targets are each held, with conserved invariants if defined."""
     lj_model = shell_safe_lj_model
     ar_double_sim_state.rng = 42
-    state = init_fn(
-        state=ar_double_sim_state, model=lj_model, dt=DT, kT=MULTI_KT, **init_kwargs
+    state = md_init(
+        init_fn,
+        state=ar_double_sim_state,
+        model=lj_model,
+        dt=DT,
+        kT=MULTI_KT,
+        **init_kwargs,
     )
     _, _, temperatures, invariants = _run_md(
         state, lj_model, step_fn, 200, invariant_fn, dt=DT, kT=MULTI_KT, **step_kwargs
@@ -645,7 +652,7 @@ def test_nose_hoover_multi_equivalent_to_single(
     for sys_idx in range(mixed_double_sim_state.n_systems):
         sub_state = mixed_double_sim_state[sys_idx]
         sub_state.rng = 42
-        state = init_fn(state=sub_state, **kwargs)
+        state = md_init(init_fn, state=sub_state, **kwargs)
         initial_momenta.append(state.momenta.clone())
         state, _, temperatures, _ = _run_md(
             state, step_fn=step_fn, n_steps=n_steps, **kwargs
@@ -653,8 +660,11 @@ def test_nose_hoover_multi_equivalent_to_single(
         final_temperatures.append(temperatures[-1])
 
     mixed_double_sim_state.rng = 42
-    state = init_fn(
-        state=mixed_double_sim_state, momenta=torch.concat(initial_momenta), **kwargs
+    state = md_init(
+        init_fn,
+        state=mixed_double_sim_state,
+        momenta=torch.concat(initial_momenta),
+        **kwargs,
     )
     state, _, temperatures, _ = _run_md(state, step_fn=step_fn, n_steps=n_steps, **kwargs)
     assert torch.allclose(torch.concat(final_temperatures), temperatures[-1])
@@ -785,11 +795,13 @@ def test_npt_crescale_triclinic_shear(
     # Full 3x3 external pressure tensor with shear components
     p_hydro = 10.0 * MetalUnits.pressure
     shear = 1.0 * MetalUnits.pressure
-    external_pressure = torch.tensor(
+    external_pressure = torch.tensor(  # leading dim 1: shared by both systems
         [
-            [p_hydro, shear, 0.0],
-            [shear, p_hydro, 0.0],
-            [0.0, 0.0, p_hydro],
+            [
+                [p_hydro, shear, 0.0],
+                [shear, p_hydro, 0.0],
+                [0.0, 0.0, p_hydro],
+            ]
         ],
         dtype=DTYPE,
     )
@@ -857,7 +869,7 @@ def test_npt_crescale_triclinic_shear(
     )
     deviatoric_pressure = MetalUnits.pressure * torch.diag(
         torch.tensor([1e4, 0.0, -1e4], dtype=DTYPE)
-    )
+    ).unsqueeze(0)  # leading dim 1: shared by all systems
     deformations = []
     for basis in (torch.eye(3, dtype=DTYPE), basis_change):
         crystal = ts.io.atoms_to_state(
@@ -894,7 +906,9 @@ def test_npt_nose_hoover_step_accepts_float_inputs(
     """NPT Nose-Hoover takes float inputs and heats from a kT=0 start without NaN."""
     # A kT=0 init gave zero cell and chain masses and a 0/0 NaN barostat KE
     kwargs: dict[str, Any] = {"model": lj_model, "dt": 0.001, "external_pressure": 0.0}
-    state = ts.npt_nose_hoover_isotropic_init(state=ar_double_sim_state, kT=0.0, **kwargs)
+    state = ts.npt_nose_hoover_isotropic_init(
+        state=ar_double_sim_state, kT=0.0, model=lj_model, dt=0.001
+    )
     for _ in range(3):
         state = ts.npt_nose_hoover_isotropic_step(
             state=state, kT=300 * MetalUnits.temperature, **kwargs
@@ -1138,8 +1152,13 @@ def test_langevin_reproducibility(
     def run(seed: int) -> list[torch.Tensor]:
         # init clones the state, so every run starts from the same fixture
         ar_double_sim_state.rng = seed
-        state = init_fn(
-            state=ar_double_sim_state, model=lj_model, dt=DT, kT=KT, **init_kwargs
+        state = md_init(
+            init_fn,
+            state=ar_double_sim_state,
+            model=lj_model,
+            dt=DT,
+            kT=KT,
+            **init_kwargs,
         )
         state, *_ = _run_md(
             state, lj_model, step_fn, n_steps, dt=DT, kT=KT, **step_kwargs

@@ -4,7 +4,7 @@ import math
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import torch
 
@@ -13,10 +13,13 @@ import torch_sim.math as tsm
 from torch_sim._duecredit import dcite
 from torch_sim.integrators.md import (
     EnergyArg,
-    InversePressureArg,
     InverseTimeArg,
     MDState,
     NoseHooverChain,
+    PerSystemInversePressureArg,
+    PerSystemInverseTimeArg,
+    PerSystemPressureArg,
+    PerSystemTimeArg,
     PressureArg,
     TimeArg,
     _chain_energy,
@@ -290,7 +293,7 @@ def _npt_langevin_anisotropic_compute_cell_force(
     """Per-dimension force F_εi = V·(P_ii - P_ext_i) on the strain in eV [n_systems, 3].
 
     P_ii = -σ_ii + N·kT/V is the diagonal pressure component at the target kT
-    (scalar or [n_systems]). ``external_pressure`` has shape [3] or [n_systems, 3].
+    (scalar or [n_systems]). ``external_pressure`` has shape [1, 3] or [n_systems, 3].
     """
     volumes = state.volume
     n_atoms = state.n_atoms_per_system.to(dtype=state.dtype)
@@ -405,10 +408,9 @@ def npt_langevin_anisotropic_init(
     *,
     kT: EnergyArg,
     dt: TimeArg,
-    alpha: InverseTimeArg | None = None,
-    cell_alpha: InverseTimeArg | None = None,
-    b_tau: TimeArg | None = None,
-    **_kwargs: Any,
+    alpha: PerSystemInverseTimeArg | None = None,
+    cell_alpha: PerSystemInverseTimeArg | None = None,
+    b_tau: PerSystemTimeArg | None = None,
 ) -> NPTLangevinAnisotropicState:
     """Initialize NPT Langevin state with independent per-dimension cell lengths.
 
@@ -450,7 +452,7 @@ def npt_langevin_anisotropic_step(
     *,
     dt: TimeArg,
     kT: EnergyArg,
-    external_pressure: PressureArg,
+    external_pressure: PerSystemPressureArg,
 ) -> NPTLangevinAnisotropicState:
     r"""Perform one NPT Langevin step with independent per-dimension cell lengths.
 
@@ -489,8 +491,8 @@ def npt_langevin_anisotropic_step(
         model: Model computing energy, forces, stress
         dt: Integration timestep
         kT: Target temperature in energy units
-        external_pressure: Target pressure — scalar (same for all dims),
-            shape [3] (per-dimension), or [n_systems, 3]
+        external_pressure: Target pressure — scalar (same for all dims), shape
+            [1, 3] (per dimension, shared by all systems), or [n_systems, 3]
 
     Returns:
         NPTLangevinAnisotropicState: Updated state
@@ -504,18 +506,14 @@ def npt_langevin_anisotropic_step(
     external_pressure = torch.as_tensor(
         external_pressure, device=state.device, dtype=state.dtype
     )
-    # Broadcast external_pressure to (n_systems, 3)
+    # a leading dim of 1 marks an (x, y, z) pressure shared by all systems
     if external_pressure.ndim == 0:
         external_pressure = external_pressure.expand(state.n_systems, 3)
-    elif external_pressure.shape == (3,):
-        if state.n_systems == 3:
-            warnings.warn(
-                "external_pressure of shape (3,) is ambiguous for 3 systems and is read "
-                "as the (x, y, z) pressure of every system. Pass shape (1, 3) for that, "
-                "or shape (3, 3) for per-system pressures.",
-                stacklevel=2,
-            )
-        external_pressure = external_pressure.unsqueeze(0).expand(state.n_systems, 3)
+    elif external_pressure.shape not in {(1, 3), (state.n_systems, 3)}:
+        raise ValueError(
+            "external_pressure must be a scalar or have shape (1, 3) or (n_systems, 3) "
+            f"= {(state.n_systems, 3)}, got {tuple(external_pressure.shape)}"
+        )
     return _npt_langevin_step(
         state,
         model,
@@ -532,10 +530,9 @@ def npt_langevin_isotropic_init(
     *,
     kT: EnergyArg,
     dt: TimeArg,
-    alpha: InverseTimeArg | None = None,
-    cell_alpha: InverseTimeArg | None = None,
-    b_tau: TimeArg | None = None,
-    **_kwargs: Any,
+    alpha: PerSystemInverseTimeArg | None = None,
+    cell_alpha: PerSystemInverseTimeArg | None = None,
+    b_tau: PerSystemTimeArg | None = None,
 ) -> NPTLangevinIsotropicState:
     """Initialize an NPT Langevin state using logarithmic strain coordinate.
 
@@ -577,7 +574,7 @@ def npt_langevin_isotropic_step(
     *,
     dt: TimeArg,
     kT: EnergyArg,
-    external_pressure: PressureArg,
+    external_pressure: PerSystemPressureArg,
 ) -> NPTLangevinIsotropicState:
     r"""Perform one NPT Langevin step using logarithmic strain coordinate.
 
@@ -817,11 +814,10 @@ def npt_nose_hoover_isotropic_init(
     kT: EnergyArg,
     dt: TimeArg,
     chain_length: int = 3,
-    t_tau: TimeArg | None = None,
-    b_tau: TimeArg | None = None,
+    t_tau: PerSystemTimeArg | None = None,
+    b_tau: PerSystemTimeArg | None = None,
     momenta: torch.Tensor | None = None,
     atomic_numbers: torch.Tensor | None = None,
-    **_kwargs: Any,
 ) -> NPTNoseHooverIsotropicState:
     """Initialize the NPT Nose-Hoover state.
 
@@ -847,8 +843,6 @@ def npt_nose_hoover_isotropic_init(
             Defaults to 100*dt
         momenta: Initial momenta, sampled from Maxwell-Boltzmann if None
         atomic_numbers: Atomic numbers, defaulting to the state's
-        **_kwargs: Ignored, so step arguments such as ``external_pressure`` can be
-            passed along
 
     Returns:
         NPTNoseHooverIsotropicState: Initialized state
@@ -908,7 +902,7 @@ def npt_nose_hoover_isotropic_step(
     *,
     dt: TimeArg,
     kT: EnergyArg,
-    external_pressure: PressureArg,
+    external_pressure: PerSystemPressureArg,
     chain_steps: int = 2,
     sy_steps: int = 3,
 ) -> NPTNoseHooverIsotropicState:
@@ -997,7 +991,7 @@ def npt_nose_hoover_isotropic_step(
         state: Current system state
         dt: Integration timestep
         kT: Target temperature
-        external_pressure: Target external pressure
+        external_pressure: Target external pressure, scalar or [n_systems]
         chain_steps: Chain integration substeps per half step, for both chains.
             Defaults to 2.
         sy_steps: Suzuki-Yoshida steps per substep, 1, 3, 5 or 7. Defaults to 3.
@@ -1269,9 +1263,12 @@ def _crescale_triclinic_barostat_step(
     # Deviatoric correction for non-hydrostatic external stress
     effective_p_ext, P_drive = external_pressure, P_int
     if external_pressure.ndim >= 2:
-        ext_p_tensor = external_pressure
-        if ext_p_tensor.ndim == 2:  # Expand [3,3] -> [n_systems, 3, 3]
-            ext_p_tensor = ext_p_tensor.unsqueeze(0).expand(state.n_systems, -1, -1)
+        if external_pressure.shape not in {(1, 3, 3), (state.n_systems, 3, 3)}:
+            raise ValueError(
+                "An external stress must have shape (1, 3, 3), shared by all systems, "
+                f"or (n_systems, 3, 3), got {tuple(external_pressure.shape)}"
+            )
+        ext_p_tensor = external_pressure.expand(state.n_systems, 3, 3)
         pressure_hydro, pressure_dev, trace_pressure_dev = _compute_deviatoric_correction(
             cell=state.cell,
             volume=volume,
@@ -1422,8 +1419,8 @@ def npt_crescale_triclinic_step(
     *,
     dt: TimeArg,
     kT: EnergyArg,
-    external_pressure: PressureArg,
-    tau: TimeArg | None = None,
+    external_pressure: PerSystemPressureArg,
+    tau: PerSystemTimeArg | None = None,
 ) -> NPTCRescaleState:
     r"""Perform one NPT integration step with anisotropic stochastic cell rescaling.
 
@@ -1503,7 +1500,8 @@ def npt_crescale_triclinic_step(
         state: Current system state
         dt: Integration timestep
         kT: Target temperature
-        external_pressure: Target external pressure
+        external_pressure: Target external pressure, scalar or [n_systems], or a
+            stress of shape [1, 3, 3] (shared by all systems) or [n_systems, 3, 3]
         tau: V-Rescale thermostat relaxation time. If None, defaults to dt
 
     Returns:
@@ -1535,8 +1533,8 @@ def npt_crescale_triclinic_average_step(
     *,
     dt: TimeArg,
     kT: EnergyArg,
-    external_pressure: PressureArg,
-    tau: TimeArg | None = None,
+    external_pressure: PerSystemPressureArg,
+    tau: PerSystemTimeArg | None = None,
 ) -> NPTCRescaleState:
     """Perform one NPT step with triclinic cell rescaling and average kinetic energy.
 
@@ -1564,8 +1562,8 @@ def npt_crescale_isotropic_step(
     *,
     dt: TimeArg,
     kT: EnergyArg,
-    external_pressure: PressureArg,
-    tau: TimeArg | None = None,
+    external_pressure: PerSystemPressureArg,
+    tau: PerSystemTimeArg | None = None,
 ) -> NPTCRescaleState:
     r"""Perform one NPT integration step with isotropic stochastic cell rescaling.
 
@@ -1625,7 +1623,7 @@ def npt_crescale_isotropic_step(
         state: Current system state
         dt: Integration timestep
         kT: Target temperature
-        external_pressure: Target external pressure
+        external_pressure: Target external pressure, scalar or [n_systems]
         tau: V-Rescale thermostat relaxation time. If None, defaults to dt
 
     Returns:
@@ -1653,8 +1651,8 @@ def npt_crescale_init(
     *,
     kT: EnergyArg,
     dt: TimeArg,
-    tau_p: TimeArg | None = None,
-    isothermal_compressibility: InversePressureArg | None = None,
+    tau_p: PerSystemTimeArg | None = None,
+    isothermal_compressibility: PerSystemInversePressureArg | None = None,
 ) -> NPTCRescaleState:
     """Initialize the NPT cell rescaling state.
 
