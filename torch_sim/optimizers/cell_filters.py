@@ -456,8 +456,10 @@ class CellOptimState(OptimState, DeformGradMixin):
     """State class for cell optimization.
 
     The cell coordinates, forces and history depend on the filter, cell factor,
-    strain mode and pressure. To change one, reinitialize from
-    ``SimState.from_state(state)``. In-place edits of these tensors are unsupported.
+    strain mode and pressure. To change one, reinitialize with the others from
+    :meth:`cell_filter_kwargs`, e.g. ``fire_init(SimState.from_state(state), model,
+    **state.cell_filter_kwargs() | {"scalar_pressure": 0.01})``. In-place edits of
+    these tensors are unsupported.
 
     Attributes:
         cell_filter: Each system's :class:`CellFilter`, i.e. whether its cell positions
@@ -495,9 +497,20 @@ class CellOptimState(OptimState, DeformGradMixin):
             setting = "scalar_pressure" if name == "pressure" else name
             raise ValueError(
                 f"Changing {name} invalidates the cell optimizer state. Pass "
-                f"SimState.from_state(state) and the new {setting} to the init instead."
+                "SimState.from_state(state), state.cell_filter_kwargs() and the new "
+                f"{setting} to the init instead."
             )
         return super()._sized_value(name, value, scope)
+
+    def cell_filter_kwargs(self) -> dict[str, Any]:
+        """The cell filter settings as init kwargs, one value per system."""
+        return {
+            "cell_filter": [CellFilter(code) for code in self.cell_filter.tolist()],
+            "cell_factor": self.cell_factor.view(-1).clone(),
+            "cell_strain": [CellStrain(code) for code in self.cell_strain.tolist()],
+            "scalar_pressure": self.pressure[:, 0, 0].clone(),
+            "frechet_method": self.frechet_method,
+        }
 
     def _cell_transform(
         self, old_cell: torch.Tensor, new_cell: torch.Tensor

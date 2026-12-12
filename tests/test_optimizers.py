@@ -841,6 +841,29 @@ def test_batch_mixes_cell_filter_settings(
         with pytest.raises(ValueError, match=f"Changing {name}.*to the init instead"):
             setattr(batched, name, replacement)
         assert getattr(batched, name) is original
+    # reinitializing from the exported settings with a new pressure matches an
+    # explicit init, also for a reordered single system
+    new_pressure = torch.tensor([0.02, -0.01], device=DEVICE, dtype=DTYPE)
+    explicit = init_fn(
+        start.clone(),
+        lj_model,
+        **init_kwargs,
+        **batch_kwargs | {"scalar_pressure": new_pressure},
+    )
+    reinitialized = init_fn(
+        ts.SimState.from_state(batched),
+        lj_model,
+        **init_kwargs,
+        **batched.cell_filter_kwargs() | {"scalar_pressure": new_pressure},
+    )
+    for attr, value in vars(explicit).items():
+        if isinstance(value, torch.Tensor):
+            # exact; NaN marks unset FIRE velocities and dynamic L-BFGS alpha
+            torch.testing.assert_close(
+                getattr(reinitialized, attr), value, rtol=0, atol=0, equal_nan=True
+            )
+    second = init_fn(systems[1].clone(), lj_model, **batched[1].cell_filter_kwargs())
+    assert torch.equal(second.cell_positions, singles[1].cell_positions)
     batched.cell_factor.requires_grad_()
     ts.state.detach_state_graph(batched)
     assert not batched.cell_factor.requires_grad
