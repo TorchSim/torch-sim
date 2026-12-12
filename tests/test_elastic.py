@@ -76,6 +76,16 @@ def test_calculate_elastic_tensor_of_a_batch(lj_model: LennardJonesModel) -> Non
             torch.testing.assert_close(tensor, single, rtol=0, atol=1e-12)
     assert elastic_64[0].abs().max() > 0.02
     assert (elastic_64[1] - elastic_64[0]).abs().max() > 0.01
+    # the moduli of the batch are those of each tensor alone, bit for bit
+    moduli = calculate_elastic_moduli(elastic_64)
+    assert all(modulus.shape == (3,) for modulus in moduli)
+    for system_idx in range(3):
+        single_moduli = calculate_elastic_moduli(elastic_64[system_idx])
+        for batched, single in zip(moduli, single_moduli, strict=True):
+            assert single.shape == ()
+            assert torch.equal(batched[system_idx], single)
+    with pytest.raises(ValueError, match=r"C must have shape \(\.\.\., 6, 6\)"):
+        calculate_elastic_moduli(elastic_64[:, :3, :3])
 
     elastic_32 = calculate_elastic_tensor(
         batch.to(dtype=torch.float32), lj_model, bravais_type=bravais_types
@@ -384,17 +394,24 @@ def test_copper_elastic_properties(
     assert get_bravais_type(primitive) == BravaisType.TRICLINIC
 
     state = _relax(cu_sim_state, mace_model)
-    elastic_tensor = (
+    elastic_tensors = (
         calculate_elastic_tensor(
             state=state, model=mace_model, bravais_type=get_bravais_type(state)
-        )[0]
+        )
         * UnitConversion.eV_per_Ang3_to_GPa
     )
-    moduli = calculate_elastic_moduli(elastic_tensor)
-    bulk_modulus, shear_modulus, _, _ = moduli
+    elastic_tensor = elastic_tensors[0]
+    moduli = calculate_elastic_moduli(elastic_tensors)
+    assert all(modulus.shape == (state.n_systems,) for modulus in moduli)
+    bulk_modulus, shear_modulus = moduli.bulk[0].item(), moduli.shear[0].item()
     # array input gives the same moduli, up to float64 differences between devices
-    np_moduli = calculate_elastic_moduli(elastic_tensor.cpu().numpy())
-    assert np_moduli == pytest.approx(moduli, rel=1e-12, abs=0)
+    np_moduli = calculate_elastic_moduli(elastic_tensors.cpu().numpy())
+    torch.testing.assert_close(
+        torch.stack(tuple(np_moduli)), torch.stack(tuple(moduli)), rtol=1e-12, atol=0
+    )
+    # a single tensor gives 0-d moduli
+    single = calculate_elastic_moduli(elastic_tensor)
+    torch.testing.assert_close(single.bulk, moduli.bulk[0], rtol=1e-12, atol=0)
 
     expected_elastic_tensor = torch.tensor(
         [

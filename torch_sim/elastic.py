@@ -21,7 +21,7 @@ Online Resources:
 import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
@@ -623,30 +623,37 @@ def calculate_elastic_tensor(
     return torch.stack(elastic_tensors)
 
 
-def calculate_elastic_moduli(
-    C: torch.Tensor | np.ndarray,
-) -> tuple[float, float, float, float]:
-    """Calculate elastic moduli from the elastic tensor.
+class ElasticModuli(NamedTuple):
+    """Voigt-Reuss-Hill averaged elastic moduli, each of shape ``C.shape[:-2]``."""
+
+    bulk: torch.Tensor  # K_VRH, in the elastic tensor's units
+    shear: torch.Tensor  # G_VRH, in the elastic tensor's units
+    poisson: torch.Tensor  # Poisson's ratio v_VRH, dimensionless
+    pugh: torch.Tensor  # Pugh's ratio K_VRH / G_VRH, dimensionless
+
+
+def calculate_elastic_moduli(C: torch.Tensor | np.ndarray) -> ElasticModuli:
+    """Calculate elastic moduli from elastic tensors.
 
     Args:
-        C: Elastic tensor (6x6)
+        C: Elastic tensors in Voigt notation, shape (..., 6, 6), e.g. the
+            (n_systems, 6, 6) of :func:`calculate_elastic_tensor` or a single (6, 6)
 
     Returns:
-        tuple: Four Voigt-Reuss-Hill averaged elastic moduli in order:
-            - Bulk modulus (K_VRH)
-            - Shear modulus (G_VRH)
-            - Poisson's ratio (v_VRH), dimensionless
-            - Pugh's ratio (K_VRH/G_VRH), dimensionless
+        ElasticModuli: Bulk and shear modulus, Poisson's and Pugh's ratio, each of
+            shape (...), e.g. (n_systems,), or 0-d for a single tensor
     """
     C = torch.as_tensor(C)
-    C11, C22, C33 = C[0, 0], C[1, 1], C[2, 2]
-    C12, C23, C31 = C[0, 1], C[1, 2], C[2, 0]
-    C44, C55, C66 = C[3, 3], C[4, 4], C[5, 5]
+    if C.shape[-2:] != (6, 6):
+        raise ValueError(f"C must have shape (..., 6, 6), got {tuple(C.shape)}")
+    C11, C22, C33 = C[..., 0, 0], C[..., 1, 1], C[..., 2, 2]
+    C12, C23, C31 = C[..., 0, 1], C[..., 1, 2], C[..., 2, 0]
+    C44, C55, C66 = C[..., 3, 3], C[..., 4, 4], C[..., 5, 5]
 
     S = torch.linalg.inv(C)  # compliance tensor
-    S11, S22, S33 = S[0, 0], S[1, 1], S[2, 2]
-    S12, S23, S31 = S[0, 1], S[1, 2], S[2, 0]
-    S44, S55, S66 = S[3, 3], S[4, 4], S[5, 5]
+    S11, S22, S33 = S[..., 0, 0], S[..., 1, 1], S[..., 2, 2]
+    S12, S23, S31 = S[..., 0, 1], S[..., 1, 2], S[..., 2, 0]
+    S44, S55, S66 = S[..., 3, 3], S[..., 4, 4], S[..., 5, 5]
 
     # Voigt averaging (upper bound)
     K_V = (1 / 9) * ((C11 + C22 + C33) + 2 * (C12 + C23 + C31))
@@ -660,4 +667,4 @@ def calculate_elastic_moduli(
     K_VRH = (K_V + K_R) / 2
     G_VRH = (G_V + G_R) / 2
     v_VRH = (3 * K_VRH - 2 * G_VRH) / (6 * K_VRH + 2 * G_VRH)
-    return K_VRH.item(), G_VRH.item(), v_VRH.item(), (K_VRH / G_VRH).item()
+    return ElasticModuli(K_VRH, G_VRH, v_VRH, K_VRH / G_VRH)
