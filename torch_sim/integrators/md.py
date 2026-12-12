@@ -9,8 +9,8 @@ from torch_sim._duecredit import dcite
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.quantities import calc_kinetic_energy, calc_kT
-from torch_sim.state import SimState
-from torch_sim.typing import PER_SYSTEM, ScopeAnnotation
+from torch_sim.state import SimState, detach_state_graph
+from torch_sim.typing import PER_SYSTEM, ScopeAnnotation, SystemExtras
 from torch_sim.units import MetalUnits, UnitAnnotation
 
 
@@ -224,40 +224,103 @@ def _per_atom(values: torch.Tensor, state: SimState) -> torch.Tensor:
     return values[state.system_idx]
 
 
+def _detach_md_state(state: MDState) -> None:
+    """Detach model outputs, including extras collected by reporters and checkpoints."""
+    detach_state_graph(state)
+    for extras in (state.atom_extras, state.system_extras):
+        for key, value in extras.items():
+            if value.requires_grad:
+                extras[key] = value.detach()
+
+
+def _store_initial_extras(state: MDState, output: dict[str, torch.Tensor]) -> None:
+    """Drop stale built-in bias data when switching models between runs."""
+    for key in (
+        SystemExtras.RMSD_BIAS_ENERGY,
+        SystemExtras.RMSD_BIAS_N_REFS,
+        SystemExtras.RMSD_BIAS_DEPOSITED,
+        SystemExtras.LOG_FERMI_WALL_ENERGY,
+        SystemExtras.LOXODYNAMICS_CV,
+        SystemExtras.LOXODYNAMICS_WALL_ENERGY,
+    ):
+        state.system_extras.pop(key, None)
+    state.store_model_extras(output)
+
+
+def _md_output(
+    state: SimState, model: ModelInterface, *, initial: bool
+) -> dict[str, torch.Tensor]:
+    """Advance MD history once per step, seeding missing biases on init or resume."""
+    if not (biases := model.md_biases):
+        return model(state)
+    # Appending a reference replaces the history tensor. A shallow snapshot
+    # therefore suffices to roll back a failed force evaluation.
+    snapshots = [(bias, bias.get_extra_state()) for bias in biases]
+    try:
+        updates = [bias.advance(state, initial=initial) for bias in biases]
+        output = model(state)
+        for diagnostics in updates:
+            if overlap := output.keys() & diagnostics.keys():
+                raise ValueError(  # noqa: TRY301
+                    f"Duplicate bias diagnostics {sorted(overlap)}. "
+                    "Use distinct energy_label values."
+                )
+            output.update(diagnostics)
+    except Exception:
+        for bias, snapshot in snapshots:
+            bias.set_extra_state(snapshot)
+        raise
+    return output
+
+
+def _check_stress(state_cls: type[MDState], model: ModelInterface) -> None:
+    """Fail before opening trajectories or seeding a bias without a virial."""
+    if "stress" in state_cls.__dataclass_fields__ and not model.compute_stress:
+        raise ValueError(f"{state_cls.__name__} requires a model that computes stress")
+
+
 def _init_md_state[T: MDState](
     state_cls: type[T],
     state: SimState,
     model: ModelInterface,
     kT: EnergyArg,
+    *,
+    momenta: torch.Tensor | None = None,
     **fields: Any,
 ) -> T:
     """Build a ``state_cls`` from ``state`` with the model's output and momenta at kT.
 
     The model's stress is stored too if ``state_cls`` has a ``stress`` field.
     """
-    model_output = model(state)
+    _check_stress(state_cls, model)
+    model_output = _md_output(state, model, initial=True)
     if "stress" in state_cls.__dataclass_fields__:
         fields["stress"] = model_output["stress"]
     kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
     md_state = state_cls.from_state(
         state,
-        momenta=sample_momenta(state, kT, state_cls),
+        momenta=sample_momenta(state, kT, state_cls, momenta),
         energy=model_output["energy"],
         forces=model_output["forces"],
         **fields,
     )
-    md_state.store_model_extras(model_output)
+    _store_initial_extras(md_state, model_output)
     return md_state
 
 
-def _update_from_model[T: MDState](state: T, model: ModelInterface) -> T:
+def _update_from_model[T: MDState](
+    state: T, model: ModelInterface, *, initial: bool = False
+) -> T:
     """Evaluate ``model`` and store its energy, forces, stress (if any) and extras."""
-    model_output = model(state)
+    model_output = _md_output(state, model, initial=initial)
     state.energy = model_output["energy"]
     state.forces = model_output["forces"]
     if "stress" in state.__dataclass_fields__:
         state.stress = model_output["stress"]
-    state.store_model_extras(model_output)
+    if initial:
+        _store_initial_extras(state, model_output)
+    else:
+        state.store_model_extras(model_output)
     return state
 
 

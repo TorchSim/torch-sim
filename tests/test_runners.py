@@ -330,6 +330,8 @@ def test_integrate_continues_its_own_state(
     step_kwargs: dict[str, Any] = (
         {"external_pressure": 0.0} if integrator.startswith("npt") else {}
     )
+    if integrator == ts.Integrator.bxd_langevin:
+        step_kwargs["window_steps"] = 3
 
     def run(*chunks: tuple[int, int | list[int]]) -> SimState:
         state = ar_double_sim_state.clone()
@@ -352,7 +354,10 @@ def test_integrate_continues_its_own_state(
         for name, value in state.attributes.items():
             fields = vars(value) if isinstance(value, NoseHooverChain) else {"": value}
             for field, tensor in fields.items():
-                if isinstance(tensor, torch.Tensor) and tensor.is_floating_point():
+                if isinstance(tensor, torch.Tensor) and (
+                    tensor.is_floating_point()
+                    or name in {"n_floors", "n_rejected", "window_len", "rejected"}
+                ):
                     tensors[f"{name}.{field}"] = tensor
         return tensors
 

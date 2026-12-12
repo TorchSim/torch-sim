@@ -18,6 +18,7 @@ versions of the tutorials can also be found in the `torch-sim /examples/tutorial
     models_tutorial
     optimization_tutorial
     dynamics_tutorial
+    enhanced_sampling_tutorial
     reporting_tutorial
     autobatching_tutorial
     workflows_tutorial

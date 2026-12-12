@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import typing
 
 import pytest
@@ -62,18 +63,18 @@ def finite_strain_stress(
 def finite_difference_forces(
     model: ModelInterface, state: SimState, step: float = 1e-4
 ) -> torch.Tensor:
-    """Central-difference forces -dE/dr of a single-system state."""
+    """Central-difference forces from the total energy of one or more systems."""
+
+    def energy(positions: torch.Tensor) -> torch.Tensor:
+        return model(ts.SimState.from_state(state, positions=positions))["energy"].sum()
+
     forces = torch.zeros_like(state.positions)
-    coords = torch.cartesian_prod(torch.arange(state.n_atoms), torch.arange(3))
-    for atom_idx, axis in coords.tolist():
+    for atom_idx, axis in itertools.product(range(state.n_atoms), range(3)):
         shift = torch.zeros_like(forces)
         shift[atom_idx, axis] = step
-        energy_plus, energy_minus = (
-            model(ts.SimState.from_state(state, positions=state.positions + shifted))
-            for shifted in (shift, -shift)
-        )
-        energy_diff = energy_minus["energy"][0] - energy_plus["energy"][0]
-        forces[atom_idx, axis] = energy_diff / (2 * step)
+        forces[atom_idx, axis] = (
+            energy(state.positions - shift) - energy(state.positions + shift)
+        ) / (2 * step)
     return forces
 
 
