@@ -19,15 +19,18 @@ Overview of the TorchSim API.
     integrators
     math
     models
+    models.einstein
     monte_carlo
     neighbors
     optimizers
     quantities
     runners
     state
+    steered_md
     trajectory
     transforms
     units
+    workflows.free_energy_prediction
 
 
 TorchSim module treemap. Each node represents a Python module. Arrows indicate

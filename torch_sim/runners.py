@@ -84,6 +84,15 @@ def _configure_reporter(
     )
 
 
+def _require_reorderable_model(model: ModelInterface) -> None:
+    """Reject order-dependent potentials before splitting or retiring systems."""
+    if model.requires_fixed_batch:
+        raise ValueError(
+            f"{type(model).__name__} depends on the original system order. "
+            "Disable autobatching or optimize systems individually."
+        )
+
+
 def _configure_batches_iterator(
     state: SimState,
     model: ModelInterface,
@@ -93,6 +102,7 @@ def _configure_batches_iterator(
     """Batches to run: the loaded autobatcher, or the whole state as one batch."""
     if autobatcher is False:
         return [(state, [])]
+    _require_reorderable_model(model)
     if autobatcher is True:
         autobatcher = BinningAutoBatcher[SimState](model=model, max_memory_padding=0.9)
     if not isinstance(autobatcher, BinningAutoBatcher):
@@ -744,6 +754,9 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                 f"(init_func, step_func), got {optimizer_type}"
             )
 
+        # Even a single optimization batch drops systems as they converge.
+        if initial_state.n_systems > 1 or autobatcher is not False:
+            _require_reorderable_model(model)
         autobatcher = _configure_in_flight_autobatcher(
             initial_state, model, autobatcher=autobatcher
         )

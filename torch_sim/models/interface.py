@@ -98,6 +98,8 @@ class ModelInterface(torch.nn.Module, ABC):
     _dtype: torch.dtype
     _compute_stress: bool
     _compute_forces: bool
+    # True for models with parameters or history bound to an ordered batch.
+    requires_fixed_batch: bool = False
 
     @property
     def device(self) -> torch.device:
@@ -246,6 +248,7 @@ class SumModel(ModelInterface):
         self._dtype = first.dtype
         self._compute_stress = all(m.compute_stress for m in models)
         self._compute_forces = all(m.compute_forces for m in models)
+        self.requires_fixed_batch = any(model.requires_fixed_batch for model in models)
 
     def _children(self) -> list[ModelInterface]:
         """Return child models with proper typing for static analysis."""
