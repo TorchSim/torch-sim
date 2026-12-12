@@ -1060,6 +1060,8 @@ def test_npt_per_system_dt(
                 step_fn(sub, dt=dt, **kwargs)
                 for sub, dt in zip(singles, dts, strict=True)
             ]
+        # bit-exact also for the triclinic kinds: tsm.matrix_exp evaluates a lone matrix
+        # on the batched path, and the CPU 3x3 inverse doesn't depend on the batch size
         for idx, single in enumerate(singles):
             for attr in ("positions", "momenta", "cell"):
                 assert torch.equal(getattr(state[idx], attr), getattr(single, attr))
