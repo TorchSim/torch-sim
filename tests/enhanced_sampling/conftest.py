@@ -1,15 +1,17 @@
 """Shared fixtures for the enhanced-sampling tests."""
 
-from typing import Literal
-
 import pytest
 import torch
 from ase.build import molecule
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
+from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.trajectory import TrajectoryReporter
+
+
+PAIRS = torch.tensor([[0, 1], [0, 2], [1, 2]], device=DEVICE)
 
 
 def _other_device() -> torch.device | None:
@@ -28,15 +30,9 @@ needs_other_device = pytest.mark.skipif(
 
 
 class HarmonicModel(ModelInterface):
-    """Per-atom harmonic well ``E = 1/2 k sum (x - x0)^2``.
+    """A bound well around each atom's site, so BXDE keeps finding new maxima."""
 
-    A bound, stationary potential: the potential energy fluctuates around its
-    minimum and keeps producing fresh maxima, so BXDE can ratchet the system
-    outward and place a sequence of rising boundaries (unlike an unbound LJ
-    cluster, which simply relaxes and never beats its initial energy). It is
-    also cheap enough to drive the Loxodynamics loop in a few seconds.
-    """
-
+    _compute_forces, _compute_stress = True, False
     centers: torch.Tensor
 
     def __init__(
@@ -47,21 +43,16 @@ class HarmonicModel(ModelInterface):
         dtype: torch.dtype = DTYPE,
     ) -> None:
         super().__init__()
-        self._device = device
-        self._dtype = dtype
-        self._compute_forces = True
-        self._compute_stress = False
+        self._device, self._dtype = device, dtype
         self.k = float(k)
-        self.register_buffer("centers", centers.to(device, dtype))
+        self.register_buffer("centers", centers.to(device, dtype, copy=True))
         self.n_calls = 0
 
     def forward(self, state: ts.SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
         self.n_calls += 1
         disp = state.positions - self.centers
         e_atom = 0.5 * self.k * disp.pow(2).sum(dim=-1)
-        energy = torch.zeros(
-            state.n_systems, device=self._device, dtype=self._dtype
-        ).index_add(0, state.system_idx, e_atom)
+        energy = _sum_per_system(e_atom, state.system_idx, state.n_systems)
         return {"energy": energy, "forces": -self.k * disp}
 
 
@@ -80,23 +71,7 @@ def water_state() -> ts.SimState:
 @pytest.fixture
 def harmonic_model(ethanol_state: ts.SimState) -> HarmonicModel:
     """Harmonic well centred on the ethanol geometry."""
-    return HarmonicModel(ethanol_state.positions.clone(), k=2.0)
-
-
-def fd_forces(
-    model: ModelInterface, state: ts.SimState, delta: float = 1e-5
-) -> torch.Tensor:
-    """Central-difference forces -dE/dx over every coordinate."""
-    forces = torch.zeros_like(state.positions)
-    for atom in range(state.n_atoms):
-        for coord in range(3):
-            shifted = []
-            for sign in (1, -1):
-                moved = state.clone()
-                moved.positions[atom, coord] += sign * delta
-                shifted.append(model(moved)["energy"].sum())
-            forces[atom, coord] = -(shifted[0] - shifted[1]) / (2 * delta)
-    return forces
+    return HarmonicModel(ethanol_state.positions, k=2.0)
 
 
 class RecordingReporter(TrajectoryReporter):
@@ -107,11 +82,6 @@ class RecordingReporter(TrajectoryReporter):
         self.steps: list[int | list[int]] = []
         self.states: list[ts.SimState] = []
         self.models: list[ModelInterface | None] = []
-
-    @property
-    def mode(self) -> Literal["r", "w", "a"]:
-        """Write mode, which integrate checks for resuming."""
-        return "w"
 
     def report(
         self,

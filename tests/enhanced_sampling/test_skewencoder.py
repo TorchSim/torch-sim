@@ -1,4 +1,6 @@
+from copy import deepcopy
 from typing import Any
+from unittest.mock import ANY, patch
 
 import pytest
 import torch
@@ -33,7 +35,9 @@ def _data() -> tuple[torch.Tensor, torch.Tensor]:
 def test_skewness_matches_scipy(values: list[float]) -> None:
     """Sample skewness equals scipy's biased estimator and is differentiable."""
     tensor = torch.tensor(values, dtype=DTYPE, requires_grad=True)
-    assert skewness(tensor).item() == pytest.approx(skew(values, bias=True), abs=1e-14)
+    assert skewness(tensor).item() == pytest.approx(
+        skew(values, bias=True), rel=0, abs=1e-14
+    )
     torch.testing.assert_close(
         skewness(tensor * 1e-8), skewness(tensor), rtol=0, atol=1e-14
     )
@@ -49,7 +53,7 @@ def test_constant_skewness() -> None:
 
 
 def test_config_and_activation_validation() -> None:
-    """Reject invalid optimization settings, counts, samples and activations."""
+    """Reject invalid training settings and nondeterministic or shape-changing layers."""
     for name in ("alpha", "learning_rate", "weight_decay", "min_delta"):
         with pytest.raises(ValueError, match=name):
             _encoder(**{name: torch.nan})
@@ -63,6 +67,13 @@ def test_config_and_activation_validation() -> None:
                 SkewencoderConfig(**settings)
     with pytest.raises(ValueError, match=r"batch_size=2 must be >= 3"):
         SkewencoderConfig(input_dim=4, batch_size=2)
+    for activation in ("RReLU", "ShiftedSoftplus", "Linear", "MultiheadAttention", "GLU"):
+        with pytest.raises(ValueError, match=r"not an elementwise torch\.nn activation"):
+            SkewencoderConfig(input_dim=4, activation=activation)
+
+
+def test_invalid_training_samples() -> None:
+    """Reject malformed samples before fitting scalings and detect non-finite loss."""
     global_x, local_x = _data()
     encoder = _encoder()
     with pytest.raises(ValueError, match=r"n_local=2 must be >= 3"):
@@ -76,9 +87,6 @@ def test_config_and_activation_validation() -> None:
         next(encoder.parameters()).fill_(torch.nan)
     with pytest.raises(ValueError, match="Non-finite skewencoder loss"):
         encoder.fit(global_x, local_x)
-    for activation in ("RReLU", "ShiftedSoftplus", "Linear", "MultiheadAttention", "GLU"):
-        with pytest.raises(ValueError, match=r"not an elementwise torch\.nn activation"):
-            SkewencoderConfig(input_dim=4, activation=activation)
 
 
 def test_loss_terms() -> None:
@@ -99,10 +107,11 @@ def test_loss_terms() -> None:
     torch.testing.assert_close(reconstruction, expected_recon, rtol=1e-14, atol=0)
     # log1p(exp(x)) and softplus(x) agree to within one ulp here
     torch.testing.assert_close(skew_loss, expected_skew, rtol=1e-15, atol=0)
-    torch.testing.assert_close(total, reconstruction + 0.7 * skew_loss)
+    assert torch.equal(total, reconstruction + 0.7 * skew_loss)
     # the forward pass standardizes raw descriptors and scales the latent
-    torch.testing.assert_close(model(local_x), (latent - 0.3) / 0.5)
-    assert model(local_x).shape == (20, 1)
+    actual = model(local_x)
+    assert actual.shape == (20, 1)
+    assert torch.equal(actual, (latent - 0.3) / 0.5)
 
 
 @pytest.mark.parametrize(
@@ -111,7 +120,6 @@ def test_loss_terms() -> None:
     ids=["max-epochs", "early-stop"],
 )
 def test_fit(
-    monkeypatch: pytest.MonkeyPatch,
     patience: int,
     min_delta: float,
     n_epochs: int,
@@ -120,64 +128,50 @@ def test_fit(
 ) -> None:
     """fit sets both scalings, lowers the loss and reports its final state."""
     torch.manual_seed(0)
-    settings: dict[str, Any] = {"learning_rate": 0.01, "weight_decay": 0.02}
-    model = _encoder(max_epochs=12, patience=patience, min_delta=min_delta, **settings)
-    initial = {key: val.clone() for key, val in model.state_dict().items()}
+    model = _encoder(
+        max_epochs=12,
+        patience=patience,
+        min_delta=min_delta,
+        learning_rate=0.01,
+        weight_decay=0.02,
+    )
+    replay = deepcopy(model)
     global_x, local_x = _data()
-    adam_kwargs: list[dict] = []
-    adam = torch.optim.Adam
-
-    def spy_adam(params: Any, **kwargs: Any) -> torch.optim.Adam:
-        adam_kwargs.append(kwargs)
-        return adam(params, **kwargs)
-
-    monkeypatch.setattr(torch.optim, "Adam", spy_adam)
-    loss_sizes: list[tuple[int, int]] = []
-    real_loss = Skewencoder.loss
-
-    def spy_loss(
-        self: Skewencoder, global_x: torch.Tensor, local_x: torch.Tensor
-    ) -> tuple[torch.Tensor, ...]:
-        loss_sizes.append((len(global_x), len(local_x)))
-        return real_loss(self, global_x, local_x)
-
-    monkeypatch.setattr(Skewencoder, "loss", spy_loss)
     # Non-leaf inputs may have a graph that cannot be replayed across minibatches.
     samples = global_x.requires_grad_() * 1.0
-    report = model.fit(
-        samples, local_x.requires_grad_(), generator=torch.Generator().manual_seed(1)
-    )
+    with (
+        patch.object(torch.optim, "Adam", wraps=torch.optim.Adam) as adam,
+        patch.object(model, "loss", wraps=model.loss) as loss_spy,
+    ):
+        report = model.fit(
+            samples, local_x.requires_grad_(), torch.Generator().manual_seed(1)
+        )
+    adam.assert_called_once_with(ANY, lr=0.01, weight_decay=0.02)
+    sizes = [(len(batch), len(local)) for (batch, local), _ in loss_spy.call_args_list]
+    assert sizes == ([(16, 16)] * 4 + [(64, 20)]) * n_epochs
     assert global_x.grad is local_x.grad is None
     assert not any(buffer.requires_grad for buffer in model.buffers())
-    assert adam_kwargs == [{"lr": 0.01, "weight_decay": 0.02}]
-    # Adam updates every weight, the decoder's included
     for key, value in model.named_parameters():
-        assert not torch.equal(value, initial[key]), key
-    # each epoch: 4 steps on 16 global and 16 local samples, then the full sets
-    # for early stopping and the report
-    assert loss_sizes == ([(16, 16)] * 4 + [(64, 20)]) * n_epochs
+        assert not torch.equal(value, replay.get_parameter(key)), key
 
-    torch.testing.assert_close(model.mean, global_x.mean(dim=0), rtol=0, atol=0)
-    torch.testing.assert_close(model.std, global_x.std(dim=0, unbiased=False))
+    assert torch.equal(model.mean, global_x.mean(dim=0))
+    assert torch.equal(model.std, global_x.std(dim=0, unbiased=False))
     with torch.no_grad():
-        latent = model(global_x)
-    # the latent of the global samples spans exactly [-1, 1]
-    torch.testing.assert_close(latent.min(), torch.tensor(-1.0, dtype=DTYPE))
-    torch.testing.assert_close(latent.max(), torch.tensor(1.0, dtype=DTYPE))
+        # Scaling the two endpoints subtracts a much larger center before division.
+        low, high = torch.aminmax(model(global_x))
+        assert (low.item(), high.item()) == pytest.approx((-1, 1), abs=1e-12, rel=0)
     # the generator alone fixes the minibatch order
     torch.manual_seed(5)
-    replay = _encoder(max_epochs=12, patience=patience, min_delta=min_delta, **settings)
-    replay.load_state_dict(initial)
     replay.fit(global_x, local_x, generator=torch.Generator().manual_seed(1))
     for key, value in model.state_dict().items():
         assert torch.equal(replay.state_dict()[key], value), key
     assert (report.n_epochs, report.stopped_early) == (n_epochs, stopped_early)
     with torch.no_grad():
-        loss, recon, skew_loss = model.loss(global_x, local_x)
-        assert report.loss == loss.item()
-        assert (report.reconstruction_loss, report.skew_loss) == (
-            recon.item(),
-            skew_loss.item(),
+        losses = model.loss(global_x, local_x)
+        assert tuple(loss.item() for loss in losses) == (
+            report.loss,
+            report.reconstruction_loss,
+            report.skew_loss,
         )
         local = model(local_x)
         assert report.local_mean == local.mean().item()

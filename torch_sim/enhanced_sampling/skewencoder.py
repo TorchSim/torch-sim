@@ -1,12 +1,9 @@
-"""Skewencoder: an autoencoder with a 1-D latent and a skewness loss.
+"""Learn a one-dimensional collective variable for Loxodynamics.
 
-The Skewencoder learns a one-dimensional latent collective variable from
-structural descriptors. Its loss adds to the reconstruction error on all
-descriptors seen so far (the *global* set) a term rewarding a large skewness of
-the latent over the most recent segment (the *local* set); Loxodynamics reads
-that skewness to pick a biasing direction. A pure-PyTorch adaptation of the
-reference ``skewencoder`` package (MIT), keeping its architecture and the
-``log(1 + exp(-skew^2))`` loss.
+The Skewencoder reconstructs all retained (global) samples while rewarding
+skew on the latest segment (local samples). The sign of that skew sets the
+bias direction. This PyTorch adaptation retains the MIT-licensed ``skewencoder``
+architecture and ``log(1 + exp(-skew^2))`` penalty.
 """
 
 from __future__ import annotations
@@ -52,10 +49,8 @@ class SkewencoderConfig:
         alpha: Weight of the skewness loss.
         weight_decay: Adam L2 weight decay.
         learning_rate: Adam learning rate.
-        batch_size: Minibatch size of the reconstruction term; each training
-            step pairs it with a random minibatch of up to this many local
-            samples for the skewness term. At least 3, since the skewness of
-            one or two samples is zero and gives the skewness loss no gradient.
+        batch_size: Global minibatch size. Each step also samples up to this
+            many local frames. At least three are required for nonzero skew.
         max_epochs: Maximum epochs per :meth:`Skewencoder.fit` call.
         patience: Epochs without a loss decrease of more than ``min_delta``
             before training stops.
@@ -104,14 +99,7 @@ def _mlp(dims: list[int], activation: str) -> nn.Sequential:
 
 
 def skewness(values: torch.Tensor) -> torch.Tensor:
-    """Differentiable (biased) sample skewness ``mean(c^3) / mean(c^2)^1.5``.
-
-    Args:
-        values: Samples of any shape, flattened.
-
-    Returns:
-        Scalar skewness; ``c`` are the values minus their mean.
-    """
+    """Biased sample skewness across all entries, with zero gradient for constants."""
     # Shift first so a constant float32 input centers exactly to zero.
     values = values.flatten()
     shifted = values - values[0]
@@ -137,18 +125,10 @@ class SkewencoderTrainingReport:
 
 
 class Skewencoder(nn.Module):
-    """Autoencoder with a one-dimensional bottleneck and built-in scalings.
+    """Autoencoder with a one-dimensional bottleneck.
 
-    :meth:`fit` sets two scalings from the global descriptors, stored as
-    buffers so they travel with ``state_dict``: the per-descriptor ``mean`` and
-    ``std`` that standardize the input, and the ``latent_center`` and
-    ``latent_half_range`` that map the latent of those descriptors onto
-    [-1, 1], as in the reference implementation. The forward pass takes raw
-    descriptors and returns that scaled latent, which anchors the otherwise
-    arbitrary scale of the bottleneck between retrainings.
-
-    Args:
-        config: The :class:`SkewencoderConfig`.
+    :meth:`fit` standardizes descriptors and maps the global latent range to
+    [-1, 1]. Both scalings are buffers saved with the weights in ``state_dict``.
     """
 
     mean: torch.Tensor
@@ -184,12 +164,10 @@ class Skewencoder(nn.Module):
     def loss(
         self, global_x: torch.Tensor, local_x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return the total, reconstruction and skewness losses.
+        """Return total loss, standardized reconstruction MSE and local skew penalty.
 
-        ``loss = MSE(decoder(encoder(x)), x) + alpha * skew_loss`` on the standardized
-        global descriptors ``x``, with
-        ``skew_loss = log(1 + exp(-skewness(self(local_x))^2))``, all in
-        standardized descriptor space. Weight decay is applied by the optimizer.
+        The total is MSE plus ``alpha * softplus(-skewness(local_latent)**2)``.
+        Adam applies weight decay separately.
         """
         target = self.standardize(global_x)
         reconstruction = nn.functional.mse_loss(
@@ -211,39 +189,24 @@ class Skewencoder(nn.Module):
         local_x: torch.Tensor,
         generator: torch.Generator | None = None,
     ) -> SkewencoderTrainingReport:
-        """Train with Adam, warm-starting the weights, and refit both scalings.
+        """Train the current weights with a fresh Adam optimizer and refit both scalings.
 
-        Each epoch walks the shuffled global samples in minibatches of
-        ``batch_size`` and pairs every one with ``min(batch_size, n_local)``
-        local samples drawn without replacement, as in the reference. Early
-        stopping and the returned losses use the full global and local sets.
+        Each epoch pairs shuffled global minibatches with local samples drawn
+        without replacement. Early stopping and final losses use both full sets.
 
         Args:
-            global_x: Raw global descriptors [n_global, input_dim] for the
-                reconstruction loss and the scalings.
-            local_x: Raw local descriptors [n_local, input_dim] for the
-                skewness loss.
-            generator: Generator on ``global_x``'s device for the minibatch
-                shuffling and the local minibatch draws. Defaults to the global
-                generator.
-
-        Returns:
-            Training summary.
+            global_x: Reconstruction samples [n_global, input_dim].
+            local_x: Skewness samples [n_local, input_dim], at least three rows.
+            generator: Optional RNG on the data device for both minibatch draws.
 
         Raises:
-            ValueError: If there are fewer than 3 local samples, or if the
-                trained encoder maps all global samples to one
-                latent value (to round-off), which leaves no range to scale.
+            ValueError: If samples are invalid or the global latent range collapses.
         """
         # Training samples are observations, even if a descriptor used autograd.
         global_x, local_x = global_x.detach(), local_x.detach()
         cfg = self.config
         for name, samples in (("global_x", global_x), ("local_x", local_x)):
-            if (
-                samples.ndim != 2
-                or samples.shape[-1] != cfg.input_dim
-                or not samples.numel()
-            ):
+            if samples.ndim != 2 or samples.shape[1] != cfg.input_dim or not len(samples):
                 raise ValueError(
                     f"{name} must have shape (n_samples >= 1, {cfg.input_dim})"
                 )
@@ -269,8 +232,7 @@ class Skewencoder(nn.Module):
             for batch in perm.split(cfg.batch_size):
                 local_idx = torch.randperm(n_local, device=device, generator=generator)
                 loss, _, _ = self.loss(
-                    global_x[batch],
-                    local_x[local_idx[: cfg.batch_size]],
+                    global_x[batch], local_x[local_idx[: cfg.batch_size]]
                 )
                 optimizer.zero_grad()
                 loss.backward()
@@ -288,8 +250,7 @@ class Skewencoder(nn.Module):
             latent = self.encoder(self.standardize(global_x))
             low, high = torch.aminmax(latent)
             center, half_range = (high + low) / 2, (high - low) / 2
-            # the raw latent is O(1), so extremes that agree to within the
-            # round-off of an O(1) number carry no direction to scale up
+            # The raw latent is O(1). Avoid magnifying noise in a collapsed range.
             if half_range <= torch.finfo(latent.dtype).eps ** 0.5 * (1 + center.abs()):
                 raise ValueError(
                     f"the encoder maps all {len(global_x)} global samples to the "
@@ -300,14 +261,9 @@ class Skewencoder(nn.Module):
             # Rescaling the latent leaves the last epoch's reconstruction unchanged.
             local = self(local_x).flatten()
             skew = skewness(local)
-            loss, reconstruction, skew_loss = self._loss_terms(reconstruction, skew)
+            losses = self._loss_terms(reconstruction, skew)
+            # Transfer the final scalars together instead of synchronizing six times.
+            stats = torch.stack((*losses, local.mean(), local.std(unbiased=False), skew))
         return SkewencoderTrainingReport(
-            n_epochs=n_epochs,
-            stopped_early=n_stale >= cfg.patience,
-            loss=loss.item(),
-            reconstruction_loss=reconstruction.item(),
-            skew_loss=skew_loss.item(),
-            local_mean=local.mean().item(),
-            local_std=local.std(unbiased=False).item(),
-            local_skewness=skew.item(),
+            n_epochs, n_stale >= cfg.patience, *stats.tolist()
         )

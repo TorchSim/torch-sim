@@ -1,19 +1,14 @@
-"""Enhanced-sampling methods that compose with any TorchSim model.
+"""Enhanced sampling for molecular dynamics.
 
-- :mod:`~torch_sim.enhanced_sampling.metadynamics`: RMSD metadynamics bias
-  (:class:`RMSDBiasModel`) and log-Fermi confining wall
-  (:class:`LogFermiWallModel`), added to a model through
-  :class:`~torch_sim.models.interface.SumModel`.
-- :mod:`~torch_sim.enhanced_sampling.descriptors`: differentiable distances,
-  bond angles, signed dihedrals and coordination numbers, with optional
-  fixed-cell periodic boundaries.
-- :mod:`~torch_sim.enhanced_sampling.loxodynamics`: skewness-guided sampling
-  in a learned latent space (:func:`run_loxodynamics`), built on the
-  :mod:`~torch_sim.enhanced_sampling.skewencoder`.
+Combine RMSD hills and log-Fermi walls with
+:class:`~torch_sim.models.interface.SumModel`.
+Use :func:`run_loxodynamics` to learn a collective variable from differentiable
+structural descriptors. For boxed MD in energy space see
+:attr:`~torch_sim.integrators.Integrator.bxd_langevin`.
 
-Boxed MD in energy space (BXDE) is an integrator,
-:attr:`~torch_sim.integrators.Integrator.bxd_langevin`, implemented in
-:mod:`torch_sim.integrators.bxd`.
+MD clears built-in bias diagnostics when switching models. Custom energy
+labels and their diagnostics persist like other user extras. Remove those
+keys from the state when dropping a custom-labeled bias.
 """
 
 # ruff: noqa: F401

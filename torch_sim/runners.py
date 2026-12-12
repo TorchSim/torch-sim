@@ -22,7 +22,7 @@ from torch_sim.autobatching import (
 )
 from torch_sim.integrators import INTEGRATOR_REGISTRY, Integrator
 from torch_sim.integrators.bxd import _check_bxd, bxd_langevin_step
-from torch_sim.integrators.md import MDState, _update_from_model
+from torch_sim.integrators.md import MDState, _check_stress, _update_from_model
 from torch_sim.integrators.npt import _check_system_shape
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
@@ -183,6 +183,7 @@ def _accepted(kwargs: dict[str, Any], func: Callable[..., Any]) -> dict[str, Any
 def _resolve_integrator(
     integrator: Integrator | tuple[Callable[..., Any], Callable[..., Any]],
     state: SimState,
+    model: ModelInterface,
     kwargs: dict[str, Any],
 ) -> tuple[Callable[..., Any], Callable[..., Any], dict[str, Any], dict[str, Any]]:
     """Look up ``ts.integrate``'s functions and split its kwargs between them.
@@ -220,9 +221,11 @@ def _resolve_integrator(
         )
 
     # a registered integrator continues a state of the type its init builds
-    resume = isinstance(integrator, Integrator) and (
-        type(state) is typing.get_type_hints(init_func)["return"]
-    )
+    resume = False
+    if isinstance(integrator, Integrator):
+        state_cls = typing.get_type_hints(init_func)["return"]
+        _check_stress(state_cls, model)
+        resume = type(state) is state_cls
     if resume and init_kwargs:
         raise ValueError(
             f"A {type(state).__name__} continues its run with the init settings it "
@@ -535,9 +538,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         if isinstance(trajectory_reporter, TrajectoryReporter):
             stack.enter_context(trajectory_reporter)
         if stop_when is not None and autobatcher:
-            raise ValueError(
-                "stop_when requires autobatcher=False to see the whole batch"
-            )
+            raise ValueError("stop_when requires autobatcher=False")
         if n_steps < 0:
             raise ValueError(f"n_steps must be non-negative, got {n_steps}")
         unit_system = UnitSystem.metal
@@ -556,7 +557,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         )
 
         init_func, step_func, init_kwargs, step_kwargs = _resolve_integrator(
-            integrator, initial_state, integrator_kwargs
+            integrator, initial_state, model, integrator_kwargs
         )
         if step_func is bxd_langevin_step:
             _check_bxd(model, step_kwargs["window_steps"])
@@ -643,7 +644,6 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
                 "leave": False,
                 **pbar_kwargs,
             }
-            final_step = initial_step - 1
             budget = 0 if stop_when is not None and stop_when(state) else n_steps
             for step in tqdm(
                 range(initial_step, initial_step + budget), **inner_pbar_kwargs
@@ -658,18 +658,13 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
 
                 if trajectory_reporter:
                     trajectory_reporter.report(state, step, model=model)
-                final_step = step
                 if stop_when is not None and stop_when(state):
                     break
 
             # record the final state and properties in the files even off their cadence
             # grids (arrays that already hold the step are skipped)
-            if (
-                final_step >= initial_step
-                and trajectory_reporter
-                and trajectory_reporter.filenames
-            ):
-                trajectory_reporter.report(state, final_step, model=model, force=True)
+            if budget and trajectory_reporter and trajectory_reporter.filenames:
+                trajectory_reporter.report(state, step, model=model, force=True)
 
             final_states.append(state)
             if tqdm_pbar:

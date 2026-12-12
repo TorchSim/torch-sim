@@ -17,10 +17,8 @@ from torch_sim.integrators.md import (
     _continue_chain,
     _init_md_state,
     _kinetic_energy,
-    _md_output,
     _per_atom,
     _randn_for_state,
-    _store_initial_extras,
     _update_from_model,
     momentum_conserving_dof,
     momentum_step,
@@ -28,7 +26,6 @@ from torch_sim.integrators.md import (
     nose_hoover_chain_init,
     nose_hoover_chain_update_masses,
     position_step,
-    sample_momenta,
     velocity_verlet_step,
 )
 from torch_sim.models.interface import ModelInterface
@@ -229,23 +226,15 @@ def nvt_nose_hoover_init(
         10.0 * dt_tensor if tau is None else tau, device=state.device, dtype=state.dtype
     )
 
-    model_output = _md_output(state, model, initial=True)
-    momenta = sample_momenta(state, kT_tensor, NVTNoseHooverState, momenta)
     # 3N - 3 DOF without constraints, matching LAMMPS compute_temp
     chain = nose_hoover_chain_init(
         momentum_conserving_dof(state), kT_tensor, tau_tensor, chain_length
     )
     if isinstance(state, NVTNoseHooverState):
         chain = _continue_chain(chain, state.chain)
-    nh_state = NVTNoseHooverState.from_state(
-        state,
-        momenta=momenta,
-        energy=model_output["energy"],
-        forces=model_output["forces"],
-        chain=chain,
+    return _init_md_state(
+        NVTNoseHooverState, state, model, kT_tensor, momenta=momenta, chain=chain
     )
-    _store_initial_extras(nh_state, model_output)
-    return nh_state
 
 
 @dcite("10.1080/00268979600100761")

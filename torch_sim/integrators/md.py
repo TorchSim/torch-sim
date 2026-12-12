@@ -255,7 +255,7 @@ def _md_output(
         return model(state)
     # Appending a reference replaces the history tensor. A shallow snapshot
     # therefore suffices to roll back a failed force evaluation.
-    snapshots = [bias.get_extra_state() for bias in biases]
+    snapshots = [(bias, bias.get_extra_state()) for bias in biases]
     try:
         updates = [bias.advance(state, initial=initial) for bias in biases]
         output = model(state)
@@ -267,10 +267,16 @@ def _md_output(
                 )
             output.update(diagnostics)
     except Exception:
-        for bias, snapshot in zip(biases, snapshots, strict=True):
+        for bias, snapshot in snapshots:
             bias.set_extra_state(snapshot)
         raise
     return output
+
+
+def _check_stress(state_cls: type[MDState], model: ModelInterface) -> None:
+    """Fail before opening trajectories or seeding a bias without a virial."""
+    if "stress" in state_cls.__dataclass_fields__ and not model.compute_stress:
+        raise ValueError(f"{state_cls.__name__} requires a model that computes stress")
 
 
 def _init_md_state[T: MDState](
@@ -278,19 +284,22 @@ def _init_md_state[T: MDState](
     state: SimState,
     model: ModelInterface,
     kT: EnergyArg,
+    *,
+    momenta: torch.Tensor | None = None,
     **fields: Any,
 ) -> T:
     """Build a ``state_cls`` from ``state`` with the model's output and momenta at kT.
 
     The model's stress is stored too if ``state_cls`` has a ``stress`` field.
     """
+    _check_stress(state_cls, model)
     model_output = _md_output(state, model, initial=True)
     if "stress" in state_cls.__dataclass_fields__:
         fields["stress"] = model_output["stress"]
     kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
     md_state = state_cls.from_state(
         state,
-        momenta=sample_momenta(state, kT, state_cls),
+        momenta=sample_momenta(state, kT, state_cls, momenta),
         energy=model_output["energy"],
         forces=model_output["forces"],
         **fields,

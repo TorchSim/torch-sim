@@ -65,23 +65,17 @@ _BXD_FIELDS = (
 class BoxedMDState(MDState):
     """Langevin MD state with a BXDE energy boundary per system.
 
-    Every placed floor is a window maximum and floors only rise, so the active
-    floor and the count describe the boundaries placed so far. To keep every
-    floor, record ``energy_floor`` with a reporter, e.g. ``prop_calculators=
-    {1: {"energy_floor": lambda state: state.energy_floor}}``.
+    All fields below have shape [n_systems]. To keep every floor, use a reporter
+    with ``prop_calculators={1: {"energy_floor": lambda state: state.energy_floor}}``.
 
     Attributes:
-        energy_floor: Active lower boundary on the potential energy in eV
-            [n_systems], -inf before the first is placed.
-        window_max: Highest potential energy accepted in the current window in
-            eV [n_systems], -inf before the first step.
-        window_len: Accepted steps in the current window [n_systems]; the step
-            that placed the active floor counts as the window's first.
-        n_floors: Boundaries placed so far [n_systems].
-        n_rejected: Steps undone so far for crossing the floor [n_systems].
-        trial_energy: Potential energy before rollback in eV [n_systems].
-            Starts at the initial potential energy.
-        rejected: Whether the last trial was undone [n_systems].
+        energy_floor: Lower energy boundary in eV, initially -inf.
+        window_max: Highest accepted energy in the window in eV, initially -inf.
+        window_len: Accepted steps in the window, including the one placing its floor.
+        n_floors: Boundaries placed so far.
+        n_rejected: Trials undone for crossing the floor.
+        trial_energy: Energy in eV before rollback, initially the starting energy.
+        rejected: Whether the last trial was undone.
     """
 
     energy_floor: torch.Tensor
@@ -136,7 +130,7 @@ def velocity_inversion(
     f_dot_v = batched_vdot(forces, momenta * inv_mass, system_idx, n_systems=n_systems)
     f_minv_f = batched_vdot(forces, forces * inv_mass, system_idx, n_systems=n_systems)
     scale = 2 * f_dot_v / f_minv_f.masked_fill(f_minv_f == 0, 1)
-    return momenta - scale[system_idx].unsqueeze(-1) * forces
+    return momenta - scale[system_idx, None] * forces
 
 
 def _restore(mask: torch.Tensor, old: torch.Tensor, new: torch.Tensor) -> torch.Tensor:
@@ -145,19 +139,21 @@ def _restore(mask: torch.Tensor, old: torch.Tensor, new: torch.Tensor) -> torch.
 
 
 def _check_trial(state: BoxedMDState, initial: torch.Tensor) -> tuple[torch.Tensor, bool]:
-    """Check the starting floor and trial energy with one host sync."""
-    below = ~(initial.isfinite() & (initial >= state.energy_floor))
-    reject = state.energy < state.energy_floor
-    bad = ~state.energy.isfinite()
-    invalid, nonfinite, rejected = torch.stack(
-        [below.any(), bad.any(), reject.any()]
+    """Check the starting floor and trial outputs with one host sync."""
+    trial, floor = state.energy, state.energy_floor
+    below = ~(initial.isfinite() & (initial >= floor))
+    reject, bad = trial < floor, ~trial.isfinite()
+    invalid, nonfinite, rejected, finite_forces = torch.stack(
+        [below.any(), bad.any(), reject.any(), state.forces.isfinite().all()]
     ).tolist()
     if nonfinite:
         indices = bad.nonzero().flatten().tolist()
         raise ValueError(
             f"system(s) {indices} reached the non-finite energies "
-            f"{state.energy[indices].tolist()}"
+            f"{trial[indices].tolist()}"
         )
+    if not finite_forces:
+        raise ValueError("BXDE encountered non-finite forces")
     if invalid:
         raise ValueError(
             f"system(s) {below.nonzero().flatten().tolist()} start below "
@@ -169,7 +165,7 @@ def _check_trial(state: BoxedMDState, initial: torch.Tensor) -> tuple[torch.Tens
 def _check_bxd(model: ModelInterface, window_steps: int = 1) -> None:
     """A rejected trial cannot change the potential against which floors were set."""
     if type(window_steps) is not int or window_steps < 1:
-        raise ValueError(f"{window_steps=} must be >= 1")
+        raise ValueError(f"{window_steps=} must be >= 1 and an integer")
     if any(bias.update_interval is not None for bias in model.md_biases):
         raise ValueError("BXDE requires a static potential. Set update_interval=None.")
 
@@ -227,32 +223,18 @@ def bxd_langevin_step(
     the extra thermostat step draws noise for the whole batch. Rejections
     can therefore change the random stream of neighboring systems.
 
-    Args:
-        state: Current state.
-        model: Energy and force model.
-        dt: Timestep, scalar or [n_systems].
-        kT: Temperature in energy units, scalar or [n_systems].
-        window_steps: Accepted steps a window must hold before a step that
-            beats its maximum energy places the next floor.
-        gamma: Langevin friction, scalar or [n_systems]. Defaults to
-            ``1/(100 dt)``.
-
-    Returns:
-        BoxedMDState: The state after the step.
-
-    Raises:
-        ValueError: If ``window_steps < 1`` or a system's energy is not finite.
+    After ``window_steps`` accepted steps (at least one), the next record
+    high raises the floor. Timestep ``dt``, thermal energy ``kT`` and friction
+    ``gamma`` (default ``1/(100 dt)``) may be shared or per system. Non-finite
+    energies or forces raise ValueError.
     """
     _check_bxd(model, window_steps)
     prev_positions, prev_momenta = state.positions, state.momenta
     prev_forces, prev_energy = state.forces.clone(), state.energy.clone()
     # Calculator output buffers may be reused on the trial step.
-    prev_extras = (
-        {key: value.clone() for key, value in state.system_extras.items()},
-        {key: value.clone() for key, value in state.atom_extras.items()},
-    )
+    prev_system = {key: value.clone() for key, value in state.system_extras.items()}
+    prev_atom = {key: value.clone() for key, value in state.atom_extras.items()}
 
-    # both Langevin helpers update the state in place and return it
     nvt_langevin_step(state, model, dt=dt, kT=kT, gamma=gamma)
     # The window maximum would otherwise retain an entire graph per step.
     _detach_md_state(state)
@@ -265,8 +247,8 @@ def bxd_langevin_step(
         state.forces = _restore(atom_reject, prev_forces, state.forces)
         state.energy = _restore(reject, prev_energy, state.energy)
         for extras, prev, mask in (
-            (state.system_extras, prev_extras[0], reject),
-            (state.atom_extras, prev_extras[1], atom_reject),
+            (state.system_extras, prev_system, reject),
+            (state.atom_extras, prev_atom, atom_reject),
         ):
             # a key new in this step has no value to restore for the undone
             # systems, so it is dropped until the next model call writes it again
@@ -277,12 +259,11 @@ def bxd_langevin_step(
         accepted_momenta = state.momenta
         state.momenta = _restore(atom_reject, prev_momenta, state.momenta)
         # Apply the thermostat before reflecting along the constrained force.
-        dt = torch.as_tensor(dt, device=state.device, dtype=state.dtype)
-        kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
+        device, dtype = state.device, state.dtype
+        dt = torch.as_tensor(dt, device=device, dtype=dtype)
+        kT = torch.as_tensor(kT, device=device, dtype=dtype)
         gamma = torch.as_tensor(
-            1 / (100 * dt) if gamma is None else gamma,
-            device=state.device,
-            dtype=state.dtype,
+            1 / (100 * dt) if gamma is None else gamma, device=device, dtype=dtype
         )
         _ou_step(state, dt, kT, gamma)
         direction = state.forces.clone() if state.constraints else state.forces
@@ -295,11 +276,10 @@ def bxd_langevin_step(
 
     accepted = ~reject
     state.n_rejected = state.n_rejected + reject
-    state.window_len = state.window_len + accepted
     beats = accepted & (state.energy > state.window_max)
-    place = beats & (state.window_len > window_steps)
+    place = beats & (state.window_len >= window_steps)
     state.energy_floor = torch.where(place, state.window_max, state.energy_floor)
     state.n_floors = state.n_floors + place
-    state.window_len = torch.where(place, 1, state.window_len)  # opens the next window
+    state.window_len = torch.where(place, 1, state.window_len + accepted)
     state.window_max = torch.where(beats, state.energy, state.window_max)
     return state

@@ -21,16 +21,20 @@ from torch_sim.integrators.bxd import (
 from torch_sim.integrators.md import MDState
 from torch_sim.integrators.nvt import nvt_langevin_init
 from torch_sim.models.interface import ModelInterface, SerialSumModel, SumModel
+from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
 
 
-SETTINGS: dict[str, Any] = {"timestep": 0.001, "temperature": 300}
+SETTINGS = {"timestep": 0.001, "temperature": 300}
+NVT: dict[str, Any] = SETTINGS | {"integrator": ts.Integrator.nvt_langevin}
+BXD: dict[str, Any] = SETTINGS | {
+    "integrator": ts.Integrator.bxd_langevin,
+    "window_steps": 2,
+}
 
 
 def _bxd(state: ts.SimState, model: ModelInterface, **kwargs: Any) -> BoxedMDState:
-    return ts.integrate(
-        state, model, integrator=ts.Integrator.bxd_langevin, **SETTINGS | kwargs
-    )
+    return ts.integrate(state, model, **BXD | kwargs)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -51,14 +55,9 @@ def test_velocity_inversion_is_an_elastic_reflection(dtype: torch.dtype) -> None
     def f_dot_v(mom: torch.Tensor) -> torch.Tensor:
         return per_system(forces * mom * inv_mass)
 
-    torch.testing.assert_close(
-        f_dot_v(reflected)[:2],
-        -f_dot_v(momenta)[:2],
-        rtol=32 * torch.finfo(dtype).eps,
-        atol=0,
-    )
-    kinetic = per_system(momenta.pow(2) * inv_mass)
     tol = 32 * torch.finfo(dtype).eps
+    torch.testing.assert_close(f_dot_v(reflected), -f_dot_v(momenta), rtol=tol, atol=0)
+    kinetic = per_system(momenta.pow(2) * inv_mass)
     torch.testing.assert_close(
         per_system(reflected.pow(2) * inv_mass), kinetic, rtol=tol, atol=0
     )
@@ -72,25 +71,27 @@ def test_velocity_inversion_is_an_elastic_reflection(dtype: torch.dtype) -> None
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "match"),
+    ("window_steps", "shift", "match"),
     [
-        ({"window_steps": 0}, "window_steps=0 must be >= 1"),
-        ({"shift": float("nan")}, r"system\(s\) \[0\] reached the non-finite .* \[nan\]"),
-        ({"shift": 1e200}, r"system\(s\) \[0\] reached the non-finite .* \[inf\]"),
+        (0, 0, "window_steps=0 must be >= 1"),
+        (1.5, 0, "window_steps=1.5 must be >= 1"),
+        (True, 0, "window_steps=True must be >= 1"),
+        (2, torch.nan, r"system\(s\) \[0\] reached the non-finite .* \[nan\]"),
+        (2, 1e200, r"system\(s\) \[0\] reached the non-finite .* \[inf\]"),
     ],
 )
 def test_bxd_rejects_bad_input(
-    ethanol_state: ts.SimState, kwargs: dict, match: str
+    ethanol_state: ts.SimState, window_steps: float, shift: float, match: str
 ) -> None:
-    """window_steps < 1 and non-finite energies raise."""
-    model = HarmonicModel(ethanol_state.positions.clone() + kwargs.pop("shift", 0.0))
+    """Require a positive integer window and finite energies."""
+    model = HarmonicModel(ethanol_state.positions + shift)
     with pytest.raises(ValueError, match=match):
-        _bxd(ethanol_state, model, n_steps=3, **{"window_steps": 2} | kwargs)
+        _bxd(ethanol_state, model, n_steps=3, window_steps=window_steps)
 
 
 @pytest.mark.parametrize("window_steps", [1, 3])
 def test_bxd_ratchets_the_floor(
-    harmonic_model: ModelInterface,
+    harmonic_model: HarmonicModel,
     ethanol_state: ts.SimState,
     reporter: RecordingReporter,
     window_steps: int,
@@ -131,10 +132,8 @@ def test_bxd_ratchets_the_floor(
         assert actual.data_ptr() != expected.data_ptr(), name
     final.rng = 3
     more = _bxd(final, harmonic_model, n_steps=20, window_steps=window_steps)
-    assert more.energy_floor.item() >= final.energy_floor.item()
-    assert more.n_floors.item() >= final.n_floors.item()
-    assert more.n_rejected.item() >= final.n_rejected.item()
-    assert isinstance(harmonic_model, HarmonicModel)
+    for key in ("energy_floor", "n_floors", "n_rejected"):
+        assert getattr(more, key).item() >= getattr(final, key).item(), key
     for key, value in (
         ("energy", final.energy_floor.item() - 1),
         ("energy", torch.nan),
@@ -164,18 +163,20 @@ def test_bxd_requires_static_bias(
     assert boxed.rmsd_bias_n_refs.item() == 1
     for start in (ethanol_state, boxed):
         with pytest.raises(ValueError, match="static potential"):
-            _bxd(start, nested, n_steps=0, window_steps=2)
+            _bxd(start, nested, n_steps=0)
     with pytest.raises(ValueError, match="static potential"):
         bxd_langevin_step(boxed, nested, dt=0.01, kT=0.03, window_steps=1)
     assert dynamic.refs is None
     boxed.system_extras["tag"] = torch.ones_like(boxed.energy)
-    released = ts.integrate(
-        boxed,
-        harmonic_model,
-        integrator=ts.Integrator.nvt_langevin,
-        n_steps=1,
-        **SETTINGS,
-    )
+    released = ts.integrate(boxed, harmonic_model, n_steps=1, **NVT)
+    assert set(released.system_extras) == {"tag"}
+
+    boxed.cell = torch.eye(3, device=DEVICE, dtype=DTYPE)[None] * 15
+    boxed.pbc[:] = True
+    pressure: dict[str, Any] = SETTINGS | {"external_pressure": 0.0, "n_steps": 0}
+    npt = ts.Integrator.npt_nose_hoover_isotropic
+    lj = LennardJonesModel(device=DEVICE, dtype=DTYPE, compute_stress=True, cutoff=5)
+    released = ts.integrate(boxed, lj, integrator=npt, **pressure)
     assert set(released.system_extras) == {"tag"}
 
 
@@ -184,74 +185,58 @@ def test_bxd_stop_and_release(
 ) -> None:
     """Stop off cadence, resume at the threshold and release the floor without a kick."""
     ethanol_state.rng = 2
-    filename = str(tmp_path / "boxed.h5")
-    reporter = TrajectoryReporter([filename], state_frequency=10)
-    kwargs = {"n_steps": 10, "window_steps": 2}
+    filename = tmp_path / "boxed.h5"
     boxed = _bxd(
         ethanol_state,
         harmonic_model,
-        **kwargs,
+        n_steps=10,
         stop_when=lambda state: bool((state.n_floors >= 1).any()),
-        trajectory_reporter=reporter,
+        trajectory_reporter=TrajectoryReporter([filename], state_frequency=10),
     )
     assert boxed.n_floors.item() == 1
     with TorchSimTrajectory(filename, mode="r") as trajectory:
         assert list(trajectory.get_steps("positions")) == [0, 3]
     with pytest.raises(ValueError, match="start below"):
-        _bxd(
-            boxed, HarmonicModel(harmonic_model.centers, k=0.1), n_steps=0, window_steps=2
-        )
+        _bxd(boxed, HarmonicModel(harmonic_model.centers, k=0.1), n_steps=0)
     with pytest.raises(ValueError, match="window_steps"):
         _bxd(boxed, harmonic_model, n_steps=0, window_steps=0)
     resumed = _bxd(
         boxed,
         harmonic_model,
-        **kwargs,
+        n_steps=10,
         stop_when=lambda state: bool((state.energy_floor >= boxed.energy_floor).all()),
     )
     assert torch.equal(resumed.positions, boxed.positions)
-    released = ts.integrate(
-        resumed,
-        harmonic_model,
-        integrator=ts.Integrator.nvt_langevin,
-        n_steps=0,
-        **SETTINGS,
-    )
+    released = ts.integrate(resumed, harmonic_model, n_steps=0, **NVT)
     assert type(released) is MDState
     assert torch.equal(released.momenta, boxed.momenta)
     assert torch.equal(released.rng.get_state(), boxed.rng.get_state())
     with pytest.raises(ValueError, match="autobatcher=False"):
-        _bxd(boxed, harmonic_model, **kwargs, stop_when=lambda _: True, autobatcher=True)
+        _bxd(
+            boxed, harmonic_model, n_steps=10, stop_when=lambda _: True, autobatcher=True
+        )
 
 
 def test_bxd_keeps_moving_at_a_floor() -> None:
     """The thermostat prevents long rejection streaks at a stiff floor."""
     state = ts.io.atoms_to_state([molecule("CH3CH2OH")] * 3, DEVICE, DTYPE)
-    model = HarmonicModel(state.positions.clone(), k=2.0)
+    model = HarmonicModel(state.positions, k=2.0)
     frames: list[torch.Tensor] = []
 
-    def recording_step(
-        state: BoxedMDState, model: ModelInterface, **kwargs: Any
-    ) -> BoxedMDState:
-        state = bxd_langevin_step(state, model, **kwargs)
-        frames.append(state.positions)
-        return state
+    def positions(current: MDState) -> torch.Tensor:
+        frame = current.positions.reshape(current.n_systems, -1)
+        frames.append(frame)
+        return frame
 
     state.rng = 0
-    final = ts.integrate(
-        state,
-        model,
-        integrator=(bxd_langevin_init, recording_step),
-        n_steps=1500,
-        window_steps=10,
-        **SETTINGS,
+    reporter = TrajectoryReporter(None, prop_calculators={1: {"xyz": positions}})
+    final = _bxd(
+        state, model, n_steps=1500, window_steps=10, trajectory_reporter=reporter
     )
-    positions = torch.stack(frames)
-    repeated = (positions[1:] == positions[:-1]).all(dim=-1)  # [n_steps - 1, n_atoms]
-    per_system = torch.stack(
-        [repeated[:, state.system_idx == idx].all(dim=-1) for idx in range(3)], dim=-1
-    )
-    for column in per_system.T.tolist():
+    assert len(frames) == 1501
+    path = torch.stack(frames)
+    repeated = (path[1:] == path[:-1]).all(dim=-1)
+    for column in repeated.T.tolist():
         assert max(sum(group) for _, group in groupby(column)) < 100
     assert (final.n_floors >= 30).all()
 
@@ -273,12 +258,8 @@ def test_bxd_places_floors_and_rolls_back(  # noqa: PLR0915
     md_state.set_constrained_momenta(md_state.momenta)
     md_state.system_extras["tag"] = md_state.positions.new_zeros(1)
     md_state.atom_extras["flag"] = md_state.positions.new_zeros(md_state.n_atoms)
-    # with window_steps=2 a window must accept 2 steps, the step that placed the
-    # last floor included, before a new maximum places a floor at the window
-    # maximum: steps 3 and 5 place floors 2.0 and 3.5, step 6 (energy 1.0)
-    # crosses 3.5 and is undone, step 7 only opens the next window and step 8
-    # lands exactly on the floor 3.5, which is allowed
-    energies = iter([1.0, 2.0, 3.0, 3.5, 4.0, 1.0, 4.5, 3.5])
+    # Steps 3 and 5 raise the floor. Step 6 crosses it, step 8 lands exactly on it.
+    energies = [1, 2, 3, 3.5, 4, 1, 4.5, 3.5]
     noise: list[float] = []
 
     def scripted_step(state: MDState, _model: object, **_kwargs: object) -> MDState:
@@ -286,7 +267,7 @@ def test_bxd_places_floors_and_rolls_back(  # noqa: PLR0915
         state.positions = state.positions + 1.0
         state.momenta = state.momenta * 2.0
         state.forces.mul_(3.0)
-        state.energy.fill_(next(energies))
+        state.energy.fill_(energies[len(noise) - 1])
         state.energy = state.energy.detach().requires_grad_() * 1.0
         state.system_extras["tag"].add_(1)
         state.atom_extras["flag"] = state.atom_extras["flag"] + 1
@@ -307,25 +288,23 @@ def test_bxd_places_floors_and_rolls_back(  # noqa: PLR0915
     monkeypatch.setattr(bxd, "_ou_step", spy_ou_step)
     state = bxd_langevin_init(md_state, harmonic_model, kT=0.03)
     states = [state.clone()]
-    for _ in range(8):
+    for _ in energies:
         state = bxd_langevin_step(state, harmonic_model, dt=0.1, kT=0.03, window_steps=2)
         states.append(state.clone())
     for snapshot in states:
         for name in ("energy", "trial_energy", "energy_floor", "window_max"):
             assert not getattr(snapshot, name).requires_grad
-    floors = [st.energy_floor.item() for st in states]
-    assert floors == [-float("inf")] * 3 + [2.0] * 2 + [3.5] * 4
-    # the window maximum ignores the undone step 6 and the accepted step 8,
-    # which lies below it; each placed floor restarts the window count at 1
-    window_max = [st.window_max.item() for st in states]
-    assert window_max == [-float("inf"), 1.0, 2.0, 3.0, 3.5, 4.0, 4.0, 4.5, 4.5]
-    assert [st.window_len.item() for st in states] == [0, 1, 2, 1, 2, 1, 1, 2, 3]
-    assert [st.n_floors.item() for st in states] == [0, 0, 0, 1, 1, 2, 2, 2, 2]
-    # only step 6 is undone: step 8, exactly at the floor, is accepted
-    assert [st.n_rejected.item() for st in states] == [0] * 6 + [1] * 3
-    assert [st.rejected.item() for st in states] == [False] * 6 + [True, False, False]
     assert torch.equal(states[0].trial_energy, states[0].energy)
-    assert [st.trial_energy.item() for st in states[1:]] == [1, 2, 3, 3.5, 4, 1, 4.5, 3.5]
+    for key, expected in {
+        "energy_floor": [-torch.inf] * 3 + [2] * 2 + [3.5] * 4,
+        "window_max": [-torch.inf, 1, 2, 3, 3.5, 4, 4, 4.5, 4.5],
+        "window_len": [0, 1, 2, 1, 2, 1, 1, 2, 3],
+        "n_floors": [0, 0, 0, 1, 1, 2, 2, 2, 2],
+        "n_rejected": [0] * 6 + [1] * 3,
+        "rejected": [False] * 6 + [True, False, False],
+        "trial_energy": [states[0].energy.item(), *energies],
+    }.items():
+        assert torch.cat([getattr(st, key) for st in states]).tolist() == expected, key
     before, rolled = states[5], states[6]
     for attr in ("positions", "forces", "energy"):
         assert torch.equal(getattr(rolled, attr), getattr(before, attr))
@@ -350,6 +329,10 @@ def test_bxd_places_floors_and_rolls_back(  # noqa: PLR0915
     torch.testing.assert_close(projected, rolled.momenta, rtol=0, atol=1e-14)
     # the retry draws fresh noise rather than replaying the undone step's
     assert len(set(noise)) == len(noise)
+    energies.append(5)  # finite accepted energy with a broken force
+    state.forces[0, 0] = torch.nan
+    with pytest.raises(ValueError, match="non-finite forces"):
+        bxd_langevin_step(state, harmonic_model, dt=0.1, kT=0.03, window_steps=2)
 
 
 def test_bxd_batched_matches_single_systems() -> None:
@@ -357,18 +340,18 @@ def test_bxd_batched_matches_single_systems() -> None:
     names = ("CH3CH2OH", "H2O", "CH4")
     batch = ts.io.atoms_to_state([molecule(name) for name in names], DEVICE, DTYPE)
     batch.rng = 0
-    model = HarmonicModel(batch.positions.clone(), k=2.0)
+    model = HarmonicModel(batch.positions, k=2.0)
     # start at the energy minimum with fast momenta: the energy rises through
     # several floors, then the friction pins each system at its own floor
     batch = nvt_langevin_init(batch, model, kT=0.2)
     # at zero temperature the thermostat is pure friction, so a batch and its
     # systems run alone draw different noise but follow the same paths
-    settings: dict[str, Any] = {"n_steps": 200, "window_steps": 2, "temperature": 0}
+    settings: dict[str, Any] = {"n_steps": 200, "temperature": 0}
     batched = _bxd(batch, model, **settings)
     assert (batched.n_rejected > 0).all()
     assert len(set(batched.n_rejected.tolist())) > 1  # undone at different steps
     for idx, single in enumerate(batch.split()):
-        alone = _bxd(single, HarmonicModel(single.positions.clone(), k=2.0), **settings)
+        alone = _bxd(single, HarmonicModel(single.positions, k=2.0), **settings)
         atoms = batch.system_idx == idx
         for attr in ("positions", "momenta", "forces"):
             torch.testing.assert_close(
