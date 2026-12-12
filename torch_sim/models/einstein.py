@@ -1,0 +1,213 @@
+"""An isotropic classical Einstein crystal for fixed-volume free-energy calculations."""
+
+import math
+
+import torch
+
+from torch_sim.math import _sum_per_system
+from torch_sim.models.interface import ModelInterface
+from torch_sim.state import SimState
+from torch_sim.transforms import _periodic_geometry, _wrap_displacements
+from torch_sim.units import BaseConstant, MetalUnits, UnitConversion
+
+
+# ħ in eV times one internal time unit. Convert once in double precision.
+_HBAR = (
+    BaseConstant.h_planck
+    * MetalUnits.time
+    / (2 * math.pi * UnitConversion.eV_to_J * UnitConversion.ps_to_s)
+)
+
+
+def thermal_energy(temperature: float) -> float:
+    """Convert a positive temperature in K to kT in eV."""
+    if not 0 < temperature < math.inf:
+        raise ValueError(f"temperature must be finite and positive, got {temperature}")
+    return temperature * MetalUnits.temperature
+
+
+_LAYOUT = ("masses", "system_idx", "atomic_numbers", "cell", "pbc")
+
+
+class EinsteinModel(ModelInterface):
+    """Independent 3D oscillators tied to labeled sites in a fixed cell.
+
+    Each site contributes ``mass * frequency² * displacement² / 2`` using
+    minimum images. Keep the full batch in its original order, including
+    equivalent sites. Cell, masses and reference positions stay fixed.
+
+    For orthogonal cells, the configurational integral and sampler use the same
+    finite periodic intervals as the potential. For reduced skew cells the
+    unbounded Gaussian approximation requires each periodic face to be at least
+    eight standard deviations from the site. This bounds the omitted probability
+    below 4e-15 per site by the union bound over the six faces.
+    """
+
+    sites: torch.Tensor
+    masses: torch.Tensor
+    frequencies: torch.Tensor
+    system_idx: torch.Tensor
+    atomic_numbers: torch.Tensor
+    cell: torch.Tensor
+    pbc: torch.Tensor
+    reference_energy: torch.Tensor
+    _basis: torch.Tensor
+    _dual: torch.Tensor
+    _shifts: torch.Tensor | None
+    _lengths: torch.Tensor | None
+    _inverse_lengths: torch.Tensor
+    requires_fixed_batch = True
+
+    def __init__(
+        self,
+        reference: SimState,
+        frequencies: float | torch.Tensor,
+        *,
+        reference_energy: float | torch.Tensor = 0.0,
+        compute_forces: bool = True,
+    ) -> None:
+        """Snapshot the sites, frequencies and optional energy offset in eV.
+
+        Frequencies are shared or per atom in inverse internal time units
+        (divide rad/ps by MetalUnits.time). Offsets are shared or per system.
+        """
+        super().__init__()
+        self._compute_forces, self._compute_stress = compute_forces, False
+        self._memory_scales_with = "n_atoms"
+        if reference.constraints:
+            raise ValueError("The Einstein reference requires unconstrained atoms")
+        if not ((reference.masses > 0) & torch.isfinite(reference.masses)).all():
+            raise ValueError("masses must be finite and positive")
+        if not (reference.positions.isfinite().all() and reference.cell.isfinite().all()):
+            raise ValueError("Reference positions and cells must be finite")
+        for name in _LAYOUT:
+            self.register_buffer(name, getattr(reference, name).detach().clone())
+        self.register_buffer("sites", reference.positions.detach().clone())
+        basis, dual, shifts = _periodic_geometry(self.cell.to(self.sites), self.pbc)
+        self.register_buffer("_basis", basis)
+        self.register_buffer("_dual", dual)
+        self.register_buffer("_shifts", shifts)
+        # Diagonal boxes need only three elementwise operations per displacement.
+        lengths = basis.diagonal(dim1=-2, dim2=-1)
+        if torch.equal(basis, torch.diag_embed(lengths)):
+            atom_lengths = lengths[self.system_idx]
+            self.register_buffer("_lengths", atom_lengths)
+            inverse = atom_lengths.reciprocal().masked_fill(~self.pbc[self.system_idx], 0)
+            self.register_buffer("_inverse_lengths", inverse)
+        else:
+            self._lengths = None
+        for name, value, count in (
+            ("frequencies", frequencies, reference.n_atoms),
+            ("reference_energy", reference_energy, reference.n_systems),
+        ):
+            tensor = torch.as_tensor(value, device=self.device, dtype=self.dtype)
+            if tensor.shape not in {(), (1,), (count,)} or not tensor.isfinite().all():
+                raise ValueError(
+                    f"{name} must be finite and scalar or have shape ({count},)"
+                )
+            self.register_buffer(name, tensor.detach().expand(count).clone())
+        if (self.frequencies <= 0).any():
+            raise ValueError("frequencies must be positive")
+
+        springs = self.spring_constants
+        if not (torch.isfinite(springs) & (springs > 0)).all():
+            raise ValueError("Spring constants must be finite and positive")
+
+    @ModelInterface.device.getter
+    def device(self) -> torch.device:
+        """Current device of the reference buffers."""
+        return self.sites.device
+
+    @ModelInterface.dtype.getter
+    def dtype(self) -> torch.dtype:
+        """Current precision of the reference buffers."""
+        return self.sites.dtype
+
+    @property
+    def spring_constants(self) -> torch.Tensor:
+        """Spring constants in eV/Å², one per atom."""
+        return self.masses.to(self.sites) * self.frequencies.square()
+
+    def _check_layout(self, state: SimState) -> None:
+        """Reject a changed cell, species, mass or ordering before using the sites."""
+        if state.constraints:
+            raise ValueError("The Einstein reference requires unconstrained atoms")
+        if state.device != self.device or state.dtype != self.dtype:
+            raise ValueError("State and Einstein reference must share device and dtype")
+        if any(
+            not torch.equal(getattr(state, name), getattr(self, name)) for name in _LAYOUT
+        ):
+            raise ValueError("State layout differs from the fixed Einstein reference")
+
+    def forward(self, state: SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
+        """Return potential energy per system and optionally the forces."""
+        self._check_layout(state)
+        displacement = state.positions - self.sites
+        if self._lengths is not None:
+            images = (displacement * self._inverse_lengths).round()
+            displacement = displacement - images * self._lengths
+        else:
+            displacement = _wrap_displacements(
+                displacement, self.system_idx, self._basis, self._dual, self._shifts
+            )
+        springs = self.spring_constants
+        atomic = 0.5 * springs * displacement.square().sum(-1)
+        energy = _sum_per_system(atomic, self.system_idx, state.n_systems)
+        output = {"energy": self.reference_energy + energy}
+        if self.compute_forces:
+            output["forces"] = -springs[:, None] * displacement
+        return output
+
+    def _domain(self, thermal: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Gaussian widths, retained probability per axis, and local axes as columns."""
+        widths = (thermal / self.spring_constants).sqrt()[:, None]
+        eye = torch.eye(3, dtype=self.dtype, device=self.device)
+        lengths = self._basis.norm(dim=1)
+        axes = self._basis / lengths.masked_fill(~self.pbc, 1)[:, None, :]
+        cross = (axes.mT @ axes) * (1 - eye)
+        orthogonal = cross.abs().amax(dim=(1, 2)) <= 8 * torch.finfo(self.dtype).eps
+        if not self.pbc.all():
+            # Complete the active orthonormal directions with free Gaussian axes.
+            order = (~self.pbc).long().argsort(dim=1, stable=True)
+            ordered = axes.gather(2, order[:, None].expand_as(axes))
+            frame = torch.linalg.qr(ordered).Q
+            axes = frame.gather(2, order.argsort(1)[:, None].expand_as(axes))
+        if not orthogonal.all():
+            heights = 1 / self._dual.norm(dim=-1)
+            narrow = heights[self.system_idx] < 16 * widths
+            if (narrow & (self.pbc & ~orthogonal[:, None])[self.system_idx]).any():
+                raise ValueError(
+                    "Skew cells need at least eight Gaussian widths per half-height. "
+                    "Enlarge the supercell or increase frequencies."
+                )
+        finite = self.pbc & orthogonal[:, None]
+        retained = torch.erf(lengths[self.system_idx] / (math.sqrt(8) * widths))
+        probability = torch.where(finite[self.system_idx], retained, 1)
+        return widths, probability, torch.where(orthogonal[:, None, None], axes, eye)
+
+    def free_energy(self, temperature: float) -> torch.Tensor:
+        """Return the classical Helmholtz free energy in eV per system at T in K."""
+        thermal = thermal_energy(temperature)
+        _, probability, _ = self._domain(thermal)
+        atomic = thermal * (
+            3 * torch.log(_HBAR * self.frequencies / thermal) - probability.log().sum(-1)
+        )
+        return self.reference_energy + _sum_per_system(
+            atomic, self.system_idx, len(self.cell)
+        )
+
+    def sample(self, state: SimState, temperature: float) -> SimState:
+        """Draw equilibrium positions at T in K using a copy of the input RNG."""
+        self._check_layout(state)
+        sample = SimState.from_state(state)
+        widths, probability, axes = self._domain(thermal_energy(temperature))
+        # Inverse CDF on the retained interval. Avoid erfinv(-1) on an exact zero draw.
+        uniform = torch.rand(
+            self.sites.shape, device=self.device, dtype=self.dtype, generator=sample.rng
+        )
+        centered = (2 * uniform - 1).clamp_min(-1 + torch.finfo(self.dtype).eps)
+        displacement = math.sqrt(2) * widths * torch.erfinv(centered * probability)
+        sample.positions = self.sites + (
+            axes[self.system_idx] @ displacement[..., None]
+        ).squeeze(-1)
+        return sample

@@ -16,9 +16,10 @@ from tests.enhanced_sampling.conftest import (
     needs_other_device,
 )
 from torch_sim.enhanced_sampling import loxodynamics
+from torch_sim.enhanced_sampling.descriptors import PairDistanceDescriptor
 from torch_sim.enhanced_sampling.loxodynamics import (
+    LoxodynamicsResult,
     LoxodynamicsWallModel,
-    PairDistanceDescriptor,
     run_loxodynamics,
 )
 from torch_sim.enhanced_sampling.skewencoder import (
@@ -31,6 +32,7 @@ from torch_sim.integrators.md import MDState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
+from torch_sim.typing import SystemExtras
 
 
 PAIRS = torch.tensor([[0, 1], [0, 2], [1, 2]], device=DEVICE)
@@ -44,32 +46,6 @@ def _config(**kwargs: Any) -> SkewencoderConfig:
         "batch_size": 16,
     }
     return SkewencoderConfig(**settings | kwargs)
-
-
-def test_pair_distance_descriptor() -> None:
-    """Distances and their gradients (unit vectors) are exact; bad pairs raise."""
-    positions = torch.tensor(
-        [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 4.0, 0.0]],
-        device=DEVICE,
-        dtype=DTYPE,
-        requires_grad=True,
-    )
-    dist = PairDistanceDescriptor(PAIRS)(positions)
-    torch.testing.assert_close(dist, positions.new_tensor([3.0, 4.0, 5.0]))
-    (grad,) = torch.autograd.grad(dist[2], positions)
-    expected = positions.new_tensor([[0, 0, 0], [0.6, -0.8, 0], [-0.6, 0.8, 0]])
-    torch.testing.assert_close(grad, expected)
-    for bad in (torch.tensor([0, 1]), torch.zeros(0, 2), torch.zeros(2, 3)):
-        with pytest.raises(ValueError, match="n_pairs"):
-            PairDistanceDescriptor(bad)
-    for bad in (torch.tensor([[0.2, 0.3]]), torch.tensor([[-1, 2]])):
-        with pytest.raises(ValueError, match="non-negative integer"):
-            PairDistanceDescriptor(bad)
-    assert torch.equal(
-        PairDistanceDescriptor(PAIRS)(positions.expand(2, -1, -1)), dist.expand(2, -1)
-    )
-    with pytest.raises(ValueError, match="two different atoms"):
-        PairDistanceDescriptor(torch.tensor([[0, 1], [2, 2]]))
 
 
 @pytest.fixture
@@ -177,7 +153,11 @@ def test_stiffness_check_at_the_stability_limit(
     crossed = water_state.positions + 0.05 * grad / grad.norm()
     with torch.no_grad():
         assert encoder(descriptor(crossed)[None]).item() > latent
-    frames = torch.stack([crossed, water_state.positions])
+    frames = torch.cat((crossed.expand(32, -1, -1), water_state.positions[None]))
+    invalid = frames.clone()
+    invalid[-1, 0, 0] = torch.nan
+    with pytest.raises(ValueError, match="Non-finite"):
+        loxodynamics._check_stiffness(wall, invalid, water_state.masses, dt)
     if accepted:
         loxodynamics._check_stiffness(wall, frames, water_state.masses, dt)
     else:
@@ -267,6 +247,9 @@ def test_run_loxodynamics(  # noqa: PLR0915
     assert max(stale) < 1e-12
     assert training_sets == [(size, n_local) for size in n_global]
     assert len(result.iterations) == len(n_checks) == 3
+    assert result.wall_states is None
+    with pytest.raises(ValueError, match="save_walls"):
+        result.wall(0, descriptor)
     n_samples = min(4 * n_local, capacity)
     assert result.global_descriptors.shape == (n_samples, 3)
     descriptors = torch.stack(
@@ -323,6 +306,138 @@ def test_run_loxodynamics(  # noqa: PLR0915
     torch.testing.assert_close(
         final.forces - model(final)["forces"], wall(final)["forces"]
     )
+
+
+def _assert_same_run(actual: LoxodynamicsResult, expected: LoxodynamicsResult) -> None:
+    """Compare trajectories, random streams, retained observations and trained weights."""
+    assert actual.step == expected.step
+    assert actual.iterations == expected.iterations
+    for key in (
+        "global_descriptors",
+        "local_descriptors",
+        "local_positions",
+        "shuffle_rng_state",
+    ):
+        assert torch.equal(getattr(actual, key), getattr(expected, key)), key
+    for key in ("positions", "momenta", "energy", "forces"):
+        assert torch.equal(
+            getattr(actual.final_state, key), getattr(expected.final_state, key)
+        ), key
+    assert torch.equal(
+        actual.final_state.rng.get_state(), expected.final_state.rng.get_state()
+    )
+    for key, value in expected.skewencoder.state_dict().items():
+        assert torch.equal(actual.skewencoder.state_dict()[key], value), key
+
+
+def test_loxodynamics_checkpoint(
+    water_state: ts.SimState, tmp_path: Path, reporter: RecordingReporter
+) -> None:
+    """Split at and between boundaries, then replay each wall after retraining."""
+    water_state.rng = 123
+    water_state.system_extras[SystemExtras.CHARGE] = water_state.positions.new_tensor([1])
+    model = HarmonicModel(water_state.positions.clone(), k=2)
+    descriptor = PairDistanceDescriptor(PAIRS)
+    settings: dict[str, Any] = {
+        "n_steps": 34,
+        "initial_unbiased_steps": 9,
+        "segment_steps": 11,
+        "sample_stride": 2,
+        "global_buffer_capacity": 4,  # smaller than a full biased segment
+        "skewencoder_config": _config(batch_size=3, max_epochs=3),
+        "timestep": 0.0005,
+        "temperature": 300.0,
+        "gamma": 7.5,
+        "kappa": 1e-4,
+        "save_walls": True,
+    }
+    expected = run_loxodynamics(
+        water_state, model, descriptor, trajectory_reporter=reporter, **settings
+    )
+    snapshots: list[LoxodynamicsResult] = []
+
+    def stop_after_first_wall(segment: LoxodynamicsResult) -> bool:
+        snapshots.append(segment)
+        return segment.step == 20
+
+    filename = tmp_path / "restart.h5"
+    append = {"filenames": filename, "state_frequency": 6}
+    first = run_loxodynamics(
+        water_state,
+        model,
+        descriptor,
+        on_segment=stop_after_first_wall,
+        trajectory_reporter=append,
+        **settings,
+    )
+    assert [(snap.step, len(snap.iterations)) for snap in snapshots] == [
+        (9, 0),
+        (first.step, 1),
+    ]
+    assert torch.equal(snapshots[0].final_state.positions, reporter.states[9].positions)
+    snapshots[1].final_state.positions.zero_()
+    assert torch.equal(first.final_state.positions, reporter.states[20].positions)
+    with TorchSimTrajectory(filename, mode="r") as trajectory:
+        assert trajectory.get_steps("positions").tolist() == [0, 6, 12, 18, 20]
+
+    partial = first.resume(model, descriptor, n_steps=5, trajectory_reporter=append)
+    checkpoint = partial.state_dict()
+    with pytest.raises(ValueError, match="Inconsistent checkpoint"):
+        LoxodynamicsResult.from_state_dict(checkpoint | {"step": 30})
+    for tensor in (partial.final_state.positions, partial.skewencoder.mean):
+        tensor.zero_()
+    path = tmp_path / "checkpoint.pt"
+    torch.save(checkpoint, path)
+    rng = torch.get_rng_state()
+    loaded = LoxodynamicsResult.from_state_dict(torch.load(path, weights_only=True))
+    actual = loaded.resume(
+        model,
+        descriptor,
+        n_steps=9,
+        on_segment=snapshots.append,
+        trajectory_reporter=append,
+    )
+    with TorchSimTrajectory(filename, mode="r") as trajectory:
+        assert trajectory.get_steps("positions").tolist() == [
+            0,
+            6,
+            12,
+            18,
+            20,
+            24,
+            25,
+            30,
+            34,
+        ]
+    with pytest.raises(ValueError, match="beyond the checkpoint"):
+        loaded.resume(model, descriptor, n_steps=1, trajectory_reporter=append)
+    with pytest.raises(ValueError, match="device and dtype"):
+        loaded.resume(
+            HarmonicModel(water_state.positions, dtype=torch.float32),
+            descriptor,
+            n_steps=1,
+        )
+    assert [snap.step for snap in snapshots] == [9, 20, 31]
+    assert torch.equal(loaded.final_state.positions, reporter.states[25].positions)
+    assert (actual.step, actual.final_state.charge.item()) == (34, 1)
+    assert model.n_calls == 2 * 35  # base model called once per step including step zero
+    _assert_same_run(actual, expected)
+    with pytest.raises(ValueError, match="Expected 3 features"):
+        actual.wall(0, PairDistanceDescriptor(PAIRS[:1]))(actual.final_state)
+    with pytest.raises(ValueError, match="Nonempty trajectory"):
+        run_loxodynamics(
+            water_state,
+            model,
+            descriptor,
+            **settings,
+            trajectory_reporter=append | {"trajectory_kwargs": {"mode": "a"}},
+        )
+    for index, step in enumerate((16, 28, 34)):
+        state = reporter.states[step]
+        replay = actual.wall(index, descriptor)(state)
+        assert torch.equal(replay["loxodynamics_cv"], state.loxodynamics_cv)
+        assert torch.equal(replay["energy"], state.loxodynamics_wall_energy)
+    assert torch.equal(torch.get_rng_state(), rng)
 
 
 @pytest.mark.parametrize("as_dict", [False, True], ids=["reporter", "dict"])
@@ -406,7 +521,10 @@ def test_run_loxodynamics_reports_like_integrate(
         ({"n_steps": 4}, "shorter than the unbiased segment"),
         ({"skewencoder_config": _config(input_dim=4)}, "input_dim"),
         ({"state": "two"}, "single system"),
-        ({"atomic": True}, "per-atom energies"),
+        ({"atomic": "per_atom_energies"}, "per-atom energies"),
+        ({"atomic": "per_atom_stresses"}, "per-atom energies and stresses"),
+        ({"n_steps": torch.nan}, "positive integer"),
+        ({"sample_stride": 1.5}, "positive integer"),
         ({"wall_offset": torch.inf}, "wall_offset"),
         ({"temperature": -1}, "temperature"),
         ({"timestep": 0}, "timestep"),
@@ -423,9 +541,16 @@ def test_run_loxodynamics_rejects_bad_input(
     state = water_state
     if kwargs.pop("state", None):
         state = ts.io.atoms_to_state([molecule("H2O")] * 2, DEVICE, DTYPE)
+    atomic = kwargs.pop("atomic", None)
     model = (
-        LennardJonesModel(device=DEVICE, dtype=DTYPE, per_atom_energies=True)
-        if kwargs.pop("atomic", False)
+        LennardJonesModel(
+            device=DEVICE,
+            dtype=DTYPE,
+            compute_stress=True,
+            per_atom_energies=atomic == "per_atom_energies",
+            per_atom_stresses=atomic == "per_atom_stresses",
+        )
+        if atomic
         else HarmonicModel(state.positions.clone())
     )
     reporter = (
@@ -482,9 +607,7 @@ def test_run_loxodynamics_float32_is_reproducible(
         )
         assert torch.equal(torch.get_rng_state(), global_rng)
     result, replay = results
-    assert torch.equal(result.final_state.positions, replay.final_state.positions)
-    for key, value in result.skewencoder.state_dict().items():
-        assert torch.equal(replay.skewencoder.state_dict()[key], value), key
+    _assert_same_run(result, replay)
     # a 10-step unbiased segment, then 5-step segments, in both runs
     assert len(result.iterations) == 2
     assert training_sets == [(10, 10), (15, 5)] * 2

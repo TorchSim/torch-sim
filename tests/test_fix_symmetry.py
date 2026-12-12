@@ -210,7 +210,7 @@ def run_optimization_check_symmetry(
     initial = get_symmetry_datasets(state, SYMPREC)[0].number
     if constraint is not None:
         state.constraints = [constraint]
-    init_kwargs = {"cell_filter": ts.CellFilter.frechet} if adjust_cell else None
+    cell_filter = ts.CellFilter.frechet if adjust_cell else None
     convergence_fn = ts.generate_force_convergence_fn(
         force_tol=force_tol,
         include_cell_forces=adjust_cell,
@@ -220,7 +220,7 @@ def run_optimization_check_symmetry(
         model=model,
         optimizer=ts.Optimizer.fire,
         convergence_fn=convergence_fn,
-        init_kwargs=init_kwargs,
+        cell_filter=cell_filter,
         max_steps=max_steps,
         steps_between_swaps=1,
     )
@@ -573,7 +573,7 @@ class TestFixSymmetryWithOptimization:
             model=model,
             optimizer=ts.Optimizer.gradient_descent,
             convergence_fn=ts.generate_force_convergence_fn(force_tol=0.01),
-            init_kwargs={"cell_filter": cell_filter},
+            cell_filter=cell_filter,
             max_steps=MAX_STEPS,
         )
         final = get_symmetry_datasets(final_state, symprec=SYMPREC)
@@ -600,7 +600,7 @@ class TestFixSymmetryWithOptimization:
                 force_tol=0.01,
                 include_cell_forces=True,
             ),
-            init_kwargs={"cell_filter": cell_filter},
+            cell_filter=cell_filter,
             max_steps=MAX_STEPS,
         )
         final = get_symmetry_datasets(final_state, symprec=SYMPREC)
@@ -634,8 +634,8 @@ class TestFixSymmetryWithOptimization:
 
 
 INIT_STEP_FNS = [
-    pytest.param((fire_init, fire_step, {"fire_flavor": "ase_fire"}), id="fire"),
-    pytest.param((lbfgs_init, lbfgs_step, {}), id="lbfgs"),
+    pytest.param((fire_init, fire_step), id="fire"),
+    pytest.param((lbfgs_init, lbfgs_step), id="lbfgs"),
 ]
 
 
@@ -652,10 +652,10 @@ class TestFixSymmetryCellPositionsResync:
         optimizer: tuple,
     ) -> None:
         """cell_positions matches actual cell after one step with FixSymmetry."""
-        init_fn, step_fn, step_kwargs = optimizer
+        init_fn, step_fn = optimizer
         state = make_compressed_state("hcp")
         opt_state = init_fn(state, model, cell_filter=ts.CellFilter.frechet)
-        opt_state = step_fn(state=opt_state, model=model, **step_kwargs)
+        opt_state = step_fn(state=opt_state, model=model)
 
         # Recompute expected cell_positions from the actual cell
         cur_dg = deform_grad(
@@ -677,7 +677,7 @@ class TestFixSymmetryCellPositionsResync:
         optimizer: tuple,
     ) -> None:
         """Batch=1 and batch=2 give the same per-system trajectory with FixSymmetry."""
-        init_fn, step_fn, step_kwargs = optimizer
+        init_fn, step_fn = optimizer
         energies_1, energies_2_sys0 = [], []
         for names, energies in ((["hcp"], energies_1), (["hcp", "hcp"], energies_2_sys0)):
             opt_state = init_fn(
@@ -685,7 +685,7 @@ class TestFixSymmetryCellPositionsResync:
             )
             energies.append(opt_state.energy[0].item())
             for _ in range(10):
-                opt_state = step_fn(state=opt_state, model=model, **step_kwargs)
+                opt_state = step_fn(state=opt_state, model=model)
                 energies.append(opt_state.energy[0].item())
 
         # Per-step energies should match
@@ -728,7 +728,7 @@ class TestFixSymmetryCellPositionsResync:
             model=symmetry_breaking_lj_model,
             optimizer=optimizer,
             convergence_fn=convergence_fn,
-            init_kwargs={"cell_filter": ts.CellFilter.frechet},
+            cell_filter=ts.CellFilter.frechet,
             max_steps=2 * MAX_STEPS,
             steps_between_swaps=1,
         )

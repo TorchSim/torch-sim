@@ -1,4 +1,5 @@
 import contextlib
+import inspect
 import os
 import warnings
 from collections.abc import Callable, Generator
@@ -18,6 +19,28 @@ from torch_sim.testing import SIMSTATE_GENERATORS
 
 # one torch thread per pytest-xdist worker (CI runs 4 on 4 vCPUs), else 4
 torch.set_num_threads(1 if "PYTEST_XDIST_WORKER" in os.environ else 4)
+
+
+OPTIMIZERS: dict[str, tuple[Callable, dict[str, Any], Callable]] = {
+    # each optimizer maps to its init_fn, init kwargs and step_fn
+    "gradient_descent": (
+        ts.gradient_descent_init,
+        {"pos_lr": 0.01},
+        ts.gradient_descent_step,
+    ),
+    "vv_fire": (
+        ts.fire_init,
+        {"dt_start": 0.1, "dt_max": 0.3, "fire_flavor": "vv_fire"},
+        ts.fire_step,
+    ),
+    "ase_fire": (
+        ts.fire_init,
+        {"dt_start": 0.1, "dt_max": 0.3, "fire_flavor": "ase_fire"},
+        ts.fire_step,
+    ),
+    "bfgs": (ts.bfgs_init, {}, ts.bfgs_step),
+    "lbfgs": (ts.lbfgs_init, {}, ts.lbfgs_step),
+}
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -173,3 +196,10 @@ def make_left_handed(state: ts.SimState) -> ts.SimState:
     cell[:, :, 2] *= -1
     left.cell = cell
     return left
+
+
+def md_init(init_fn: Callable[..., Any], **kwargs: Any) -> Any:
+    """Call an integrator init, leaving out dt where it takes none (e.g. nve_init)."""
+    if "dt" not in inspect.signature(init_fn).parameters:
+        kwargs.pop("dt", None)
+    return init_fn(**kwargs)

@@ -9,7 +9,8 @@ from torch_sim._duecredit import dcite
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.quantities import calc_kinetic_energy, calc_kT
-from torch_sim.state import SimState
+from torch_sim.state import SimState, detach_state_graph
+from torch_sim.typing import PER_SYSTEM, ScopeAnnotation, SystemExtras
 from torch_sim.units import MetalUnits, UnitAnnotation
 
 
@@ -22,6 +23,17 @@ PressureArg = Annotated[float | torch.Tensor, UnitAnnotation(MetalUnits.pressure
 InversePressureArg = Annotated[
     float | torch.Tensor, UnitAnnotation(1 / MetalUnits.pressure)
 ]
+# a scalar for all systems or one value per system, which ts.integrate hands each batch
+PerSystemTimeArg = Annotated[TimeArg, PER_SYSTEM]
+PerSystemInverseTimeArg = Annotated[InverseTimeArg, PER_SYSTEM]
+PerSystemPressureArg = Annotated[PressureArg, PER_SYSTEM]
+PerSystemInversePressureArg = Annotated[InversePressureArg, PER_SYSTEM]
+# an (x, y, z) pressure, shared or one per system
+PerSystemPressureVectorArg = Annotated[
+    PressureArg, ScopeAnnotation("per-system", value_ndim=1)
+]
+# a scalar pressure or (3, 3) stress, shared or one per system
+PerSystemStressArg = Annotated[PressureArg, ScopeAnnotation("per-system", value_ndim=2)]
 
 
 @dataclass(kw_only=True)
@@ -206,8 +218,59 @@ def _kinetic_energy(state: SimState, momenta: torch.Tensor | None = None) -> tor
 
 
 def _per_atom(values: torch.Tensor, state: SimState) -> torch.Tensor:
-    """Map per-system values to atoms, leaving scalars as they are."""
-    return values[state.system_idx] if values.ndim > 0 else values
+    """Map per-system values to atoms, leaving shared ones (scalar or [1]) as they are."""
+    if values.ndim == 0 or values.shape == (1,):
+        return values.reshape(())
+    return values[state.system_idx]
+
+
+def _detach_md_state(state: MDState) -> None:
+    """Detach model outputs, including extras collected by reporters and checkpoints."""
+    detach_state_graph(state)
+    for extras in (state.atom_extras, state.system_extras):
+        for key, value in extras.items():
+            if value.requires_grad:
+                extras[key] = value.detach()
+
+
+def _store_initial_extras(state: MDState, output: dict[str, torch.Tensor]) -> None:
+    """Drop stale built-in bias data when switching models between runs."""
+    for key in (
+        SystemExtras.RMSD_BIAS_ENERGY,
+        SystemExtras.RMSD_BIAS_N_REFS,
+        SystemExtras.RMSD_BIAS_DEPOSITED,
+        SystemExtras.LOG_FERMI_WALL_ENERGY,
+        SystemExtras.LOXODYNAMICS_CV,
+        SystemExtras.LOXODYNAMICS_WALL_ENERGY,
+    ):
+        state.system_extras.pop(key, None)
+    state.store_model_extras(output)
+
+
+def _md_output(
+    state: SimState, model: ModelInterface, *, initial: bool
+) -> dict[str, torch.Tensor]:
+    """Advance MD history once per step, seeding missing biases on init or resume."""
+    if not (biases := model.md_biases):
+        return model(state)
+    # Appending a reference replaces the history tensor. A shallow snapshot
+    # therefore suffices to roll back a failed force evaluation.
+    snapshots = [bias.get_extra_state() for bias in biases]
+    try:
+        updates = [bias.advance(state, initial=initial) for bias in biases]
+        output = model(state)
+        for diagnostics in updates:
+            if overlap := output.keys() & diagnostics.keys():
+                raise ValueError(  # noqa: TRY301
+                    f"Duplicate bias diagnostics {sorted(overlap)}. "
+                    "Use distinct energy_label values."
+                )
+            output.update(diagnostics)
+    except Exception:
+        for bias, snapshot in zip(biases, snapshots, strict=True):
+            bias.set_extra_state(snapshot)
+        raise
+    return output
 
 
 def _init_md_state[T: MDState](
@@ -221,7 +284,7 @@ def _init_md_state[T: MDState](
 
     The model's stress is stored too if ``state_cls`` has a ``stress`` field.
     """
-    model_output = model(state)
+    model_output = _md_output(state, model, initial=True)
     if "stress" in state_cls.__dataclass_fields__:
         fields["stress"] = model_output["stress"]
     kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
@@ -232,18 +295,23 @@ def _init_md_state[T: MDState](
         forces=model_output["forces"],
         **fields,
     )
-    md_state.store_model_extras(model_output)
+    _store_initial_extras(md_state, model_output)
     return md_state
 
 
-def _update_from_model[T: MDState](state: T, model: ModelInterface) -> T:
+def _update_from_model[T: MDState](
+    state: T, model: ModelInterface, *, initial: bool = False
+) -> T:
     """Evaluate ``model`` and store its energy, forces, stress (if any) and extras."""
-    model_output = model(state)
+    model_output = _md_output(state, model, initial=initial)
     state.energy = model_output["energy"]
     state.forces = model_output["forces"]
     if "stress" in state.__dataclass_fields__:
         state.stress = model_output["stress"]
-    state.store_model_extras(model_output)
+    if initial:
+        _store_initial_extras(state, model_output)
+    else:
+        state.store_model_extras(model_output)
     return state
 
 
@@ -406,7 +474,7 @@ def nose_hoover_chain_init(
     dtype = kT.dtype
     n_systems = degrees_of_freedom.shape[0]
     xi = torch.zeros((n_systems, chain_length), device=kT.device, dtype=dtype)
-    tau = torch.as_tensor(tau, device=xi.device, dtype=dtype).expand(n_systems)
+    tau = torch.as_tensor(tau, device=xi.device, dtype=dtype).expand(n_systems).clone()
     dof = degrees_of_freedom.to(dtype)
     chain = NoseHooverChain(xi, torch.zeros_like(xi), torch.ones_like(xi), tau, dof)
     return nose_hoover_chain_update_masses(chain, kT)

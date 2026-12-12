@@ -55,10 +55,12 @@ def test_config_and_activation_validation() -> None:
             _encoder(**{name: torch.nan})
     with pytest.raises(ValueError, match="hidden_dims"):
         SkewencoderConfig(input_dim=4, hidden_dims=(4, 0))
-    for name in ("input_dim", "max_epochs", "patience"):
-        settings: dict[str, Any] = {"input_dim": 4, name: 0}
-        with pytest.raises(ValueError, match=f"{name}=0 must be >= 1"):
-            SkewencoderConfig(**settings)
+    for name in ("input_dim", "max_epochs", "patience", "batch_size"):
+        minimum = 3 if name == "batch_size" else 1
+        for invalid_count in (0, 3.5, torch.nan):
+            settings: dict[str, Any] = {"input_dim": 4, name: invalid_count}
+            with pytest.raises(ValueError, match=f"{name}=.* must be >= {minimum}"):
+                SkewencoderConfig(**settings)
     with pytest.raises(ValueError, match=r"batch_size=2 must be >= 3"):
         SkewencoderConfig(input_dim=4, batch_size=2)
     global_x, local_x = _data()

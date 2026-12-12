@@ -22,7 +22,12 @@ continues its run. Use with :func:`~torch_sim.runners.integrate`::
         timestep=0.001,
         temperature=300,
         window_steps=10,
+        stop_when=lambda state: bool((state.n_floors >= 5).any()),
     )
+
+For an energy threshold instead, use e.g. ``(state.energy_floor >= 0.2).any()``
+with energies in eV. To release the floor and let products relax, pass the
+returned state to ``ts.integrate`` with ``Integrator.nvt_langevin``.
 """
 
 from dataclasses import dataclass
@@ -32,10 +37,12 @@ import torch
 
 from torch_sim.integrators.md import (
     EnergyArg,
-    InverseTimeArg,
     MDState,
+    PerSystemInverseTimeArg,
     TimeArg,
+    _detach_md_state,
     _init_md_state,
+    _update_from_model,
 )
 from torch_sim.integrators.nvt import _ou_step, nvt_langevin_step
 from torch_sim.math import batched_vdot
@@ -43,7 +50,15 @@ from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState
 
 
-_BXD_FIELDS = ("energy_floor", "window_max", "window_len", "n_floors", "n_rejected")
+_BXD_FIELDS = (
+    "energy_floor",
+    "window_max",
+    "window_len",
+    "n_floors",
+    "n_rejected",
+    "trial_energy",
+    "rejected",
+)
 
 
 @dataclass(kw_only=True)
@@ -64,6 +79,9 @@ class BoxedMDState(MDState):
             that placed the active floor counts as the window's first.
         n_floors: Boundaries placed so far [n_systems].
         n_rejected: Steps undone so far for crossing the floor [n_systems].
+        trial_energy: Potential energy before rollback in eV [n_systems].
+            Starts at the initial potential energy.
+        rejected: Whether the last trial was undone [n_systems].
     """
 
     energy_floor: torch.Tensor
@@ -71,6 +89,8 @@ class BoxedMDState(MDState):
     window_len: torch.Tensor
     n_floors: torch.Tensor
     n_rejected: torch.Tensor
+    trial_energy: torch.Tensor
+    rejected: torch.Tensor
 
     _system_attributes: ClassVar[set[str]] = set(_BXD_FIELDS)
 
@@ -146,6 +166,14 @@ def _check_trial(state: BoxedMDState, initial: torch.Tensor) -> tuple[torch.Tens
     return reject, rejected
 
 
+def _check_bxd(model: ModelInterface, window_steps: int = 1) -> None:
+    """A rejected trial cannot change the potential against which floors were set."""
+    if type(window_steps) is not int or window_steps < 1:
+        raise ValueError(f"{window_steps=} must be >= 1")
+    if any(bias.update_interval is not None for bias in model.md_biases):
+        raise ValueError("BXDE requires a static potential. Set update_interval=None.")
+
+
 def bxd_langevin_init(
     state: SimState,
     model: ModelInterface,
@@ -159,8 +187,11 @@ def bxd_langevin_init(
     without momenta. A resumed system must still lie at or above its floor.
     """
     del dt  # supplied by integrate, used only in the step
-    fields = {}
-    if not isinstance(state, BoxedMDState):
+    _check_bxd(model)
+    if isinstance(state, BoxedMDState):
+        # Reapplying constraints on resume can change already projected momenta.
+        boxed = _update_from_model(state.clone(), model, initial=True)
+    else:
         size = (state.n_systems,)
         fields = {
             "energy_floor": state.positions.new_full(size, -torch.inf),
@@ -168,8 +199,12 @@ def bxd_langevin_init(
             "window_len": state.system_idx.new_zeros(size, dtype=torch.long),
             "n_floors": state.system_idx.new_zeros(size, dtype=torch.long),
             "n_rejected": state.system_idx.new_zeros(size, dtype=torch.long),
+            "trial_energy": state.positions.new_empty(size),
+            "rejected": state.system_idx.new_zeros(size, dtype=torch.bool),
         }
-    boxed = _init_md_state(BoxedMDState, state, model, kT, **fields)
+        boxed = _init_md_state(BoxedMDState, state, model, kT, **fields)
+        boxed.trial_energy.copy_(boxed.energy.detach())
+    _detach_md_state(boxed)
     _check_trial(boxed, boxed.energy)
     return boxed
 
@@ -181,7 +216,7 @@ def bxd_langevin_step(
     dt: TimeArg,
     kT: EnergyArg,
     window_steps: int,
-    gamma: InverseTimeArg | None = None,
+    gamma: PerSystemInverseTimeArg | None = None,
 ) -> BoxedMDState:
     """Take one BXDE Langevin step for every system.
 
@@ -208,8 +243,7 @@ def bxd_langevin_step(
     Raises:
         ValueError: If ``window_steps < 1`` or a system's energy is not finite.
     """
-    if not isinstance(window_steps, int) or window_steps < 1:
-        raise ValueError(f"{window_steps=} must be >= 1")
+    _check_bxd(model, window_steps)
     prev_positions, prev_momenta = state.positions, state.momenta
     prev_forces, prev_energy = state.forces.clone(), state.energy.clone()
     # Calculator output buffers may be reused on the trial step.
@@ -220,7 +254,11 @@ def bxd_langevin_step(
 
     # both Langevin helpers update the state in place and return it
     nvt_langevin_step(state, model, dt=dt, kT=kT, gamma=gamma)
+    # The window maximum would otherwise retain an entire graph per step.
+    _detach_md_state(state)
     reject, any_reject = _check_trial(state, prev_energy)
+    state.trial_energy = state.energy.clone()
+    state.rejected = reject
     if any_reject:
         atom_reject = reject[state.system_idx]
         state.positions = _restore(atom_reject, prev_positions, state.positions)

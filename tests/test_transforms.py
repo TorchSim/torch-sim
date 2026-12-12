@@ -469,6 +469,87 @@ def test_minimum_image_displacement(
     torch.testing.assert_close(result, torch.tensor(expected, dtype=DTYPE))
 
 
+@pytest.mark.parametrize("periodic", [False, True])
+def test_minimum_image_displacement_batched(*, periodic: bool) -> None:
+    """Different boxes, half-box ties and pair dimensions follow the single-cell MIC."""
+    cells = torch.stack([torch.eye(3) * side for side in (3, 4, 2)]).double()
+    cells[2, 0, 1] = 1
+    dr = cells.new_tensor(
+        [
+            [[1.5, 1.5, 1.5], [-1.5, -1.5, -1.5]],
+            [[3.2, 0, 0], [0, 2.5, 0]],
+            [[0, 0, 2.2], [1.47, 0.98, 0]],
+        ]
+    )
+    result = tst.minimum_image_displacement_batched(
+        dr, cells, torch.arange(3), pbc=periodic
+    )
+    expected = torch.stack(
+        [
+            tst.minimum_image_displacement(dr=disp, cell=cell, pbc=periodic)
+            for disp, cell in zip(dr, cells, strict=True)
+        ]
+    )
+    torch.testing.assert_close(result, expected, rtol=0, atol=1e-15)
+    if periodic:
+        torch.testing.assert_close(
+            result[2, 1], dr.new_tensor([-0.53, 0.98, 0]), rtol=0, atol=1e-15
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_half_box_tie(dtype: torch.dtype) -> None:
+    """Rounding 1.5 cells to two images must agree with the single-cell path."""
+    cell = torch.eye(3, dtype=dtype) * 5.26
+    dr = 1.5 * cell
+    expected = tst.minimum_image_displacement(dr=dr, cell=cell)
+    cells = torch.stack([cell, torch.zeros_like(cell)])
+    flags = torch.tensor([[True] * 3, [False] * 3])
+    actual = tst.minimum_image_displacement_batched(
+        dr.expand(2, -1, -1), cells, torch.arange(2), pbc=flags
+    )
+    assert torch.equal(actual, torch.stack([expected, dr]))
+
+
+def test_partial_periodic_displacements() -> None:
+    """Open axes never contribute images, even in a tilted or missing box."""
+    cells = torch.zeros(3, 3, 3, dtype=torch.float64)
+    cells[0] = cells.new_tensor([[1, 0.45, 0], [0, 1.1, 0], [0, 0, 1.2]])
+    cells[1, 1, 1] = 3
+    dr = cells.new_tensor([[0.2, 11, 0.1], [1.2, 11, 0.1], [2, 3.2, 0], [2, 3, 4]])
+    expected = dr.clone()
+    expected[1, 0] = 0.2
+    expected[2, 1] = 0.2
+    pbc = torch.tensor([[True, False, False], [False, True, False], [False] * 3])
+    indices = torch.tensor([0, 0, 1, 2])
+    actual = tst.minimum_image_displacement_batched(dr, cells, indices, pbc=pbc)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=3e-16)
+    single = tst.minimum_image_displacement_batched(
+        dr[:2], cells[:1], indices[:2], pbc=pbc[0]
+    )
+    assert torch.equal(single, actual[:2])
+
+
+def test_invalid_batched_displacements() -> None:
+    """Reject invalid vectors, masks, and missing cell assignments."""
+    wrap = tst.minimum_image_displacement_batched
+    dr, cell, indices = (
+        torch.ones(4, 3),
+        torch.eye(3)[None],
+        torch.zeros(4, dtype=torch.long),
+    )
+    with pytest.raises(TypeError, match="floating point"):
+        wrap(dr.long(), cell, indices)
+    with pytest.raises(TypeError, match="integer"):
+        wrap(dr, cell, indices.float())
+    with pytest.raises(ValueError, match="Expected dr"):
+        wrap(dr[:, :2], cell, indices)
+    with pytest.raises(ValueError, match="cover every cell"):
+        wrap(dr, cell.repeat(2, 1, 1), indices)
+    with pytest.raises(ValueError, match="pbc"):
+        wrap(dr, cell, indices, pbc=torch.ones(3))
+
+
 @pytest.mark.parametrize(
     ("positions", "cell", "pbc", "pairs", "shifts", "expected_dr", "expected_distance"),
     [

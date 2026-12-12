@@ -79,18 +79,18 @@ class SkewencoderConfig:
             raise ValueError(
                 f"{self.activation=} is not an elementwise torch.nn activation"
             )
-        for name in ("input_dim", "max_epochs", "patience"):
-            if getattr(self, name) < 1:
-                raise ValueError(f"{name}={getattr(self, name)} must be >= 1")
-        if any(width < 1 for width in self.hidden_dims):
+        for name in ("input_dim", "max_epochs", "patience", "batch_size"):
+            value = getattr(self, name)
+            minimum = MIN_SKEWNESS_SAMPLES if name == "batch_size" else 1
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"{name}={value} must be >= {minimum} and an integer")
+        if any(type(width) is not int or width < 1 for width in self.hidden_dims):
             raise ValueError("hidden_dims must contain positive widths")
         if not 0 < self.learning_rate < math.inf:
             raise ValueError("learning_rate must be finite and positive")
         for name in ("alpha", "weight_decay", "min_delta"):
             if not 0 <= getattr(self, name) < math.inf:
                 raise ValueError(f"{name} must be finite and nonnegative")
-        if self.batch_size < MIN_SKEWNESS_SAMPLES:
-            raise ValueError(f"{self.batch_size=} must be >= {MIN_SKEWNESS_SAMPLES}")
 
 
 def _mlp(dims: list[int], activation: str) -> nn.Sequential:
@@ -170,6 +170,10 @@ class Skewencoder(nn.Module):
 
     def standardize(self, x: torch.Tensor) -> torch.Tensor:
         """Standardize raw descriptors [..., input_dim]."""
+        if x.shape[-1:] != self.mean.shape:
+            raise ValueError(
+                f"Expected {self.config.input_dim} features, got shape {tuple(x.shape)}"
+            )
         return (x - self.mean) / self.std
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

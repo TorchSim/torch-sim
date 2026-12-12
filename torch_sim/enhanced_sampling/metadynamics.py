@@ -186,8 +186,11 @@ def _kabsch(
 
     The result has shape [n_refs, n_systems, 3, 3].
     """
-    outer = current.unsqueeze(-1) * refs.unsqueeze(-2)  # [n_refs, n_atoms, 3, 3]
-    cov = outer.new_zeros(len(refs), n_systems, 3, 3).index_add(1, system_idx, outer)
+    if n_systems == 1:
+        cov = (current.mT @ refs).unsqueeze(1)
+    else:
+        outer = current.unsqueeze(-1) * refs.unsqueeze(-2)
+        cov = outer.new_zeros(len(refs), n_systems, 3, 3).index_add(1, system_idx, outer)
     u_mat, _, vh_mat = torch.linalg.svd(cov)
     v_mat = vh_mat.mT
     # flip the axis of the smallest singular value if the optimum is a reflection;
@@ -208,12 +211,15 @@ class RMSDBiasModel(_BiasModel):
     (Kabsch). As references accumulate along a trajectory, the bias fills the
     visited basins and pushes the dynamics toward new structures.
 
-    The first call stores the current structure as the only reference and
-    returns ``k_push`` with zero forces. Deposition is synchronized across
-    the batch. Moving any selected atom advances the shared counter, including
-    for stationary systems. Repeating an unchanged batch leaves the bias
-    intact. At capacity, a new reference replaces the oldest before evaluation.
+    TorchSim MD seeds an empty history at initialization and deposits once
+    every ``update_interval`` steps, synchronously across the batch. At capacity,
+    a new reference replaces the oldest before evaluation. Model evaluations
+    alone never deposit. For standalone use, call :meth:`push_reference` first.
     Call :meth:`reset` to change batches. Autobatching is unsupported.
+
+    MD records ``rmsd_bias_n_refs`` and ``rmsd_bias_deposited`` on the state.
+    With a custom energy label, these use the label as their prefix instead
+    of ``rmsd_bias``. The initial seed counts as a deposit.
 
     Analytic forces hold the Kabsch rotation fixed. Where the
     optimal rotation is unique, its derivative does not contribute (envelope
@@ -230,7 +236,7 @@ class RMSDBiasModel(_BiasModel):
         alpha: Gaussian width in 1/Angstrom^2, positive, scalar or per system
             like ``k_push``.
         n_refs: Maximum number of stored references. Defaults to 10.
-        update_interval: Changes per deposit after seeding. Use None for a
+        update_interval: MD steps per deposit after seeding. Use None for a
             static bias. CREST deposits roughly every picosecond.
         atom_mask: Boolean mask [n_atoms] over the batch's atoms selecting the
             biased atoms; every system needs at least two. Unselected atoms feel
@@ -242,15 +248,13 @@ class RMSDBiasModel(_BiasModel):
 
     Attributes:
         refs: Centered references [n_stored, n_biased_atoms, 3], or None
-            before the first call. Saved with ``state_dict`` together with
-            ``n_calls``, so a restarted run continues the same bias.
-        n_calls: Configuration changes since seeding, which set the deposition phase.
+            before seeding. Saved with ``state_dict`` together with ``n_steps``.
+        n_steps: MD steps since seeding a dynamic bias.
     """
 
     requires_fixed_batch = True
     _default_label = SystemExtras.RMSD_BIAS_ENERGY.value
     refs: torch.Tensor | None
-    _last_positions: torch.Tensor | None
     _layout: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
 
     def __init__(
@@ -268,7 +272,7 @@ class RMSDBiasModel(_BiasModel):
         """Initialize the RMSD bias."""
         super().__init__(energy_label, device, dtype)
         counts = (n_refs,) if update_interval is None else (n_refs, update_interval)
-        if any(not isinstance(count, int) or count < 1 for count in counts):
+        if any(type(count) is not int or count < 1 for count in counts):
             raise ValueError(
                 f"{n_refs=} and {update_interval=} must be >= 1 and integers"
             )
@@ -283,10 +287,14 @@ class RMSDBiasModel(_BiasModel):
         )
         self.reset()
 
+    @property
+    def md_biases(self) -> tuple[RMSDBiasModel, ...]:
+        """History advanced by built-in MD integrators."""
+        return (self,)
+
     def reset(self) -> None:
-        """Drop all references so the next call seeds the bias again."""
-        self.refs, self.n_calls, self._layout = None, 0, None
-        self._last_positions = None
+        """Drop all references so the next MD run seeds the bias again."""
+        self.refs, self.n_steps, self._layout = None, 0, None
 
     def get_extra_state(self) -> dict[str, Any]:
         """Save the references, their batch layout and the deposition phase."""
@@ -294,10 +302,9 @@ class RMSDBiasModel(_BiasModel):
         return {
             "atom_mask": self.atom_mask,
             "refs": self.refs,
-            "last_positions": self._last_positions,
             "system_idx": system_idx,
             "atomic_numbers": atomic_numbers,
-            "n_calls": self.n_calls,
+            "n_steps": self.n_steps,
         }
 
     def set_extra_state(self, state: dict[str, Any]) -> None:
@@ -312,8 +319,7 @@ class RMSDBiasModel(_BiasModel):
         if state["refs"] is None:
             return
         self.refs = state["refs"][-self.n_refs :].to(self.device, self.dtype)
-        self._last_positions = state["last_positions"].to(self.device, self.dtype)
-        self.n_calls = state["n_calls"]
+        self.n_steps = state["n_steps"]
         system_idx = state["system_idx"].to(self.device)
         self._layout = (
             system_idx,
@@ -340,7 +346,8 @@ class RMSDBiasModel(_BiasModel):
                 raise ValueError(f"fewer than 2 biased atoms in system(s) {sparse}")
             self._layout = (system_idx.clone(), atomic_numbers.clone(), counts)
         elif not (
-            torch.equal(system_idx, self._layout[0])
+            state.n_systems == len(self._layout[2])
+            and torch.equal(system_idx, self._layout[0])
             and torch.equal(atomic_numbers, self._layout[1])
         ):
             raise ValueError(
@@ -351,45 +358,65 @@ class RMSDBiasModel(_BiasModel):
 
     @torch.no_grad()
     def push_reference(self, state: SimState) -> None:
-        """Store the current structure as a reference, keeping the newest ``n_refs``."""
+        """Store the current structure, keeping the newest ``n_refs`` references."""
         positions, system_idx, counts = self._biased(state)
-        self._store(positions, _centered(positions, system_idx, counts))
-
-    def _store(self, positions: torch.Tensor, centered: torch.Tensor) -> None:
-        """Append one reference, retaining a bounded history."""
-        self._last_positions = positions.clone()
-        ref = centered.unsqueeze(0)
+        ref = _centered(positions, system_idx, counts).unsqueeze(0)
         self.refs = (
             ref if self.refs is None else torch.cat([self.refs, ref])[-self.n_refs :]
         )
 
+    def advance(
+        self, state: SimState, *, initial: bool = False
+    ) -> dict[str, torch.Tensor]:
+        """Seed or advance by one accepted MD step and return per-system diagnostics.
+
+        For custom integrators, call with ``initial=True`` on init and resume,
+        then once per step before evaluating forces at the accepted positions.
+        """
+        deposit = self.refs is None
+        if not deposit and not initial and self.update_interval is not None:
+            self.n_steps += 1
+            deposit = self.n_steps % self.update_interval == 0
+        if deposit:
+            self.push_reference(state)
+        count = len(self.refs) if self.refs is not None else 0
+        prefix = (
+            "rmsd_bias" if self.energy_label == self._default_label else self.energy_label
+        )
+        size = (state.n_systems,)
+        return {
+            f"{prefix}_n_refs": state.system_idx.new_full(size, count),
+            f"{prefix}_deposited": state.system_idx.new_full(
+                size, deposit, dtype=torch.bool
+            ),
+        }
+
     @torch.no_grad()
     def forward(self, state: SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
-        """Return bias energies [n_systems] and analytic forces [n_atoms, 3]."""
+        """Evaluate against a fixed history without advancing the deposition clock."""
+        if self.refs is None:
+            raise ValueError(
+                "Seed RMSDBiasModel with push_reference(state) or run MD first"
+            )
         positions, system_idx, counts = self._biased(state)
         current = _centered(positions, system_idx, counts)
         n_systems = state.n_systems
         k_push = _per_system(self.k_push.to(positions), n_systems, "k_push")
-        if self.refs is None:
-            self._store(positions, current)
-            energy = k_push.clone()
-            forces = torch.zeros_like(state.positions)
-            return {"energy": energy, "forces": forces, self.energy_label: energy}
-
-        if (
-            self.update_interval is not None
-            and self._last_positions is not None
-            and not torch.equal(positions, self._last_positions)
-        ):
-            self.n_calls += 1
-            if self.n_calls % self.update_interval == 0:
-                self._store(positions, current)
-            else:
-                self._last_positions = positions.clone()
-
         refs = self.refs.to(positions)
-        rotation = _kabsch(current, refs, system_idx, n_systems)[:, system_idx]
+        rotation = _kabsch(current, refs, system_idx, n_systems)
+        if n_systems > 1:
+            rotation = rotation[:, system_idx]
         diff = torch.einsum("rnij,nj->rni", rotation, current) - refs
+        # The SVD of a self-alignment need not return exactly the identity.
+        # Even a tiny residual can launch a stationary system off a hill.
+        if n_systems == 1:
+            same = (current == refs).all(dim=(-1, -2), keepdim=True)
+        else:
+            changed = (current != refs).any(dim=-1).to(positions.dtype)
+            changes = changed.new_zeros(len(refs), n_systems)
+            changes.index_add_(1, system_idx, changed)
+            same = changes[:, system_idx, None] == 0
+        diff.masked_fill_(same, 0)
         sq_dist = diff.square().sum(dim=-1)
         msd = (
             sq_dist.new_zeros(len(refs), n_systems).index_add(1, system_idx, sq_dist)

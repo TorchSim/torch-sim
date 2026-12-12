@@ -1,23 +1,26 @@
 """Implementations of NVT integrators."""
 
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import torch
 
 from torch_sim._duecredit import dcite
 from torch_sim.integrators.md import (
     EnergyArg,
-    InverseTimeArg,
     MDState,
     NoseHooverChain,
+    PerSystemInverseTimeArg,
+    PerSystemTimeArg,
     TimeArg,
     _chain_energy,
     _continue_chain,
     _init_md_state,
     _kinetic_energy,
+    _md_output,
     _per_atom,
     _randn_for_state,
+    _store_initial_extras,
     _update_from_model,
     momentum_conserving_dof,
     momentum_step,
@@ -30,6 +33,7 @@ from torch_sim.integrators.md import (
 )
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState
+from torch_sim.typing import PerAtomArg
 
 
 def _ou_step[T: MDState](
@@ -58,7 +62,6 @@ def nvt_langevin_init(
     model: ModelInterface,
     *,
     kT: EnergyArg,
-    **_kwargs: Any,
 ) -> MDState:
     """Initialize an NVT Langevin state with the model's energy and forces.
 
@@ -84,7 +87,7 @@ def nvt_langevin_step[T: MDState](
     *,
     dt: TimeArg,
     kT: EnergyArg,
-    gamma: InverseTimeArg | None = None,
+    gamma: PerSystemInverseTimeArg | None = None,
 ) -> T:
     r"""Perform one complete Langevin dynamics integration step using the BAOAB scheme.
 
@@ -191,11 +194,9 @@ def nvt_nose_hoover_init(
     *,
     kT: EnergyArg,
     dt: TimeArg,
-    tau: TimeArg | None = None,
+    tau: PerSystemTimeArg | None = None,
     chain_length: int = 3,
-    momenta: torch.Tensor | None = None,
-    atomic_numbers: torch.Tensor | None = None,
-    **_kwargs: Any,
+    momenta: PerAtomArg | None = None,
 ) -> NVTNoseHooverState:
     """Initialize the NVT Nose-Hoover state.
 
@@ -217,9 +218,6 @@ def nvt_nose_hoover_init(
         tau: Thermostat relaxation time (defaults to 10*dt)
         chain_length: Number of thermostats in Nose-Hoover chain (default: 3)
         momenta: Initial momenta, sampled from Maxwell-Boltzmann if None
-        atomic_numbers: Atomic numbers, defaulting to the state's
-        **_kwargs: Ignored, so step arguments such as ``external_pressure`` can be
-            passed along
 
     Returns:
         Initialized NVTNoseHooverState with positions, momenta, forces,
@@ -231,7 +229,7 @@ def nvt_nose_hoover_init(
         10.0 * dt_tensor if tau is None else tau, device=state.device, dtype=state.dtype
     )
 
-    model_output = model(state)
+    model_output = _md_output(state, model, initial=True)
     momenta = sample_momenta(state, kT_tensor, NVTNoseHooverState, momenta)
     # 3N - 3 DOF without constraints, matching LAMMPS compute_temp
     chain = nose_hoover_chain_init(
@@ -244,10 +242,9 @@ def nvt_nose_hoover_init(
         momenta=momenta,
         energy=model_output["energy"],
         forces=model_output["forces"],
-        atomic_numbers=state.atomic_numbers if atomic_numbers is None else atomic_numbers,
         chain=chain,
     )
-    nh_state.store_model_extras(model_output)
+    _store_initial_extras(nh_state, model_output)
     return nh_state
 
 
@@ -412,7 +409,6 @@ def nvt_vrescale_init(
     model: ModelInterface,
     *,
     kT: EnergyArg,
-    **_kwargs: Any,
 ) -> NVTVRescaleState:
     """Initialize an NVT state for canonical sampling through velocity rescaling.
 
@@ -438,7 +434,7 @@ def nvt_vrescale_step(
     *,
     dt: TimeArg,
     kT: EnergyArg,
-    tau: TimeArg | None = None,
+    tau: PerSystemTimeArg | None = None,
 ) -> NVTVRescaleState:
     r"""Perform one complete V-Rescale (CSVR) dynamics integration step.
 

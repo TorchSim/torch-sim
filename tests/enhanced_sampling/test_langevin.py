@@ -7,10 +7,7 @@ from ase.build import molecule
 import torch_sim as ts
 from tests.conftest import DEVICE
 from tests.enhanced_sampling.conftest import HarmonicModel, RecordingReporter
-from torch_sim.enhanced_sampling.loxodynamics import (
-    PairDistanceDescriptor,
-    run_loxodynamics,
-)
+from torch_sim.enhanced_sampling import PairDistanceDescriptor, run_loxodynamics
 from torch_sim.enhanced_sampling.skewencoder import SkewencoderConfig
 from torch_sim.integrators.nvt import nvt_langevin_init
 
