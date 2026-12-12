@@ -28,14 +28,20 @@ TorchSim's state aka `SimState` is a class that contains the information of the
 system like positions, cell, etc. of the system(s). All the models in the TorchSim
 package take in a `SimState` as an input and return the properties of the system(s).
 
-First we will create two simple structures of 2x2x2 unit cells of Body Centered Cubic
-(BCC) Iron and Diamond Cubic Silicon and combine them into a batched state.
+First we will create two simple structures, a 2x2x2 supercell of Diamond Cubic Silicon
+and a 3x3x3 supercell of Body Centered Cubic (BCC) Iron, and combine them into a batched
+state.
 """
 
 # %%
+import os
+
 from ase.build import bulk
 import torch
 import torch_sim as ts
+
+SMOKE_TEST = os.getenv("CI") is not None  # shortens runs in CI
+torch.manual_seed(0)  # for reproducible random displacements and momenta
 
 si_dc = bulk("Si", "diamond", a=5.43, cubic=True).repeat((2, 2, 2))
 fe_bcc = bulk("Fe", "bcc", a=2.8665, cubic=True).repeat((3, 3, 3))
@@ -67,7 +73,7 @@ from torch_sim.models.mace import MaceModel
 
 # load mace_mp using the mace package
 loaded_model = mace_mp(
-    model="medium",
+    model="medium-mpa-0",
     return_raw_model=True,
     default_dtype=str(dtype).removeprefix("torch."),
     device=str(device),
@@ -131,10 +137,10 @@ We will walk through the fire optimizer with unit cell filter as an example.
 """
 
 # %%
-state = ts.fire_init(state=state, model=model, cell_filter=ts.CellFilter.unit)
-
 # add a little noise so we have something to relax
 state.positions = state.positions + torch.randn_like(state.positions) * 0.05
+
+state = ts.fire_init(state=state, model=model, cell_filter=ts.CellFilter.unit)
 
 
 # %% [markdown]
@@ -146,8 +152,7 @@ high-level API.
 """
 
 # %%
-
-for step in range(20):
+for step in range(5 if SMOKE_TEST else 20):
     state = ts.fire_step(state=state, model=model)
     print(f"{step=}: Total energy: {state.energy} eV")
 
@@ -164,7 +169,7 @@ state = ts.fire_init(
     state=state, model=model, dt_start=0.02, cell_filter=ts.CellFilter.unit
 )
 
-for step in range(5):
+for step in range(2 if SMOKE_TEST else 5):
     state = ts.fire_step(state=state, model=model, dt_max=0.1)
 
 
@@ -191,35 +196,24 @@ gamma = 10 / MetalUnits.time  # Langevin friction coefficient (ps^-1)
 """
 Like the `fire` optimizer with unit cell filter, the `nvt_langevin` integrator accepts
 a model, state and config kwargs.
-"""
 
-# %% we'll also reinitialize the state to clean up the previous state
-state = ts.initialize_state(atoms_list, device=device, dtype=dtype)
-
-
-# %% [markdown]
-"""
 Here we can vary the temperature of the system over time and report it as we go. The
 `quantities.py` module provides a utility to compute quantities like temperature,
 kinetic energy, etc. Note that the temperature will not be stable here because the
 simulation is so short.
 """
 
-# %%
+# %% reinitialize the state to clean up the previous state
+state = ts.initialize_state(atoms_list, device=device, dtype=dtype)
 state = ts.nvt_langevin_init(state=state, model=model, kT=kT)
 
-initial_kT = kT
-for step in range(30):
-    current_kT = initial_kT * (1 + step / 30)
+for step in range(5 if SMOKE_TEST else 30):
+    current_kT = kT * (1 + step / 30)
     state = ts.nvt_langevin_step(
         state=state, model=model, dt=dt, kT=current_kT, gamma=gamma
     )
     if step % 5 == 0:
-        temp_E_units = ts.calc_kT(
-            masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
-        )
-        temp = temp_E_units / MetalUnits.temperature
-        print(f"{step=}: Temperature: {temp}")
+        print(f"{step=}: Temperature: {state.calc_temperature()} K")
 
 
 # %% [markdown]

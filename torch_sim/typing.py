@@ -1,7 +1,7 @@
 """Types used across TorchSim."""
 
 from enum import StrEnum
-from typing import TYPE_CHECKING, Literal, Union
+from typing import TYPE_CHECKING, Any, Literal, Self, Union, overload
 
 import torch
 
@@ -12,6 +12,26 @@ if TYPE_CHECKING:
     from pymatgen.core import Structure
 
     from torch_sim.state import SimState
+
+
+class Coerced[Get, Set]:
+    """Annotation for a dataclass field that ``__setattr__`` coerces on assignment.
+
+    Reads have type ``Get``; ``__init__`` and assignments accept ``Set``. Never
+    instantiated: the descriptor methods exist only for type checkers.
+    """
+
+    if TYPE_CHECKING:
+
+        @overload
+        def __get__(self, obj: None, owner: type) -> Self: ...
+        @overload
+        def __get__(self, obj: object, owner: type) -> Get: ...
+        def __get__(self, obj: object, owner: type) -> Any:
+            """Return the coerced value, or the descriptor on class access."""
+
+        def __set__(self, obj: object, value: Set) -> None:
+            """Accept any value ``__setattr__`` can coerce."""
 
 
 class AtomExtras(StrEnum):
@@ -44,14 +64,9 @@ class SystemExtras(StrEnum):
 
 
 class BravaisType(StrEnum):
-    """Enumeration of the seven Bravais lattice types in 3D crystals.
+    """The seven 3D Bravais lattice types, from highest to lowest symmetry.
 
-    These lattice types represent the distinct crystal systems classified
-    by their symmetry properties, from highest symmetry (cubic) to lowest
-    symmetry (triclinic).
-
-    Each type has specific constraints on lattice parameters and angles,
-    which determine the number of independent elastic constants.
+    Each type fixes the number of independent elastic constants.
     """
 
     CUBIC = "cubic"
@@ -71,6 +86,7 @@ StateLike = Union[
     list["Structure"],
     list["PhonopyAtoms"],
     "SimState",
+    list["SimState"],
 ]
 
 # Type alias accepted by coerce_prng

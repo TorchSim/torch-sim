@@ -4,7 +4,7 @@ import os
 from importlib.metadata import version
 from pathlib import Path
 
-import torch_sim._duecredit
+import torch_sim._duecredit  # noqa: F401  # registers citations on import
 from torch_sim import (
     autobatching,
     constraints,
@@ -26,6 +26,7 @@ from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
 from torch_sim.integrators import (
     INTEGRATOR_REGISTRY,
     Integrator,
+    NVEState,
     NVTNoseHooverState,
     nve_init,
     nve_step,
@@ -93,7 +94,13 @@ from torch_sim.runners import (
     optimize,
     static,
 )
-from torch_sim.state import SimState, concatenate_states, initialize_state
+from torch_sim.state import (
+    SimState,
+    concatenate_states,
+    detach_state_graph,
+    initialize_state,
+    require_full_pbc,
+)
 from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
 
 
@@ -101,17 +108,13 @@ PKG_DIR = os.path.dirname(__file__)
 ROOT = os.path.dirname(PKG_DIR)
 SCRIPTS_DIR = f"{ROOT}/examples"
 TORCH_SIM_CONFIG_DIR = Path.home() / ".torchsim"
-TORCH_SIM_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
 __version__ = version("torch-sim-atomistic")
 __all__ = [
     "CELL_FILTER_REGISTRY",
     "INTEGRATOR_REGISTRY",
-    "INTEGRATOR_REGISTRY",
-    "OPTIM_REGISTRY",
     "OPTIM_REGISTRY",
     "BFGSState",
-    "BinningAutoBatcher",
     "BinningAutoBatcher",
     "CellBFGSState",
     "CellFilter",
@@ -121,19 +124,16 @@ __all__ = [
     "CorrelationCalculator",
     "FireState",
     "InFlightAutoBatcher",
-    "InFlightAutoBatcher",
-    "Integrator",
     "Integrator",
     "LBFGSState",
     "NPTLangevinAnisotropicState",
     "NPTLangevinIsotropicState",
     "NPTNoseHooverIsotropicState",
-    "NVTNoseHooverState",
+    "NVEState",
     "NVTNoseHooverState",
     "OptimState",
     "Optimizer",
     "SimState",
-    "SwapMCState",
     "SwapMCState",
     "TorchSimTrajectory",
     "TrajectoryReporter",
@@ -145,6 +145,7 @@ __all__ = [
     "calc_temperature",
     "concatenate_states",
     "constraints",
+    "detach_state_graph",
     "elastic",
     "fire_init",
     "fire_step",
@@ -174,32 +175,22 @@ __all__ = [
     "npt_nose_hoover_isotropic_invariant",
     "npt_nose_hoover_isotropic_step",
     "nve_init",
-    "nve_init",
-    "nve_step",
     "nve_step",
     "nvt_langevin_init",
-    "nvt_langevin_init",
-    "nvt_langevin_step",
     "nvt_langevin_step",
     "nvt_nose_hoover_init",
-    "nvt_nose_hoover_init",
-    "nvt_nose_hoover_invariant",
     "nvt_nose_hoover_invariant",
     "nvt_nose_hoover_step",
-    "nvt_nose_hoover_step",
     "nvt_vrescale_init",
-    "nvt_vrescale_init",
-    "nvt_vrescale_step",
     "nvt_vrescale_step",
     "optimize",
     "optimizers",
     "quantities",
+    "require_full_pbc",
     "runners",
     "state",
     "static",
     "swap_mc_init",
-    "swap_mc_init",
-    "swap_mc_step",
     "swap_mc_step",
     "system_wise_max_force",
     "trajectory",

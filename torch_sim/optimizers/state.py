@@ -21,8 +21,8 @@ class OptimState(SimState):
     energy: torch.Tensor
     stress: torch.Tensor
 
-    _atom_attributes = SimState._atom_attributes | {"forces"}  # noqa: SLF001
-    _system_attributes = SimState._system_attributes | {"energy", "stress"}  # noqa: SLF001
+    _atom_attributes: ClassVar[set[str]] = {"forces"}
+    _system_attributes: ClassVar[set[str]] = {"energy", "stress"}
 
     def set_constrained_forces(self, new_forces: torch.Tensor) -> None:
         """Set new forces in the optimization state."""
@@ -31,7 +31,8 @@ class OptimState(SimState):
         self.forces = new_forces
 
     def __post_init__(self) -> None:
-        """Post-initialization to ensure SimState setup."""
+        """Validate the state and constrain the forces."""
+        super().__post_init__()
         self.set_constrained_forces(self.forces)
 
 
@@ -47,8 +48,8 @@ class FireState(OptimState):
     alpha: torch.Tensor
     n_pos: torch.Tensor
 
-    _atom_attributes = OptimState._atom_attributes | {"velocities"}  # noqa: SLF001
-    _system_attributes = OptimState._system_attributes | {"dt", "alpha", "n_pos"}  # noqa: SLF001
+    _atom_attributes: ClassVar[set[str]] = {"velocities"}
+    _group_attributes: ClassVar[set[str]] = {"dt", "alpha", "n_pos"}
 
 
 @dataclass(kw_only=True)
@@ -80,14 +81,14 @@ class BFGSState(OptimState):
     max_step: torch.Tensor
     n_iter: torch.Tensor
     atom_idx_in_system: torch.Tensor
-    max_atoms: torch.Tensor  # Changed from int to Tensor for padding support
+    max_atoms: torch.Tensor
 
-    _atom_attributes = OptimState._atom_attributes | {  # noqa: SLF001
+    _atom_attributes: ClassVar[set[str]] = {
         "prev_forces",
         "prev_positions",
         "atom_idx_in_system",
     }
-    _system_attributes = OptimState._system_attributes | {  # noqa: SLF001
+    _system_attributes: ClassVar[set[str]] = {
         "hessian",
         "alpha",
         "max_step",
@@ -133,11 +134,11 @@ class LBFGSState(OptimState):
     n_iter: torch.Tensor
     max_atoms: torch.Tensor  # [S] atoms per system for padding support
 
-    _atom_attributes = OptimState._atom_attributes | {  # noqa: SLF001
+    _atom_attributes: ClassVar[set[str]] = {
         "prev_forces",
         "prev_positions",
     }
-    _system_attributes = OptimState._system_attributes | {  # noqa: SLF001
+    _system_attributes: ClassVar[set[str]] = {
         "step_size",
         "alpha",
         "n_iter",

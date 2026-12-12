@@ -87,36 +87,24 @@ def build_triplets(
           ``[n_triplets]``.
     """
     targets = edge_index[1]  # target atoms
-    n_edges = targets.size(0)
     device = targets.device
 
     # Sort edges by target atom to get contiguous groups
     order = torch.argsort(targets, stable=True)
     sorted_targets = targets[order]
 
-    # Degree per atom and CSR-style offsets
+    # Degree per atom and start of each atom's edges in the sorted order
     deg = torch.bincount(sorted_targets, minlength=n_atoms)
-    offsets = torch.zeros(n_atoms + 1, dtype=torch.long, device=device)
-    offsets[1:] = deg.cumsum(0)
+    offsets = deg.cumsum(0) - deg
 
     # Number of ordered triplets per atom: deg*(deg-1)
     n_trip_per_atom = deg * (deg - 1)
-    total_triplets = int(n_trip_per_atom.sum().item())
-
-    if total_triplets == 0:
-        empty = torch.empty(0, dtype=torch.long, device=device)
-        return {
-            "trip_in": empty,
-            "trip_out": empty,
-            "trip_out_agg": empty,
-            "center_atom": empty,
-        }
 
     # Atom ids that have at least 2 edges
     active = deg >= 2
     active_atoms = torch.where(active)[0]
     active_deg = deg[active]
-    active_offsets = offsets[:-1][active]
+    active_offsets = offsets[active]
     active_n_trip = n_trip_per_atom[active]
 
     # Expand: for each active atom, enumerate deg*(deg-1) triplets
@@ -143,8 +131,9 @@ def build_triplets(
     # Center atom for each triplet
     center = torch.repeat_interleave(active_atoms, active_n_trip)
 
-    # Aggregation index: local enumeration by trip_out
-    trip_out_agg = _inner_idx(trip_out, n_edges) if total_triplets > 0 else trip_out
+    # Aggregation index: rank of each triplet among those sharing its trip_out edge.
+    # trip_out is not sorted, but for a fixed col the rows run over 0..d-1 except col.
+    trip_out_agg = row - (row > col).long()
 
     return {
         "trip_in": trip_in,
@@ -158,6 +147,7 @@ def build_mixed_triplets(
     edge_index_in: torch.Tensor,
     edge_index_out: torch.Tensor,
     n_atoms: int,
+    # positional: TorchScript rejects keyword-only arguments with defaults
     to_outedge: bool = False,  # noqa: FBT001, FBT002
     cell_offsets_in: torch.Tensor | None = None,
     cell_offsets_out: torch.Tensor | None = None,
@@ -187,12 +177,10 @@ def build_mixed_triplets(
     n_edges_out = src_out.size(0)
     device = src_in.device
 
-    # Build CSR of input edges grouped by target atom
+    # Group input edges by target atom
     order_in = torch.argsort(tgt_in, stable=True)
-    sorted_tgt_in = tgt_in[order_in]
-    deg_in = torch.bincount(sorted_tgt_in, minlength=n_atoms)
-    csr_in = torch.zeros(n_atoms + 1, dtype=torch.long, device=device)
-    csr_in[1:] = deg_in.cumsum(0)
+    deg_in = torch.bincount(tgt_in[order_in], minlength=n_atoms)
+    start_in = deg_in.cumsum(0) - deg_in
 
     # For each output edge, pick the shared atom
     shared_atom = src_out if to_outedge else tgt_out
@@ -205,7 +193,7 @@ def build_mixed_triplets(
         torch.arange(n_edges_out, device=device), deg_per_out
     )
     # For each expanded entry, the corresponding input edge
-    base_off = csr_in[shared_atom]  # start offset into sorted input edges
+    base_off = start_in[shared_atom]  # start offset into sorted input edges
     base_off_exp = torch.repeat_interleave(base_off, deg_per_out)
 
     # Local index within the group
@@ -213,14 +201,8 @@ def build_mixed_triplets(
     trip_in = order_in[base_off_exp + local]
 
     # Filter self-loops: atom-index check + cell offset check
-    if to_outedge:
-        idx_atom_in = src_in[trip_in]
-        idx_atom_out = tgt_out[trip_out]
-    else:
-        idx_atom_in = src_in[trip_in]
-        idx_atom_out = src_out[trip_out]
-
-    mask = idx_atom_in != idx_atom_out
+    idx_atom_out = (tgt_out if to_outedge else src_out)[trip_out]
+    mask = src_in[trip_in] != idx_atom_out
     if cell_offsets_in is not None and cell_offsets_out is not None:
         if to_outedge:
             cell_sum = cell_offsets_out[trip_out] + cell_offsets_in[trip_in]
@@ -312,17 +294,14 @@ def build_quadruplets(
     )
 
     # Count input triplets per internal edge
-    ones_in = torch.ones_like(triplet_in["trip_out"])
-    n_trip_in_per_inter = torch.zeros(n_internal_edges, dtype=torch.long, device=device)
-    n_trip_in_per_inter.index_add_(0, triplet_in["trip_out"], ones_in)
+    n_trip_in_per_inter = torch.bincount(
+        triplet_in["trip_out"], minlength=n_internal_edges
+    )
 
-    # Build CSR of input triplets grouped by internal edge.
-    # Sort input triplets by internal edge so CSR lookup is contiguous.
+    # Sort input triplets by internal edge so each edge's triplets are contiguous
     order_ti = torch.argsort(triplet_in["trip_out"], stable=True)
     sorted_trip_in_by_inter = triplet_in["trip_in"][order_ti]
-
-    csr_ti = torch.zeros(n_internal_edges + 1, dtype=torch.long, device=device)
-    csr_ti[1:] = n_trip_in_per_inter.cumsum(0)
+    start_ti = n_trip_in_per_inter.cumsum(0) - n_trip_in_per_inter
 
     # Only output triplets with ≥1 matching input triplet can form quadruplets.
     n_in_for_out = n_trip_in_per_inter[triplet_out["trip_in"]]
@@ -339,21 +318,9 @@ def build_quadruplets(
         torch.arange(trip_out_main.size(0), device=device), n_in_for_valid
     )
 
-    # Local index cycling 0..n_in[e]-1 within each output-triplet block.
-    # cumsum gives the start of each block; subtracting it gives the within-block offset.
-    n_quads_pre = int(n_in_for_valid.sum().item())
-    cum_starts = torch.zeros(n_quads_pre, dtype=torch.long, device=device)
-    if trip_out_main.size(0) > 0:
-        starts = torch.cat(
-            [
-                torch.zeros(1, dtype=torch.long, device=device),
-                n_in_for_valid.cumsum(0)[:-1],
-            ]
-        )
-        cum_starts = torch.repeat_interleave(starts, n_in_for_valid)
-    local = torch.arange(n_quads_pre, dtype=torch.long, device=device) - cum_starts
-
-    ti_idx = csr_ti[central_edge] + local
+    # Local index cycling 0..n_in[e]-1 within each output-triplet block
+    local = _inner_idx(quad_c_to_a_trip_idx, trip_out_main.size(0))
+    ti_idx = start_ti[central_edge] + local
     d_to_b = sorted_trip_in_by_inter[ti_idx]
 
     # Filter: c ≠ d (same atom in same periodic image is not a valid quadruplet)

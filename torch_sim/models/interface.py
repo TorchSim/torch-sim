@@ -28,8 +28,10 @@ Notes:
 
 from __future__ import annotations
 
+import traceback
+import warnings
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Self
 
 import torch
 
@@ -53,19 +55,9 @@ _MEMORY_SCALING_PRIORITY: dict[MemoryScaling, int] = {
 }
 
 
-def _accumulate_model_output(
-    combined: dict[str, torch.Tensor], output: dict[str, torch.Tensor]
-) -> None:
-    """Accumulate one model output into a combined output dict.
-
-    Canonical mechanical outputs are additive. Other outputs are treated as
-    full updated values, so later models replace earlier ones.
-    """
-    for key, tensor in output.items():
-        if key in combined and key in _CANONICAL_MODEL_KEYS:
-            combined[key] = combined[key] + tensor
-        else:
-            combined[key] = tensor
+# Outputs summed across SumModel children: the canonical keys plus the per-atom
+# energies and stresses that decompose them
+_ADDITIVE_KEYS = (*sorted(_CANONICAL_MODEL_KEYS), "energies", "stresses")
 
 
 class ModelInterface(torch.nn.Module, ABC):
@@ -106,6 +98,8 @@ class ModelInterface(torch.nn.Module, ABC):
     _dtype: torch.dtype
     _compute_stress: bool
     _compute_forces: bool
+    # True for models with parameters or history bound to an ordered batch.
+    requires_fixed_batch: bool = False
 
     @property
     def device(self) -> torch.device:
@@ -166,7 +160,7 @@ class ModelInterface(torch.nn.Module, ABC):
         return getattr(self, "_memory_scales_with", "n_atoms_x_density")
 
     @abstractmethod
-    def forward(self, state: SimState, **kwargs) -> dict[str, torch.Tensor]:
+    def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
         """Calculate energies, forces, and stresses for a atomistic system.
 
         This is the main computational method that all model implementations must provide.
@@ -186,7 +180,7 @@ class ModelInterface(torch.nn.Module, ABC):
                 - "energy": Potential energy with shape [n_systems]
                 - "forces": Atomic forces with shape [n_atoms, 3]
                 - "stress": Stress tensor with shape [n_systems, 3, 3] (if
-                    compute_stress=True)
+                    compute_stress=True). Systems with zero cell volume get zero stress.
                 - May include additional model-specific outputs
 
         Examples:
@@ -204,12 +198,13 @@ class ModelInterface(torch.nn.Module, ABC):
 class SumModel(ModelInterface):
     """Additive composition of multiple :class:`ModelInterface` models.
 
-    Calls each child model's :meth:`forward`. Canonical mechanical outputs
-    (energy, forces, stress) are combined additively, while non-canonical
-    outputs are treated as full updated values and later models replace
-    earlier ones. This is the standard way to layer a dispersion correction
-    (e.g. DFT-D3), an Ewald electrostatic term, or a local pair potential on
-    top of a primary machine-learning potential.
+    Calls each child model's :meth:`forward`. Energy, forces and stress, and the
+    per-atom ``energies`` and ``stresses``, are combined additively, while other
+    outputs are treated as full updated values and later models replace earlier
+    ones. An additive output only some children produce raises, unless the
+    ``compute_stress``/``compute_forces`` flag turns it off. This is the standard
+    way to layer a dispersion correction (e.g. DFT-D3), an Ewald electrostatic
+    term, or a local pair potential on top of a primary machine-learning potential.
 
     Args:
         models: Two or more :class:`ModelInterface` instances that share the
@@ -217,7 +212,8 @@ class SumModel(ModelInterface):
 
     Raises:
         ValueError: If fewer than two models are given or if ``device``/``dtype``
-            do not match across all models.
+            do not match across all models. :meth:`forward` raises if only some
+            children produce an additive output that is not turned off.
 
     Examples:
         ```py
@@ -255,58 +251,53 @@ class SumModel(ModelInterface):
 
     def _children(self) -> list[ModelInterface]:
         """Return child models with proper typing for static analysis."""
-        return list(self.models.children())  # type: ignore[return-value]
+        return [m for m in self.models.children() if isinstance(m, ModelInterface)]
+
+    def _set_on_children(self, attr: str, value: bool) -> None:  # noqa: FBT001
+        """Set ``attr`` on all children, ignoring those that can't turn it off."""
+        for m in self._children():
+            if getattr(m, attr) == value:
+                continue
+            try:
+                setattr(m, attr, value)
+            except (NotImplementedError, AttributeError):  # no setter, or read-only
+                if value:
+                    raise
+        setattr(self, f"_{attr}", value)
 
     @ModelInterface.compute_stress.setter
     def compute_stress(self, value: bool) -> None:  # noqa: FBT001
         """Propagate ``compute_stress`` to all child models that support it."""
-        for m in self._children():
-            try:
-                m.compute_stress = value
-            except NotImplementedError:
-                if value:
-                    raise
-        self._compute_stress = value
+        self._set_on_children("compute_stress", value)
 
     @ModelInterface.compute_forces.setter
     def compute_forces(self, value: bool) -> None:  # noqa: FBT001
         """Propagate ``compute_forces`` to all child models that support it."""
-        for m in self._children():
-            try:
-                m.compute_forces = value
-            except NotImplementedError:
-                if value:
-                    raise
-        self._compute_forces = value
+        self._set_on_children("compute_forces", value)
 
     @property
     def retain_graph(self) -> bool:
-        """Whether any child model retains the computation graph."""
+        """Whether all child models retain the computation graph."""
         return all(getattr(m, "retain_graph", False) for m in self._children())
 
     @retain_graph.setter
     def retain_graph(self, value: bool) -> None:
         for m in self._children():
             if hasattr(m, "retain_graph"):
-                m.retain_graph = value  # type: ignore[union-attr]
+                m.retain_graph = value  # ty: ignore[invalid-assignment]
 
     @property
     def memory_scales_with(self) -> MemoryScaling:
         """Most conservative memory-scaling among all child models."""
-        best: MemoryScaling = "n_atoms"
-        for m in self._children():
-            scaling = m.memory_scales_with
-            if _MEMORY_SCALING_PRIORITY[scaling] > _MEMORY_SCALING_PRIORITY[best]:
-                best = scaling
-        return best
+        scalings = (m.memory_scales_with for m in self._children())
+        return max(scalings, key=_MEMORY_SCALING_PRIORITY.__getitem__)
 
-    def forward(self, state: SimState, **kwargs) -> dict[str, torch.Tensor]:
+    def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
         """Sum the outputs of all child models.
 
         Each child model is called with the same ``state`` and ``**kwargs``.
-        Canonical mechanical outputs that appear in multiple children are
-        summed element-wise. Non-canonical outputs are replaced by later
-        models so they behave like full state updates rather than deltas.
+        Additive outputs are summed element-wise. Other outputs are replaced by
+        later models so they behave like full state updates rather than deltas.
 
         Args:
             state: Simulation state (see :class:`ModelInterface`).
@@ -315,10 +306,34 @@ class SumModel(ModelInterface):
         Returns:
             Combined output dictionary with summed tensors.
         """
+        return self._combine([model(state, **kwargs) for model in self._children()])
+
+    def _combine(self, outputs: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+        """Sum additive outputs over children; later children replace other outputs.
+
+        Additive outputs that ``compute_forces``/``compute_stress`` turn off are
+        dropped. Any other additive output that only some children produce raises,
+        since the sum would silently miss the other children's contributions.
+        """
+        off = set() if self.compute_forces else {"forces"}
+        off |= set() if self.compute_stress else {"stress", "stresses"}
         combined: dict[str, torch.Tensor] = {}
-        for model in self._children():
-            output = model(state, **kwargs)
-            _accumulate_model_output(combined, output)
+        for output in outputs:
+            combined |= {k: v for k, v in output.items() if k not in _ADDITIVE_KEYS}
+        for key in (key for key in _ADDITIVE_KEYS if key not in off):
+            values = [output[key] for output in outputs if key in output]
+            if 0 < len(values) < len(outputs):
+                missing = [
+                    type(model).__name__
+                    for model, output in zip(self._children(), outputs, strict=True)
+                    if key not in output
+                ]
+                raise ValueError(
+                    f"Only some child models output {key!r}, so their sum would be "
+                    f"partial. Missing from: {missing}"
+                )
+            if values:
+                combined[key] = sum(values[1:], start=values[0])
         return combined
 
 
@@ -330,7 +345,7 @@ class SerialSumModel(SumModel):
     been stored into a cloned :class:`~torch_sim.state.SimState` via
     :meth:`torch_sim.state.SimState.store_model_extras`. This lets earlier models
     expose per-atom or per-system features that later models can consume.
-    Energies, forces, and stresses remain additive, while repeated auxiliary
+    Additive outputs are summed as in :class:`SumModel`, while repeated auxiliary
     outputs are treated as full updated values from the latest stage.
 
     Examples:
@@ -340,33 +355,47 @@ class SerialSumModel(SumModel):
         ```
     """
 
-    def forward(self, state: SimState, **kwargs) -> dict[str, torch.Tensor]:
+    def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
         """Run child models serially, exposing extras from earlier models."""
-        combined: dict[str, torch.Tensor] = {}
+        outputs: list[dict[str, torch.Tensor]] = []
         serial_state = state.clone()
         for model in self._children():
-            output = model(serial_state, **kwargs)
-            _accumulate_model_output(combined, output)
-            serial_state.store_model_extras(output)
-        return combined
+            outputs.append(model(serial_state, **kwargs))
+            serial_state.store_model_extras(outputs[-1])
+        return self._combine(outputs)
+
+
+def _warn_import_failure(package: str) -> None:
+    """Warn with the traceback of the ImportError currently being handled."""
+    warnings.warn(f"{package} import failed: {traceback.format_exc()}", stacklevel=3)
+
+
+class _ImportFailedModel(ModelInterface):
+    """Placeholder for a model whose package failed to import.
+
+    Subclasses set ``import_error``, raised on instantiation or ``from_compiled_model``.
+    """
+
+    import_error: ImportError
+
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        """Raise the import error for any call signature."""
+        raise self.import_error
+
+    def forward(self, *_args: Any, **_kwargs: Any) -> Any:
+        """Unreachable, since ``__init__`` always raises."""
+        raise NotImplementedError
+
+    @classmethod
+    def from_compiled_model(cls, *_args: Any, **_kwargs: Any) -> Self:
+        """Raise the import error, like ``__init__``."""
+        raise cls.import_error
 
 
 def _check_output_detached(
     output: dict[str, torch.Tensor], model: ModelInterface
 ) -> None:
-    """Check that output tensors match the model's graph retention setting.
-
-    When ``retain_graph`` is absent or ``False``, all tensors must be detached.
-    When ``retain_graph`` is ``True``, all tensors must have ``requires_grad``.
-
-    Args:
-        output: Model output dictionary mapping keys to tensors.
-        model: The model that produced the output.
-
-    Raises:
-        ValueError: If tensors are not detached when ``retain_graph`` is
-            ``False``, or lack gradients when ``retain_graph`` is ``True``.
-    """
+    """Check output tensors require grad iff ``model.retain_graph`` is True."""
     retain_graph = getattr(model, "retain_graph", False)
     for key, tensor in output.items():
         if not isinstance(tensor, torch.Tensor):
@@ -384,7 +413,7 @@ def _check_output_detached(
             )
 
 
-def validate_model_outputs(  # noqa: C901, PLR0915
+def validate_model_outputs(
     model: ModelInterface,
     device: torch.device,
     dtype: torch.dtype,
@@ -404,14 +433,13 @@ def validate_model_outputs(  # noqa: C901, PLR0915
         dtype (torch.dtype): Data type to use for validation tensors.
         check_detached (bool): If ``True``, assert that all output tensors are
             detached from the autograd graph, unless the model has a
-            ``retain_graph`` attribute set to ``True``. Defaults to ``False`` so
-            that external callers are not immediately broken.
+            ``retain_graph`` attribute set to ``True``. Defaults to ``True``.
         state_modifier: If provided, applied to every ``SimState`` created
             during validation before the model sees it.  Must return the
             (possibly new) state.
 
     Raises:
-        AssertionError: If the model doesn't conform to the required interface,
+        ValueError: If the model doesn't conform to the required interface,
             including issues with output shapes, types, or behavior consistency.
 
     Example::
@@ -423,189 +451,143 @@ def validate_model_outputs(  # noqa: C901, PLR0915
         validate_model_outputs(model, device=torch.device("cuda"), dtype=torch.float64)
 
     Notes:
-        This validator creates small test systems (diamond silicon, HCP magnesium,
-        and primitive BCC iron) for validation. It tests both single and
-        multi-batch processing capabilities.
+        This validator creates small test systems (rattled diamond silicon and HCP
+        magnesium, and primitive BCC iron) for validation. It tests both single and
+        multi-batch processing capabilities. ``compute_stress`` and
+        ``compute_forces`` are switched on where the model allows it, and back off
+        afterwards.
     """
+    for attr in ("dtype", "device", "compute_stress", "compute_forces"):
+        if not hasattr(model, attr):
+            raise ValueError(f"model.{attr} is not set")
+
+    output_keys, switched_on = ["energy"], []
+    for key, attr in (("forces", "compute_forces"), ("stress", "compute_stress")):
+        try:
+            if not getattr(model, attr):
+                setattr(model, attr, True)
+                switched_on.append(attr)
+            output_keys.append(key)
+        except (NotImplementedError, AttributeError):  # no setter, or read-only
+            pass
+    try:
+        _validate_outputs(
+            model,
+            device,
+            dtype,
+            output_keys,
+            check_detached=check_detached,
+            state_modifier=state_modifier,
+        )
+    finally:
+        for attr in switched_on:
+            setattr(model, attr, False)
+
+
+def _validate_outputs(  # noqa: C901, PLR0915
+    model: ModelInterface,
+    device: torch.device,
+    dtype: torch.dtype,
+    output_keys: list[str],
+    *,
+    check_detached: bool,
+    state_modifier: Callable[[SimState], SimState] | None,
+) -> None:
+    """The checks of :func:`validate_model_outputs` on the model's ``output_keys``."""
     from ase.build import bulk, molecule
 
     def _modify(state: SimState) -> SimState:
         return state_modifier(state) if state_modifier is not None else state
 
-    for attr in ("dtype", "device", "compute_stress", "compute_forces"):
-        if not hasattr(model, attr):
-            raise ValueError(f"model.{attr} is not set")
-
-    try:
-        if not model.compute_stress:
-            model.compute_stress = True
-        stress_computed = True
-    except NotImplementedError:
-        stress_computed = False
-
-    try:
-        if not model.compute_forces:
-            model.compute_forces = True
-        force_computed = True
-    except NotImplementedError:
-        force_computed = False
+    def _check_shapes(
+        output: dict[str, torch.Tensor],
+        label: str,
+        n_systems: int,
+        n_atoms: int,
+        keys: list[str],
+    ) -> None:
+        expected = {
+            "energy": (n_systems,),
+            "forces": (n_atoms, 3),
+            "stress": (n_systems, 3, 3),
+        }
+        for key in keys:
+            if key not in output:
+                raise ValueError(f"{label} {key} not in model output")
+            if (shape := tuple(output[key].shape)) != expected[key]:
+                raise ValueError(f"{label} {key} shape {shape} != {expected[key]}")
 
     si_atoms = bulk("Si", "diamond", a=5.43, cubic=True)
     mg_atoms = bulk("Mg", "hcp", a=3.21, c=5.21).repeat([3, 2, 1])
     fe_atoms = bulk("Fe", "bcc", a=2.87)
+    for atoms in (si_atoms, mg_atoms):  # rattled, so forces don't vanish by symmetry
+        atoms.rattle(stdev=0.05, seed=0)
     sim_state = _modify(
         ts.io.atoms_to_state([si_atoms, mg_atoms, fe_atoms], device, dtype)
     )
-    og_positions = sim_state.positions.clone()
-    og_cell = sim_state.cell.clone()
-    system_idx = sim_state.system_idx
-    og_system_idx = system_idx.clone()
-    og_atomic_nums = sim_state.atomic_numbers.clone()
+    input_attrs = ("positions", "cell", "system_idx", "atomic_numbers")
+    og_inputs = {attr: getattr(sim_state, attr).clone() for attr in input_attrs}
 
-    if check_detached and hasattr(model, "retain_graph"):
+    # A model that computes no derivative has no graph to keep, so it is only checked
+    # for detached outputs
+    keeps_graph = len(output_keys) > 1
+    if check_detached and keeps_graph and hasattr(model, "retain_graph"):
+        # sets plain retain_graph attributes (properties ignore it), then restores them
+        og_retain_graph = model.__dict__.get("retain_graph")
         model.__dict__["retain_graph"] = True
-        _check_output_detached(model.forward(sim_state), model)
-        model.__dict__["retain_graph"] = False
+        try:
+            _check_output_detached(model.forward(sim_state), model)
+        finally:
+            if og_retain_graph is None:
+                del model.__dict__["retain_graph"]
+            else:
+                model.__dict__["retain_graph"] = og_retain_graph
 
     model_output = model.forward(sim_state)
 
-    if check_detached:
+    if check_detached and (keeps_graph or not getattr(model, "retain_graph", False)):
         _check_output_detached(model_output, model)
 
-    # assert model did not mutate the input
-    if not torch.allclose(og_positions, sim_state.positions):
-        raise ValueError(f"{og_positions=} != {sim_state.positions=}")
-    if not torch.allclose(og_cell, sim_state.cell):
-        raise ValueError(f"{og_cell=} != {sim_state.cell=}")
-    if not torch.allclose(og_system_idx, system_idx):
-        raise ValueError(f"{og_system_idx=} != {sim_state.system_idx=}")
-    if not torch.allclose(og_atomic_nums, sim_state.atomic_numbers):
-        raise ValueError(f"{og_atomic_nums=} != {sim_state.atomic_numbers=}")
+    for attr, og_value in og_inputs.items():
+        if not torch.allclose(og_value, value := getattr(sim_state, attr)):
+            raise ValueError(f"model mutated state.{attr}: {og_value=} != {value=}")
 
-    # assert model output has the correct keys
-    if "energy" not in model_output:
-        raise ValueError("energy not in model output")
-    if force_computed and "forces" not in model_output:
-        raise ValueError("forces not in model output")
-    if stress_computed and "stress" not in model_output:
-        raise ValueError("stress not in model output")
+    _check_shapes(model_output, "batched", 3, 21, output_keys)
 
-    # assert model output shapes are correct
-    if model_output["energy"].shape != (3,):
-        raise ValueError(f"{model_output['energy'].shape=} != (3,)")
-    if force_computed and model_output["forces"].shape != (21, 3):
-        raise ValueError(f"{model_output['forces'].shape=} != (21, 3)")
-    if stress_computed and model_output["stress"].shape != (3, 3, 3):
-        raise ValueError(f"{model_output['stress'].shape=} != (3, 3, 3)")
+    # Each system alone must reproduce its slice of the batched outputs. The 1-atom Fe
+    # cell catches models that squeeze away singleton dimensions.
+    atom_start, single_runs = 0, []
+    for sys_idx, atoms in enumerate((si_atoms, mg_atoms, fe_atoms)):
+        single_state = _modify(ts.io.atoms_to_state([atoms], device, dtype))
+        single_output = model.forward(single_state)
+        single_runs.append((single_state, single_output))
+        name, n_atoms = atoms.get_chemical_formula(), len(atoms)
+        _check_shapes(single_output, name, 1, n_atoms, output_keys)
+        for key in output_keys:
+            batched = model_output[key]
+            if key == "forces":
+                expected = batched[atom_start : atom_start + n_atoms]
+            else:
+                expected = batched[sys_idx : sys_idx + 1]
+            value = single_output[key]
+            if not torch.allclose(value, expected, atol=VALIDATE_ATOL):
+                raise ValueError(f"{name}: single-system {key} {value} != {expected=}")
+        atom_start += n_atoms
 
-    # Test single Si system output shapes (8 atoms)
-    si_state = _modify(ts.io.atoms_to_state([si_atoms], device, dtype))
-    si_model_output = model.forward(si_state)
-    if not torch.allclose(
-        si_model_output["energy"], model_output["energy"][0], atol=VALIDATE_ATOL
-    ):
-        raise ValueError(f"{si_model_output['energy']=} != {model_output['energy'][0]=}")
-    if not torch.allclose(
-        forces := si_model_output["forces"],
-        expected_forces := model_output["forces"][: si_state.n_atoms],
-        atol=VALIDATE_ATOL,
-    ):
-        raise ValueError(f"{forces=} != {expected_forces=}")
-
-    if si_model_output["energy"].shape != (1,):
-        raise ValueError(f"{si_model_output['energy'].shape=} != (1,)")
-    if force_computed and si_model_output["forces"].shape != (8, 3):
-        raise ValueError(f"{si_model_output['forces'].shape=} != (8, 3)")
-    if stress_computed and si_model_output["stress"].shape != (1, 3, 3):
-        raise ValueError(f"{si_model_output['stress'].shape=} != (1, 3, 3)")
-
-    # Test single Mg system output shapes (12 atoms)
-    mg_state = _modify(ts.io.atoms_to_state([mg_atoms], device, dtype))
-    mg_model_output = model.forward(mg_state)
-    if not torch.allclose(
-        mg_model_output["energy"], model_output["energy"][1], atol=VALIDATE_ATOL
-    ):
-        raise ValueError(f"{mg_model_output['energy']=} != {model_output['energy'][1]=}")
-    mg_n = mg_state.n_atoms
-    mg_slice = slice(si_state.n_atoms, si_state.n_atoms + mg_n)
-    if not torch.allclose(
-        forces := mg_model_output["forces"],
-        expected_forces := model_output["forces"][mg_slice],
-        atol=VALIDATE_ATOL,
-    ):
-        raise ValueError(f"{forces=} != {expected_forces=}")
-
-    if mg_model_output["energy"].shape != (1,):
-        raise ValueError(f"{mg_model_output['energy'].shape=} != (1,)")
-    if force_computed and mg_model_output["forces"].shape != (12, 3):
-        raise ValueError(f"{mg_model_output['forces'].shape=} != (12, 3)")
-    if stress_computed and mg_model_output["stress"].shape != (1, 3, 3):
-        raise ValueError(f"{mg_model_output['stress'].shape=} != (1, 3, 3)")
-
-    # Test single Fe system output shapes (1 atom)
-    # This catches that models do not squeeze away singleton dimensions.
-    fe_state = _modify(ts.io.atoms_to_state([fe_atoms], device, dtype))
-    fe_model_output = model.forward(fe_state)
-    if not torch.allclose(
-        fe_model_output["energy"], model_output["energy"][2], atol=VALIDATE_ATOL
-    ):
-        raise ValueError(f"{fe_model_output['energy']=} != {model_output['energy'][2]=}")
-    if not torch.allclose(
-        forces := fe_model_output["forces"],
-        expected_forces := model_output["forces"][si_state.n_atoms + mg_n :],
-        atol=VALIDATE_ATOL,
-    ):
-        raise ValueError(f"{forces=} != {expected_forces=}")
-
-    if fe_model_output["energy"].shape != (1,):
-        raise ValueError(f"{fe_model_output['energy'].shape=} != (1,)")
-    if force_computed and fe_model_output["forces"].shape != (1, 3):
-        raise ValueError(f"{fe_model_output['forces'].shape=} != (1, 3)")
-    if stress_computed and fe_model_output["stress"].shape != (1, 3, 3):
-        raise ValueError(f"{fe_model_output['stress'].shape=} != (1, 3, 3)")
-
+    si_state, si_model_output = single_runs[0]
     # Translating one atom by a full lattice vector should not change outputs.
     # This catches models that fail to apply periodic boundary conditions.
     shifted_state = si_state.clone()
     lattice_vec = shifted_state.cell[0, :, 0]  # column convention
     shifted_state.positions[0] = shifted_state.positions[0] + 3 * lattice_vec
     shifted_output = model.forward(shifted_state)
-    if not torch.allclose(
-        shifted_output["energy"], si_model_output["energy"], atol=VALIDATE_ATOL
-    ):
-        raise ValueError(
-            "Energy changed after translating an atom by a lattice "
-            f"vector: {shifted_output['energy']=} != "
-            f"{si_model_output['energy']=}"
-        )
-    if force_computed and not torch.allclose(
-        shifted_output["forces"], si_model_output["forces"], atol=VALIDATE_ATOL
-    ):
-        raise ValueError(
-            "Forces changed after translating an atom by a lattice "
-            "vector: max diff = "
-            f"{(shifted_output['forces'] - si_model_output['forces']).abs().max()}"
-        )
-    if stress_computed and not torch.allclose(
-        shifted_output["stress"], si_model_output["stress"], atol=VALIDATE_ATOL
-    ):
-        raise ValueError(
-            "Stress changed after translating an atom by a lattice "
-            "vector: max diff = "
-            f"{(shifted_output['stress'] - si_model_output['stress']).abs().max()}"
-        )
+    for key in output_keys:
+        shifted, unshifted = shifted_output[key], si_model_output[key]
+        if not torch.allclose(shifted, unshifted, atol=VALIDATE_ATOL):
+            max_diff = (shifted - unshifted).abs().max()
+            raise ValueError(f"{key} changed after a lattice-vector shift: {max_diff=}")
 
-    # Test a non-periodic molecule (benzene)
-    benzene_atoms = molecule("C6H6")
-    benzene_state = _modify(ts.io.atoms_to_state([benzene_atoms], device, dtype))
-    benzene_output = model.forward(benzene_state)
-    if benzene_output["energy"].shape != (1,):
-        raise ValueError(
-            f"energy shape incorrect for benzene: "
-            f"{benzene_output['energy'].shape=} != (1,)"
-        )
-    if force_computed and benzene_output["forces"].shape != (12, 3):
-        raise ValueError(
-            f"forces shape incorrect for benzene: "
-            f"{benzene_output['forces'].shape=} != (12, 3)"
-        )
+    # Non-periodic molecule (benzene), whose stress is left unchecked
+    benzene_state = _modify(ts.io.atoms_to_state([molecule("C6H6")], device, dtype))
+    benzene_keys = [key for key in output_keys if key != "stress"]
+    _check_shapes(model.forward(benzene_state), "C6H6", 1, 12, benzene_keys)

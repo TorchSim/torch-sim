@@ -49,7 +49,9 @@ def torchsim_nl(
     pbc: torch.Tensor,
     cutoff: float,
     system_idx: torch.Tensor,
-    self_interaction: bool = False,  # noqa: FBT001, FBT002
+    *,
+    self_interaction: bool = False,
+    max_neighbors: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute neighbor lists with automatic selection of best available implementation.
 
@@ -61,11 +63,19 @@ def torchsim_nl(
 
     Args:
         positions: Atomic positions tensor [n_atoms, 3]
-        cell: Unit cell vectors [n_systems, 3, 3] or [3, 3]
-        pbc: Boolean tensor [n_systems, 3] or [3]
+        cell: Row-vector cells [n_systems, 3, 3]
+        pbc: Boolean tensor [n_systems, 3]
         cutoff: Maximum distance for considering atoms as neighbors
         system_idx: Tensor [n_atoms] indicating which system each atom belongs to
         self_interaction: If True, include self-pairs. Default: False
+        max_neighbors: Upper bound on neighbors per atom, used to size the
+            Alchemiops neighbor matrix; an undersized bound raises
+            NeighborOverflowError. Other backends return exact lists and
+            ignore it. Default: None, an estimate from the densest periodic
+            system that is rerun with the exact maximum if it overflows. To skip
+            that rerun for locally dense systems, pass
+            ``functools.partial(torchsim_nl, max_neighbors=...)`` as a model's
+            ``neighbor_list_fn``.
 
     Returns:
         tuple containing:
@@ -74,33 +84,34 @@ def torchsim_nl(
             - shifts_idx: Tensor [num_neighbors, 3] - periodic shift indices
 
     Notes:
-        - Automatically uses best available implementation
-        - Priority: Alchemiops > Vesin > torch_nl_linked_cell
         - Fallback works on NVIDIA CUDA, AMD ROCm, and CPU
         - For non-periodic systems (pbc=False), shifts will be zero vectors
         - The neighbor list includes both (i,j) and (j,i) pairs
-        - Accepts both single-system [3, 3] or batched [n_systems, 3, 3] cell formats
-        - Accepts both single [3] or batched [n_systems, 3] PBC formats
+        - cell must be [n_systems, 3, 3] and pbc [n_systems, 3], one per system
     """
     if ALCHEMIOPS_AVAILABLE:
         return alchemiops_nl_n2(
-            positions, cell, pbc, cutoff, system_idx, self_interaction
+            positions,
+            cell,
+            pbc,
+            cutoff,
+            system_idx,
+            self_interaction=self_interaction,
+            max_neighbors=max_neighbors,
         )
-
     if VESIN_TORCHSCRIPT_AVAILABLE:
-        return vesin_nl_ts(positions, cell, pbc, cutoff, system_idx, self_interaction)
-
-    if VESIN_AVAILABLE:
-        return vesin_nl(positions, cell, pbc, cutoff, system_idx, self_interaction)
-
-    return torch_nl_linked_cell(
-        positions, cell, pbc, cutoff, system_idx, self_interaction
+        nl_fn = vesin_nl_ts
+    elif VESIN_AVAILABLE:
+        nl_fn = vesin_nl
+    else:
+        nl_fn = torch_nl_linked_cell
+    return nl_fn(
+        positions, cell, pbc, cutoff, system_idx, self_interaction=self_interaction
     )
 
 
 __all__ = [
     "ALCHEMIOPS_AVAILABLE",
-    "ALCHEMIOPS_TORCH_AVAILABLE",
     "VESIN_AVAILABLE",
     "VESIN_TORCHSCRIPT_AVAILABLE",
     "alchemiops_nl_cell_list",

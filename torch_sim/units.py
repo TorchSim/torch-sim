@@ -5,9 +5,33 @@ Defines a units system and returns a dictionary of conversion factors.
 Units are defined similar to https://docs.lammps.org/units.html.
 """
 
+import typing
+from dataclasses import dataclass
 from enum import Enum
 from math import pi, sqrt
-from typing import Self
+
+
+@dataclass(frozen=True, slots=True)
+class UnitAnnotation:
+    """Typed :class:`typing.Annotated` metadata for a unit conversion factor."""
+
+    factor: float
+
+
+def unit_factor_from_annotation(hint: object) -> float | None:
+    """Return a unit factor from an annotation, including optional annotations."""
+    factors = {
+        float(meta.factor)
+        for meta in getattr(hint, "__metadata__", ())
+        if isinstance(meta, UnitAnnotation)
+    }
+    for argument in typing.get_args(hint):
+        if (factor := unit_factor_from_annotation(argument)) is not None:
+            factors.add(factor)
+
+    if len(factors) > 1:
+        raise TypeError(f"Annotation {hint!r} contains multiple unit factors")
+    return next(iter(factors), None)
 
 
 class BaseConstant(float, Enum):
@@ -15,12 +39,8 @@ class BaseConstant(float, Enum):
 
     References:
         http://arxiv.org/pdf/1507.07956.pdf
-        https://wiki.fysik.dtu.dk/ase/_modules/ase/units.html#create_units
+        https://docs.ase-lib.org/_modules/ase/units.html#create_units
     """
-
-    def __new__(cls, value: float) -> Self:
-        """Create new BaseConstant enum value."""
-        return float.__new__(cls, value)
 
     c = 299792458.0  # speed of light, m/s
     mu0 = 4.0e-7 * pi  # permeability of vacuum
@@ -39,10 +59,6 @@ bc = BaseConstant
 
 class UnitConversion(float, Enum):
     """Unit conversion factors between common unit systems."""
-
-    def __new__(cls, value: float) -> Self:
-        """Create new UnitConversion enum value."""
-        return float.__new__(cls, value)
 
     Ang_to_met = 1e-10
     Ang2_to_met2 = 1e-10**2
@@ -69,10 +85,6 @@ uc = UnitConversion
 class MetalUnits(float, Enum):
     """Metal unit system using Angstroms, eV, amu, and proton charge."""
 
-    def __new__(cls, value: float) -> Self:
-        """Create new MetalUnits enum value."""
-        return float.__new__(cls, value)
-
     # Base units
     mass = 1.0  # Default mass in amu
     distance = 1.0  # Default distance in Angstrom
@@ -91,10 +103,6 @@ class MetalUnits(float, Enum):
 
 class RealUnits(float, Enum):
     """Real unit system using Angstroms, kcal/mol, and proton charge."""
-
-    def __new__(cls, value: float) -> Self:
-        """Create new RealUnits enum value."""
-        return float.__new__(cls, value)
 
     # Base units
     mass = 1.0  # Default mass in grams/mol

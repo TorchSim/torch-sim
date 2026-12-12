@@ -37,30 +37,23 @@ def _donothing_func(*_args: Any, **_kwargs: Any) -> Any:
     return None
 
 
-def _disable_duecredit(exc: Exception) -> None:
-    import logging
-
-    logging.getLogger("duecredit").exception(
-        "Failed to import duecredit despite being installed: %s", exc
-    )
-
-
 try:
     from duecredit import BibTeX, Doi, Text, Url, due
-except Exception as e:  # noqa: BLE001
+except Exception as e:
     if not isinstance(e, ImportError):
-        _disable_duecredit(e)
-    due = InactiveDueCreditCollector()  # ty: ignore[invalid-assignment]
-    BibTeX = Doi = Url = Text = _donothing_func  # ty: ignore[invalid-assignment]
+        import logging
+
+        logging.getLogger("duecredit").exception(
+            "Failed to import duecredit despite being installed"
+        )
+    due = InactiveDueCreditCollector()
+    BibTeX = Doi = Url = Text = _donothing_func
 
 
 def dcite(
     doi: str, description: str | None = None, *, path: str | None = None
 ) -> Callable[[_F], _F]:
     """Create a duecredit decorator from a DOI and description."""
-    kwargs: dict[str, Any] = (
-        {"description": description} if description is not None else {}
-    )
-    if path is not None:
-        kwargs["path"] = path
-    return due.dcite(Doi(doi), **kwargs)  # ty: ignore[unresolved-attribute]
+    kwargs = {"description": description, "path": path}
+    kwargs = {key: val for key, val in kwargs.items() if val is not None}
+    return due.dcite(Doi(doi), **kwargs)  # ty: ignore[missing-union-attribute]

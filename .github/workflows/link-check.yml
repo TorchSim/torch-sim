@@ -6,12 +6,17 @@ on:
   pull_request:
     branches: [main]
 
+# superseded PR pushes cancel their runs; in-progress runs on main are never cancelled
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   link-check:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Discover broken links
         uses: lycheeverse/lychee-action@v2

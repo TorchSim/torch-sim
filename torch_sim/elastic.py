@@ -1,4 +1,3 @@
-# ruff: noqa: RUF003, PLC2401
 """Calculation of elastic properties of crystals.
 
 Primary Sources and References for Crystal Elasticity.
@@ -19,17 +18,17 @@ Online Resources:
   https://docs.materialsproject.org/methodology/elasticity/
 """
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 
 import torch_sim as ts
 from torch_sim.autobatching import BinningAutoBatcher
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import OptimState
-from torch_sim.state import SimState
+from torch_sim.state import SimState, require_full_pbc
 from torch_sim.typing import BravaisType
 
 
@@ -44,12 +43,11 @@ class DeformationRule:
         axes: List of indices indicating which strain components to consider
             for the specific crystal symmetry, following Voigt notation:
             [0=xx, 1=yy, 2=zz, 3=yz, 4=xz, 5=xy]
-        symmetry_handler: Callable function that constructs the stress-strain
-            relationship matrix according to the crystal symmetry.
+        n_constants: Number of independent elastic constants of the crystal system
     """
 
     axes: list[int]
-    symmetry_handler: Callable
+    n_constants: int
 
 
 def get_bravais_type(  # noqa: PLR0911
@@ -58,7 +56,8 @@ def get_bravais_type(  # noqa: PLR0911
     """Check and return the crystal system of a structure.
 
     This function determines the crystal system by analyzing the lattice
-    parameters and angles without using spglib.
+    parameters and angles without using spglib. A hexagonal lattice is checked
+    for a trigonal space group when moyopy is available.
 
     Args:
         state: SimState object representing the crystal structure
@@ -68,7 +67,6 @@ def get_bravais_type(  # noqa: PLR0911
     Returns:
         BravaisType: StrEnum value
     """
-    # Get cell parameters
     row_vector_cell = state.row_vector_cell.squeeze()
     a, b, c = torch.linalg.norm(row_vector_cell, dim=1)
 
@@ -100,6 +98,15 @@ def get_bravais_type(  # noqa: PLR0911
         and abs(beta - 90) < angle_tol
         and abs(gamma - 120) < angle_tol
     ):
+        # Trigonal crystals can share this lattice; tell them apart by space group
+        try:
+            from torch_sim.symmetrize import get_symmetry_datasets
+
+            space_group = get_symmetry_datasets(state, symprec=length_tol)[0].number
+        except ImportError:
+            return BravaisType.HEXAGONAL
+        if 143 <= space_group <= 167:
+            return BravaisType.TRIGONAL
         return BravaisType.HEXAGONAL
 
     # Tetragonal: a = b ≠ c, alpha = beta = gamma = 90°
@@ -114,7 +121,7 @@ def get_bravais_type(  # noqa: PLR0911
 
     # Orthorhombic: a ≠ b ≠ c, alpha = beta = gamma = 90°
     if (
-        abs(alpha - 90) < angle_tol
+        abs(alpha - 90) < angle_tol  # noqa: PLR0916
         and abs(beta - 90) < angle_tol
         and abs(gamma - 90) < angle_tol
         and abs(a - b) > length_tol
@@ -138,492 +145,57 @@ def get_bravais_type(  # noqa: PLR0911
         and abs(beta - gamma) < angle_tol
         and abs(alpha - 90) > angle_tol
     ):
-        return BravaisType.TRIGONAL
+        # the trigonal equation matrix assumes the 3-fold axis, a + b + c, lies along z
+        axis = row_vector_cell.sum(dim=0)
+        tilt = torch.rad2deg(torch.atan2(torch.linalg.norm(axis[:2]), axis[2].abs()))
+        return BravaisType.TRIGONAL if tilt < angle_tol else BravaisType.TRICLINIC
 
     # Triclinic: a ≠ b ≠ c, alpha ≠ beta ≠ gamma ≠ 90°
     return BravaisType.TRICLINIC
 
 
-def regular_symmetry(strains: torch.Tensor) -> torch.Tensor:
-    """Generate equation matrix for cubic (regular) crystal symmetry.
+def _equation_matrix(strains: torch.Tensor, bravais_type: BravaisType) -> torch.Tensor:
+    """Equation matrix of the stress-strain relation for one crystal system.
 
-    Constructs the stress-strain relationship matrix for cubic symmetry,
-    which has three independent elastic constants: C11, C12, and C44.
-
-    The matrix relates strains to stresses according to the equation:
-    σᵢ = Σⱼ Cᵢⱼ εⱼ
+    The stress σ = C ε' is linear in the independent elastic constants, so the column
+    of constant k is C(e_k) ε', with C(e_k) the elastic tensor of the unit vector e_k
+    and ε' = [εxx, εyy, εzz, 2εyz, 2εxz, 2εxy] the engineering strain.
 
     Args:
-        strains: Tensor of shape (6,) containing strain components
-            [εxx, εyy, εzz, εyz, εxz, εxy] where:
-            - εxx, εyy, εzz are normal strains
-            - εyz, εxz, εxy are shear strains
+        strains: Strain components [εxx, εyy, εzz, εyz, εxz, εxy], shape (6,)
+        bravais_type: Crystal system that relates the constants to the full tensor
 
     Returns:
-        torch.Tensor: Matrix of shape (6, 3) where columns correspond to
-            coefficients for C11, C12, and C44 respectively
-
-    Notes:
-        The resulting matrix M has the form:
-        ⎡ εxx    (εyy + εzz)    0      ⎤
-        ⎢ εyy    (εxx + εzz)    0      ⎥
-        ⎢ εzz    (εxx + εyy)    0      ⎥
-        ⎢ 0      0              2εyz   ⎥
-        ⎢ 0      0              2εxz   ⎥
-        ⎣ 0      0              2εxy   ⎦
-
-        This represents the relationship:
-        σxx = C11*εxx + C12*(εyy + εzz)
-        σyy = C11*εyy + C12*(εxx + εzz)
-        σzz = C11*εzz + C12*(εxx + εyy)
-        σyz = 2*C44*εyz
-        σxz = 2*C44*εxz
-        σxy = 2*C44*εxy
+        torch.Tensor: Equation matrix of shape (6, n_constants), columns in the order
+            of the constants in ``get_elastic_tensor_from_coeffs``
     """
-    if not isinstance(strains, torch.Tensor):
-        strains = torch.tensor(strains)
-
+    strains = torch.as_tensor(strains)
     if strains.shape != (6,):
         raise ValueError("Strains tensor must have shape (6,)")
-
-    # Unpack strain components
-    εxx, εyy, εzz, εyz, εxz, εxy = strains.unbind()
-
-    # Create the matrix using torch.zeros for proper device/dtype handling
-    matrix = torch.zeros((6, 3), dtype=strains.dtype, device=strains.device)
-
-    # First column
-    matrix[0, 0] = εxx
-    matrix[1, 0] = εyy
-    matrix[2, 0] = εzz
-
-    # Second column
-    matrix[0, 1] = εyy + εzz
-    matrix[1, 1] = εxx + εzz
-    matrix[2, 1] = εxx + εyy
-
-    # Third column
-    matrix[3, 2] = 2 * εyz
-    matrix[4, 2] = 2 * εxz
-    matrix[5, 2] = 2 * εxy
-
-    return matrix
-
-
-def tetragonal_symmetry(strains: torch.Tensor) -> torch.Tensor:
-    """Generate equation matrix for tetragonal crystal symmetry.
-
-    Constructs the stress-strain relationship matrix for tetragonal symmetry,
-    which has 7 independent elastic constants: C11, C12, C13, C16, C33, C44, C66.
-
-    Args:
-        strains: Tensor of shape (6,) containing strain components
-            [εxx, εyy, εzz, εyz, εxz, εxy] where:
-            - εxx, εyy, εzz are normal strains
-            - εyz, εxz, εxy are shear strains
-
-    Returns:
-        torch.Tensor: Matrix of shape (6, 7) where columns correspond to
-            coefficients for C11, C12, C13, C16, C33, C44, C66
-
-    Notes:
-        The resulting matrix M has the form:
-        ⎡ εxx    εyy    εzz     2εxy    0      0      0    ⎤
-        ⎢ εyy    εxx    εzz    -2εxy    0      0      0    ⎥
-        ⎢ 0      0      εxx+εyy 0       εzz    0      0    ⎥
-        ⎢ 0      0      0       0       0      2εyz   0    ⎥
-        ⎢ 0      0      0       0       0      2εxz   0    ⎥
-        ⎣ 0      0      0       εxx-εyy 0      0      2εxy ⎦
-    """
-    if not isinstance(strains, torch.Tensor):
-        strains = torch.tensor(strains)
-
-    if strains.shape != (6,):
-        raise ValueError("Strains tensor must have shape (6,)")
-
-    # Unpack strain components
-    εxx, εyy, εzz, εyz, εxz, εxy = strains.unbind()
-
-    # Create the matrix using torch.zeros for proper device/dtype handling
-    matrix = torch.zeros((6, 7), dtype=strains.dtype, device=strains.device)
-
-    # First row
-    matrix[0, 0] = εxx
-    matrix[0, 1] = εyy
-    matrix[0, 2] = εzz
-    matrix[0, 3] = 2 * εxy
-
-    # Second row
-    matrix[1, 0] = εyy
-    matrix[1, 1] = εxx
-    matrix[1, 2] = εzz
-    matrix[1, 3] = -2 * εxy
-
-    # Third row
-    matrix[2, 2] = εxx + εyy
-    matrix[2, 4] = εzz
-
-    # Fourth and fifth rows
-    matrix[3, 5] = 2 * εyz
-    matrix[4, 5] = 2 * εxz
-
-    # Sixth row
-    matrix[5, 3] = εxx - εyy
-    matrix[5, 6] = 2 * εxy
-
-    return matrix
-
-
-def orthorhombic_symmetry(strains: torch.Tensor) -> torch.Tensor:
-    """Generate equation matrix for orthorhombic crystal symmetry.
-
-    Constructs the stress-strain relationship matrix for orthorhombic symmetry,
-    which has nine independent elastic constants: C11, C12, C13, C22, C23, C33,
-    C44, C55, and C66.
-
-    Args:
-        strains: Tensor of shape (6,) containing strain components
-            [εxx, εyy, εzz, εyz, εxz, εxy]
-
-    Returns:
-        torch.Tensor: Matrix of shape (6, 9) where columns correspond to
-            coefficients for C11, C12, C13, C22, C23, C33, C44, C55, C66
-
-    Notes:
-        The resulting matrix M has the form:
-        ⎡ εxx    εyy    εzz    0      0      0      0      0      0  ⎤
-        ⎢ 0      εxx    0      εyy    εzz    0      0      0      0  ⎥
-        ⎢ 0      0      εxx    0      εyy    εzz    0      0      0  ⎥
-        ⎢ 0      0      0      0      0      0      2εyz   0      0  ⎥
-        ⎢ 0      0      0      0      0      0      0      2εxz   0  ⎥
-        ⎣ 0      0      0      0      0      0      0      0      2εxy⎦
-    """
-    if not isinstance(strains, torch.Tensor):
-        strains = torch.tensor(strains)
-
-    if strains.shape != (6,):
-        raise ValueError("Strains tensor must have shape (6,)")
-
-    # Unpack strain components
-    εxx, εyy, εzz, εyz, εxz, εxy = strains.unbind()
-
-    # Create the matrix using torch.zeros for proper device/dtype handling
-    matrix = torch.zeros((6, 9), dtype=strains.dtype, device=strains.device)
-
-    # First row - C11, C12, C13, C22, C23, C33, C44, C55, C66
-    matrix[0, 0] = εxx
-    matrix[0, 1] = εyy
-    matrix[0, 2] = εzz
-
-    # Second row
-    matrix[1, 1] = εxx
-    matrix[1, 3] = εyy
-    matrix[1, 4] = εzz
-
-    # Third row
-    matrix[2, 2] = εxx
-    matrix[2, 4] = εyy
-    matrix[2, 5] = εzz
-
-    # Fourth row
-    matrix[3, 6] = 2 * εyz
-
-    # Fifth row
-    matrix[4, 7] = 2 * εxz
-
-    # Sixth row
-    matrix[5, 8] = 2 * εxy
-
-    return matrix
-
-
-def trigonal_symmetry(strains: torch.Tensor) -> torch.Tensor:
-    """Generate equation matrix for trigonal crystal symmetry.
-
-    Constructs the stress-strain relationship matrix for trigonal symmetry,
-    which has 7 independent elastic constants: C11, C12, C13, C14, C15, C33, C44.
-    Matrix construction follows the standard form for trigonal symmetry.
-
-    Args:
-        strains: Tensor of shape (6,) containing strain components
-            [εxx, εyy, εzz, εyz, εxz, εxy]
-
-    Returns:
-        torch.Tensor: Matrix of shape (6, 7) where columns correspond to
-            coefficients for C11, C12, C13, C14, C15, C33, C44
-
-    Notes:
-        The resulting matrix M has the form:
-        ⎡ εxx    εyy    εzz       2εyz        2εxz      0      0    ⎤
-        ⎢ εyy    εxx    εzz      -2εyz       -2εxz      0      0    ⎥
-        ⎢ 0      0      εxx+εyy   0           0         εzz    0    ⎥
-        ⎢ 0      0      0         εxx-εyy    -2εxy      0      2εyz ⎥
-        ⎢ 0      0      0         2εxy        εxx-εyy   0      2εxz ⎥
-        ⎣ εxy   -εxy    0         2εxz       -2εyz      0      0    ⎦
-    """
-    if not isinstance(strains, torch.Tensor):
-        strains = torch.tensor(strains)
-
-    if strains.shape != (6,):
-        raise ValueError("Strains tensor must have shape (6,)")
-
-    # Unpack strain components
-    εxx, εyy, εzz, εyz, εxz, εxy = strains.unbind()
-
-    # Create the matrix using torch.zeros for proper device/dtype handling
-    matrix = torch.zeros((6, 7), dtype=strains.dtype, device=strains.device)
-
-    # First row
-    matrix[0, 0] = εxx
-    matrix[0, 1] = εyy
-    matrix[0, 2] = εzz
-    matrix[0, 3] = 2 * εyz
-    matrix[0, 4] = 2 * εxz
-
-    # Second row
-    matrix[1, 0] = εyy
-    matrix[1, 1] = εxx
-    matrix[1, 2] = εzz
-    matrix[1, 3] = -2 * εyz
-    matrix[1, 4] = -2 * εxz
-
-    # Third row
-    matrix[2, 2] = εxx + εyy
-    matrix[2, 5] = εzz
-
-    # Fourth row
-    matrix[3, 3] = εxx - εyy
-    matrix[3, 4] = -2 * εxy
-    matrix[3, 6] = 2 * εyz
-
-    # Fifth row
-    matrix[4, 3] = 2 * εxy
-    matrix[4, 4] = εxx - εyy
-    matrix[4, 6] = 2 * εxz
-
-    # Sixth row
-    matrix[5, 0] = εxy
-    matrix[5, 1] = -εxy
-    matrix[5, 3] = 2 * εxz
-    matrix[5, 4] = -2 * εyz
-
-    return matrix
-
-
-def hexagonal_symmetry(strains: torch.Tensor) -> torch.Tensor:
-    """Generate equation matrix for hexagonal crystal symmetry.
-
-    Constructs the stress-strain relationship matrix for hexagonal symmetry,
-    which has 5 independent elastic constants: C11, C33, C12, C13, C44.
-    Note: C66 = (C11-C12)/2 is dependent.
-
-    Args:
-        strains: Tensor of shape (6,) containing strain components
-            [εxx, εyy, εzz, εyz, εxz, εxy]
-
-    Returns:
-        torch.Tensor: Matrix of shape (6, 5) where columns correspond to
-            coefficients for C11, C33, C12, C13, C44
-
-    Notes:
-        The resulting matrix M has the form:
-        ⎡ εxx    εyy    εzz      0     0   ⎤
-        ⎢ εyy    εxx    εzz      0     0   ⎥
-        ⎢ 0      0      εxx+εyy  εzz   0   ⎥
-        ⎢ 0      0      0        0     2εyz⎥
-        ⎢ 0      0      0        0     2εxz⎥
-        ⎣ εxy   -εxy    0        0     0   ⎦
-    """
-    if not isinstance(strains, torch.Tensor):
-        strains = torch.tensor(strains)
-
-    if strains.shape != (6,):
-        raise ValueError("Strains tensor must have shape (6,)")
-
-    # Unpack strain components
-    εxx, εyy, εzz, εyz, εxz, εxy = strains.unbind()
-
-    # Create the matrix using torch.zeros for proper device/dtype handling
-    matrix = torch.zeros((6, 5), dtype=strains.dtype, device=strains.device)
-
-    # First row
-    matrix[0, 0] = εxx
-    matrix[0, 1] = εyy
-    matrix[0, 2] = εzz
-
-    # Second row
-    matrix[1, 0] = εyy
-    matrix[1, 1] = εxx
-    matrix[1, 2] = εzz
-
-    # Third row
-    matrix[2, 2] = εxx + εyy
-    matrix[2, 3] = εzz
-
-    # Fourth and fifth rows
-    matrix[3, 4] = 2 * εyz
-    matrix[4, 4] = 2 * εxz
-
-    # Sixth row
-    matrix[5, 0] = εxy
-    matrix[5, 1] = -εxy
-
-    return matrix
-
-
-def monoclinic_symmetry(strains: torch.Tensor) -> torch.Tensor:
-    """Generate equation matrix for monoclinic crystal symmetry.
-
-    Constructs the stress-strain relationship matrix for monoclinic symmetry,
-    which has 13 independent elastic constants: C11, C12, C13, C15, C22, C23, C25,
-    C33, C35, C44, C46, C55, C66.
-
-    Args:
-        strains: Tensor of shape (6,) containing strain components
-            [εxx, εyy, εzz, εyz, εxz, εxy]
-
-    Returns:
-        torch.Tensor: Matrix of shape (6, 13) where columns correspond to
-            coefficients for the 13 independent constants in order:
-            [C11, C12, C13, C15, C22, C23, C25, C33, C35, C44, C46, C55, C66]
-
-    Notes:
-        For monoclinic symmetry with unique axis b (y), the matrix has the form:
-        ⎡ εxx  εyy  εzz  2εxz  0    0    0    0    0    0    0    0    0  ⎤
-        ⎢ 0    εxx  0    0     εyy  εzz  2εxz 0    0    0    0    0    0  ⎥
-        ⎢ 0    0    εxx  0     0    εyy  0    εzz  2εxz 0    0    0    0  ⎥
-        ⎢ 0    0    0    0     0    0    0    0    0    2εyz 2εxy 0    0  ⎥
-        ⎢ 0    0    0    εxx   0    0    εyy  0    εzz  0    0    2εxz 0  ⎥
-        ⎣ 0    0    0    0     0    0    0    0    0    0    2εyz 0    2εxy⎦
-    """
-    if not isinstance(strains, torch.Tensor):
-        strains = torch.tensor(strains)
-
-    if strains.shape != (6,):
-        raise ValueError("Strains tensor must have shape (6,)")
-
-    # Unpack strain components
-    εxx, εyy, εzz, εyz, εxz, εxy = strains.unbind()
-
-    # Create the matrix using torch.zeros for proper device/dtype handling
-    matrix = torch.zeros((6, 13), dtype=strains.dtype, device=strains.device)
-
-    # First row
-    matrix[0, 0] = εxx
-    matrix[0, 1] = εyy
-    matrix[0, 2] = εzz
-    matrix[0, 3] = 2 * εxz
-
-    # Second row
-    matrix[1, 1] = εxx
-    matrix[1, 4] = εyy
-    matrix[1, 5] = εzz
-    matrix[1, 6] = 2 * εxz
-
-    # Third row
-    matrix[2, 2] = εxx
-    matrix[2, 5] = εyy
-    matrix[2, 7] = εzz
-    matrix[2, 8] = 2 * εxz
-
-    # Fourth row
-    matrix[3, 9] = 2 * εyz
-    matrix[3, 10] = 2 * εxy
-
-    # Fifth row
-    matrix[4, 3] = εxx
-    matrix[4, 6] = εyy
-    matrix[4, 8] = εzz
-    matrix[4, 11] = 2 * εxz
-
-    # Sixth row
-    matrix[5, 10] = 2 * εyz
-    matrix[5, 12] = 2 * εxy
-
-    return matrix
-
-
-def triclinic_symmetry(strains: torch.Tensor) -> torch.Tensor:
-    """Generate equation matrix for triclinic crystal symmetry.
-
-    Constructs the stress-strain relationship matrix for triclinic symmetry,
-    which has 21 independent elastic constants (the most general case).
-
-    Args:
-        strains: Tensor of shape (6,) containing strain components
-                [εxx, εyy, εzz, εyz, εxz, εxy]
-
-    Returns:
-        torch.Tensor: Matrix of shape (6, 21) where columns correspond to
-                     all possible elastic constants in order:
-                     [C11, C12, C13, C14, C15, C16,
-                          C22, C23, C24, C25, C26,
-                              C33, C34, C35, C36,
-                                  C44, C45, C46,
-                                      C55, C56,
-                                          C66]
-    """
-    if not isinstance(strains, torch.Tensor):
-        strains = torch.tensor(strains)
-
-    if strains.shape != (6,):
-        raise ValueError("Strains tensor must have shape (6,)")
-
-    # Unpack strain components
-    εxx, εyy, εzz, εyz, εxz, εxy = strains.unbind()
-
-    # Create the matrix using torch.zeros for proper device/dtype handling
-    matrix = torch.zeros((6, 21), dtype=strains.dtype, device=strains.device)
-
-    # First row
-    matrix[0, 0] = εxx
-    matrix[0, 1] = εyy
-    matrix[0, 2] = εzz
-    matrix[0, 3] = 2 * εyz
-    matrix[0, 4] = 2 * εxz
-    matrix[0, 5] = 2 * εxy
-
-    # Second row
-    matrix[1, 1] = εxx
-    matrix[1, 6] = εyy
-    matrix[1, 7] = εzz
-    matrix[1, 8] = 2 * εyz
-    matrix[1, 9] = 2 * εxz
-    matrix[1, 10] = 2 * εxy
-
-    # Third row
-    matrix[2, 2] = εxx
-    matrix[2, 7] = εyy
-    matrix[2, 11] = εzz
-    matrix[2, 12] = 2 * εyz
-    matrix[2, 13] = 2 * εxz
-    matrix[2, 14] = 2 * εxy
-
-    # Fourth row
-    matrix[3, 3] = εxx
-    matrix[3, 8] = εyy
-    matrix[3, 12] = εzz
-    matrix[3, 15] = 2 * εyz
-    matrix[3, 16] = 2 * εxz
-    matrix[3, 17] = 2 * εxy
-
-    # Fifth row
-    matrix[4, 4] = εxx
-    matrix[4, 9] = εyy
-    matrix[4, 13] = εzz
-    matrix[4, 16] = 2 * εyz
-    matrix[4, 18] = 2 * εxz
-    matrix[4, 19] = 2 * εxy
-
-    # Sixth row
-    matrix[5, 5] = εxx
-    matrix[5, 10] = εyy
-    matrix[5, 14] = εzz
-    matrix[5, 17] = 2 * εyz
-    matrix[5, 19] = 2 * εxz
-    matrix[5, 20] = 2 * εxy
-
-    return matrix
+    engineering_strain = torch.cat([strains[:3], 2 * strains[3:]])
+    n_constants = _DEFORMATION_RULES[bravais_type].n_constants
+    unit_coeffs = torch.eye(n_constants, dtype=strains.dtype, device=strains.device)
+    columns = [
+        get_elastic_tensor_from_coeffs(coeffs, bravais_type) @ engineering_strain
+        for coeffs in unit_coeffs
+    ]
+    return torch.stack(columns, dim=1)
+
+
+# Strain axes to deform and number of independent elastic constants of each system
+_DEFORMATION_RULES: dict[BravaisType, DeformationRule] = {
+    BravaisType.CUBIC: DeformationRule([0, 3], 3),
+    BravaisType.HEXAGONAL: DeformationRule([0, 2, 3, 5], 5),
+    BravaisType.TRIGONAL: DeformationRule([0, 1, 2, 3, 4, 5], 7),
+    BravaisType.TETRAGONAL: DeformationRule([0, 2, 3, 5], 7),
+    BravaisType.ORTHORHOMBIC: DeformationRule([0, 1, 2, 3, 4, 5], 9),
+    BravaisType.MONOCLINIC: DeformationRule([0, 1, 2, 3, 4, 5], 13),
+    BravaisType.TRICLINIC: DeformationRule([0, 1, 2, 3, 4, 5], 21),
+}
+
+
+# Voigt index -> (row, col) of the 3x3 tensor: xx, yy, zz, yz, xz, xy
+_VOIGT_PAIRS = ((0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1))
 
 
 def get_cart_deformed_cell(state: SimState, axis: int = 0, size: float = 1.0) -> SimState:
@@ -653,18 +225,9 @@ def get_cart_deformed_cell(state: SimState, axis: int = 0, size: float = 1.0) ->
     if positions.shape[-1] != 3:
         raise ValueError("Positions must have shape (n_atoms, 3)")
 
-    # Create identity matrix for transformation
+    row, col = _VOIGT_PAIRS[axis]
     L = torch.eye(3, dtype=state.dtype, device=state.device)
-
-    # Apply deformation based on axis
-    if axis < 3:
-        L[axis, axis] += size
-    elif axis == 3:
-        L[1, 2] += size  # yz shear
-    elif axis == 4:
-        L[0, 2] += size  # xz shear
-    else:  # axis == 5
-        L[0, 1] += size  # xy shear
+    L[row, col] += size
 
     frac_coords = torch.matmul(positions, torch.linalg.inv(row_vector_cell))
     new_cell = torch.matmul(row_vector_cell, L)
@@ -708,57 +271,18 @@ def get_elementary_deformations(
             0,1,2: x,y,z cartesian deformations
             3,4,5: yz,xz,xy shear deformations
     """
-    # Deformation rules for different Bravais lattices
-    # Each tuple contains (allowed_axes, symmetry_handler_function)
-    deformation_rules: dict[BravaisType, DeformationRule] = {
-        BravaisType.CUBIC: DeformationRule([0, 3], regular_symmetry),
-        BravaisType.HEXAGONAL: DeformationRule([0, 2, 3, 5], hexagonal_symmetry),
-        BravaisType.TRIGONAL: DeformationRule([0, 1, 2, 3, 4, 5], trigonal_symmetry),
-        BravaisType.TETRAGONAL: DeformationRule([0, 2, 3, 5], tetragonal_symmetry),
-        BravaisType.ORTHORHOMBIC: DeformationRule(
-            [0, 1, 2, 3, 4, 5], orthorhombic_symmetry
-        ),
-        BravaisType.MONOCLINIC: DeformationRule([0, 1, 2, 3, 4, 5], monoclinic_symmetry),
-        BravaisType.TRICLINIC: DeformationRule([0, 1, 2, 3, 4, 5], triclinic_symmetry),
-    }
-
-    # Get deformation rules for this Bravais lattice (default to triclinic if None)
-    if bravais_type is None:
-        bravais_type = BravaisType.TRICLINIC
-    rule = deformation_rules[bravais_type]
-    allowed_axes = rule.axes
-
-    # Generate deformed structures
+    axes = _DEFORMATION_RULES[bravais_type or BravaisType.TRICLINIC].axes
     deformed_states = []
-    device, dtype = state.device, state.dtype
-
-    for axis in allowed_axes:
-        if axis < 3:  # Normal strain
-            # Generate symmetric strains around zero
-            strains = torch.linspace(
-                -max_strain_normal,
-                max_strain_normal,
-                n_deform,
-                device=device,
-                dtype=dtype,
-            )
-        else:  # Shear strain
-            # Generate symmetric strains around zero
-            strains = torch.linspace(
-                -max_strain_shear,
-                max_strain_shear,
-                n_deform,
-                device=device,
-                dtype=dtype,
-            )
-
-        # Skip zero strain
-        strains = strains[strains != 0]
-
-        for strain in strains:
-            deformed = get_cart_deformed_cell(state=state, axis=axis, size=strain)
-            deformed_states.append(deformed)
-
+    for axis in axes:
+        max_strain = max_strain_normal if axis < 3 else max_strain_shear
+        # Symmetric strains around zero, skipping zero strain
+        strains = torch.linspace(
+            -max_strain, max_strain, n_deform, device=state.device, dtype=state.dtype
+        )
+        deformed_states += [
+            get_cart_deformed_cell(state=state, axis=axis, size=strain)
+            for strain in strains[strains != 0]
+        ]
     return deformed_states
 
 
@@ -791,39 +315,15 @@ def get_strain(
         - ε[4] = εxz = u[2,0]
         - ε[5] = εxy = u[1,0]
     """
-    dtype, device = deformed_state.dtype, deformed_state.device
-    if not isinstance(deformed_state, SimState):
-        raise TypeError("deformed_state must be an SimState")
-
-    # Use deformed state as reference if none provided
     if reference_state is None:
         reference_state = deformed_state
-
-    # Get cell matrices
     deformed_cell = deformed_state.row_vector_cell.squeeze()
     reference_cell = reference_state.row_vector_cell.squeeze()
 
-    # Calculate displacement gradient tensor: u = M^(-1)ΔM
-    cell_difference = deformed_cell - reference_cell
-    reference_inverse = torch.linalg.inv(reference_cell)
-    u = torch.matmul(reference_inverse, cell_difference)
-
-    # Compute symmetric strain tensor: ε = (u + u^T)/2
-    strain = (u + u.mT) / 2
-
-    # Convert to Voigt notation
-    return torch.tensor(
-        [
-            strain[0, 0],  # εxx
-            strain[1, 1],  # εyy
-            strain[2, 2],  # εzz
-            strain[2, 1],  # εyz
-            strain[2, 0],  # εxz
-            strain[1, 0],  # εxy
-        ],
-        device=device,
-        dtype=dtype,
-    )
+    # Displacement gradient u = M^(-1)ΔM, symmetrized to ε = (u + u^T)/2 by the
+    # conversion to Voigt notation
+    u = torch.linalg.inv(reference_cell) @ (deformed_cell - reference_cell)
+    return full_3x3_to_voigt_6_stress(u)
 
 
 def voigt_6_to_full_3x3_stress(stress_voigt: torch.Tensor) -> torch.Tensor:
@@ -836,23 +336,8 @@ def voigt_6_to_full_3x3_stress(stress_voigt: torch.Tensor) -> torch.Tensor:
     Returns:
         torch.Tensor: Of shape (..., 3, 3) containing the full stress matrix
     """
-    device = stress_voigt.device
-    dtype = stress_voigt.dtype
-
-    # Initialize 3x3 stress tensor
-    stress = torch.zeros((*stress_voigt.shape[:-1], 3, 3), device=device, dtype=dtype)
-
-    # Fill diagonal elements
-    stress[..., 0, 0] = stress_voigt[..., 0]  # σxx
-    stress[..., 1, 1] = stress_voigt[..., 1]  # σyy
-    stress[..., 2, 2] = stress_voigt[..., 2]  # σzz
-
-    # Fill off-diagonal elements (symmetric)
-    stress[..., 2, 1] = stress[..., 1, 2] = stress_voigt[..., 3]  # σyz
-    stress[..., 2, 0] = stress[..., 0, 2] = stress_voigt[..., 4]  # σxz
-    stress[..., 1, 0] = stress[..., 0, 1] = stress_voigt[..., 5]  # σxy
-
-    return stress
+    voigt_idx = torch.tensor([[0, 5, 4], [5, 1, 3], [4, 3, 2]])  # of each (row, col)
+    return stress_voigt[..., voigt_idx.to(stress_voigt.device)]
 
 
 def full_3x3_to_voigt_6_stress(stress: torch.Tensor) -> torch.Tensor:
@@ -865,24 +350,9 @@ def full_3x3_to_voigt_6_stress(stress: torch.Tensor) -> torch.Tensor:
         torch.Tensor: 6-component stress vector [σxx, σyy, σzz, σyz, σxz, σxy]
                      following Voigt notation
     """
-    device = stress.device
-    dtype = stress.dtype
-
-    # Ensure the tensor is symmetric
-    stress = (stress + stress.mT) / 2
-
-    # Create the Voigt vector while preserving batch dimensions
-    return torch.stack(
-        [
-            stress[..., 0, 0],  # σxx
-            stress[..., 1, 1],  # σyy
-            stress[..., 2, 2],  # σzz
-            stress[..., 2, 1],  # σyz
-            stress[..., 2, 0],  # σxz
-            stress[..., 1, 0],  # σxy
-        ],
-        dim=-1,
-    ).to(device=device, dtype=dtype)
+    stress = (stress + stress.mT) / 2  # ensure the tensor is symmetric
+    rows, cols = zip(*_VOIGT_PAIRS, strict=True)
+    return stress[..., rows, cols]
 
 
 def get_elastic_coeffs(
@@ -902,7 +372,8 @@ def get_elastic_coeffs(
         deformed_states: List of deformed SimStates with calculated stresses
         stresses: Tensor of shape (n_states, 6) containing stress components for each
                  state
-        base_pressure: Reference pressure of the base state
+        base_pressure: Reference pressure of the base state, -tr(sigma) / 3, positive
+            under compression
         bravais_type (BravaisType): Crystal system. Defaults to Triclinic (lowest
             symmetry).
 
@@ -922,85 +393,39 @@ def get_elastic_coeffs(
 
         Stress and strain are related by: σᵢ = Σⱼ Cᵢⱼ εⱼ
     """
-    # Deformation rules for different Bravais lattices
-    deformation_rules: dict[BravaisType, DeformationRule] = {
-        BravaisType.CUBIC: DeformationRule([0, 3], regular_symmetry),
-        BravaisType.HEXAGONAL: DeformationRule([0, 2, 3, 5], hexagonal_symmetry),
-        BravaisType.TRIGONAL: DeformationRule([0, 2, 3, 4, 5], trigonal_symmetry),
-        BravaisType.TETRAGONAL: DeformationRule([0, 2, 3, 4, 5], tetragonal_symmetry),
-        BravaisType.ORTHORHOMBIC: DeformationRule(
-            [0, 1, 2, 3, 4, 5], orthorhombic_symmetry
-        ),
-        BravaisType.MONOCLINIC: DeformationRule([0, 1, 2, 3, 4, 5], monoclinic_symmetry),
-        BravaisType.TRICLINIC: DeformationRule([0, 1, 2, 3, 4, 5], triclinic_symmetry),
-    }
+    strains = [
+        get_strain(deformed, reference_state=state) for deformed in deformed_states
+    ]
 
-    # Get symmetry handler for this Bravais lattice
-    rule = deformation_rules[bravais_type]
-    symmetry_handler = rule.symmetry_handler
+    # Remove the ambient stress, -P on the diagonal, so that stresses are relative to
+    # the reference state
+    corrected_stresses = stresses.clone()
+    corrected_stresses[:, :3] += base_pressure
 
-    # Calculate strains for all deformed states
-    strains = []
-    for deformed in deformed_states:
-        strain = get_strain(deformed, reference_state=state)
-        strains.append(strain)
-
-    # Remove ambient pressure from stresses
-    p_correction = torch.tensor(
-        [base_pressure] * 3 + [0] * 3, device=stresses.device, dtype=stresses.dtype
-    )
-    corrected_stresses = stresses - p_correction
-
-    # Build equation matrix using symmetry
-    eq_matrices = [symmetry_handler(strain) for strain in strains]
-    eq_matrix = torch.stack(eq_matrices)
-
-    # Reshape for least squares solving
-    eq_matrix = eq_matrix.reshape(-1, eq_matrix.shape[-1])
+    # Stack the equation matrices of all deformations into one least squares problem
+    eq_matrix = torch.cat([_equation_matrix(strain, bravais_type) for strain in strains])
     stress_vector = corrected_stresses.reshape(-1)
-
-    # Solve least squares problem
     Bij, residuals, rank, singular_values = torch.linalg.lstsq(eq_matrix, stress_vector)
 
-    # Calculate elastic constants with pressure correction
+    # Calculate elastic constants with pressure correction. Each vector follows the
+    # column order of the equation matrix: -p for C11, C22, C33, C44, C55 and C66,
+    # +p for C12, C13 and C23, and 0 for every other constant.
     p = base_pressure
     pressure_corrections = {
         BravaisType.CUBIC: torch.tensor([-p, p, -p]),
-        BravaisType.HEXAGONAL: torch.tensor([-p, -p, p, p, -p]),
-        BravaisType.TRIGONAL: torch.tensor([-p, -p, p, p, p, p, -p]),
-        BravaisType.TETRAGONAL: torch.tensor([-p, -p, p, p, -p, -p, -p]),
-        BravaisType.ORTHORHOMBIC: torch.tensor([-p, -p, -p, p, p, p, -p, -p, -p]),
+        BravaisType.HEXAGONAL: torch.tensor([-p, p, p, -p, -p]),
+        BravaisType.TRIGONAL: torch.tensor([-p, p, p, 0, 0, -p, -p]),
+        BravaisType.TETRAGONAL: torch.tensor([-p, p, p, 0, -p, -p, -p]),
+        BravaisType.ORTHORHOMBIC: torch.tensor([-p, p, p, -p, p, -p, -p, -p, -p]),
         BravaisType.MONOCLINIC: torch.tensor(
-            [-p, -p, -p, p, p, p, -p, -p, -p, p, p, p, p]
+            [-p, p, p, 0, -p, p, 0, -p, 0, -p, 0, -p, -p]
         ),
+        # rows C11-C16, C22-C26, C33-C36, C44-C46, C55-C56, C66
         BravaisType.TRICLINIC: torch.tensor(
-            [
-                -p,
-                p,
-                p,
-                p,
-                p,
-                p,  # C11-C16
-                -p,
-                p,
-                p,
-                p,
-                p,  # C22-C26
-                -p,
-                p,
-                p,
-                p,  # C33-C36
-                -p,
-                p,
-                p,  # C44-C46
-                -p,
-                p,  # C55-C56
-                -p,  # C66
-            ]
+            [-p, p, p, 0, 0, 0, -p, p, 0, 0, 0, -p, 0, 0, 0, -p, 0, 0, -p, 0, -p]
         ),
     }
 
-    # Apply pressure correction for the specific symmetry
     Cij = Bij - pressure_corrections[bravais_type].to(Bij.device)
 
     return Cij, (Bij, residuals, rank, singular_values)
@@ -1026,14 +451,13 @@ def get_elastic_tensor_from_coeffs(  # noqa: C901, PLR0915
         The number of independent constants varies by symmetry:
         - Cubic: 3 (C11, C12, C44)
         - Hexagonal: 5 (C11, C12, C13, C33, C44)
-        - Trigonal: 6 (C11, C12, C13, C14, C33, C44)
+        - Trigonal: 7 (C11, C12, C13, C14, C15, C33, C44)
         - Tetragonal: 7 (C11, C12, C13, C16, C33, C44, C66)
-        - Orthorhombic: 9 (C11, C22, C33, C12, C13, C23, C44, C55, C66)
-        - Monoclinic: 13 constants (C11, C22, C33, C12, C13, C23, C44, C55,
-            C66, C15, C25, C35, C46)
+        - Orthorhombic: 9 (C11, C12, C13, C22, C23, C33, C44, C55, C66)
+        - Monoclinic: 13 constants (C11, C12, C13, C15, C22, C23, C25, C33,
+            C35, C44, C46, C55, C66)
         - Triclinic: 21 constants
     """
-    # Initialize full tensor
     C = torch.zeros((6, 6), dtype=Cij.dtype, device=Cij.device)
 
     if bravais_type == BravaisType.TRICLINIC:
@@ -1042,7 +466,6 @@ def get_elastic_tensor_from_coeffs(  # noqa: C901, PLR0915
                 f"Triclinic symmetry requires 21 independent constants, "
                 f"but got {len(Cij)}"
             )
-        C = torch.zeros((6, 6), dtype=Cij.dtype, device=Cij.device)
         idx = 0
         for i in range(6):
             for j in range(i, 6):
@@ -1132,9 +555,10 @@ def calculate_elastic_tensor(
     Returns:
         torch.Tensor: Elastic tensor
     """
-    device, dtype = state.device, state.dtype
+    require_full_pbc(state, "Elastic tensor calculation")
+    if not model.compute_stress:
+        raise ValueError("Model must compute stress for elastic tensor calculation")
 
-    # Calculate deformations for the bravais type
     deformations = get_elementary_deformations(
         state,
         n_deform=n_deform,
@@ -1142,39 +566,32 @@ def calculate_elastic_tensor(
         max_strain_shear=max_strain_shear,
         bravais_type=bravais_type,
     )
-
-    # Calculate stresses for deformations using static runner
     ref_pressure = -torch.trace(state.stress.squeeze()) / 3
 
-    # Validate that model computes stress
-    if not model.compute_stress:
-        raise ValueError("Model must compute stress for elastic tensor calculation")
-
-    # Concatenate deformations into single multi-system state
-    concatenated_deformations = ts.concatenate_states(deformations)
-
-    # Run static calculations on all deformations
+    # Stresses of all deformations from one batched static calculation
     properties_list = ts.static(
-        system=concatenated_deformations,
+        system=ts.concatenate_states(deformations),
         model=model,
         autobatcher=autobatcher,
         pbar=pbar,
     )
+    # static runs on the model's device and dtype, the fit on the state's
+    stresses = torch.stack(
+        [
+            full_3x3_to_voigt_6_stress(props["stress"].squeeze())
+            for props in properties_list
+        ]
+    ).to(device=state.device, dtype=state.dtype)
 
-    # Extract stresses from results
-    stresses = torch.zeros((len(deformations), 6), device=device, dtype=dtype)
-    for def_idx, props in enumerate(properties_list):
-        stress_3x3 = props["stress"].squeeze()
-        stresses[def_idx] = full_3x3_to_voigt_6_stress(stress_3x3)
-
-    # Calculate elastic tensor
     C_ij, _residuals = get_elastic_coeffs(
         state, deformations, stresses, ref_pressure, bravais_type
     )
     return get_elastic_tensor_from_coeffs(C_ij, bravais_type)
 
 
-def calculate_elastic_moduli(C: torch.Tensor) -> tuple[float, float, float, float]:
+def calculate_elastic_moduli(
+    C: torch.Tensor | np.ndarray,
+) -> tuple[float, float, float, float]:
     """Calculate elastic moduli from the elastic tensor.
 
     Args:
@@ -1187,17 +604,12 @@ def calculate_elastic_moduli(C: torch.Tensor) -> tuple[float, float, float, floa
             - Poisson's ratio (v_VRH), dimensionless
             - Pugh's ratio (K_VRH/G_VRH), dimensionless
     """
-    # Ensure we're working with a tensor
-    if not isinstance(C, torch.Tensor):
-        C = torch.tensor(C)
-
-    # Components of the elastic tensor
+    C = torch.as_tensor(C)
     C11, C22, C33 = C[0, 0], C[1, 1], C[2, 2]
     C12, C23, C31 = C[0, 1], C[1, 2], C[2, 0]
     C44, C55, C66 = C[3, 3], C[4, 4], C[5, 5]
 
-    # Calculate compliance tensor
-    S = torch.linalg.inv(C)
+    S = torch.linalg.inv(C)  # compliance tensor
     S11, S22, S33 = S[0, 0], S[1, 1], S[2, 2]
     S12, S23, S31 = S[0, 1], S[1, 2], S[2, 0]
     S44, S55, S66 = S[3, 3], S[4, 4], S[5, 5]
@@ -1210,20 +622,8 @@ def calculate_elastic_moduli(C: torch.Tensor) -> tuple[float, float, float, floa
     K_R = 1 / ((S11 + S22 + S33) + 2 * (S12 + S23 + S31))
     G_R = 15 / (4 * (S11 + S22 + S33) - 4 * (S12 + S23 + S31) + 3 * (S44 + S55 + S66))
 
-    # Voigt-Reuss-Hill averaging
+    # Voigt-Reuss-Hill averages
     K_VRH = (K_V + K_R) / 2
     G_VRH = (G_V + G_R) / 2
-
-    # Poisson's ratio (VRH)
     v_VRH = (3 * K_VRH - 2 * G_VRH) / (6 * K_VRH + 2 * G_VRH)
-
-    # Pugh's ratio (VRH)
-    pugh_ratio_VRH = K_VRH / G_VRH
-
-    # Convert to Python floats for the return values
-    return (
-        float(K_VRH.item()),
-        float(G_VRH.item()),
-        float(v_VRH.item()),
-        float(pugh_ratio_VRH.item()),
-    )
+    return K_VRH.item(), G_VRH.item(), v_VRH.item(), (K_VRH / G_VRH).item()

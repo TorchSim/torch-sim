@@ -27,7 +27,7 @@ equivalent to the ASE `.traj` file format or the classical MD `.dcd` file format
 `TrajectoryReporter` builds on `TorchSimTrajectory` to make it easier to record
 simulation data. It provides a high-level interface for saving states at regular
 intervals, calculating and saving properties during simulation, and handling
-multi-batch simulations.
+batches of several systems.
 
 We'll start with the low-level interface to understand the fundamentals.
 """
@@ -116,8 +116,8 @@ with ts.TorchSimTrajectory("random_state.h5", mode="w") as traj:
 """
 ### Reading Trajectory Data
 
-Once we've written a trajectory, we can get the raw arrays, a SimState object, or
-convert the state to an atoms or ase.Atoms object.
+Once we've written a trajectory, we can get the raw arrays, or read any frame as a
+SimState, an ASE Atoms object or a pymatgen Structure.
 """
 
 # %% Open for reading
@@ -126,13 +126,13 @@ with ts.TorchSimTrajectory("random_state.h5", mode="r") as traj:
     positions = traj.get_array("positions")
     steps = traj.get_steps("positions")
 
-    # Get a SimState object from the first cell
+    # Get a SimState object from the first frame
     state = traj.get_state(0)
 
-    # Get ase atoms from the second cell
+    # Get ase atoms from the third frame
     atoms = traj.get_atoms(2)
 
-    # get pymatgen structure from the last cell
+    # get pymatgen structure from the last frame
     structure = traj.get_structure(-1)
 
     # write ase trajectory
@@ -147,7 +147,7 @@ While TorchSimTrajectory is powerful, it is low-level and requires too much
 code to do the things that are most common in atomistic simulation. To bridge the gap
 TorchSim provides the TrajectoryReporter, which makes it easier to save states at
 regular intervals, calculate and save properties during simulation, and handle
-multi-batch simulations.
+batches of several systems.
 
 ### Basic State Saving
 
@@ -157,18 +157,18 @@ Let's start with the simplest use case - saving states periodically:
 # %% Initialize a basic reporter
 reporter = ts.TrajectoryReporter(
     filenames="reported_traj.h5",
-    state_frequency=5,  # Save full state every 100 steps
+    state_frequency=5,  # Save full state every 5 steps
 )
 
-# Run a simple simulation
+# Run a simple "simulation" that reports the same state every step
 for step in range(50):
-    # Report the state
     reporter.report(state, step + 1)
-
 
 # under the hood, the reporter is using TorchSimTrajectory
 traj = reporter.trajectories[0]
 print(traj)
+
+reporter.close()
 
 
 # %% [markdown]
@@ -206,8 +206,12 @@ from torch_sim.models.interface import ModelInterface
 
 # Define some property calculators
 def calculate_com(state: ts.SimState) -> torch.Tensor:
-    """Calculate center of mass - only needs state"""
-    return torch.mean(state.positions * state.masses.unsqueeze(1), dim=0)
+    """Calculate each system's center of mass - only needs state"""
+    weighted = torch.zeros(state.n_systems, 3, dtype=state.dtype, device=state.device)
+    weighted.index_add_(0, state.system_idx, state.positions * state.masses[:, None])
+    total_mass = torch.zeros(state.n_systems, dtype=state.dtype, device=state.device)
+    total_mass.index_add_(0, state.system_idx, state.masses)
+    return weighted / total_mass[:, None]  # one row per system
 
 
 def calculate_energy(state: ts.SimState, model: ModelInterface) -> torch.Tensor:
@@ -218,17 +222,15 @@ def calculate_energy(state: ts.SimState, model: ModelInterface) -> torch.Tensor:
 # Create a reporter with property calculators
 reporter = ts.TrajectoryReporter(
     filenames="traj_with_props.h5",
-    state_frequency=50,  # Save full state every 100 steps
+    state_frequency=50,  # Save full state every 50 steps
     prop_calculators={
         10: {"center_of_mass": calculate_com},
         20: {"energy": calculate_energy},
     },
 )
 
-# Initialize a model for energy calculation
-lj_model = LennardJonesModel(device=state.device, dtype=state.positions.dtype)
+lj_model = LennardJonesModel(device=state.device, dtype=state.dtype)
 
-# Run simulation with property calculation
 for step in range(100):
     reporter.report(state, step + 1, model=lj_model)
 
@@ -240,7 +242,6 @@ reporter.close()
 
 # %% [markdown]
 """
-
 We can see that the center of mass is saved 10 times, the energy 5 times, and the state
 twice, as we expect from the reporting frequency.
 
@@ -250,7 +251,7 @@ The TrajectoryReporter also accepts `state_kwargs` that are passed to the
 `TorchSimTrajectory.write_state` method, allowing us to save velocities, forces,
 and other properties that might be part of the SimState. Note that velocities and
 forces are not attributes of the base SimState but are attributes of the MDState,
-which it inherits from.
+which inherits from it.
 
 We can also save metadata about the simulation, which will be saved in the HDF5 file
 and can be accessed later.
@@ -273,16 +274,18 @@ reporter = ts.TrajectoryReporter(
 traj = reporter.trajectories[0]
 print(traj.metadata)
 
+reporter.close()
+
 
 # %% [markdown]
 """
-### Multi-Batch Simulations
+### Batched Simulations
 
 When simulating multiple systems simultaneously, the reporter can split the data across
 multiple trajectory files:
 """
 
-# %% Create a double-batch simulation state
+# %% Create a 5-system batched state
 multi_state = ts.concatenate_states([state.clone() for _ in range(5)])
 
 # Create a reporter with multiple files
@@ -302,7 +305,7 @@ reporter.close()
 
 # %% [markdown]
 """
-### Closing the Reporter
+### Calculating Properties Without Files
 
 This is a bit of a niche use case, but we should mention that the reporter
 can also run the prop calculators without writing to a trajectory file.
@@ -319,16 +322,14 @@ reporter = ts.TrajectoryReporter(
     },
 )
 
-# Report state and properties
 props = reporter.report(state, 0, lj_model)
-print(f"We calculated the following properties: {[list(prop)[0] for prop in props]}")
+print(f"We calculated the following properties: {[list(prop) for prop in props]}")
 
 reporter.close()
 
 
 # %% [markdown]
 """
-
 ## Conclusion
 
 TorchSim's complementary interfaces `TorchSimTrajectory` and `TrajectoryReporter`

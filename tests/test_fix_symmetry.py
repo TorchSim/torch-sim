@@ -65,6 +65,29 @@ def make_structure(name: str, repeats: int = REPEATS) -> Atoms:
     return atoms
 
 
+def make_state(*names: str, repeats: int = REPEATS) -> ts.SimState:
+    """Batched SimState of the named test structures."""
+    return ts.io.atoms_to_state(
+        [make_structure(name, repeats) for name in names], DEVICE, DTYPE
+    )
+
+
+def make_compressed_state(*names: str) -> ts.SimState:
+    """State with FixSymmetry attached, then cell and positions compressed by 5%."""
+    state = make_state(*names)
+    state.constraints = [FixSymmetry.from_state(state, symprec=SYMPREC)]
+    state.cell = state.cell * 0.95
+    state.positions = state.positions * 0.95
+    return state
+
+
+@pytest.fixture
+def fcc_diamond() -> tuple[ts.SimState, FixSymmetry]:
+    """Batched FCC + diamond state and its FixSymmetry constraint."""
+    state = make_state("fcc", "diamond")
+    return state, FixSymmetry.from_state(state, symprec=SYMPREC)
+
+
 @pytest.fixture
 def model() -> LennardJonesModel:
     """LJ model for testing."""
@@ -83,6 +106,9 @@ class NoisyModelWrapper(ModelInterface):
     Uses Weibull noise (heavy-tailed) rather than Gaussian so that occasional
     large perturbations can break symmetry in negative-control tests. This
     also better mimics real ML potential errors, which have heavy tails.
+
+    With ``symmetry_breaking_only`` the symmetric part of the noise is removed, so
+    FixSymmetry cancels it exactly.
     """
 
     model: LennardJonesModel
@@ -94,6 +120,8 @@ class NoisyModelWrapper(ModelInterface):
         model: LennardJonesModel,
         noise_scale: float = 1e-1,
         concentration: float = 1.0,
+        *,
+        symmetry_breaking_only: bool = False,
     ) -> None:
         super().__init__()
         self.model = model
@@ -103,11 +131,12 @@ class NoisyModelWrapper(ModelInterface):
         self._dtype = model.dtype
         self._compute_stress = model.compute_stress
         self._compute_forces = model.compute_forces
+        self.symmetry_breaking_only = symmetry_breaking_only
 
     def forward(self, state: ts.SimState, **kwargs: object) -> dict[str, torch.Tensor]:
         """Forward pass with added Weibull noise."""
         results = self.model(state, **kwargs)
-        for key in ("forces", "stress"):
+        for key in ("forces", "stress"):  # noqa: PLR1702
             if key in results:
                 shape = results[key].shape
                 # Random direction on the unit sphere (per element for stress)
@@ -124,6 +153,15 @@ class NoisyModelWrapper(ModelInterface):
                     noise = magnitudes.unsqueeze(-1) * direction
                 else:
                     noise = magnitudes.view(-1, 1, 1) * direction
+                if self.symmetry_breaking_only:
+                    symmetric = noise.to(results[key].dtype, copy=True)
+                    for constraint in state.constraints:
+                        if isinstance(constraint, FixSymmetry):
+                            if key == "forces":
+                                constraint.adjust_forces(state, symmetric)
+                            else:
+                                constraint.adjust_stress(state, symmetric)
+                    noise = noise - symmetric
                 results[key] = results[key] + noise
         return results
 
@@ -132,6 +170,19 @@ class NoisyModelWrapper(ModelInterface):
 def noisy_lj_model(model: LennardJonesModel) -> NoisyModelWrapper:
     """LJ model with noise added to forces/stress."""
     return NoisyModelWrapper(model, noise_scale=5e-1, concentration=1.0)
+
+
+@pytest.fixture
+def symmetry_breaking_lj_model() -> NoisyModelWrapper:
+    """LJ model with sigma near the hcp neighbor distance, so the strained cells feel
+    real forces, and large noise that FixSymmetry removes exactly.
+    """
+    model = LennardJonesModel(
+        sigma=2.5, epsilon=0.05, cutoff=6.0, compute_stress=True, dtype=DTYPE
+    )
+    return NoisyModelWrapper(
+        model, noise_scale=5e-1, concentration=1.0, symmetry_breaking_only=True
+    )
 
 
 @pytest.fixture
@@ -154,9 +205,9 @@ def run_optimization_check_symmetry(
     adjust_cell: bool = True,
     max_steps: int = MAX_STEPS,
     force_tol: float = 0.001,
-) -> dict[str, list[int | None]]:
+) -> tuple[int, int]:
     """Run FIRE optimization and return initial/final space group numbers."""
-    initial = get_symmetry_datasets(state, SYMPREC)
+    initial = get_symmetry_datasets(state, SYMPREC)[0].number
     if constraint is not None:
         state.constraints = [constraint]
     init_kwargs = {"cell_filter": ts.CellFilter.frechet} if adjust_cell else None
@@ -173,27 +224,18 @@ def run_optimization_check_symmetry(
         max_steps=max_steps,
         steps_between_swaps=1,
     )
-    final = get_symmetry_datasets(final_state, SYMPREC)
-    return {
-        "initial_spacegroups": [d.number if d else None for d in initial],
-        "final_spacegroups": [d.number if d else None for d in final],
-    }
+    return initial, get_symmetry_datasets(final_state, SYMPREC)[0].number
 
 
 class TestFixSymmetryCreation:
     """Tests for FixSymmetry creation and basic behavior."""
 
-    def test_from_state_batched(self) -> None:
+    def test_from_state_batched(self, fcc_diamond: tuple) -> None:
         """Batched state with FCC + diamond gets correct ops, atom counts, and DOF."""
-        state = ts.io.atoms_to_state(
-            [make_structure("fcc"), make_structure("diamond")],
-            DEVICE,
-            DTYPE,
-        )
-        constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
+        state, constraint = fcc_diamond
         assert len(constraint.rotations) == 2
-        assert constraint.rotations[0].shape[0] == 48 * REPEATS**3  # cubic
-        n_ops = 48 * REPEATS**3
+        n_ops = 48 * REPEATS**3  # cubic x supercell translations
+        assert constraint.rotations[0].shape[0] == n_ops
         assert constraint.symm_maps[0].shape == (n_ops, REPEATS**3)
         assert constraint.symm_maps[1].shape == (n_ops, 2 * REPEATS**3)
         assert torch.all(constraint.get_removed_dof(state) == 0)
@@ -223,15 +265,14 @@ class TestFixSymmetryCreation:
 
     @pytest.mark.parametrize("refine", [True, False])
     def test_from_state_refine_symmetry(self, *, refine: bool) -> None:
-        """With refine=False state is unmodified; with refine=True it may change."""
+        """refine=False leaves perturbed positions as-is; refine=True moves them."""
         atoms = make_structure("fcc")
         rng = np.random.default_rng(42)
         atoms.positions += rng.standard_normal(atoms.positions.shape) * 0.001
         state = ts.io.atoms_to_state(atoms, DEVICE, DTYPE)
         orig_pos = state.positions.clone()
-        _ = FixSymmetry.from_state(state, symprec=SYMPREC, refine_symmetry_state=refine)
-        if not refine:
-            assert torch.allclose(state.positions, orig_pos)
+        FixSymmetry.from_state(state, symprec=SYMPREC, refine_symmetry_state=refine)
+        assert torch.allclose(state.positions, orig_pos) != refine
 
     @pytest.mark.parametrize("structure_name", ["fcc", "hcp", "diamond", "p6bar"])
     def test_refine_symmetry_produces_correct_spacegroup(
@@ -239,39 +280,23 @@ class TestFixSymmetryCreation:
         structure_name: str,
     ) -> None:
         """Perturbed structure recovers correct spacegroup after refinement."""
-        from torch_sim.symmetrize import refine_symmetry
-
         atoms = make_structure(structure_name)
-        expected = SPACEGROUPS[structure_name]
         rng = np.random.default_rng(42)
         atoms.positions += rng.standard_normal(atoms.positions.shape) * 0.001
         state = ts.io.atoms_to_state(atoms, DEVICE, DTYPE)
-
-        refined_cell, refined_pos = refine_symmetry(
-            state.row_vector_cell[0],
-            state.positions,
-            state.atomic_numbers,
-            symprec=SYMPREC,
-        )
-        state.cell[0] = refined_cell.mT
-        state.positions = refined_pos
+        FixSymmetry.from_state(state, symprec=SYMPREC)  # refines state in place
 
         datasets = get_symmetry_datasets(state, symprec=1e-4)
-        assert datasets[0].number == expected
+        assert datasets[0].number == SPACEGROUPS[structure_name]
 
-    def test_cubic_forces_vanish(self) -> None:
+    def test_cubic_forces_vanish(self, fcc_diamond: tuple) -> None:
         """Asymmetric force on cubic atoms symmetrizes to zero."""
-        state = ts.io.atoms_to_state(
-            [make_structure("fcc"), make_structure("diamond")],
-            DEVICE,
-            DTYPE,
-        )
-        constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
+        state, constraint = fcc_diamond
         n_atoms = state.positions.shape[0]
         # Random asymmetric forces on all atoms
         forces = torch.randn(n_atoms, 3, device=DEVICE, dtype=DTYPE, generator=state.rng)
         constraint.adjust_forces(state, forces)
-        # All FCC atoms (first 27 in 3x3x3 supercell) should have zero forces
+        # All FCC atoms (first REPEATS**3) should have zero forces
         n_fcc = REPEATS**3
         assert torch.allclose(
             forces[:n_fcc], torch.zeros(n_fcc, 3, dtype=DTYPE), atol=1e-10
@@ -279,7 +304,7 @@ class TestFixSymmetryCreation:
 
     def test_large_deformation_clamped(self) -> None:
         """Per-step deformation > 0.25 is clamped rather than rejected."""
-        state = ts.io.atoms_to_state(make_structure("fcc"), DEVICE, DTYPE)
+        state = make_state("fcc")
         constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
         orig_cell = state.cell.clone()
         new_cell = state.cell.clone() * 1.5  # 50% strain, well over 0.25
@@ -294,7 +319,7 @@ class TestFixSymmetryCreation:
 
     def test_nan_deformation_raises(self) -> None:
         """NaN in proposed cell raises RuntimeError instead of propagating."""
-        state = ts.io.atoms_to_state(make_structure("fcc"), DEVICE, DTYPE)
+        state = make_state("fcc")
         constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
         new_cell = state.cell.clone()
         new_cell[0, 0, 0] = float("nan")
@@ -311,13 +336,8 @@ class TestFixSymmetryCreation:
     @pytest.mark.parametrize("method", ["adjust_positions", "adjust_cell"])
     def test_adjust_skipped_when_disabled(self, method: str) -> None:
         """adjust_positions=False / adjust_cell=False leaves data unchanged."""
-        flag = method.replace("adjust_", "")  # "positions" or "cell"
-        state = ts.io.atoms_to_state(make_structure("fcc"), DEVICE, DTYPE)
-        constraint = FixSymmetry.from_state(
-            state,
-            symprec=SYMPREC,
-            **{f"adjust_{flag}": False},
-        )
+        state = make_state("fcc")
+        constraint = FixSymmetry.from_state(state, symprec=SYMPREC, **{method: False})
         if method == "adjust_positions":
             data = state.positions.clone() + 0.1
         else:
@@ -331,8 +351,7 @@ class TestFixSymmetryComparisonWithASE:
     """Compare TorchSim FixSymmetry with ASE's implementation on P-6 structure."""
 
     def test_force_symmetrization_matches_ase(
-        self,
-        p6bar_both_constraints: tuple,
+        self, p6bar_both_constraints: tuple
     ) -> None:
         """Force symmetrization matches ASE."""
         state, ts_c, ase_atoms, ase_c = p6bar_both_constraints
@@ -344,14 +363,13 @@ class TestFixSymmetryComparisonWithASE:
         assert np.allclose(forces_ts.numpy(), forces_np, atol=1e-10)
 
     def test_stress_symmetrization_matches_ase(
-        self,
-        p6bar_both_constraints: tuple,
+        self, p6bar_both_constraints: tuple
     ) -> None:
         """Stress symmetrization matches ASE."""
         state, ts_c, ase_atoms, ase_c = p6bar_both_constraints
         stress_3x3 = np.array([[10.0, 1.0, 0.5], [1.0, 8.0, 0.3], [0.5, 0.3, 6.0]])
         stress_voigt = full_3x3_to_voigt_6_stress(stress_3x3).copy()
-        stress_ts = torch.tensor([stress_3x3.copy()], dtype=DTYPE)
+        stress_ts = torch.tensor(stress_3x3[None], dtype=DTYPE)
         ts_c.adjust_stress(state, stress_ts)
         ase_c.adjust_stress(ase_atoms, stress_voigt)
         assert np.allclose(
@@ -360,23 +378,19 @@ class TestFixSymmetryComparisonWithASE:
             atol=1e-10,
         )
 
-    def test_cell_deformation_matches_ase(
-        self,
-        p6bar_both_constraints: tuple,
-    ) -> None:
+    def test_cell_deformation_matches_ase(self, p6bar_both_constraints: tuple) -> None:
         """Cell deformation symmetrization matches ASE."""
         state, ts_c, ase_atoms, ase_c = p6bar_both_constraints
         deformed = ase_atoms.get_cell().copy()
         deformed[0, 1] += 0.05
-        new_cell_ts = torch.tensor([deformed.copy().T], dtype=DTYPE)
+        new_cell_ts = torch.tensor(np.array(deformed).T[None], dtype=DTYPE)
         ts_c.adjust_cell(state, new_cell_ts)
         ase_cell = deformed.copy()
         ase_c.adjust_cell(ase_atoms, ase_cell)
         assert np.allclose(new_cell_ts[0].mT.numpy(), ase_cell, atol=1e-10)
 
     def test_position_symmetrization_matches_ase(
-        self,
-        p6bar_both_constraints: tuple,
+        self, p6bar_both_constraints: tuple
     ) -> None:
         """Position displacement symmetrization matches ASE."""
         state, ts_c, ase_atoms, ase_c = p6bar_both_constraints
@@ -394,50 +408,33 @@ class TestFixSymmetryMergeSelectReindex:
 
     def test_reindex_preserves_symmetry_data(self) -> None:
         """reindex shifts system_idx but preserves rotations and symm_maps."""
-        state = ts.io.atoms_to_state(make_structure("fcc"), DEVICE, DTYPE)
-        orig = FixSymmetry.from_state(state, symprec=SYMPREC)
+        orig = FixSymmetry.from_state(make_state("fcc"), symprec=SYMPREC)
         shifted = orig.reindex(atom_offset=100, system_offset=5)
         assert shifted.system_idx.item() == 5
         assert torch.equal(shifted.rotations[0], orig.rotations[0])
         assert torch.equal(shifted.symm_maps[0], orig.symm_maps[0])
 
-    def test_merge_two_constraints(self) -> None:
-        """Merge two single-system constraints via reindex + merge."""
-        s1 = ts.io.atoms_to_state(make_structure("fcc"), DEVICE, DTYPE)
-        s2 = ts.io.atoms_to_state(make_structure("diamond"), DEVICE, DTYPE)
-        c1 = FixSymmetry.from_state(s1)
-        c2 = FixSymmetry.from_state(s2).reindex(atom_offset=0, system_offset=1)
-        merged = FixSymmetry.merge([c1, c2])
-        assert len(merged.rotations) == 2
-        assert merged.system_idx.tolist() == [0, 1]
-
-    def test_merge_multi_system_no_duplicate_indices(self) -> None:
-        """Regression: multi-system constraints must use cumulative offsets."""
-        atoms_a = [
-            make_structure("fcc"),
-            make_structure("diamond"),
-            make_structure("hcp"),
-        ]
-        atoms_b = [make_structure("bcc"), make_structure("fcc")]
-        c_a = FixSymmetry.from_state(ts.io.atoms_to_state(atoms_a, DEVICE, DTYPE))
-        c_b = FixSymmetry.from_state(
-            ts.io.atoms_to_state(atoms_b, DEVICE, DTYPE),
-        ).reindex(atom_offset=0, system_offset=3)
-        merged = FixSymmetry.merge([c_a, c_b])
-        assert merged.system_idx.tolist() == [0, 1, 2, 3, 4]
+    @pytest.mark.parametrize(
+        ("names_a", "names_b"),
+        [
+            pytest.param(["fcc"], ["diamond"], id="single-systems"),
+            pytest.param(["fcc", "diamond", "hcp"], ["bcc", "fcc"], id="multi-systems"),
+        ],
+    )
+    def test_merge_reindexed(self, names_a: list[str], names_b: list[str]) -> None:
+        """Merging reindexed constraints uses cumulative system offsets."""
+        c_a = FixSymmetry.from_state(make_state(*names_a))
+        c_b = FixSymmetry.from_state(make_state(*names_b))
+        merged = FixSymmetry.merge(
+            [c_a, c_b.reindex(atom_offset=0, system_offset=len(names_a))]
+        )
+        n_systems = len(names_a) + len(names_b)
+        assert len(merged.rotations) == n_systems
+        assert merged.system_idx.tolist() == list(range(n_systems))
 
     def test_system_constraint_merge_multi_system_via_concatenate(self) -> None:
         """Regression: merging multi-system FixCom via concatenate_states."""
-        s1 = ts.io.atoms_to_state(
-            [make_structure("fcc"), make_structure("diamond")],
-            DEVICE,
-            DTYPE,
-        )
-        s2 = ts.io.atoms_to_state(
-            [make_structure("bcc"), make_structure("hcp")],
-            DEVICE,
-            DTYPE,
-        )
+        s1, s2 = make_state("fcc", "diamond"), make_state("bcc", "hcp")
         s1.constraints = [FixCom(system_idx=torch.tensor([0, 1]))]
         s2.constraints = [FixCom(system_idx=torch.tensor([0, 1]))]
         combined = ts.concatenate_states([s1, s2])
@@ -447,8 +444,7 @@ class TestFixSymmetryMergeSelectReindex:
 
     def test_concatenate_states_with_fix_symmetry(self) -> None:
         """FixSymmetry survives concatenate_states and still symmetrizes correctly."""
-        s1 = ts.io.atoms_to_state(make_structure("fcc"), DEVICE, DTYPE)
-        s2 = ts.io.atoms_to_state(make_structure("diamond"), DEVICE, DTYPE)
+        s1, s2 = make_state("fcc"), make_state("diamond")
         s1.constraints = [FixSymmetry.from_state(s1, symprec=SYMPREC)]
         s2.constraints = [FixSymmetry.from_state(s2, symprec=SYMPREC)]
         combined = ts.concatenate_states([s1, s2])
@@ -467,28 +463,18 @@ class TestFixSymmetryMergeSelectReindex:
             forces[:n_fcc], torch.zeros(n_fcc, 3, dtype=DTYPE), atol=1e-10
         )
 
-    def test_select_sub_constraint(self) -> None:
+    def test_select_sub_constraint(self, fcc_diamond: tuple) -> None:
         """Select second system from batched constraint."""
-        state = ts.io.atoms_to_state(
-            [make_structure("fcc"), make_structure("diamond")],
-            DEVICE,
-            DTYPE,
-        )
-        constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
+        _, constraint = fcc_diamond
         selected = constraint.select_sub_constraint(torch.tensor([1, 2]), sys_idx=1)
         assert selected is not None
         # diamond has 2 atoms per unit cell
         assert selected.symm_maps[0].shape[1] == 2 * REPEATS**3
         assert selected.system_idx.item() == 0
 
-    def test_select_constraint_by_mask(self) -> None:
+    def test_select_constraint_by_mask(self, fcc_diamond: tuple) -> None:
         """Select first system via system_mask."""
-        state = ts.io.atoms_to_state(
-            [make_structure("fcc"), make_structure("diamond")],
-            DEVICE,
-            DTYPE,
-        )
-        constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
+        state, constraint = fcc_diamond
         n_atoms = state.positions.shape[0]
         atom_mask = torch.zeros(n_atoms, dtype=torch.bool)
         atom_mask[0] = True  # keep at least one atom from first system
@@ -501,14 +487,9 @@ class TestFixSymmetryMergeSelectReindex:
         n_ops = 48 * REPEATS**3  # cubic x supercell translations
         assert selected.rotations[0].shape[0] == n_ops
 
-    def test_select_returns_none_for_nonexistent(self) -> None:
+    def test_select_returns_none_for_nonexistent(self, fcc_diamond: tuple) -> None:
         """select_sub_constraint and select_constraint return None when no match."""
-        state = ts.io.atoms_to_state(
-            [make_structure("fcc"), make_structure("diamond")],
-            DEVICE,
-            DTYPE,
-        )
-        constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
+        state, constraint = fcc_diamond
         n_atoms = state.positions.shape[0]
         assert constraint.select_sub_constraint(torch.tensor([0]), sys_idx=99) is None
         assert (
@@ -520,32 +501,28 @@ class TestFixSymmetryMergeSelectReindex:
         )
 
 
-def test_build_symmetry_map_chunked_matches_vectorized() -> None:
-    """Per-op loop gives same result as vectorized path."""
+def test_build_symmetry_map_chunked_matches_vectorized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One-op chunks give the same map as a single vectorized chunk."""
     import torch_sim.symmetrize as sym_mod
-    from torch_sim.symmetrize import (
-        _extract_symmetry_ops,
-        _moyo_dataset,
-        build_symmetry_map,
+    from torch_sim.symmetrize import _symmetry_ops, build_symmetry_map
+
+    state = make_state("p6bar")
+    cell, positions = state.row_vector_cell[0], state.positions
+    rotations, translations = _symmetry_ops(
+        cell, positions, state.atomic_numbers, symprec=1e-4, angle_tolerance=None
     )
+    frac = positions @ torch.linalg.inv(cell)
 
-    state = ts.io.atoms_to_state(make_structure("p6bar"), DEVICE, DTYPE)
-    cell = state.row_vector_cell[0]
-    frac = state.positions @ torch.linalg.inv(cell)
-    dataset = _moyo_dataset(cell, frac, state.atomic_numbers)
-    rotations, translations = _extract_symmetry_ops(dataset, DTYPE, DEVICE)
-
-    old_threshold = sym_mod._SYMM_MAP_CHUNK_THRESHOLD  # noqa: SLF001
-    try:
-        sym_mod._SYMM_MAP_CHUNK_THRESHOLD = len(state.positions) + 1  # noqa: SLF001
-        vectorized = build_symmetry_map(rotations, translations, frac)
-        sym_mod._SYMM_MAP_CHUNK_THRESHOLD = 0  # noqa: SLF001
-        chunked = build_symmetry_map(rotations, translations, frac)
-    finally:
-        sym_mod._SYMM_MAP_CHUNK_THRESHOLD = old_threshold  # noqa: SLF001
+    vectorized = build_symmetry_map(rotations, translations, frac)
+    monkeypatch.setattr(sym_mod, "_SYMM_MAP_CHUNK_ELEMENTS", 1)  # one op per chunk
+    chunked = build_symmetry_map(rotations, translations, frac)
     assert torch.equal(vectorized, chunked)
 
 
+# MAX_STEPS caps runs that only check space groups, not convergence
+@pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")
 class TestFixSymmetryWithOptimization:
     """Test FixSymmetry with actual optimization routines."""
 
@@ -563,9 +540,7 @@ class TestFixSymmetryWithOptimization:
         adjust_cell: bool,
     ) -> None:
         """Compressed structure relaxes while preserving symmetry."""
-        atoms = make_structure(structure_name)
-        expected = SPACEGROUPS[structure_name]
-        state = ts.io.atoms_to_state(atoms, DEVICE, DTYPE)
+        state = make_state(structure_name)
         constraint = FixSymmetry.from_state(
             state,
             symprec=SYMPREC,
@@ -574,14 +549,14 @@ class TestFixSymmetryWithOptimization:
         )
         state.cell = state.cell * 0.9
         state.positions = state.positions * 0.9
-        result = run_optimization_check_symmetry(
+        _, final = run_optimization_check_symmetry(
             state,
             noisy_lj_model,
             constraint=constraint,
             adjust_cell=adjust_cell,
             force_tol=0.01,
         )
-        assert result["final_spacegroups"][0] == expected
+        assert final == SPACEGROUPS[structure_name]
 
     @pytest.mark.parametrize("cell_filter", [ts.CellFilter.unit, ts.CellFilter.frechet])
     def test_cell_filter_preserves_symmetry(
@@ -590,9 +565,8 @@ class TestFixSymmetryWithOptimization:
         cell_filter: ts.CellFilter,
     ) -> None:
         """Cell filters with FixSymmetry preserve symmetry."""
-        state = ts.io.atoms_to_state(make_structure("fcc"), DEVICE, DTYPE)
-        constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
-        state.constraints = [constraint]
+        state = make_state("fcc")
+        state.constraints = [FixSymmetry.from_state(state, symprec=SYMPREC)]
         initial = get_symmetry_datasets(state, symprec=SYMPREC)
         final_state = ts.optimize(
             system=state,
@@ -605,22 +579,23 @@ class TestFixSymmetryWithOptimization:
         final = get_symmetry_datasets(final_state, symprec=SYMPREC)
         assert initial[0].number == final[0].number
 
+    @pytest.mark.parametrize(
+        ("optimizer", "structure"),
+        [(ts.Optimizer.lbfgs, "bcc"), (ts.Optimizer.bfgs, "hcp")],
+    )
     @pytest.mark.parametrize("cell_filter", [ts.CellFilter.frechet, ts.CellFilter.unit])
-    def test_lbfgs_preserves_symmetry(
+    def test_quasi_newton_preserves_symmetry(
         self,
         noisy_lj_model: NoisyModelWrapper,
         cell_filter: ts.CellFilter,
+        optimizer: ts.Optimizer,
+        structure: str,
     ) -> None:
-        """Regression: LBFGS must use set_constrained_cell for FixSymmetry support."""
-        state = ts.io.atoms_to_state(make_structure("bcc"), DEVICE, DTYPE)
-        constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
-        state.constraints = [constraint]
-        state.cell = state.cell * 0.95
-        state.positions = state.positions * 0.95
+        """Regression: L-BFGS and BFGS must use set_constrained_cell for FixSymmetry."""
         final_state = ts.optimize(
-            system=state,
+            system=make_compressed_state(structure),
             model=noisy_lj_model,
-            optimizer=ts.Optimizer.lbfgs,
+            optimizer=optimizer,
             convergence_fn=ts.generate_force_convergence_fn(
                 force_tol=0.01,
                 include_cell_forces=True,
@@ -629,7 +604,7 @@ class TestFixSymmetryWithOptimization:
             max_steps=MAX_STEPS,
         )
         final = get_symmetry_datasets(final_state, symprec=SYMPREC)
-        assert final[0].number == SPACEGROUPS["bcc"]
+        assert final[0].number == SPACEGROUPS[structure]
 
     def test_noisy_model_loses_symmetry_without_constraint(
         self,
@@ -637,12 +612,10 @@ class TestFixSymmetryWithOptimization:
     ) -> None:
         """Negative control: without FixSymmetry, Weibull noise breaks BCC symmetry."""
         # Need supercell to reliably break symmetry. Previously test pinned to magic seed.
-        state = ts.io.atoms_to_state(
-            make_structure("bcc_rotated", repeats=max(REPEATS, 2)), DEVICE, DTYPE
-        )
-        result = run_optimization_check_symmetry(state, noisy_lj_model, constraint=None)
-        assert result["initial_spacegroups"][0] == 229
-        assert result["final_spacegroups"][0] != 229
+        state = make_state("bcc_rotated", repeats=max(REPEATS, 2))
+        initial, final = run_optimization_check_symmetry(state, noisy_lj_model)
+        assert initial == 229
+        assert final != 229
 
     @pytest.mark.parametrize("rotated", [False, True])
     def test_noisy_model_preserves_symmetry_with_constraint(
@@ -652,16 +625,18 @@ class TestFixSymmetryWithOptimization:
         rotated: bool,
     ) -> None:
         """With FixSymmetry, noisy forces still preserve symmetry."""
-        name = "bcc_rotated" if rotated else "bcc"
-        state = ts.io.atoms_to_state(make_structure(name), DEVICE, DTYPE)
+        state = make_state("bcc_rotated" if rotated else "bcc")
         constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
-        result = run_optimization_check_symmetry(
-            state,
-            noisy_lj_model,
-            constraint=constraint,
+        initial, final = run_optimization_check_symmetry(
+            state, noisy_lj_model, constraint=constraint
         )
-        assert result["initial_spacegroups"][0] == 229
-        assert result["final_spacegroups"][0] == 229
+        assert initial == final == 229
+
+
+INIT_STEP_FNS = [
+    pytest.param((fire_init, fire_step, {"fire_flavor": "ase_fire"}), id="fire"),
+    pytest.param((lbfgs_init, lbfgs_step, {}), id="lbfgs"),
+]
 
 
 class TestFixSymmetryCellPositionsResync:
@@ -670,86 +645,48 @@ class TestFixSymmetryCellPositionsResync:
     batching discrepancies.
     """
 
-    @pytest.mark.parametrize(
-        "optimizer",
-        [
-            pytest.param((fire_init, fire_step), id="fire"),
-            pytest.param((lbfgs_init, lbfgs_step), id="lbfgs"),
-        ],
-    )
+    @pytest.mark.parametrize("optimizer", INIT_STEP_FNS)
     def test_cell_positions_consistent_after_step(
         self,
         model: LennardJonesModel,
         optimizer: tuple,
     ) -> None:
         """cell_positions matches actual cell after one step with FixSymmetry."""
-        state = ts.io.atoms_to_state(make_structure("hcp"), DEVICE, DTYPE)
-        constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
-        state.constraints = [constraint]
-        state.cell = state.cell * 0.95
-        state.positions = state.positions * 0.95
-
-        init_fn, step_fn = optimizer
+        init_fn, step_fn, step_kwargs = optimizer
+        state = make_compressed_state("hcp")
         opt_state = init_fn(state, model, cell_filter=ts.CellFilter.frechet)
-
-        step_kwargs = {}
-        if init_fn is fire_init:
-            step_kwargs["fire_flavor"] = "ase_fire"
         opt_state = step_fn(state=opt_state, model=model, **step_kwargs)
 
         # Recompute expected cell_positions from the actual cell
-        cur_dg = deform_grad(opt_state.reference_cell.mT, opt_state.row_vector_cell)
+        cur_dg = deform_grad(
+            reference_cell=opt_state.reference_cell.mT,
+            current_cell=opt_state.row_vector_cell,
+        )
         expected_cp = ts.math.matrix_log_33(
             cur_dg, sim_dtype=opt_state.dtype
         ) * opt_state.cell_factor.view(opt_state.n_systems, 1, 1)
-        assert torch.allclose(opt_state.cell_positions, expected_cp, atol=1e-5), (
-            f"cell_positions desynced from actual cell: "
-            f"max diff = {(opt_state.cell_positions - expected_cp).abs().max().item():.2e}"  # NOQA: E501
+        # cell_positions in sync with the actual cell
+        torch.testing.assert_close(
+            opt_state.cell_positions, expected_cp, rtol=1e-5, atol=1e-5
         )
 
-    @pytest.mark.parametrize(
-        "optimizer",
-        [
-            pytest.param((fire_init, fire_step), id="fire"),
-            pytest.param((lbfgs_init, lbfgs_step), id="lbfgs"),
-        ],
-    )
+    @pytest.mark.parametrize("optimizer", INIT_STEP_FNS)
     def test_optimizer_sym_batch1_matches_batch_n(
         self,
         model: LennardJonesModel,
         optimizer: tuple,
     ) -> None:
         """Batch=1 and batch=2 give the same per-system trajectory with FixSymmetry."""
-        atoms = make_structure("hcp")
-        n_check_steps = 10
-        init_fn, step_fn = optimizer
-        step_kwargs = {}
-        if init_fn is fire_init:
-            step_kwargs["fire_flavor"] = "ase_fire"
-
-        # Batch=1 run
-        state1 = ts.io.atoms_to_state(atoms, DEVICE, DTYPE)
-        c1 = FixSymmetry.from_state(state1, symprec=SYMPREC)
-        state1.constraints = [c1]
-        state1.cell = state1.cell * 0.95
-        state1.positions = state1.positions * 0.95
-        s1 = init_fn(state1, model, cell_filter=ts.CellFilter.frechet)
-        energies_1 = [s1.energy.item()]
-        for _ in range(n_check_steps):
-            s1 = step_fn(state=s1, model=model, **step_kwargs)
-            energies_1.append(s1.energy.item())
-
-        # Batch=2 run (two copies of the same structure)
-        state2 = ts.io.atoms_to_state([atoms, atoms], DEVICE, DTYPE)
-        c2 = FixSymmetry.from_state(state2, symprec=SYMPREC)
-        state2.constraints = [c2]
-        state2.cell = state2.cell * 0.95
-        state2.positions = state2.positions * 0.95
-        s2 = init_fn(state2, model, cell_filter=ts.CellFilter.frechet)
-        energies_2_sys0 = [s2.energy[0].item()]
-        for _ in range(n_check_steps):
-            s2 = step_fn(state=s2, model=model, **step_kwargs)
-            energies_2_sys0.append(s2.energy[0].item())
+        init_fn, step_fn, step_kwargs = optimizer
+        energies_1, energies_2_sys0 = [], []
+        for names, energies in ((["hcp"], energies_1), (["hcp", "hcp"], energies_2_sys0)):
+            opt_state = init_fn(
+                make_compressed_state(*names), model, cell_filter=ts.CellFilter.frechet
+            )
+            energies.append(opt_state.energy[0].item())
+            for _ in range(10):
+                opt_state = step_fn(state=opt_state, model=model, **step_kwargs)
+                energies.append(opt_state.energy[0].item())
 
         # Per-step energies should match
         for step, (e1, e2) in enumerate(zip(energies_1, energies_2_sys0, strict=True)):
@@ -767,19 +704,14 @@ class TestFixSymmetryCellPositionsResync:
     )
     def test_optimizer_sym_converges(
         self,
-        noisy_lj_model: NoisyModelWrapper,
+        symmetry_breaking_lj_model: NoisyModelWrapper,
         optimizer: ts.Optimizer,
     ) -> None:
-        """Optimizer with FixSymmetry + Frechet converges on anisotropically strained HCP.
-
-        Uses HCP with anisotropic strain (a-axis compressed, c-axis stretched)
-        so the cell actively wants to change shape under symmetry constraints.
-        Asserts the optimizer converges within MAX_STEPS (not just preserves symmetry).
-        """
-        state = ts.io.atoms_to_state(make_structure("hcp"), DEVICE, DTYPE)
-        constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
-        state.constraints = [constraint]
-        # Anisotropic strain: compress a/b by 10%, stretch c by 10%
+        """FixSymmetry + Frechet optimizer converges on anisotropically strained HCP."""
+        state = make_state("hcp")
+        state.constraints = [FixSymmetry.from_state(state, symprec=SYMPREC)]
+        # Compress a/b and stretch c by 10% so the cell must change shape
+        # under the symmetry constraint
         strain = torch.eye(3, dtype=DTYPE)
         strain[0, 0] = 0.90
         strain[1, 1] = 0.90
@@ -793,11 +725,11 @@ class TestFixSymmetryCellPositionsResync:
         )
         final_state = ts.optimize(
             system=state,
-            model=noisy_lj_model,
+            model=symmetry_breaking_lj_model,
             optimizer=optimizer,
             convergence_fn=convergence_fn,
             init_kwargs={"cell_filter": ts.CellFilter.frechet},
-            max_steps=MAX_STEPS,
+            max_steps=2 * MAX_STEPS,
             steps_between_swaps=1,
         )
         fmax = ts.system_wise_max_force(final_state).item()

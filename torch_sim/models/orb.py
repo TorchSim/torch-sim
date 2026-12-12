@@ -7,11 +7,11 @@ References:
     - ORB Models Package: https://github.com/orbital-materials/orb-models
 """
 
-import traceback
-import warnings
 from typing import Any
 
 import torch
+
+from torch_sim.models.interface import _ImportFailedModel, _warn_import_failure
 
 
 try:
@@ -46,21 +46,15 @@ try:
                 self.model.xc_model if isinstance(self.model, D3SumModel) else self.model
             )
             heads = getattr(model, "heads", {})
-            no_direct_energy_head = "energy" not in heads
-            no_direct_force_head = "forces" not in heads
-            no_direct_stress_head = "stress" not in heads
             for prop in self.implemented_properties:
-                if prop == "free_energy" and no_direct_energy_head:
+                out_key = "energy" if prop == "free_energy" else prop
+                # skip energy, forces and stress when the model has no direct head
+                if prop in {"free_energy", "forces", "stress"} and out_key not in heads:
                     continue
-                if prop == "forces" and no_direct_force_head:
-                    continue
-                if prop == "stress" and no_direct_stress_head:
-                    continue
-                _prop = "energy" if prop == "free_energy" else prop
 
                 # Do not squeeze the output tensors in the case of single atom cells
                 # TODO: remove after https://github.com/orbital-materials/orb-models/pull/158
-                results[prop] = torch.atleast_1d(out[_prop])
+                results[prop] = torch.atleast_1d(out[out_key])
 
             # Rename certain keys for the conservative model
             if self.conservative:
@@ -93,28 +87,12 @@ try:
             }
 
 except ImportError as exc:
-    warnings.warn(f"Orb import failed: {traceback.format_exc()}", stacklevel=2)
+    _warn_import_failure("Orb")
 
-    from torch_sim.models.interface import ModelInterface
+    class OrbModel(_ImportFailedModel):
+        """Placeholder that raises the Orb ImportError when used."""
 
-    class OrbModel(ModelInterface):
-        """ORB model wrapper for torch-sim.
-
-        NOTE: This class is a placeholder when orb-models is not installed.
-        It raises an ImportError if accessed.
-        """
-
-        # Capture the original ImportError in a closure-safe default so the
-        # fallback always re-raises the real import failure, even when callers
-        # pass positional/keyword args (e.g. ``OrbModel(orb_ff, adapter, ...)``)
-        # that would otherwise shadow an ``err`` parameter.
-        def __init__(self, *_args: Any, _err: ImportError = exc, **_kwargs: Any) -> None:
-            """Dummy init that re-raises the original import failure."""
-            raise _err
-
-        def forward(self, *_args: Any, **_kwargs: Any) -> Any:
-            """Unreachable — __init__ always raises."""
-            raise NotImplementedError
+        import_error = exc
 
 
 __all__ = ["OrbModel"]

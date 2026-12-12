@@ -6,42 +6,72 @@ on:
     branches: [main]
   pull_request:
 
-# set GITHUB_TOKEN permissions to allow deployment to GitHub Pages
 permissions:
   contents: read
-  pages: write
-  id-token: write
+
+# superseded PR pushes cancel their runs; in-progress runs on main are never cancelled
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-docs:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install pandoc
-        run: sudo apt-get install pandoc
+        # from GitHub releases: the runner's apt mirror at times serves it at ~100 kB/s
+        run: |
+          curl -fsSL -o pandoc.tar.gz https://github.com/jgm/pandoc/releases/download/3.7.0.2/pandoc-3.7.0.2-linux-amd64.tar.gz
+          echo "8f8f67fdd540b6519326b0ac49d5c55c5d5d15e43920e80a086e02c8aff83268  pandoc.tar.gz" | sha256sum -c -
+          sudo tar xzf pandoc.tar.gz --strip-components 1 -C /usr/local && rm pandoc.tar.gz
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
+        id: python
         with:
           python-version: '3.12'
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v8.2.0
 
       - name: Install dependencies
+        id: install
+        # CPU-only torch as in test.yml: the default index adds ~3 GB of CUDA wheels
         run: |
-          uv pip install ".[test,docs]" --system
+          uv pip install "torch>=2.13" --index-url https://download.pytorch.org/whl/cpu --system
+          uv pip install ".[test,docs,mace]" seekpath --system
+          uv pip freeze --system > "$RUNNER_TEMP/packages.txt"
+          echo "packages=$(sha256sum < "$RUNNER_TEMP/packages.txt" | cut -c 1-16)" >> "$GITHUB_OUTPUT"
 
-      - name: Install extras for tutorial generation
-        run: uv pip install ".[mace]" --system
+      - name: Restore executed tutorials
+        id: tutorials
+        uses: actions/cache@v6
+        with:
+          path: docs/tutorials/*.ipynb
+          # No restore-keys: this job is the tutorials' only test, so their notebooks are
+          # reused only when the tutorials, the package, every installed version and this
+          # workflow are all unchanged.
+          key: tutorials-${{ runner.os }}-py${{ steps.python.outputs.python-version }}-${{ steps.install.outputs.packages }}-${{ hashFiles('examples/tutorials/**', 'torch_sim/**', 'pyproject.toml', '.github/workflows/docs.yml') }}
 
-      - name: Copy tutorials
+      - name: Execute tutorials
+        if: steps.tutorials.outputs.cache-hit != 'true'
         run: |
           cp -r examples/tutorials docs/
           jupytext --set-formats "py:percent,ipynb" docs/tutorials/*.py
           jupytext --set-kernel python3 docs/tutorials/*.py
-          jupytext --to notebook --execute docs/tutorials/*.py
+          # mace writes checkpoints straight to their cache path, so parallel notebooks
+          # could load a partial download: fetch the ones the tutorials use first
+          python -c "from mace.calculators.foundations_models import download_mace_mp_checkpoint as dl; dl('small'); dl('medium-mpa-0')"
+          # 4 notebooks at a time (one per vCPU), logging each one's run time. The slowest
+          # go first so that only short ones are left at the end; unlisted ones follow.
+          slowest=(diff_sim high_level_tutorial optimization_tutorial low_level_tutorial
+            dynamics_tutorial autobatching_tutorial workflows_tutorial hybrid_swap_tutorial)
+          { printf 'docs/tutorials/%s.py\n' "${slowest[@]}"; ls docs/tutorials/*.py; } |
+            awk '!seen[$0]++' | OMP_NUM_THREADS=1 xargs -P 4 -n 1 bash -c \
+            'start=$SECONDS; jupytext --to notebook --execute "$1" > /dev/null && echo "$((SECONDS - start))s $1"' _
           rm docs/tutorials/*.py
           rm docs/tutorials/*.h5*
           rm docs/tutorials/*.traj*
@@ -50,10 +80,10 @@ jobs:
         run: uv run docs/_static/draw_pkg_treemap.py
 
       - name: Build
-        run: sphinx-build docs docs_build
+        run: sphinx-build -j auto docs docs_build
 
       - name: Upload build artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: ./docs_build
 
@@ -63,8 +93,11 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     needs: build-docs
+    permissions:
+      pages: write
+      id-token: write
     runs-on: ubuntu-latest
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

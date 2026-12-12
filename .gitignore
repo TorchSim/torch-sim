@@ -21,7 +21,6 @@ docs/reference/torch_sim.*
 
 # ipynb files
 *.ipynb
-!docs/tutorials/integrator_tests_analysis.ipynb
 
 # ignore trajectory files
 *.h5
@@ -56,3 +55,5 @@ uv.lock
 
 # treemap html file
 docs/_static/torch-sim-pkg-treemap.html
+
+!tests/files/*.h5

@@ -1,75 +1,56 @@
 """Implementations of NVE integrators."""
 
-from typing import Any
-
-import torch
+from typing import Any, ClassVar
 
 from torch_sim.integrators.md import (
+    EnergyArg,
     MDState,
-    initialize_momenta,
-    momentum_step,
-    position_step,
+    TimeArg,
+    _init_md_state,
+    velocity_verlet_step,
 )
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState
+
+
+class NVEState(MDState):
+    """State for NVE dynamics, which conserve each system's total momentum.
+
+    Momenta are sampled without center-of-mass motion and velocity Verlet keeps it
+    at zero, so temperatures count 3N - 3 degrees of freedom like the deterministic
+    thermostats rather than 3N.
+    """
+
+    momentum_conserving: ClassVar[bool] = True
 
 
 def nve_init(
     state: SimState,
     model: ModelInterface,
     *,
-    kT: float | torch.Tensor,
+    kT: EnergyArg,
     **_kwargs: Any,
-) -> MDState:
-    """Initialize an NVE state from input data.
+) -> NVEState:
+    """Initialize an NVE state with the model's energy and forces.
 
-    Creates an initial state for NVE molecular dynamics by computing initial
-    energies and forces, and sampling momenta from a Maxwell-Boltzmann distribution
-    at the specified temperature.
-
-    To seed the RNG set ``state.rng = seed`` before calling.
+    Momenta are sampled from a Maxwell-Boltzmann distribution at ``kT`` unless
+    ``state`` already has them. To seed the RNG set ``state.rng = seed`` before
+    calling.
 
     Args:
-        model: Neural network model that computes energies and forces.
-            Must return a dict with 'energy' and 'forces' keys.
-        state: SimState containing positions, masses, cell, pbc, and other
-            required state variables
-        kT: Temperature in energy units for initializing momenta,
-            scalar or with shape [n_systems]
+        state: SimState with positions, masses, cell, pbc and other state variables
+        model: Model that computes energies and forces
+        kT: Temperature in energy units for the momenta, scalar or [n_systems]
 
     Returns:
-        MDState: Initialized state for NVE integration containing positions,
-            momenta, forces, energy, and other required attributes
-
-    Notes:
-        - Initial velocities sampled from Maxwell-Boltzmann distribution
-        - Time integration error scales as O(dt²)
+        NVEState: Initialized state with positions, momenta, forces and energy
     """
-    model_output = model(state)
-
-    momenta = getattr(state, "momenta", None)
-    if momenta is None:
-        momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT,
-            state.rng,
-        )
-
-    md_state = MDState.from_state(
-        state,
-        momenta=momenta,
-        energy=model_output["energy"],
-        forces=model_output["forces"],
-    )
-    md_state.store_model_extras(model_output)
-    return md_state
+    return _init_md_state(NVEState, state, model, kT)
 
 
-def nve_step(
-    state: MDState, model: ModelInterface, *, dt: float | torch.Tensor, **_kwargs: Any
-) -> MDState:
+def nve_step[T: MDState](
+    state: T, model: ModelInterface, *, dt: TimeArg, **_kwargs: Any
+) -> T:
     r"""Perform one complete NVE (microcanonical) integration step.
 
     Implements the velocity Verlet algorithm for NVE dynamics, which provides
@@ -100,27 +81,14 @@ def nve_step(
     :math:`\Delta t`      (timestep)              ``dt``
     ============================================  ============================
 
+    Symplectic, time-reversible and second-order accurate, O(dt²).
+
     Args:
-        model: Neural network model that computes energies and forces.
-            Must return a dict with 'energy' and 'forces' keys.
-        state: Current system state containing positions, momenta, forces
-        dt: Integration timestep, either scalar or shape [n_systems]
+        state: Current state with positions, momenta and forces
+        model: Model that computes energies and forces
+        dt: Integration timestep, scalar or [n_systems]
 
     Returns:
-        MDState: Updated state after one complete NVE step with new positions,
-            momenta, forces, and energy
-
-    Notes:
-        - Symplectic, time-reversible integrator of second order accuracy O(dt^2)
-        - Conserves energy in the absence of numerical errors
+        MDState: Updated state with new positions, momenta, forces and energy
     """
-    dt = torch.as_tensor(dt, device=state.device, dtype=state.dtype)
-    state = momentum_step(state, dt / 2)
-    state = position_step(state, dt)
-
-    model_output = model(state)
-    state.energy = model_output["energy"]
-    state.forces = model_output["forces"]
-    state.store_model_extras(model_output)
-
-    return momentum_step(state, dt / 2)
+    return velocity_verlet_step(state, dt, model)

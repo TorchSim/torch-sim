@@ -13,7 +13,7 @@ from collections.abc import Sequence
 
 import numpy as np
 import torch
-from pymatgen.core import Composition
+from pymatgen.core import Composition, Element, Species
 
 import torch_sim as ts
 from torch_sim import transforms
@@ -98,11 +98,13 @@ def get_diameter(composition: Composition) -> float:
         >>> comp = Composition("Fe2O3")
         >>> diameter = get_diameter(comp)  # Returns minimum Fe-O or O-O separation
         >>> print(f"{diameter:.2f}")
+        2.11
 
         >>> # Single-element example: Cu metal
         >>> comp = Composition("Cu")
         >>> diameter = get_diameter(comp)  # Returns 2 * metallic radius
         >>> print(f"{diameter:.2f}")
+        2.56
 
     Notes:
         - For multi-element systems, uses ionic radii to handle both metals and non-metals
@@ -110,31 +112,22 @@ def get_diameter(composition: Composition) -> float:
         - For single non-metals, prefers atomic radius but falls back to ionic if needed
         - All radii are obtained from pymatgen's element database
     """
-    # Handle multi-element compositions
-    if len(composition.elements) > 1:
-        # Get all possible pairs of ionic radii and find minimum sum
-        diameter = np.array(
-            list(
-                itertools.combinations(
-                    [e.average_ionic_radius for e in composition.elements], 2
-                )
+    elements = composition.elements
+    if len(elements) > 1:  # smallest sum of ionic radii of any pair of elements
+        return float(
+            min(
+                elem1.average_ionic_radius + elem2.average_ionic_radius
+                for elem1, elem2 in itertools.combinations(elements, 2)
             )
         )
-        diameter = float(min(diameter.sum(axis=1)))
-    # Handle single-element compositions
-    else:
-        elem = composition.elements[0]
-        if elem.is_metal:
-            # Use metallic radius for metals (better for metallic bonding)
-            diameter = float(elem.metallic_radius) * 2
-        else:
-            # For non-metals, prefer atomic radius but fall back to ionic
-            diameter = (
-                float(elem.atomic_radius) * 2
-                if elem.atomic_radius
-                else float(elem.average_ionic_radius) * 2
-            )
-    return diameter
+    return _single_element_diameter(elements[0])
+
+
+def _single_element_diameter(elem: Element | Species) -> float:
+    """Twice the metallic radius of a metal, else of the atomic (or ionic) radius."""
+    if elem.is_metal:
+        return float(elem.metallic_radius) * 2
+    return float(elem.atomic_radius or elem.average_ionic_radius) * 2
 
 
 def get_diameter_matrix(
@@ -170,40 +163,24 @@ def get_diameter_matrix(
         >>> comp = Composition("Fe2O3")
         >>> diameters = get_diameter_matrix(comp)
         >>> print(diameters)  # Shows Fe-Fe, Fe-O, and O-O separations
+        tensor([[2.5200, 2.0000],
+                [2.0000, 1.2000]])
     """
-    # Extract unique elements and create empty diameter matrix
     elements = composition.elements
-    n_elements = len(elements)
-    diameter_matrix = torch.zeros((n_elements, n_elements), dtype=dtype, device=device)
-
+    diameter_matrix = torch.zeros(
+        (len(elements), len(elements)), dtype=dtype, device=device
+    )
     for i, elem1 in enumerate(elements):
         for j, elem2 in enumerate(elements):
-            # Handle same-element pairs (diagonal elements)
             if i == j:
-                if elem1.is_metal:
-                    # For metals, use 2x metallic radius
-                    diameter = float(elem1.metallic_radius) * 2
-                else:
-                    # For non-metals, prefer atomic radius, fallback to ionic
-                    diameter = (
-                        float(elem1.atomic_radius) * 2
-                        if elem1.atomic_radius
-                        else float(elem1.average_ionic_radius) * 2
-                    )
-            # Handle different-element pairs (off-diagonal elements)
-            elif elem1.is_metal and elem2.is_metal:
-                # For metal-metal pairs, sum metallic radii
+                diameter = _single_element_diameter(elem1)
+            elif elem1.is_metal and elem2.is_metal:  # sum of metallic radii
                 diameter = float(elem1.metallic_radius + elem2.metallic_radius)
-            else:
-                # For other pairs, sum atomic (preferred) or ionic radii
+            else:  # sum of atomic (preferred) or ionic radii
                 radius1 = float(elem1.atomic_radius or elem1.average_ionic_radius)
                 radius2 = float(elem2.atomic_radius or elem2.average_ionic_radius)
                 diameter = radius1 + radius2
-
-            # Fill both symmetric positions in the matrix
             diameter_matrix[i, j] = diameter
-            diameter_matrix[j, i] = diameter
-
     return diameter_matrix
 
 
@@ -227,8 +204,8 @@ def random_packed_structure(
     Args:
         composition: A pymatgen Composition object specifying the atomic composition
             (e.g. Fe80B20). The numbers indicate actual atom counts.
-        cell: A 3x3 tensor defining the triclinic simulation box in Angstroms.
-            Does not need to be cubic.
+        cell: A 3x3 tensor with the lattice vectors of the triclinic simulation box
+            as columns, in Angstroms. Does not need to be cubic.
         seed: Random seed for reproducible structure generation. If None, uses
             random initialization.
         diameter: The minimum allowed interatomic distance. Atoms closer than this
@@ -243,17 +220,20 @@ def random_packed_structure(
         dtype: PyTorch data type for numerical precision.
 
     Returns:
-        FIREState: The optimized structure state containing positions, forces,
-            energies and a list of positions at each iteration.
+        The optimized FireState with positions, forces and energies, and a list of
+        the positions before each FIRE step.
+
+    Raises:
+        ValueError: If neither diameter nor auto_diameter is given.
 
     Notes:
-        - If both diameter and auto_diameter are None, no overlap minimization
-          is performed.
         - The overlap minimization uses a soft-sphere potential that creates
           repulsive forces between overlapping atoms.
         - The FIRE algorithm is used to minimize the potential energy and reduce
           overlaps.
     """
+    if diameter is None and not auto_diameter:
+        raise ValueError("random_packed_structure needs diameter or auto_diameter=True")
     # Extract number of atoms for each element from composition
     element_counts = [int(i) for i in composition.as_dict().values()]
 
@@ -273,7 +253,7 @@ def random_packed_structure(
     if diameter is not None:
         print("Reduce atom overlap using the soft_sphere potential")
         # Convert fractional to cartesian coordinates
-        positions_cart = torch.matmul(positions, cell)
+        positions_cart = positions @ cell.mT
 
         # Initialize soft sphere potential calculator
         model = SoftSphereModel(
@@ -284,7 +264,7 @@ def random_packed_structure(
         )
 
         # Dummy atomic numbers
-        atomic_numbers = torch.ones_like(positions_cart, device=device, dtype=torch.int)
+        atomic_numbers = torch.ones(N_atoms, device=device, dtype=torch.int)
 
         # Set up FIRE optimizer with unit masses
         state = ts.SimState(
@@ -324,8 +304,7 @@ def random_packed_structure_multi(
     device: torch.device | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> FireState:
-    """Generates a random packed atomic structure with multiple species
-    and minimizes overlaps.
+    """Generates a random packed multi-species atomic structure and minimizes overlaps.
 
     This function creates a random atomic structure with multiple atomic species within a
     given cell and optionally minimizes atomic overlaps using a species-specific
@@ -335,25 +314,27 @@ def random_packed_structure_multi(
     Args:
         composition: A pymatgen Composition object specifying the atomic composition
             (e.g. Fe80B20). The numbers indicate actual atom counts.
-        cell: A 3x3 tensor defining the triclinic simulation box in Angstroms.
-            Does not need to be cubic.
+        cell: A 3x3 tensor with the lattice vectors of the triclinic simulation box
+            as columns, in Angstroms. Does not need to be cubic.
         seed: Random seed for reproducible structure generation. If None, uses
             random initialization. Defaults to 42.
         diameter_matrix: A symmetric matrix of shape [n_species, n_species] specifying
-            the minimum allowed distance between each pair of species. If None and
-            auto_diameter is False, no overlap minimization is performed.
+            the minimum allowed distance between each pair of species.
         auto_diameter: If True, automatically calculates appropriate diameters based
             on atomic/ionic radii from pymatgen. Defaults to False.
         max_iter: Maximum number of FIRE optimization steps to minimize overlaps.
-            Stops early if minimum distance criterion is met. Defaults to 30.
+            Stops early if minimum distance criterion is met. Defaults to 100.
         distance_tolerance: Threshold below which atoms are considered at the same
             position when computing minimum distances. Defaults to 0.0001.
         device: PyTorch device for calculations (CPU/GPU).
         dtype: PyTorch data type for numerical precision. Defaults to torch.float32.
 
     Returns:
-        FIREState: The optimized structure state containing positions, forces,
+        FireState: The optimized structure state containing positions, forces,
             energies and other optimization parameters.
+
+    Raises:
+        ValueError: If neither diameter_matrix nor auto_diameter is given.
 
     Notes:
         - The overlap minimization uses a species-specific soft-sphere potential
@@ -364,6 +345,10 @@ def random_packed_structure_multi(
         - For each species pair (i,j), the diameter_matrix[i,j] specifies the minimum
           allowed distance between atoms of species i and j.
     """
+    if diameter_matrix is None and not auto_diameter:
+        raise ValueError(
+            "random_packed_structure_multi needs diameter_matrix or auto_diameter=True"
+        )
     # Extract element information from composition into a robust dictionary format
     element_dict = composition.as_dict()
     element_symbols = list(element_dict)  # Get unique elements
@@ -398,7 +383,7 @@ def random_packed_structure_multi(
     if diameter_matrix is not None:
         print("Reduce atom overlap using the soft_sphere potential")
         # Convert fractional to cartesian coordinates
-        positions_cart = torch.matmul(positions, cell)
+        positions_cart = positions @ cell.mT
 
         model = SoftSphereMultiModel(
             atomic_numbers=species_idx,
@@ -481,9 +466,8 @@ def valid_subcell(
     if final_energy < e_form_lower_limit:
         return False
 
-    # Check if optimization properly reduced the energy
-    # A small tolerance accounts for numerical noise
-    if not (final_energy >= initial_energy + e_tol):
+    # Relaxation must not raise the energy beyond numerical noise
+    if final_energy > initial_energy + e_tol:
         return False
 
     # Check if final energy is low enough to indicate good convergence
@@ -681,11 +665,63 @@ def get_target_temperature(
     return T_low
 
 
+def _fire_relax(
+    state: ts.SimState,
+    model: ModelInterface,
+    max_iter: int,
+    *,
+    cell_filter: ts.CellFilter | None,
+    verbose: bool,
+) -> tuple[FireState, dict[str, torch.Tensor], list[float], list[float]]:
+    """Run max_iter FIRE steps, logging the energy and, with a cell filter, the stress.
+
+    Returns:
+        The final state, the logger, and the final energies in eV and pressures in
+        eV/Å³ per system
+    """
+    device, dtype = model.device, model.dtype
+    logger = {
+        "energy": torch.zeros((max_iter, state.n_systems), device=device, dtype=dtype)
+    }
+    if cell_filter is not None:
+        logger["stress"] = torch.zeros(
+            (max_iter, state.n_systems, 3, 3), device=device, dtype=dtype
+        )
+
+    def energies_and_pressures(state: ts.SimState) -> tuple[list[float], list[float]]:
+        results = model(state)
+        energies = [e.item() for e in results["energy"]]
+        pressures = [p.item() for p in get_pressure(results["stress"], 0.0, state.volume)]
+        return energies, pressures
+
+    if verbose:
+        init_energy, init_pressure = energies_and_pressures(state)
+        message = f"Initial energy: {[f'{e:.4f}' for e in init_energy]} eV"
+        if cell_filter is not None:
+            message += f", Initial pressure: {[f'{p:.4f}' for p in init_pressure]} eV/A^3"
+        print(message)
+
+    state = ts.fire_init(state=state, model=model, cell_filter=cell_filter)
+    for step in range(max_iter):
+        for key, values in logger.items():
+            values[step] = getattr(state, key)
+        state = ts.fire_step(state=state, model=model)
+
+    final_energy, final_pressure = energies_and_pressures(state)
+    if verbose:
+        print(
+            f"Final energy: {[f'{e:.4f}' for e in final_energy]} eV, "
+            f"Final pressure: {[f'{p:.4f}' for p in final_pressure]} eV/A^3"
+        )
+    return state, logger, final_energy, final_pressure
+
+
 def get_unit_cell_relaxed_structure(
     state: ts.SimState,
     model: ModelInterface,
     max_iter: int = 200,
-    verbose: bool = True,  # noqa: FBT001, FBT002
+    *,
+    verbose: bool = True,
 ) -> tuple[ts.FireState, dict[str, torch.Tensor], list[float], list[float]]:
     """Relax both atomic positions and cell parameters using FIRE algorithm.
 
@@ -701,69 +737,26 @@ def get_unit_cell_relaxed_structure(
 
     Returns:
         tuple containing:
-            - UnitCellFIREState: Final state containing relaxed positions, cell and more
+            - CellFireState: Final state containing relaxed positions, cell and more
             - dict: Logger with energy and stress trajectories
             - float: Final energy in eV
             - float: Final pressure in eV/Å³
     """
-    # Get device and dtype from model
-    device, dtype = model.device, model.dtype
-
-    logger = {
-        "energy": torch.zeros((max_iter, state.n_systems), device=device, dtype=dtype),
-        "stress": torch.zeros(
-            (max_iter, state.n_systems, 3, 3), device=device, dtype=dtype
-        ),
-    }
-
-    results = model(state)
-    init_energy = [e.item() for e in results["energy"]]
-    init_stress = results["stress"]
-    init_pressure = [p.item() for p in get_pressure(init_stress, 0.0, state.volume)]
-    if verbose:
-        print(
-            f"Initial energy: {[f'{e:.4f}' for e in init_energy]} eV, "
-            f"Initial pressure: {[f'{p:.4f}' for p in init_pressure]} eV/A^3"
-        )
-
-    state = ts.fire_init(state=state, model=model, cell_filter=ts.CellFilter.unit)
-
-    def step_fn(
-        step: int, state: ts.FireState, logger: dict[str, torch.Tensor]
-    ) -> tuple[ts.FireState, dict[str, torch.Tensor]]:
-        logger["energy"][step] = state.energy
-        logger["stress"][step] = state.stress
-        state = ts.fire_step(state=state, model=model)
-        return state, logger
-
-    for step in range(max_iter):
-        state, logger = step_fn(step, state, logger)
-
-    # Get final results
-    final_results = model(state)
-
-    final_energy = [e.item() for e in final_results["energy"]]
-    final_stress = final_results["stress"]
-    final_pressure = [p.item() for p in get_pressure(final_stress, 0.0, state.volume)]
-    if verbose:
-        print(
-            f"Final energy: {[f'{e:.4f}' for e in final_energy]} eV, "
-            f"Final pressure: {[f'{p:.4f}' for p in final_pressure]} eV/A^3"
-        )
-    return state, logger, final_energy, final_pressure
+    return _fire_relax(
+        state, model, max_iter, cell_filter=ts.CellFilter.unit, verbose=verbose
+    )
 
 
 def get_frechet_cell_relaxed_structure(
     state: ts.SimState,
     model: ModelInterface,
     max_iter: int = 200,
-    verbose: bool = True,  # noqa: FBT001, FBT002
+    *,
+    verbose: bool = True,
 ) -> tuple[ts.FireState, dict[str, torch.Tensor], list[float], list[float]]:
     """Relax both atomic positions and cell parameters using FIRE algorithm.
 
-    This function performs geometry optimization of both atomic positions and unit cell
-    parameters simultaneously. Uses the Fast Inertial Relaxation Engine (FIRE) algorithm
-    to minimize forces on atoms and stresses on the cell.
+    Like :func:`get_unit_cell_relaxed_structure`, but with the Frechet cell filter.
 
     Args:
         state: State containing positions, cell and atomic numbers
@@ -773,64 +766,22 @@ def get_frechet_cell_relaxed_structure(
 
     Returns:
         tuple containing:
-            - ts.FireState: Final state containing relaxed positions,
-                cell and more
+            - CellFireState: Final state containing relaxed positions, cell and more
             - dict: Logger with energy and stress trajectories
             - float: Final energy in eV
             - float: Final pressure in eV/Å³
     """
-    # Get device and dtype from model
-    device, dtype = model.device, model.dtype
-
-    logger = {
-        "energy": torch.zeros((max_iter, state.n_systems), device=device, dtype=dtype),
-        "stress": torch.zeros(
-            (max_iter, state.n_systems, 3, 3), device=device, dtype=dtype
-        ),
-    }
-
-    results = model(state)
-    init_energy = [e.item() for e in results["energy"]]
-    init_stress = results["stress"]
-    init_pressure = [p.item() for p in get_pressure(init_stress, 0.0, state.volume)]
-    if verbose:
-        print(
-            f"Initial energy: {[f'{e:.4f}' for e in init_energy]} eV, "
-            f"Initial pressure: {[f'{p:.4f}' for p in init_pressure]} eV/A^3"
-        )
-
-    state = ts.fire_init(state=state, model=model, cell_filter=ts.CellFilter.frechet)
-
-    def step_fn(
-        step: int, state: ts.FireState, logger: dict[str, torch.Tensor]
-    ) -> tuple[ts.FireState, dict]:
-        logger["energy"][step] = state.energy
-        logger["stress"][step] = state.stress
-        state = ts.fire_step(state=state, model=model)
-        return state, logger
-
-    for step in range(max_iter):
-        state, logger = step_fn(step, state, logger)
-
-    # Get final results
-    final_results = model(state)
-
-    final_energy = [e.item() for e in final_results["energy"]]
-    final_stress = final_results["stress"]
-    final_pressure = [p.item() for p in get_pressure(final_stress, 0.0, state.volume)]
-    if verbose:
-        print(
-            f"Final energy: {[f'{e:.4f}' for e in final_energy]} eV, "
-            f"Final pressure: {[f'{p:.4f}' for p in final_pressure]} eV/A^3"
-        )
-    return state, logger, final_energy, final_pressure
+    return _fire_relax(
+        state, model, max_iter, cell_filter=ts.CellFilter.frechet, verbose=verbose
+    )
 
 
 def get_relaxed_structure(
     state: ts.SimState,
     model: ModelInterface,
     max_iter: int = 200,
-    verbose: bool = True,  # noqa: FBT001, FBT002
+    *,
+    verbose: bool = True,
 ) -> tuple[FireState, dict[str, torch.Tensor], list[float], list[float]]:
     """Relax atomic positions at fixed cell parameters using FIRE algorithm.
 
@@ -845,47 +796,9 @@ def get_relaxed_structure(
 
     Returns:
         tuple containing:
-            - FIREState: Final state containing relaxed positions and other quantities
+            - FireState: Final state containing relaxed positions and other quantities
             - dict: Logger with energy trajectory
             - float: Final energy in eV
             - float: Final pressure in eV/Å³
     """
-    # Get device and dtype from model
-    device, dtype = model.device, model.dtype
-
-    logger = {"energy": torch.zeros((max_iter, 1), device=device, dtype=dtype)}
-
-    results = model(state)
-    init_energy = [e.item() for e in results["energy"]]
-    if verbose:
-        print(f"Initial energy: {[f'{e:.4f}' for e in init_energy]} eV")
-
-    state = ts.fire_init(state=state, model=model)
-
-    def step_fn(
-        idx: int, state: FireState, logger: dict[str, torch.Tensor]
-    ) -> tuple[FireState, dict[str, torch.Tensor]]:
-        logger["energy"][idx] = state.energy
-        state = ts.fire_step(state=state, model=model)
-        return state, logger
-
-    for idx in range(max_iter):
-        state, logger = step_fn(idx, state, logger)
-
-    # Get final results with stress computation enabled
-    final_results = model(
-        positions=state.positions,
-        cell=state.cell,
-        atomic_numbers=state.atomic_numbers,
-        compute_stress=True,
-    )
-
-    final_energy = [e.item() for e in final_results["energy"]]
-    final_stress = final_results["stress"]
-    final_pressure = [p.item() for p in get_pressure(final_stress, 0.0, state.volume)]
-    if verbose:
-        print(
-            f"Final energy: {[f'{e:.4f}' for e in final_energy]} eV, "
-            f"Final pressure: {[f'{p:.4f}' for p in final_pressure]} eV/A^3"
-        )
-    return state, logger, final_energy, final_pressure
+    return _fire_relax(state, model, max_iter, cell_filter=None, verbose=verbose)

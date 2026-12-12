@@ -31,6 +31,7 @@ from torch_sim import TORCH_SIM_CONFIG_DIR
 
 _DEFAULT_LOG_FILE = TORCH_SIM_CONFIG_DIR / "torch_sim.log"
 _configured = False
+_own_handlers: list[logging.Handler] = []  # closed when configure_logging replaces them
 
 
 class _JSONFormatter(logging.Formatter):
@@ -65,9 +66,12 @@ def configure_logging(
     """
     global _configured  # noqa: PLW0603
     log_file = Path(log_file) if log_file is not None else _DEFAULT_LOG_FILE
+    log_file.parent.mkdir(parents=True, exist_ok=True)
 
     root = logging.getLogger()
     root.handlers.clear()
+    for handler in _own_handlers:  # others' handlers may still be used elsewhere
+        handler.close()
     root.setLevel(logging.DEBUG)  # handlers filter individually
 
     # Rotating JSON file — always DEBUG so nothing is lost
@@ -88,6 +92,7 @@ def configure_logging(
 
     root.addHandler(fh)
     root.addHandler(ch)
+    _own_handlers[:] = [fh, ch]
     _configured = True
 
 

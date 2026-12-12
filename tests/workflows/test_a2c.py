@@ -1,3 +1,6 @@
+from collections import Counter
+from collections.abc import Callable
+
 import pytest
 import torch
 from pymatgen.core import Composition
@@ -5,499 +8,315 @@ from pymatgen.core import Composition
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
 from torch_sim.models.soft_sphere import SoftSphereModel
+from torch_sim.optimizers import CellFireState
 from torch_sim.workflows import a2c
 
 
 @pytest.mark.parametrize(
-    ("positions", "cell", "expected_min_dist"),
+    ("positions", "cell_length", "expected_min_dist"),
     [
-        (
-            torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE, dtype=DTYPE) * 10.0,
-            1.0,
-        ),
-        (
-            torch.tensor([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
-            0.866025,  # sqrt(3)/2
-        ),
-        (
-            torch.tensor(
-                [[0.0, 0.0, 0.0], [2.9, 0.0, 0.0], [0.0, 0.0, 2.9]],
-                device=DEVICE,
-                dtype=DTYPE,
-            ),
-            torch.tensor(
-                [[3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 3.0]],
-                device=DEVICE,
-                dtype=DTYPE,
-            ),
-            0.1,  # Due to PBC, atoms at 2.9 are closer via boundary
-        ),
+        ([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], 10.0, 1.0),
+        ([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]], 5.0, 0.866025),  # sqrt(3)/2
+        # atoms at 2.9 are 0.1 away from the origin across the periodic boundary
+        ([[0.0, 0.0, 0.0], [2.9, 0.0, 0.0], [0.0, 0.0, 2.9]], 3.0, 0.1),
     ],
 )
 def test_min_distance(
-    positions: torch.Tensor, cell: torch.Tensor, expected_min_dist: float
+    positions: list[list[float]], cell_length: float, expected_min_dist: float
 ) -> None:
-    """Test calculation of minimum distance between atoms."""
-    min_dist = a2c.min_distance(positions, cell)
+    """Minimum distance between atoms under periodic boundary conditions."""
+    min_dist = a2c.min_distance(
+        torch.tensor(positions, device=DEVICE, dtype=DTYPE),
+        torch.eye(3, device=DEVICE, dtype=DTYPE) * cell_length,
+    )
     assert torch.isclose(
         min_dist, torch.tensor(expected_min_dist, device=DEVICE, dtype=DTYPE), atol=1e-5
     )
 
 
 @pytest.mark.parametrize(
-    ("composition_str", "expected_diameter_range"),
+    ("composition_str", "expected_diameter"),
     [
-        ("Cu", (2.0, 3.0)),  # Metal, should use metallic radius * 2
-        (
-            "O",
-            (1.0, 2.5),
-        ),  # Non-metal, should use atomic or ionic radius * 2 (adjusted range)
-        ("Fe2O3", (1.5, 2.5)),  # Multi-element, should use minimum pair separation
-        ("NaCl", (1.5, 3.5)),  # Ionic compound (adjusted range)
+        ("Cu", 2.56),  # metal: 2 * metallic radius
+        ("O", 1.2),  # non-metal: 2 * atomic radius
+        ("Fe2O3", 2.1125),  # multi-element: smallest sum of two ionic radii
+        ("FeB", 1.2625),
     ],
 )
 def test_get_diameter_parametrized(
-    composition_str: str, expected_diameter_range: tuple[float, float]
+    composition_str: str, expected_diameter: float
 ) -> None:
     """Test diameter calculation for various compositions."""
-    comp = Composition(composition_str)
-    diameter = a2c.get_diameter(comp)
-    assert expected_diameter_range[0] < diameter < expected_diameter_range[1], (
-        f"Diameter {diameter} outside expected range {expected_diameter_range}"
-    )
+    diameter = a2c.get_diameter(Composition(composition_str))
+    assert diameter == pytest.approx(expected_diameter, rel=1e-12)
 
 
 @pytest.mark.parametrize(
-    ("composition_str", "expected_size", "dtype"),
+    ("composition_str", "expected", "dtype"),
     [
-        ("Cu", 1, torch.float32),
-        ("Fe2O3", 2, torch.float32),  # Fe and O
-        ("LiNiMnCoO2", 5, torch.float64),  # Li, Ni, Mn, Co, O
+        ("Cu", [[2.56]], torch.float32),
+        # metal and non-metal: sums of atomic radii, the metallic one on the diagonal
+        ("Fe2O3", [[2.52, 2.0], [2.0, 1.2]], torch.float32),
+        ("CuZr", [[2.56, 2.88], [2.88, 3.2]], torch.float64),  # metallic radii
     ],
 )
 def test_get_diameter_matrix_parametrized(
-    composition_str: str, expected_size: int, dtype: torch.dtype
+    composition_str: str, expected: list[list[float]], dtype: torch.dtype
 ) -> None:
     """Test diameter matrix calculation with different compositions."""
-    comp = Composition(composition_str)
-    matrix = a2c.get_diameter_matrix(comp, device=DEVICE, dtype=dtype)
-
-    # Check matrix properties
-    assert matrix.shape == (expected_size, expected_size)
-    assert matrix.dtype == dtype
-    assert matrix.device == DEVICE
-    assert torch.all(matrix > 0)
-    assert torch.allclose(matrix, matrix.T)  # Symmetry
-
-
-def test_random_packed_structure_basic() -> None:
-    """Test basic functionality of random_packed_structure."""
-    comp: Composition = Composition("Cu4")
-    cell: torch.Tensor = torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0
-
-    # Test with minimal optimization to ensure state is created
-    state, _log = a2c.random_packed_structure(
-        composition=comp,
-        cell=cell,
-        seed=42,
-        diameter=2.5,  # Use a diameter to ensure the state is created
-        max_iter=1,
-        device=DEVICE,
-        dtype=DTYPE,
+    matrix = a2c.get_diameter_matrix(
+        Composition(composition_str), device=DEVICE, dtype=dtype
     )
-    # Check state properties
-    assert state.positions.shape == (4, 3)
-    assert state.positions.device == DEVICE
-    assert torch.all(state.positions >= 0)
-    assert torch.all(state.positions <= cell[0, 0])
+
+    assert matrix.device == DEVICE
+    torch.testing.assert_close(
+        matrix, torch.tensor(expected, device=DEVICE, dtype=dtype), rtol=1e-6, atol=0
+    )
 
 
 @pytest.mark.parametrize(
-    ("composition_str", "cell_size", "diameter", "max_iter"),
-    [("Cu4", 5.0, 2.5, 2), ("Fe2O3", 6.0, 2.0, 2)],
+    ("composition_str", "cell_length", "shear", "diameter_kwargs", "max_iter"),
+    [
+        ("Cu4", 5.0, 0.0, {"diameter": 2.5}, 1),
+        ("Cu4", 5.0, 0.0, {"diameter": 2.5}, 2),
+        ("Fe2O3", 6.0, 0.0, {"diameter": 2.0}, 2),
+        ("Cu4", 6.0, 0.0, {"auto_diameter": True}, 3),
+        ("Cu20", 6.0, 0.5, {"diameter": 2.5}, 2),  # triclinic cell
+    ],
 )
-def test_random_packed_structure_optimization(
+def test_random_packed_structure(
     composition_str: str,
-    cell_size: float,
-    diameter: float,
+    cell_length: float,
+    shear: float,
+    diameter_kwargs: dict,
     max_iter: int,
 ) -> None:
-    """Test random_packed_structure with optimization."""
+    """Overlap minimization starts inside the cell and logs every FIRE step."""
     comp = Composition(composition_str)
-    cell = torch.eye(3, device=DEVICE, dtype=DTYPE) * cell_size
+    cell = torch.eye(3, device=DEVICE, dtype=DTYPE) * cell_length
+    cell[1, 0] = cell[2, 0] = cell[2, 1] = shear * cell_length
 
     state, log = a2c.random_packed_structure(
         composition=comp,
         cell=cell,
         seed=42,
-        diameter=diameter,
         max_iter=max_iter,
         device=DEVICE,
         dtype=DTYPE,
+        **diameter_kwargs,
     )
 
-    # Check that optimization happened
-    assert len(log) > 0
-    assert state.energy is not None
-
-
-def test_random_packed_structure_auto_diameter() -> None:
-    """Test random_packed_structure with auto_diameter option."""
-    comp = Composition("Cu4")
-    cell = torch.eye(3, device=DEVICE, dtype=DTYPE) * 6.0
-
-    state, _log = a2c.random_packed_structure(
-        composition=comp,
-        cell=cell,
-        seed=42,
-        auto_diameter=True,
-        max_iter=3,
-        device=DEVICE,
-        dtype=DTYPE,
-    )
-    # Just check that it ran without errors
-    assert state.positions is not None
-    assert state.energy is not None
+    assert state.positions.shape == (comp.num_atoms, 3)
+    assert state.positions.device == DEVICE
+    assert torch.equal(state.cell[0], cell)
+    # the random start fills the cell the state is periodic in
+    start = torch.as_tensor(log[0], device=DEVICE)
+    start_frac = torch.linalg.solve(cell, start.T).T
+    assert 0 <= start_frac.min() < 0.2
+    assert 0.8 < start_frac.max() <= 1
+    # too few steps to meet the minimum distance criterion early
+    assert len(log) == max_iter
+    assert state.energy.shape == (1,)
+    assert state.atomic_numbers.shape == (comp.num_atoms,)
 
 
 @pytest.mark.parametrize(
-    (
-        "positions",
-        "cell",
-        "initial_energy",
-        "final_energy",
-        "e_tol",
-        "e_form_lower_limit",
-        "fe_upper_limit",
-        "fusion_distance",
-        "expected",
-    ),
+    "packer", [a2c.random_packed_structure, a2c.random_packed_structure_multi]
+)
+def test_random_packed_structure_requires_diameter(packer: Callable) -> None:
+    """Random packing without a diameter or auto_diameter raises instead of failing."""
+    with pytest.raises(ValueError, match="auto_diameter=True"):
+        packer(Composition("Cu4"), torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0)
+
+
+@pytest.mark.parametrize(
+    ("separation", "initial_energy", "final_energy", "expected"),
     [
-        (
-            torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE) * 5.0,
-            *(0.0, -1.0, 0.001, -5.0, 0.0, 1.5, False),
-        ),
-        (  # Invalid - no energy decrease
-            torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE) * 5.0,
-            *(-1.0, -1.0, 0.001, -5.0, 0.0, 1.5, False),
-        ),
-        (  # Invalid - energy too low
-            torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE) * 5.0,
-            *(0.0, -10.0, 0.001, -5.0, 0.0, 1.5, False),
-        ),
-        (  # Invalid - atoms too close
-            torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE),
-            torch.eye(3, device=DEVICE) * 5.0,
-            *(0.0, -1.0, 0.001, -5.0, 0.0, 1.5, False),
-        ),
+        (2.0, 0.0, -1.0, True),
+        (2.0, -1.0, -1.0, True),  # already at a minimum, energy unchanged
+        (2.0, -1.0, -0.9995, True),  # energy went up by less than e_tol
+        (2.0, -1.0, -0.5, False),  # energy went up beyond e_tol
+        (2.0, 0.0, -10.0, False),  # below e_form_lower_limit
+        (1.0, 0.0, -1.0, False),  # atoms closer than fusion_distance
     ],
+    ids=["decreased", "unchanged", "within-e-tol", "beyond-e-tol", "too-low", "fused"],
 )
 def test_valid_subcell(
-    *,
-    positions: torch.Tensor,
-    cell: torch.Tensor,
-    initial_energy: float,
-    final_energy: float,
-    e_tol: float,
-    e_form_lower_limit: float,
-    fe_upper_limit: float,
-    fusion_distance: float,
-    expected: bool,
+    *, separation: float, initial_energy: float, final_energy: float, expected: bool
 ) -> None:
-    """Test validation of subcell structures."""
-    # Run the validation function
+    """valid_subcell accepts relaxed subcells and rejects unphysical ones."""
+    positions = torch.tensor(
+        [[0.0, 0.0, 0.0], [separation, 0.0, 0.0]], device=DEVICE, dtype=DTYPE
+    )
     result = a2c.valid_subcell(
         positions=positions,
-        cell=cell,
+        cell=torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
         initial_energy=initial_energy,
         final_energy=final_energy,
-        e_tol=e_tol,
-        e_form_lower_limit=e_form_lower_limit,
-        fe_upper_limit=fe_upper_limit,
-        fusion_distance=fusion_distance,
+        e_tol=0.001,
+        e_form_lower_limit=-5.0,
+        fe_upper_limit=0.0,
+        fusion_distance=1.5,
     )
-
-    # Check if the result matches expectations
     assert result is expected
 
 
+FRAC_POSITIONS = [[0.1] * 3, [0.2] * 3, [0.4] * 3, [0.6] * 3, [0.8] * 3]
+
+
 @pytest.mark.parametrize(
-    ("d_frac", "n_min", "n_max", "should_find_candidates"),
+    ("kwargs", "n_candidates"),
     [
-        (0.5, 1, 5, True),
-        (0.5, 3, 5, True),
-        (0.1, 5, 10, False),  # Unlikely to find candidates with these constraints
+        ({"d_frac": 0.5, "n_min": 1, "n_max": 5}, 15),
+        ({"d_frac": 0.5, "n_min": 3, "n_max": 5}, 8),
+        ({"d_frac": 0.1, "n_min": 5, "n_max": 10}, 216),
+        # higher max_coeff admits more compositions
+        ({"d_frac": 0.5, "n_min": 1, "n_max": 5, "max_coeff": 1}, 7),
+        ({"d_frac": 0.5, "n_min": 1, "n_max": 5, "max_coeff": 2}, 14),
     ],
 )
-def test_get_subcells_to_crystallize_parametrized(
-    *,
-    d_frac: float,
-    n_min: int,
-    n_max: int,
-    should_find_candidates: bool,
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_get_subcells_to_crystallize(
+    kwargs: dict, n_candidates: int, dtype: torch.dtype
 ) -> None:
-    """Test subcell candidate extraction with different parameters."""
-    frac_positions = torch.tensor(
-        [
-            [0.1, 0.1, 0.1],
-            [0.2, 0.2, 0.2],
-            [0.4, 0.4, 0.4],
-            [0.6, 0.6, 0.6],
-            [0.8, 0.8, 0.8],
-        ],
-        device=DEVICE,
-        dtype=DTYPE,
-    )
-    species = ["Cu", "Cu", "O", "O", "O"]
-
+    """Subcell candidate count depends on grid spacing, size bounds and max_coeff."""
+    if "max_coeff" in kwargs:
+        kwargs = kwargs | {"elements": ["Cu", "O"]}
     candidates = a2c.get_subcells_to_crystallize(
-        frac_positions, species, d_frac=d_frac, n_min=n_min, n_max=n_max
+        torch.tensor(FRAC_POSITIONS, device=DEVICE, dtype=dtype),
+        ["Cu", "Cu", "O", "O", "O"],
+        **kwargs,
     )
 
-    if should_find_candidates:
-        assert len(candidates) > 0
-    # If we're not expected to find candidates, don't assert anything
-    # as the test data is small and might still find candidates in some cases
+    assert len(candidates) == n_candidates
 
 
 @pytest.mark.parametrize(
-    ("max_coeff", "elements", "expected_min_candidates"),
+    ("step", "expected_temp"),
     [
-        (1, ["Cu", "O"], 1),
-        (2, ["Cu", "O"], 3),  # Should find more compositions with higher max_coeff
+        (0, 1000),  # start: high temperature
+        (10, 1000),  # end of equilibration
+        (11, 965),  # start of cooling
+        (20, 650),  # middle of cooling
+        (29, 335),  # almost end of cooling
+        (30, 300),  # end of cooling
+        (40, 300),  # after cooling
     ],
 )
-def test_get_subcells_with_max_coeff(
-    max_coeff: int,
-    elements: list[str],
-    expected_min_candidates: int,
-) -> None:
-    """Test subcell extraction with max_coeff parameter."""
-    frac_positions = torch.tensor(
-        [
-            [0.1, 0.1, 0.1],
-            [0.2, 0.2, 0.2],
-            [0.4, 0.4, 0.4],
-            [0.6, 0.6, 0.6],
-            [0.8, 0.8, 0.8],
-        ],
-        device=DEVICE,
+def test_get_target_temperature(step: int, expected_temp: float) -> None:
+    """Temperature holds during equilibration, then cools linearly to T_low."""
+    temp = a2c.get_target_temperature(
+        step, equi_steps=10, cool_steps=20, T_high=1000, T_low=300
     )
-    species = ["Cu", "Cu", "O", "O", "O"]
-
-    candidates = a2c.get_subcells_to_crystallize(
-        frac_positions,
-        species,
-        d_frac=0.5,
-        n_min=1,
-        n_max=5,
-        max_coeff=max_coeff,
-        elements=elements,
-    )
-
-    assert len(candidates) >= expected_min_candidates
+    assert abs(temp - expected_temp) < 1.0
 
 
+@pytest.mark.parametrize("max_iter", [1, 2, 3])
 @pytest.mark.parametrize(
-    ("step", "equi_steps", "cool_steps", "T_high", "T_low", "expected_temp"),
+    "relax_fn",
     [
-        (0, 10, 20, 1000, 300, 1000),  # Start - high temp
-        (10, 10, 20, 1000, 300, 1000),  # End of equilibration
-        (11, 10, 20, 1000, 300, 965),  # Start of cooling
-        (20, 10, 20, 1000, 300, 650),  # Middle of cooling
-        (29, 10, 20, 1000, 300, 335),  # Almost end of cooling
-        (30, 10, 20, 1000, 300, 300),  # End of cooling
-        (40, 10, 20, 1000, 300, 300),  # After cooling
+        a2c.get_relaxed_structure,
+        a2c.get_unit_cell_relaxed_structure,
+        a2c.get_frechet_cell_relaxed_structure,
     ],
 )
-def test_get_target_temperature_parametrized(
-    step: int,
-    equi_steps: int,
-    cool_steps: int,
-    T_high: float,
-    T_low: float,
-    expected_temp: float,
-) -> None:
-    """Test temperature profile calculation with various parameters."""
-    temp = a2c.get_target_temperature(step, equi_steps, cool_steps, T_high, T_low)
-    assert abs(temp - expected_temp) < 1.0  # Allow for small floating point differences
-
-
-def create_test_model(
-    *, device: torch.device, compute_stress: bool = True, dtype: torch.dtype = DTYPE
-) -> SoftSphereModel:
-    """Create a simple soft sphere model for testing."""
-    return SoftSphereModel(
-        sigma=2.5,
-        epsilon=0.01,
-        alpha=2.0,
-        device=device,
-        compute_forces=True,
-        compute_stress=compute_stress,
-        dtype=dtype,
+def test_relaxed_structure(relax_fn: Callable, max_iter: int) -> None:
+    """Relax a batch of two systems for a few FIRE steps and check the outputs."""
+    positions = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 1.5, 0.0]], device=DEVICE, dtype=DTYPE
     )
-
-
-def create_test_state(positions: torch.Tensor, cell: torch.Tensor) -> ts.SimState:
-    """Create a simple simulation state for testing."""
-    n_atoms = positions.shape[0]
-    return ts.SimState(
+    model = SoftSphereModel(
+        sigma=2.5, epsilon=0.01, device=DEVICE, dtype=DTYPE, compute_stress=True
+    )
+    system = ts.SimState(
         positions=positions,
-        cell=cell,
+        masses=torch.ones(3, device=DEVICE, dtype=DTYPE),
+        cell=torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0,
         pbc=True,
-        masses=torch.ones(n_atoms, device=positions.device, dtype=positions.dtype),
-        atomic_numbers=torch.ones(n_atoms, device=positions.device, dtype=torch.long),
+        atomic_numbers=torch.ones(3, device=DEVICE, dtype=torch.long),
+    )
+    state = ts.concatenate_states([system] * 2)
+
+    relaxed_state, logger, final_energy, final_pressure = relax_fn(
+        state=state, model=model, max_iter=max_iter
     )
 
-
-@pytest.mark.parametrize("max_iter", [1, 2, 3])
-def test_get_unit_cell_relaxed_structure(max_iter: int) -> None:
-    """Test unit cell relaxation with FIRE algorithm."""
-    # Create a simple test system
-    positions = torch.tensor(
-        [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 1.5, 0.0]], device=DEVICE, dtype=DTYPE
-    )
-    cell = torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0
-
-    # Create model and state
-    model = create_test_model(device=DEVICE)
-    state = create_test_state(positions, cell)
-
-    # Run relaxation with minimal steps
-    relaxed_state, logger, final_energy, final_pressure = (
-        a2c.get_unit_cell_relaxed_structure(state=state, model=model, max_iter=max_iter)
-    )
-
-    # Basic checks
     assert isinstance(relaxed_state, ts.FireState)
-    assert logger["energy"].shape[0] == max_iter
-    assert isinstance(final_energy[0], float)
-    assert isinstance(final_pressure[0], float)
-
-
-@pytest.mark.parametrize("max_iter", [1, 2, 3])
-def test_get_frechet_cell_relaxed_structure(max_iter: int) -> None:
-    """Test unit cell relaxation with FIRE algorithm."""
-    # Create a simple test system
-    positions = torch.tensor(
-        [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 1.5, 0.0]], device=DEVICE, dtype=DTYPE
+    relaxes_cell = relax_fn is not a2c.get_relaxed_structure
+    assert isinstance(relaxed_state, CellFireState) == relaxes_cell
+    assert torch.equal(relaxed_state.cell, state.cell) != relaxes_cell
+    initial, final = model(state), model(relaxed_state)
+    # the log starts at the initial energy and ends one step before the final one
+    assert logger["energy"].shape == (max_iter, 2)
+    torch.testing.assert_close(logger["energy"][0], initial["energy"])
+    assert final_energy == final["energy"].tolist()
+    assert all(energy < initial["energy"][0].item() for energy in final_energy)
+    assert final_pressure == pytest.approx(
+        (-final["stress"].diagonal(dim1=1, dim2=2).mean(dim=1)).tolist(), rel=1e-12
     )
-    cell = torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0
-
-    # Create model and state
-    model = create_test_model(device=DEVICE)
-    state = create_test_state(positions, cell)
-
-    # Run relaxation with minimal steps
-    relaxed_state, logger, final_energy, final_pressure = (
-        a2c.get_frechet_cell_relaxed_structure(
-            state=state, model=model, max_iter=max_iter
-        )
-    )
-
-    # Basic checks
-    assert isinstance(relaxed_state, ts.FireState)
-    assert logger["energy"].shape[0] == max_iter
-    assert isinstance(final_energy[0], float)
-    assert isinstance(final_pressure[0], float)
+    assert set(logger) == ({"energy", "stress"} if relaxes_cell else {"energy"})
+    if relaxes_cell:
+        torch.testing.assert_close(logger["stress"][0], initial["stress"])
 
 
-@pytest.mark.parametrize(
-    ("n_positions", "n_species", "cell_size"),
-    [(5, 5, 5.0), (10, 10, 10.0)],
-    ids=["Equal number of positions and species", "Larger system"],
-)
-def test_subcells_to_structures_parametrized(
-    n_positions: int, n_species: int, cell_size: float
-) -> None:
-    """Test subcell extraction and conversion with various parameters."""
-    # Create test data with varying sizes
-    frac_positions = torch.rand((n_positions, 3), device=DEVICE)
-    cell = torch.eye(3, device=DEVICE, dtype=DTYPE) * cell_size
-
-    # Create alternating Cu/O species list
-    species = ["Cu" if idx % 2 == 0 else "O" for idx in range(n_species)]
-
-    # Get subcell candidates
+@pytest.mark.parametrize("n_atoms", [5, 10])
+def test_subcells_to_structures(n_atoms: int) -> None:
+    """Subcells of random positions become fractional structures with 3x3 cells."""
+    generator = torch.Generator(device=DEVICE).manual_seed(0)
+    frac_positions = torch.rand((n_atoms, 3), device=DEVICE, generator=generator)
+    cell = torch.eye(3, device=DEVICE, dtype=DTYPE) * n_atoms
+    species = ["Cu" if idx % 2 == 0 else "O" for idx in range(n_atoms)]
     candidates = a2c.get_subcells_to_crystallize(
-        frac_positions, species, d_frac=0.5, n_min=1, n_max=n_positions
+        frac_positions, species, d_frac=0.5, n_min=1, n_max=n_atoms
     )
 
     structures = a2c.subcells_to_structures(candidates, frac_positions, cell, species)
 
-    # Check output format
-    assert len(structures) == len(candidates)
-    for pos, subcell, species in structures:
-        assert isinstance(pos, torch.Tensor)
-        assert isinstance(subcell, torch.Tensor)
-        assert isinstance(species, list)
-        assert pos.shape[1] == 3  # 3D positions
-        assert subcell.shape == (3, 3)  # 3x3 cell matrix
-        assert all(isinstance(s, str) for s in species)  # Species strings
-
-        # Ensure positions are in [0,1] range (fractional coordinates)
+    assert len(structures) == len(candidates) > 0
+    for pos, subcell, subcell_species in structures:
+        assert pos.shape == (len(subcell_species), 3)
+        assert subcell.shape == (3, 3)
+        assert set(subcell_species) <= {"Cu", "O"}
         assert torch.all(pos >= 0.0)
         assert torch.all(pos <= 1.0)
 
 
-def test_subcells_to_structures_ensures_proper_scaling() -> None:
-    """Test that subcells_to_structures properly scales the positions and cell."""
-
-    # Create test data with a known grid of points
+def test_subcells_to_structures_scaling() -> None:
+    """Positions are rescaled to the subcell bounds and the cell shrinks with them."""
     frac_positions = torch.tensor(
         [[0.1, 0.1, 0.1], [0.2, 0.2, 0.2], [0.3, 0.3, 0.3]], device=DEVICE, dtype=DTYPE
     )
-
     cell = torch.eye(3, device=DEVICE, dtype=DTYPE) * 10.0
-    species = ["Cu", "Cu", "O"]
+    ids = torch.tensor([0, 1], device=DEVICE)
+    lower = torch.zeros(3, device=DEVICE, dtype=DTYPE)
+    upper = torch.full((3,), 0.25, device=DEVICE, dtype=DTYPE)
 
-    # Create a candidate with known bounds
-    ids = torch.tensor([0, 1], device=DEVICE, dtype=torch.long)  # First two atoms
-    lower = torch.tensor([0.0, 0.0, 0.0], device=DEVICE, dtype=DTYPE)
-    upper = torch.tensor([0.25, 0.25, 0.25], device=DEVICE, dtype=DTYPE)
-    candidates = [(ids, lower, upper)]
+    ((subcell_pos, subcell, subcell_species),) = a2c.subcells_to_structures(
+        [(ids, lower, upper)], frac_positions, cell, ["Cu", "Cu", "O"]
+    )
 
-    # Convert to structures
-    structures = a2c.subcells_to_structures(candidates, frac_positions, cell, species)
-
-    # Get the result
-    subcell_pos, subcell, subcell_species = structures[0]
-
-    # Check that positions are rescaled to [0,1] range
-    assert torch.allclose(
-        subcell_pos[0], torch.tensor([0.4, 0.4, 0.4], device=DEVICE, dtype=DTYPE)
-    )  # (0.1-0.0)/0.25 = 0.4
-    assert torch.allclose(
-        subcell_pos[1], torch.tensor([0.8, 0.8, 0.8], device=DEVICE, dtype=DTYPE)
-    )  # (0.2-0.0)/0.25 = 0.8
-
-    # Check that cell is scaled properly
-    expected_cell = torch.eye(3, device=DEVICE, dtype=DTYPE) * 2.5  # 10.0 * 0.25 = 2.5
-    assert torch.allclose(subcell, expected_cell)
-
-    # Check species are correct
+    # (0.1 - 0) / 0.25 = 0.4 and (0.2 - 0) / 0.25 = 0.8
+    expected_pos = torch.tensor([[0.4] * 3, [0.8] * 3], device=DEVICE, dtype=DTYPE)
+    assert torch.allclose(subcell_pos, expected_pos)
+    assert torch.allclose(subcell, torch.eye(3, device=DEVICE, dtype=DTYPE) * 2.5)
     assert subcell_species == ["Cu", "Cu"]
 
 
-@pytest.mark.parametrize("restrict_to_compositions", [["CuO"], ["Cu2O", "CuO2"]])
+@pytest.mark.parametrize(
+    ("restrict_to_compositions", "expected_counts"),
+    [
+        # unrestricted, the candidates are 7 Cu3O, 7 O2 and 1 CuO
+        (["CuO"], {"CuO": 1}),
+        (["Cu3O", "O2"], {"Cu3O": 7, "O2": 7}),
+        (["Cu2O", "CuO2"], {}),
+    ],
+)
 def test_get_subcells_with_composition_restrictions(
-    restrict_to_compositions: list[str],
+    restrict_to_compositions: list[str], expected_counts: dict[str, int]
 ) -> None:
-    """Test subcell extraction with composition restrictions."""
+    """Only candidate subcells with a requested composition are kept."""
     frac_positions = torch.tensor(
-        [
-            [0.1, 0.1, 0.1],
-            [0.2, 0.2, 0.2],
-            [0.3, 0.3, 0.3],
-            [0.4, 0.4, 0.4],
-            [0.6, 0.6, 0.6],
-            [0.8, 0.8, 0.8],
-        ],
+        [[0.1] * 3, [0.2] * 3, [0.3] * 3, [0.4] * 3, [0.6] * 3, [0.8] * 3],
         device=DEVICE,
         dtype=DTYPE,
     )
@@ -512,25 +331,19 @@ def test_get_subcells_with_composition_restrictions(
         restrict_to_compositions=restrict_to_compositions,
     )
 
-    # Check that all candidates match the requested compositions
-    for ids, _, _ in candidates:
-        subcell_species = [species[int(i)] for i in ids.detach().cpu().numpy()]
-        comp = Composition("".join(subcell_species)).reduced_formula
-        assert comp in restrict_to_compositions, (
-            f"Found composition {comp} not in {restrict_to_compositions}"
-        )
+    formulas = [
+        Composition("".join(species[idx] for idx in ids.tolist())).reduced_formula
+        for ids, _, _ in candidates
+    ]
+    assert Counter(formulas) == expected_counts
 
 
-def test_get_subcells_to_crystallize_invalid_inputs() -> None:
-    """Test invalid inputs for subcell extraction."""
-    frac_positions = torch.tensor([[0.1, 0.1, 0.1]], device=DEVICE, dtype=DTYPE)
-    species = ["Cu"]
-
-    # Test with max_coeff but no elements
+def test_get_subcells_to_crystallize_requires_elements_with_max_coeff() -> None:
+    """max_coeff without elements fails fast."""
     with pytest.raises(ValueError, match="elements must be provided"):
         a2c.get_subcells_to_crystallize(
-            frac_positions,
-            species,
+            torch.tensor([[0.1, 0.1, 0.1]], device=DEVICE, dtype=DTYPE),
+            ["Cu"],
             max_coeff=2,
             elements=None,
         )

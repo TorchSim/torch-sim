@@ -7,6 +7,7 @@ import typing
 import pytest
 import torch
 
+import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
 from torch_sim.testing import SIMSTATE_GENERATORS, assert_model_calculator_consistency
 
@@ -18,20 +19,78 @@ if typing.TYPE_CHECKING:
     from torch_sim.state import SimState
 
 
+def dummy_z(n_pairs: int) -> torch.Tensor:
+    """Atomic numbers for pair-function tests that ignore species."""
+    return torch.ones(n_pairs, dtype=torch.long)
+
+
+def finite_strain_stress(
+    model: ModelInterface, state: SimState, step: float = 1e-3
+) -> torch.Tensor:
+    """Central-difference stress dE/dstrain / V of a single-system state."""
+    row_cell = state.row_vector_cell[0]
+    frac_positions = torch.linalg.solve(row_cell.mT, state.positions.mT).mT
+    identity = torch.eye(3, dtype=state.dtype, device=state.device)
+
+    def strained_energy(strain: torch.Tensor) -> torch.Tensor:
+        strained_row_cell = row_cell @ (identity + strain)
+        strained_state = ts.SimState(
+            positions=frac_positions @ strained_row_cell,
+            masses=state.masses,
+            cell=strained_row_cell.mT.unsqueeze(0),
+            pbc=state.pbc,
+            atomic_numbers=state.atomic_numbers,
+            system_idx=state.system_idx,
+        )
+        strained_state._atom_extras.update(state._atom_extras)
+        return model(strained_state)["energy"][0]
+
+    stress = torch.zeros((3, 3), dtype=state.dtype, device=state.device)
+    for idx_i in range(3):
+        for idx_j in range(idx_i, 3):
+            # symmetric strain: step on the diagonal, step / 2 on each off-diagonal
+            strain = torch.zeros_like(stress)
+            strain[idx_i, idx_j] += 0.5 * step
+            strain[idx_j, idx_i] += 0.5 * step
+            energy_diff = strained_energy(strain) - strained_energy(-strain)
+            stress[idx_i, idx_j] = stress[idx_j, idx_i] = energy_diff / (
+                2 * step * state.volume[0]
+            )
+    return stress
+
+
+def finite_difference_forces(
+    model: ModelInterface, state: SimState, step: float = 1e-4
+) -> torch.Tensor:
+    """Central-difference forces -dE/dr of a single-system state."""
+    forces = torch.zeros_like(state.positions)
+    coords = torch.cartesian_prod(torch.arange(state.n_atoms), torch.arange(3))
+    for atom_idx, axis in coords.tolist():
+        shift = torch.zeros_like(forces)
+        shift[atom_idx, axis] = step
+        energy_plus, energy_minus = (
+            model(ts.SimState.from_state(state, positions=state.positions + shifted))
+            for shifted in (shift, -shift)
+        )
+        energy_diff = energy_minus["energy"][0] - energy_plus["energy"][0]
+        forces[atom_idx, axis] = energy_diff / (2 * step)
+    return forces
+
+
 def make_model_calculator_consistency_test(
     test_name: str,
     model_fixture_name: str,
     calculator_fixture_name: str,
     sim_state_names: tuple[str, ...],
     device: torch.device = DEVICE,
-    dtype: torch.dtype = torch.float64,
+    dtype: torch.dtype = DTYPE,
     energy_rtol: float = 1e-5,
     energy_atol: float = 1e-5,
     force_rtol: float = 1e-5,
     force_atol: float = 1e-5,
     stress_rtol: float = 1e-5,
     stress_atol: float = 1e-5,
-):
+) -> Callable[..., None]:
     """Factory function to create model-calculator consistency tests.
 
     Args:
@@ -87,12 +146,11 @@ def make_validate_model_outputs_test(
     *,
     check_detached: bool = True,
     state_modifiers: Sequence[Callable[[SimState], SimState]] = (),
-):
+) -> Callable[..., None]:
     """Factory function to create model output validation tests.
 
-    Runs ``validate_model_outputs`` once with no modifier (baseline), then
-    once more for each entry in *state_modifiers* so that every modifier
-    gets a full, independent validation pass.
+    Runs ``validate_model_outputs`` once per entry in *state_modifiers*, or once
+    on the unmodified states if there are none.
 
     Args:
         model_fixture_name: Name of the model fixture to validate

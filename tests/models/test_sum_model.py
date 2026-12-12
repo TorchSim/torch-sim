@@ -1,4 +1,7 @@
-"""Tests for the SumModel composite model."""
+"""Tests for the SumModel composite models and validate_model_outputs."""
+
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 import torch
@@ -6,12 +9,20 @@ import torch
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
 from tests.models.conftest import make_validate_model_outputs_test
-from torch_sim.models.interface import ModelInterface, SerialSumModel, SumModel
+from torch_sim.models.interface import (
+    ModelInterface,
+    SerialSumModel,
+    SumModel,
+    validate_model_outputs,
+)
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.morse import MorseModel
+from torch_sim.models.polarization import UniformPolarizationModel
 
 
-class ExtraProducerModel(ModelInterface):
+class _ToyModel(ModelInterface):
+    """Model without forces or stress, for testing how SerialSumModel passes outputs."""
+
     def __init__(self, device: torch.device = DEVICE, dtype: torch.dtype = DTYPE) -> None:
         super().__init__()
         self._device = device
@@ -19,6 +30,8 @@ class ExtraProducerModel(ModelInterface):
         self._compute_stress = False
         self._compute_forces = False
 
+
+class ExtraProducerModel(_ToyModel):
     def forward(self, state: ts.SimState, **kwargs: object) -> dict[str, torch.Tensor]:
         del kwargs
         latent = state.positions[:, 0] + 2.0
@@ -28,16 +41,8 @@ class ExtraProducerModel(ModelInterface):
         }
 
 
-class ExtraConsumerModel(ModelInterface):
-    seen_latent: torch.Tensor | None
-
-    def __init__(self, device: torch.device = DEVICE, dtype: torch.dtype = DTYPE) -> None:
-        super().__init__()
-        self._device = device
-        self._dtype = dtype
-        self._compute_stress = False
-        self._compute_forces = False
-        self.seen_latent = None
+class ExtraConsumerModel(_ToyModel):
+    seen_latent: torch.Tensor | None = None
 
     def forward(self, state: ts.SimState, **kwargs: object) -> dict[str, torch.Tensor]:
         del kwargs
@@ -47,36 +52,29 @@ class ExtraConsumerModel(ModelInterface):
         return {"energy": energy}
 
 
-class OverwriteExtrasModel(ModelInterface):
-    def __init__(
-        self,
-        value: float,
-        device: torch.device = DEVICE,
-        dtype: torch.dtype = DTYPE,
-    ) -> None:
+class ReadOnlyFlagsModel(ExtraProducerModel):
+    """Model whose compute flags are getter-only properties, like MACE's."""
+
+    flag = False
+    compute_stress = property(  # ty: ignore[incompatible-property-override]
+        lambda self: self.flag
+    )
+    compute_forces = property(  # ty: ignore[incompatible-property-override]
+        lambda self: self.flag
+    )
+
+
+class OverwriteExtrasModel(_ToyModel):
+    def __init__(self, value: float) -> None:
         super().__init__()
         self.value = value
-        self._device = device
-        self._dtype = dtype
-        self._compute_stress = False
-        self._compute_forces = False
 
     def forward(self, state: ts.SimState, **kwargs: object) -> dict[str, torch.Tensor]:
         del kwargs
-        return {
-            "energy": torch.full(
-                (state.n_systems,),
-                self.value,
-                device=state.device,
-                dtype=state.dtype,
-            ),
-            "label": torch.full(
-                (state.n_systems, 3),
-                self.value,
-                device=state.device,
-                dtype=state.dtype,
-            ),
-        }
+        energy = torch.full(
+            (state.n_systems,), self.value, device=state.device, dtype=state.dtype
+        )
+        return {"energy": energy, "label": energy[:, None].repeat(1, 3)}
 
 
 @pytest.fixture
@@ -118,12 +116,8 @@ def serial_sum_model(
     return SerialSumModel(lj_model_a, morse_model)
 
 
-test_sum_model_outputs = make_validate_model_outputs_test(
-    model_fixture_name="sum_model", device=DEVICE, dtype=DTYPE
-)
-test_serial_sum_model_outputs = make_validate_model_outputs_test(
-    model_fixture_name="serial_sum_model", device=DEVICE, dtype=DTYPE
-)
+test_sum_model_outputs = make_validate_model_outputs_test("sum_model")
+test_serial_sum_model_outputs = make_validate_model_outputs_test("serial_sum_model")
 
 
 def test_sum_model_requires_two_models(lj_model_a: LennardJonesModel) -> None:
@@ -131,67 +125,92 @@ def test_sum_model_requires_two_models(lj_model_a: LennardJonesModel) -> None:
         SumModel(lj_model_a)
 
 
-def test_sum_model_device_mismatch() -> None:
-    m1 = LennardJonesModel(sigma=1.0, epsilon=1.0, cutoff=2.5, device=torch.device("cpu"))
-    m2 = LennardJonesModel(sigma=1.0, epsilon=1.0, cutoff=2.5, device=torch.device("cpu"))
-    object.__setattr__(m2, "_device", torch.device("meta"))
-    with pytest.raises(ValueError, match="Device mismatch"):
+@pytest.mark.parametrize(
+    ("attr", "value", "match"),
+    [
+        ("_device", torch.device("meta"), "Device mismatch"),
+        ("_dtype", torch.float32, "Dtype mismatch"),
+    ],
+)
+def test_sum_model_rejects_mismatch(attr: str, value: object, match: str) -> None:
+    """Children with different devices or dtypes are rejected."""
+    m1 = LennardJonesModel(cutoff=2.5, device=torch.device("cpu"), dtype=torch.float64)
+    m2 = LennardJonesModel(cutoff=2.5, device=torch.device("cpu"), dtype=torch.float64)
+    setattr(m2, attr, value)
+    with pytest.raises(ValueError, match=match):
         SumModel(m1, m2)
 
 
-def test_sum_model_dtype_mismatch() -> None:
-    m1 = LennardJonesModel(sigma=1.0, epsilon=1.0, cutoff=2.5, dtype=torch.float64)
-    m2 = LennardJonesModel(sigma=1.0, epsilon=1.0, cutoff=2.5, dtype=torch.float32)
-    with pytest.raises(ValueError, match="Dtype mismatch"):
-        SumModel(m1, m2)
-
-
+@pytest.mark.parametrize("sum_cls", [SumModel, SerialSumModel])
+@pytest.mark.parametrize("per_atom", [False, True])
 def test_sum_model_additivity(
-    lj_model_a: LennardJonesModel,
-    morse_model: MorseModel,
-    sum_model: SumModel,
-    si_sim_state: ts.SimState,
+    sum_cls: type[SumModel], rattled_si_sim_state: ts.SimState, *, per_atom: bool
 ) -> None:
-    lj_out = lj_model_a(si_sim_state)
-    morse_out = morse_model(si_sim_state)
-    sum_out = sum_model(si_sim_state)
-    torch.testing.assert_close(sum_out["energy"], lj_out["energy"] + morse_out["energy"])
-    torch.testing.assert_close(sum_out["forces"], lj_out["forces"] + morse_out["forces"])
-    torch.testing.assert_close(sum_out["stress"], lj_out["stress"] + morse_out["stress"])
+    """Outputs, incl. per-atom energies and stresses, are summed over children."""
+    si_sim_state = rattled_si_sim_state  # unrattled forces vanish by symmetry
+    kwargs: dict[str, Any] = {"device": DEVICE, "dtype": DTYPE, "compute_stress": True}
+    kwargs |= {"per_atom_energies": per_atom, "per_atom_stresses": per_atom}
+    lj = LennardJonesModel(sigma=3.405, epsilon=0.0104, cutoff=2.5 * 3.405, **kwargs)
+    morse = MorseModel(sigma=2.55, epsilon=0.436, alpha=1.359, cutoff=6.0, **kwargs)
+    lj_out, morse_out = lj(si_sim_state), morse(si_sim_state)
+    sum_out = sum_cls(lj, morse)(si_sim_state)
+    assert min(out["forces"].abs().max() for out in (lj_out, morse_out)) > 1e-3
+    per_atom_keys = ["energies", "stresses"] if per_atom else []
+    for key in ["energy", "forces", "stress", *per_atom_keys]:
+        torch.testing.assert_close(sum_out[key], lj_out[key] + morse_out[key])
+
+
+@pytest.mark.parametrize("sum_cls", [SumModel, SerialSumModel])
+def test_sum_model_partial_additive_outputs(
+    sum_cls: type[SumModel], si_sim_state: ts.SimState
+) -> None:
+    """An additive output only some children produce is dropped if off, else raises."""
+    kwargs: dict[str, Any] = {"sigma": 3.4, "epsilon": 0.01, "cutoff": 8.5}
+    kwargs |= {"device": DEVICE, "dtype": DTYPE}
+    lj_no_stress = LennardJonesModel(**kwargs, compute_stress=False)
+    lj_stresses = LennardJonesModel(**kwargs, compute_stress=True, per_atom_stresses=True)
+    out = sum_cls(lj_no_stress, lj_stresses)(si_sim_state)
+    assert "stress" not in out
+    assert "stresses" not in out
+    assert lj_stresses.compute_stress  # children keep their own settings
+    lj_no_forces = LennardJonesModel(**kwargs, compute_forces=False)
+    assert "forces" not in sum_cls(lj_no_forces, lj_stresses)(si_sim_state)
+
+    lj_per_atom = LennardJonesModel(**kwargs, per_atom_energies=True)
+    with pytest.raises(ValueError, match="Only some child models output 'energies'"):
+        sum_cls(lj_per_atom, lj_stresses)(si_sim_state)
 
 
 def test_sum_model_setters(
     lj_model_a: LennardJonesModel, morse_model: MorseModel
 ) -> None:
-    sm = SumModel(lj_model_a, morse_model)
-    assert sm.compute_stress is True
-    sm.compute_stress = False
-    assert sm.compute_stress is False
-    sm.compute_forces = False
-    assert sm.compute_forces is False
+    """compute_* flags can be switched off and back on, also with children whose
+    flags are read-only; retain_graph propagates to children."""
+    read_only = ReadOnlyFlagsModel()
+    read_only.flag = True
+    for sm in (SumModel(lj_model_a, morse_model), SumModel(lj_model_a, read_only)):
+        for attr in ("compute_stress", "compute_forces"):
+            assert getattr(sm, attr) is True
+            setattr(sm, attr, False)
+            assert getattr(sm, attr) is False
+            setattr(sm, attr, True)  # the children never stopped computing it
+            assert getattr(sm, attr) is True
+    # a child that can't compute forces keeps the sum from claiming them
+    with pytest.raises(AttributeError, match="has no setter"):
+        SumModel(lj_model_a, ReadOnlyFlagsModel()).compute_forces = True
 
+    # the sum scales like its most demanding child
+    polarization = UniformPolarizationModel(device=DEVICE, dtype=DTYPE)
+    assert polarization.memory_scales_with == "n_atoms"
+    for children in ((lj_model_a, polarization), (polarization, lj_model_a)):
+        assert SumModel(*children).memory_scales_with == "n_atoms_x_density"
 
-def test_sum_model_retain_graph(
-    lj_model_a: LennardJonesModel, morse_model: MorseModel
-) -> None:
     sm = SumModel(lj_model_a, morse_model)
     assert sm.retain_graph is False
     sm.retain_graph = True
     assert lj_model_a.retain_graph is True
     assert morse_model.retain_graph is True
     assert sm.retain_graph is True
-
-
-def test_serial_sum_model_matches_parallel_sum_for_independent_models(
-    lj_model_a: LennardJonesModel,
-    morse_model: MorseModel,
-    si_sim_state: ts.SimState,
-) -> None:
-    sum_out = SumModel(lj_model_a, morse_model)(si_sim_state)
-    serial_out = SerialSumModel(lj_model_a, morse_model)(si_sim_state)
-    torch.testing.assert_close(serial_out["energy"], sum_out["energy"])
-    torch.testing.assert_close(serial_out["forces"], sum_out["forces"])
-    torch.testing.assert_close(serial_out["stress"], sum_out["stress"])
 
 
 def test_serial_sum_model_exposes_extras_to_later_models(
@@ -225,21 +244,132 @@ def test_serial_sum_model_overwrites_noncanonical_outputs(
 
     output = model(si_double_sim_state)
 
+    n_systems = si_double_sim_state.n_systems
     torch.testing.assert_close(
-        output["energy"],
-        torch.full(
-            (si_double_sim_state.n_systems,),
-            3.0,
-            device=si_double_sim_state.device,
-            dtype=si_double_sim_state.dtype,
-        ),
+        output["energy"], torch.full((n_systems,), 3.0, dtype=DTYPE)
     )
     torch.testing.assert_close(
-        output["label"],
-        torch.full(
-            (si_double_sim_state.n_systems, 3),
-            2.0,
-            device=si_double_sim_state.device,
-            dtype=si_double_sim_state.dtype,
-        ),
+        output["label"], torch.full((n_systems, 3), 2.0, dtype=DTYPE)
     )
+
+
+Flaw = Callable[[dict[str, torch.Tensor], ts.SimState], object]
+# Interface violations and the validator error each must trigger
+FLAWS: dict[str, tuple[Flaw, str]] = {
+    "squeezed": (
+        lambda out, _state: out.update(energy=out["energy"].squeeze()),
+        "energy shape",
+    ),
+    "mutates_input": (
+        lambda _out, state: state.positions.add_(1e-3),
+        r"mutated state\.positions",
+    ),
+    "attached": (lambda out, _state: out["energy"].requires_grad_(), "not detached"),
+    "missing_forces": (
+        lambda out, _state: out.pop("forces"),
+        "batched forces not in model output",
+    ),
+    "missing_single_system_stress": (
+        lambda out, state: state.n_systems == 1 and out.pop("stress"),
+        "Si8 stress not in model output",
+    ),
+    "batch_dependent": (
+        lambda out, state: out["energy"].add_(state.n_systems),
+        "single-system energy",
+    ),
+    "permuted_forces": (
+        lambda out, _state: out.update(forces=out["forces"].flip(0)),
+        "single-system forces",
+    ),
+    "permuted_stress": (
+        lambda out, _state: out.update(stress=out["stress"].flip(0)),
+        "single-system stress",
+    ),
+    "ignores_pbc": (
+        lambda out, state: out["energy"].index_add_(
+            0, state.system_idx, state.positions.sum(dim=1)
+        ),
+        "energy changed after a lattice-vector shift",
+    ),
+    "forces_ignore_pbc": (
+        lambda out, state: out["forces"].add_(1e-3 * state.positions),
+        "forces changed after a lattice-vector shift",
+    ),
+    "stress_ignores_pbc": (
+        lambda out, state: out["stress"][:, 0, 0].index_add_(
+            0, state.system_idx, 1e-3 * state.positions.sum(dim=1)
+        ),
+        "stress changed after a lattice-vector shift",
+    ),
+    "mutates_cell": (
+        lambda _out, state: state.cell.mul_(1.001),
+        r"mutated state\.cell",
+    ),
+    "mutates_atomic_numbers": (
+        lambda _out, state: state.atomic_numbers.add_(1),
+        r"mutated state\.atomic_numbers",
+    ),
+    "squeezed_single_atom": (  # only the forces of a 1-atom system lose a dimension
+        lambda out, _state: out.update(forces=out["forces"].squeeze(0)),
+        "Fe forces shape",
+    ),
+    "wrong_without_pbc": (
+        lambda out, state: state.pbc.any() or out.update(forces=out["forces"][:-1]),
+        "C6H6 forces shape",
+    ),
+}
+
+
+class FlawedModel(_ToyModel):
+    """Lennard-Jones model with one deliberate interface violation."""
+
+    def __init__(self, flaw: Flaw) -> None:
+        super().__init__()
+        self.flaw = flaw
+        self.lj_model = LennardJonesModel(
+            sigma=2.0, epsilon=0.01, cutoff=5.0, dtype=DTYPE, compute_stress=True
+        )
+        self._compute_forces = self._compute_stress = True
+
+    @ModelInterface.compute_forces.setter
+    def compute_forces(self, value: bool) -> None:  # noqa: FBT001
+        self._compute_forces = value
+
+    @ModelInterface.compute_stress.setter
+    def compute_stress(self, value: bool) -> None:  # noqa: FBT001
+        self._compute_stress = value
+
+    def forward(self, state: ts.SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
+        output = self.lj_model(state)
+        self.flaw(output, state)
+        return output
+
+
+@pytest.mark.parametrize("flaw_name", FLAWS)
+def test_validate_model_outputs_rejects_flawed_models(flaw_name: str) -> None:
+    """Each interface violation raises its own validator error."""
+    flaw, match = FLAWS[flaw_name]
+    with pytest.raises(ValueError, match=match):
+        validate_model_outputs(FlawedModel(flaw), DEVICE, DTYPE)
+
+
+def test_validate_model_outputs_accepts_valid_models() -> None:
+    """Sound models pass, also ones that compute neither forces nor stress or whose
+    flags are read-only, and get their compute flags back as they were."""
+    model = FlawedModel(lambda _out, _state: None)
+    for flags in (True, False):  # switched on to validate, then back off
+        model.compute_forces = model.compute_stress = flags
+        validate_model_outputs(model, DEVICE, DTYPE)
+        assert (model.compute_forces, model.compute_stress) == (flags, flags)
+    validate_model_outputs(ExtraProducerModel(), DEVICE, DTYPE)
+    validate_model_outputs(ReadOnlyFlagsModel(), DEVICE, DTYPE)
+    for retain_graph in (False, True):  # an energy alone has no graph to retain
+        energy_only = LennardJonesModel(
+            sigma=2.0,
+            epsilon=0.01,
+            cutoff=5.0,
+            dtype=DTYPE,
+            compute_forces=False,
+            retain_graph=retain_graph,
+        )
+        validate_model_outputs(energy_only, DEVICE, DTYPE)

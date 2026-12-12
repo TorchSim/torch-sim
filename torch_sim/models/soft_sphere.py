@@ -1,24 +1,6 @@
 """Soft sphere potential model.
 
-Thin wrapper around :class:`~torch_sim.models.pair_potential.PairPotentialModel` with
-the :func:`soft_sphere_pair` energy function baked in.
-
-The soft sphere potential has the form:
-
-    V(r) = ε/α * (1 - r/σ)^α  for r < σ,  else 0
-
-Example::
-
-    model = SoftSphereModel(sigma=1.0, epsilon=1.0, alpha=2.0)
-    results = model(sim_state)
-
-    # For multiple species with different interaction parameters
-    multi_model = SoftSphereMultiModel(
-        atomic_numbers=torch.tensor([18, 36]),
-        sigma_matrix=torch.tensor([[1.0, 0.8], [0.8, 0.6]]),
-        epsilon_matrix=torch.tensor([[1.0, 0.5], [0.5, 2.0]]),
-    )
-    results = multi_model(sim_state)
+V(r) = ε/α * (1 - r/σ)^α  for r < σ,  else 0
 """
 
 from __future__ import annotations
@@ -36,6 +18,7 @@ def soft_sphere_pair(
     dr: torch.Tensor,
     zi: torch.Tensor,  # noqa: ARG001
     zj: torch.Tensor,  # noqa: ARG001
+    *,
     sigma: torch.Tensor | float = 1.0,
     epsilon: torch.Tensor | float = 1.0,
     alpha: torch.Tensor | float = 2.0,
@@ -55,36 +38,27 @@ def soft_sphere_pair(
     Returns:
         Pair energies, shape [n_pairs].
     """
-    energy = epsilon / alpha * (1.0 - dr / sigma).pow(alpha)
-    return torch.where(dr < sigma, energy, torch.zeros_like(energy))
+    within_cutoff = dr < sigma
+    base = torch.where(within_cutoff, 1.0 - dr / sigma, torch.ones_like(dr))
+    energy = epsilon / alpha * base.pow(alpha)
+    return torch.where(within_cutoff, energy, torch.zeros_like(energy))
 
 
 def soft_sphere_pair_force(
     dr: torch.Tensor,
     zi: torch.Tensor,  # noqa: ARG001
     zj: torch.Tensor,  # noqa: ARG001
+    *,
     sigma: torch.Tensor | float = 1.0,
     epsilon: torch.Tensor | float = 1.0,
     alpha: torch.Tensor | float = 2.0,
 ) -> torch.Tensor:
-    """Soft-sphere pair force (negative gradient of energy).
+    """Soft-sphere pair force magnitude, F(r) = (ε/σ) (1 - r/σ)^(α-1) for r < σ, else 0.
 
-    F(r) = (ε/σ) (1 - r/σ)^(α-1)  for r < σ,  else 0
-
-    Args:
-        dr: Pairwise distances.
-        zi: Atomic numbers of first atoms (unused).
-        zj: Atomic numbers of second atoms (unused).
-        sigma: Interaction diameter. Defaults to 1.0.
-        epsilon: Energy scale. Defaults to 1.0.
-        alpha: Repulsion exponent. Defaults to 2.0.
-
-    Returns:
-        Pair force magnitudes.
+    Args match :func:`soft_sphere_pair`.
     """
     force = (epsilon / sigma) * (1.0 - (dr / sigma)).pow(alpha - 1)
-    mask = dr < sigma
-    return torch.where(mask, force, torch.zeros_like(force))
+    return torch.where(dr < sigma, force, torch.zeros_like(force))
 
 
 class MultiSoftSpherePairFn(torch.nn.Module):
@@ -132,16 +106,16 @@ class MultiSoftSpherePairFn(torch.nn.Module):
         if alpha_matrix is not None and alpha_matrix.shape != (n, n):
             raise ValueError(f"alpha_matrix must have shape ({n}, {n})")
 
+        self.atomic_numbers: torch.Tensor
         self.register_buffer("atomic_numbers", atomic_numbers)
         self.sigma_matrix = sigma_matrix
         self.epsilon_matrix = epsilon_matrix
         self.alpha_matrix = (
-            alpha_matrix if alpha_matrix is not None else torch.full((n, n), 2.0)
+            alpha_matrix if alpha_matrix is not None else torch.full_like(sigma_matrix, 2)
         )
         max_z = int(atomic_numbers.max().item()) + 1
-        z_to_idx = torch.full((max_z,), -1, dtype=torch.long)
-        for idx, z in enumerate(atomic_numbers.tolist()):
-            z_to_idx[int(z)] = idx
+        z_to_idx = torch.zeros(max_z, dtype=torch.long, device=atomic_numbers.device)
+        z_to_idx[atomic_numbers.long()] = torch.arange(n, device=atomic_numbers.device)
         self.z_to_idx: torch.Tensor
         self.register_buffer("z_to_idx", z_to_idx)
 
@@ -158,18 +132,22 @@ class MultiSoftSpherePairFn(torch.nn.Module):
         Returns:
             Pair energies, shape [n_pairs].
         """
-        idx_i = self.z_to_idx[zi]
-        idx_j = self.z_to_idx[zj]
-        sigma = self.sigma_matrix[idx_i, idx_j]
-        epsilon = self.epsilon_matrix[idx_i, idx_j]
-        alpha = self.alpha_matrix[idx_i, idx_j]
-        energy = epsilon / alpha * (1.0 - dr / sigma).pow(alpha)
-        return torch.where(dr < sigma, energy, torch.zeros_like(energy))
-
-
-DEFAULT_SIGMA = torch.tensor(1.0)
-DEFAULT_EPSILON = torch.tensor(1.0)
-DEFAULT_ALPHA = torch.tensor(2.0)
+        for z in (zi, zj):
+            if not (known := torch.isin(z, self.atomic_numbers)).all():
+                raise ValueError(
+                    f"No soft-sphere parameters for atomic numbers "
+                    f"{z[~known].unique().tolist()}, only for "
+                    f"{self.atomic_numbers.tolist()}"
+                )
+        idx_i, idx_j = self.z_to_idx[zi], self.z_to_idx[zj]
+        return soft_sphere_pair(
+            dr,
+            zi,
+            zj,
+            sigma=self.sigma_matrix[idx_i, idx_j],
+            epsilon=self.epsilon_matrix[idx_i, idx_j],
+            alpha=self.alpha_matrix[idx_i, idx_j],
+        )
 
 
 class SoftSphereModel(PairPotentialModel):
@@ -202,7 +180,6 @@ class SoftSphereModel(PairPotentialModel):
         per_atom_energies: bool = False,
         per_atom_stresses: bool = False,
         neighbor_list_fn: Callable = torchsim_nl,
-        use_neighbor_list: bool = True,  # noqa: ARG002
         cutoff: float | None = None,
         retain_graph: bool = False,
     ) -> None:
@@ -213,13 +190,12 @@ class SoftSphereModel(PairPotentialModel):
             epsilon: Energy scale parameter. Defaults to 1.0.
             alpha: Repulsion exponent. Defaults to 2.0.
             device: Device for computations. Defaults to CPU.
-            dtype: Floating-point dtype. Defaults to torch.float32.
+            dtype: Floating-point dtype. Defaults to torch.float64.
             compute_forces: Whether to compute atomic forces. Defaults to True.
             compute_stress: Whether to compute the stress tensor. Defaults to False.
             per_atom_energies: Whether to return per-atom energies. Defaults to False.
             per_atom_stresses: Whether to return per-atom stresses. Defaults to False.
             neighbor_list_fn: Neighbor-list constructor. Defaults to torchsim_nl.
-            use_neighbor_list: Accepted for backward compatibility (ignored).
             cutoff: Interaction cutoff. Defaults to sigma.
             retain_graph: Keep computation graph for differentiable simulation.
         """
@@ -265,18 +241,16 @@ class SoftSphereMultiModel(PairPotentialModel):
     def __init__(
         self,
         atomic_numbers: torch.Tensor,
-        sigma_matrix: torch.Tensor | None = None,
-        epsilon_matrix: torch.Tensor | None = None,
-        alpha_matrix: torch.Tensor | None = None,
+        sigma_matrix: torch.Tensor | float = 1.0,
+        epsilon_matrix: torch.Tensor | float = 1.0,
+        alpha_matrix: torch.Tensor | float = 2.0,
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
         *,
-        pbc: torch.Tensor | bool = True,
         compute_forces: bool = True,
         compute_stress: bool = False,
         per_atom_energies: bool = False,
         per_atom_stresses: bool = False,
-        use_neighbor_list: bool = True,
         neighbor_list_fn: Callable = torchsim_nl,
         cutoff: float | None = None,
         retain_graph: bool = False,
@@ -288,83 +262,51 @@ class SoftSphereMultiModel(PairPotentialModel):
                 duplicates; only the sorted unique values are used to define
                 species and determine matrix dimensions.
             sigma_matrix: Symmetric matrix of interaction diameters.
-                Shape [n_species, n_species]. Defaults to 1.0 for all pairs.
+                Shape [n_species, n_species]; a float applies to all pairs.
+                Defaults to 1.0.
             epsilon_matrix: Symmetric matrix of energy scales.
-                Shape [n_species, n_species]. Defaults to 1.0 for all pairs.
+                Shape [n_species, n_species]; a float applies to all pairs.
+                Defaults to 1.0.
             alpha_matrix: Symmetric matrix of repulsion exponents.
-                Shape [n_species, n_species]. Defaults to 2.0 for all pairs.
+                Shape [n_species, n_species]; a float applies to all pairs.
+                Defaults to 2.0.
             device: Device for computations. Defaults to CPU.
             dtype: Floating-point dtype. Defaults to torch.float64.
-            pbc: Periodic boundary conditions (kept for backward compat). Defaults
-                to True.
             compute_forces: Whether to compute atomic forces. Defaults to True.
             compute_stress: Whether to compute the stress tensor. Defaults to False.
             per_atom_energies: Whether to return per-atom energies. Defaults to False.
             per_atom_stresses: Whether to return per-atom stresses. Defaults to False.
-            use_neighbor_list: Accepted for backward compatibility (a neighbor list
-                is always used internally). Defaults to True.
             neighbor_list_fn: Neighbor-list constructor. Defaults to torchsim_nl.
             cutoff: Interaction cutoff. Defaults to max of sigma_matrix.
             retain_graph: Keep computation graph for differentiable simulation.
         """
-        self.pbc = torch.tensor([pbc] * 3) if isinstance(pbc, bool) else pbc
-        self.use_neighbor_list = use_neighbor_list
+        unique_z = torch.unique(atomic_numbers).long()  # sorted
+        self.n_species = n_species = len(unique_z)
+        model_device = device or torch.device("cpu")
 
-        unique_z = torch.unique(atomic_numbers).sort().values.long()
-        n_species = len(unique_z)
-        self.n_species = n_species
+        def as_matrix(value: torch.Tensor | float) -> torch.Tensor:
+            if isinstance(value, torch.Tensor):
+                return value.to(dtype=dtype, device=model_device)
+            shape = (n_species, n_species)
+            return torch.full(shape, value, dtype=dtype, device=model_device)
 
-        _device = device or torch.device("cpu")
-        default_sigma = DEFAULT_SIGMA.to(device=_device, dtype=dtype)
-        default_epsilon = DEFAULT_EPSILON.to(device=_device, dtype=dtype)
-        default_alpha = DEFAULT_ALPHA.to(device=_device, dtype=dtype)
-
-        if sigma_matrix is not None and sigma_matrix.shape != (n_species, n_species):
-            raise ValueError(f"sigma_matrix must have shape ({n_species}, {n_species})")
-        if epsilon_matrix is not None and epsilon_matrix.shape != (
-            n_species,
-            n_species,
-        ):
-            raise ValueError(f"epsilon_matrix must have shape ({n_species}, {n_species})")
-        if alpha_matrix is not None and alpha_matrix.shape != (n_species, n_species):
-            raise ValueError(f"alpha_matrix must have shape ({n_species}, {n_species})")
-
-        self.sigma_matrix = (
-            sigma_matrix
-            if sigma_matrix is not None
-            else default_sigma
-            * torch.ones((n_species, n_species), dtype=dtype, device=_device)
+        pair_fn = MultiSoftSpherePairFn(  # validates the matrix shapes
+            atomic_numbers=unique_z.to(device=model_device),
+            sigma_matrix=as_matrix(sigma_matrix),
+            epsilon_matrix=as_matrix(epsilon_matrix),
+            alpha_matrix=as_matrix(alpha_matrix),
         )
-        self.epsilon_matrix = (
-            epsilon_matrix
-            if epsilon_matrix is not None
-            else default_epsilon
-            * torch.ones((n_species, n_species), dtype=dtype, device=_device)
-        )
-        self.alpha_matrix = (
-            alpha_matrix
-            if alpha_matrix is not None
-            else default_alpha
-            * torch.ones((n_species, n_species), dtype=dtype, device=_device)
-        )
-
+        self.sigma_matrix = pair_fn.sigma_matrix
+        self.epsilon_matrix = pair_fn.epsilon_matrix
+        self.alpha_matrix = pair_fn.alpha_matrix
         for matrix_name in ("sigma_matrix", "epsilon_matrix", "alpha_matrix"):
             matrix = getattr(self, matrix_name)
             if not torch.allclose(matrix, matrix.T):
                 raise ValueError(f"{matrix_name} is not symmetric")
 
-        _cutoff = cutoff or float(self.sigma_matrix.detach().max())
-
-        pair_fn = MultiSoftSpherePairFn(
-            atomic_numbers=unique_z.to(device=_device),
-            sigma_matrix=self.sigma_matrix,
-            epsilon_matrix=self.epsilon_matrix,
-            alpha_matrix=self.alpha_matrix,
-        )
-
         super().__init__(
             pair_fn=pair_fn,
-            cutoff=_cutoff,
+            cutoff=cutoff or float(self.sigma_matrix.detach().max()),
             device=device,
             dtype=dtype,
             compute_forces=compute_forces,

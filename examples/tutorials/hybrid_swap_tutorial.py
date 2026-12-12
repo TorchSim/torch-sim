@@ -13,7 +13,7 @@
 This tutorial demonstrates how to combine different TorchSim components to implement new
 simulation methods. We'll implement a hybrid Monte Carlo method that alternates between:
 - Molecular dynamics (MD) for local exploration
-- Swap Monte Carlo for composition changes
+- Swap Monte Carlo for exchanging atoms of different species between sites
 
 This is an advanced tutorial that will cover:
 - Creating custom state objects
@@ -30,7 +30,8 @@ for this example, but any TorchSim compatible model would work.
 """
 
 # %%
-from typing import ClassVar, cast
+import random
+
 import torch
 import torch_sim as ts
 from mace.calculators.foundations_models import mace_mp
@@ -53,22 +54,17 @@ Structure class to define our system, but you could also use ASE or other format
 """
 
 # %%
-from pymatgen.core import Structure
+from pymatgen.core import Lattice, Structure
 
-# Create a binary Cu-Zr alloy structure
-lattice = [[5.43, 0, 0], [0, 5.43, 0], [0, 0, 5.43]]
-species = ["Cu", "Cu", "Cu", "Zr", "Cu", "Zr", "Zr", "Zr"]
-coords = [
-    [0.0, 0.0, 0.0],
-    [0.25, 0.25, 0.25],
-    [0.0, 0.5, 0.5],
-    [0.25, 0.75, 0.75],
-    [0.5, 0.0, 0.5],
-    [0.75, 0.25, 0.75],
-    [0.5, 0.5, 0.0],
-    [0.75, 0.75, 0.25],
-]
-structure = Structure(lattice, species, coords)
+# Create a 2x2x2 supercell of B2 (CsCl-type) CuZr, 16 atoms
+structure = Structure.from_spacegroup(
+    "Pm-3m", Lattice.cubic(3.26), ["Cu", "Zr"], [[0, 0, 0], [0.5, 0.5, 0.5]]
+)
+structure.make_supercell(2)
+# Shuffle the species over the sites: the ordered crystal would reject every swap
+species = [site.specie for site in structure]
+random.Random(0).shuffle(species)
+structure = Structure(structure.lattice, species, structure.frac_coords)
 
 # Convert to TorchSim state
 state = ts.initialize_state([structure], device=device, dtype=torch.float64)
@@ -96,22 +92,11 @@ class HybridSwapMCState(SwapMCState, MDState):
     """State for hybrid MD-Monte Carlo simulations.
 
     This state class extends the standard MDState with:
-    - last_permutation: Tracks whether the last MC move was accepted
+    - last_permutation: The atom permutation applied by the last MC move
 
     All other MD attributes (positions, momenta, forces, etc.) are inherited
     from MDState.
     """
-
-    _atom_attributes = (
-        ts.SwapMCState._atom_attributes | MDState._atom_attributes  # noqa: SLF001
-    )
-    _system_attributes = (
-        ts.SwapMCState._system_attributes | MDState._system_attributes  # noqa: SLF001
-    )
-
-    def __post_init__(self) -> None:
-        """Initialize HybridSwapMCState and ensure last_permutation is set."""
-        super().__post_init__()
 
 
 # %% [markdown]
@@ -147,7 +132,7 @@ We'll run our hybrid simulation by alternating between MD and MC moves:
 
 This creates a simulation that can both:
 - Explore local energy minima through MD
-- Make larger compositional changes through swap moves
+- Make larger jumps in configurational space through swap moves
 """
 
 # %%
@@ -155,20 +140,24 @@ This creates a simulation that can both:
 rng = torch.Generator(device=mace_model.device)
 rng.manual_seed(42)
 
-# Run the hybrid simulation
-n_steps = 100
-for step in range(n_steps):
+unswapped = torch.arange(hybrid_state.n_atoms, device=hybrid_state.device)
+n_accepted = 0
+for step in range(100):
     if step % 10 == 0:  # Attempt swap Monte Carlo move
         hybrid_state = ts.swap_mc_step(
             state=hybrid_state, model=mace_model, kT=kT, rng=rng
         )
+        if (hybrid_state.last_permutation != unswapped).any():
+            n_accepted += 1
     else:  # Perform MD step
         hybrid_state = ts.nvt_langevin_step(
-            state=hybrid_state, model=mace_model, dt=0.002, kT=kT
+            state=hybrid_state, model=mace_model, dt=0.002 * MetalUnits.time, kT=kT
         )
 
     if step % 20 == 0:
         print(f"Step {step}: Energy = {hybrid_state.energy.item():.3f} eV")
+
+print(f"Accepted {n_accepted} of 10 swaps")
 
 
 # %% [markdown]

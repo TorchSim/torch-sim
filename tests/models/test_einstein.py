@@ -1,333 +1,135 @@
-"""Tests for the Einstein model implementation."""
+"""Analytic oscillator tests including finite periodic domains."""
+
+import math
 
 import pytest
 import torch
-from ase.build import bulk
+from ase import Atoms
 
 import torch_sim as ts
+from torch_sim.constraints import FixAtoms
 from torch_sim.models.einstein import EinsteinModel
+from torch_sim.units import MetalUnits
 
 
-class TestEinsteinModel:
-    """Test Einstein model implementation."""
+@pytest.fixture
+def sites() -> ts.SimState:
+    """Two unequal masses in a periodic cell."""
+    atoms = Atoms(
+        "HHe", positions=[[0.1, 0, 0], [1, 0, 0]], masses=[1, 2], cell=[10] * 3, pbc=True
+    )
+    state = ts.initialize_state(atoms, dtype=torch.float64)
+    state.rng = 42
+    return state
 
-    @pytest.fixture
-    def simple_system(self):
-        """Create a simple test system."""
-        device = torch.device("cpu")
-        dtype = torch.float64
 
-        # Create a simple 2-atom system
-        positions = torch.tensor(
-            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=dtype, device=device
+@pytest.mark.parametrize("batched", [False, True])
+def test_einstein_oscillators(sites: ts.SimState, *, batched: bool) -> None:
+    """Compare energies and forces with explicit springs and the energy gradient."""
+    state = ts.concatenate_states([sites, sites]) if batched else sites
+    positions = state.positions
+    frequencies = positions.new_tensor([1, 2]).repeat(state.n_systems)
+    shifts = positions.new_tensor([1, -3])[: state.n_systems]
+    model = EinsteinModel(state, frequencies, reference_energy=shifts)
+    with pytest.raises(ValueError, match="original system order"):
+        ts.optimize(
+            state, model, optimizer=ts.Optimizer.fire, max_steps=0, autobatcher=True
         )
-        masses = torch.tensor([1.0, 1.0], dtype=dtype, device=device)
-        cell = torch.eye(3, dtype=dtype, device=device) * 10.0  # Large cell
-        atomic_numbers = torch.tensor([1, 1], dtype=torch.int64, device=device)
+    if batched:
+        with pytest.raises(ValueError, match="original system order"):
+            ts.integrate(
+                state,
+                model,
+                integrator=ts.Integrator.nvt_langevin,
+                n_steps=1,
+                timestep=0.001,
+                temperature=300,
+                autobatcher=True,
+            )
+    assert model.device == state.device
+    assert model.dtype == state.dtype
+    assert model.compute_forces
+    assert not model.compute_stress
+    assert torch.equal(model.reference_energy, shifts)
+    assert torch.equal(model.frequencies, frequencies)
+    positions[:2, 0] = positions.new_tensor([9.9, 1.5])
+    if batched:
+        positions[2, 1] = -1
+    positions.requires_grad_()
+    result = model(state)
+    expected = positions.new_tensor([2.02, -2.5])[: state.n_systems]
+    forces = positions.new_tensor([[0.2, 0, 0], [-4, 0, 0], [0, 1, 0], [0, 0, 0]])
+    torch.testing.assert_close(result["energy"], expected, atol=2e-15, rtol=0)
+    torch.testing.assert_close(
+        result["forces"], forces[: state.n_atoms], atol=2e-15, rtol=0
+    )
+    (gradient,) = torch.autograd.grad(result["energy"].sum(), positions)
+    assert torch.equal(result["forces"], -gradient)
 
-        state = ts.SimState(
-            positions=positions,
-            masses=masses,
-            cell=cell.unsqueeze(0),
-            pbc=True,
-            atomic_numbers=atomic_numbers,
+
+@pytest.mark.parametrize("periodic", [False, True])
+def test_einstein_free_energy_and_sampling(sites: ts.SimState, *, periodic: bool) -> None:
+    """The sampler and partition function use the same truncated normal."""
+    sites.cell *= 0.02
+    sites.pbc[:] = periodic
+    state = ts.concatenate_states([sites, sites])
+    model = EinsteinModel(state, 1.0, reference_energy=1.0, compute_forces=False)
+    assert set(model(state)) == {"energy"}
+    thermal = 300 * MetalUnits.temperature
+    # ħ in eV ps using the constants of this project's metal units.
+    hbar = 6.626070040e-34 / (2 * math.pi * 1.6021766208e-19 * 1e-12)
+    expected = 1 + 6 * thermal * math.log(hbar * MetalUnits.time / thermal)
+    if periodic:
+        expected -= (
+            3
+            * thermal
+            * sum(
+                math.log(math.erf(0.1 * math.sqrt(mass / (2 * thermal))))
+                for mass in (1, 2)
+            )
         )
+    value = model.free_energy(300)
+    torch.testing.assert_close(
+        value, state.positions.new_full((2,), expected), atol=1e-15, rtol=0
+    )
+    assert (model.free_energy(10000) < value).all()
+    sample = model.sample(state, 300)
+    assert isinstance(sample, ts.SimState)
+    assert sample.positions.shape == state.positions.shape
+    assert sample.device == state.device
+    assert sample.dtype == state.dtype
+    assert sample.positions.isfinite().all()
+    assert not torch.equal(sample.positions, state.positions)
+    assert torch.equal(sample.positions, model.sample(state, 300).positions)
+    assert torch.equal(state.positions, model.sites)
+    assert bool(((sample.positions - state.positions).abs() < 0.1).all()) == periodic
 
-        return state, device, dtype
 
-    @pytest.fixture
-    def batched_system(self):
-        """Create a batched test system."""
-        device = torch.device("cpu")
-        dtype = torch.float64
+@pytest.mark.parametrize("frequency", [0.0, -1.0, math.nan, math.inf, torch.ones(3)])
+def test_invalid_frequencies(sites: ts.SimState, frequency: float | torch.Tensor) -> None:
+    """Reject invalid or incorrectly sized spring inputs."""
+    with pytest.raises(ValueError, match="frequencies"):
+        EinsteinModel(sites, frequency)
 
-        # Create two different 2-atom systems
-        si_atoms = bulk("Si", "diamond", a=5.43, cubic=True)
-        fe_atoms = bulk("Fe", "bcc", a=2.87, cubic=True)
 
-        state = ts.io.atoms_to_state([si_atoms, fe_atoms], device, dtype)
-        return state, device, dtype
-
-    def test_einstein_model_creation(
-        self, simple_system: tuple[ts.SimState, torch.device, torch.dtype]
-    ):
-        """Test basic Einstein model creation."""
-        state, device, dtype = simple_system
-
-        # Create equilibrium positions and frequencies
-        equilibrium_pos = state.positions
-        frequencies = torch.ones(2, dtype=dtype, device=device) * 0.1  # [N]
-
-        model = EinsteinModel(
-            equilibrium_position=equilibrium_pos,
-            frequencies=frequencies,
-            masses=state.masses,
-            device=device,
-            dtype=dtype,
-        )
-
-        assert model.device == device
-        assert model.dtype == dtype
-        assert model.compute_forces is True
-
-    def test_einstein_model_forward_single_system(
-        self, simple_system: tuple[ts.SimState, torch.device, torch.dtype]
-    ):
-        """Test forward pass with single system."""
-        state, device, dtype = simple_system
-
-        equilibrium_pos = state.positions
-        frequencies = torch.ones(2, dtype=dtype, device=device) * 0.1
-
-        model = EinsteinModel(
-            equilibrium_position=equilibrium_pos,
-            frequencies=frequencies,
-            masses=state.masses,
-            device=device,
-            dtype=dtype,
-        )
-
-        # Displace atoms slightly from equilibrium
-        displaced_state = state.clone()
-        displaced_state.positions += 0.1
-
-        results = model(displaced_state)
-
-        assert "energy" in results
-        assert "forces" in results
-        assert results["energy"].shape == (1,)
-        assert results["forces"].shape == (2, 3)  # [N_atoms, 3]
-
-        # Forces should point back toward equilibrium
-        expected_force_direction = -(displaced_state.positions - equilibrium_pos)
-        force_directions = results["forces"]
-        # Check that forces point in the right direction (dot product > 0)
-        for i in range(2):
-            dot_product = torch.dot(force_directions[i], expected_force_direction[i])
-            assert dot_product > 0
-
-    def test_einstein_model_forward_batched_system(
-        self, batched_system: tuple[ts.SimState, torch.device, torch.dtype]
-    ):
-        """Test forward pass with batched system."""
-        state, device, dtype = batched_system
-
-        # Create equilibrium positions for the batched system
-        n_atoms = state.n_atoms
-        equilibrium_pos = state.positions
-        frequencies = torch.ones(n_atoms, dtype=dtype, device=device) * 0.05
-
-        model = EinsteinModel(
-            equilibrium_position=equilibrium_pos,
-            frequencies=frequencies,
-            masses=state.masses,
-            device=device,
-            dtype=dtype,
-        )
-
-        # Displace atoms slightly
-        displaced_state = state.clone()
-        displaced_state.positions += 0.05
-
-        results = model(displaced_state)
-
-        assert "energy" in results
-        assert "forces" in results
-        assert results["energy"].shape == (2,)  # [n_systems]
-        assert results["forces"].shape == (n_atoms, 3)  # [total_atoms, 3]
-
-    def test_einstein_model_from_frequencies(self):
-        """Test creation from frequencies class method."""
-        device = torch.device("cpu")
-        dtype = torch.float64
-
-        # Create ASE atoms
-        atoms = bulk("Si", "diamond", a=5.43, cubic=True)
-        state = ts.io.atoms_to_state([atoms], device, dtype)
-
-        frequencies = torch.ones(len(atoms), dtype=dtype, device=device) * 0.05
-
-        model = EinsteinModel.from_atom_and_frequencies(
-            atom=state,
-            frequencies=frequencies,
-            reference_energy=1.0,
-            device=device,
-            dtype=dtype,
-        )
-
-        assert torch.allclose(model.reference_energy, torch.tensor(1.0, dtype=dtype))
-        assert len(model.frequencies) == len(atoms)
-
-    def test_periodic_boundary_conditions(
-        self, simple_system: tuple[ts.SimState, torch.device, torch.dtype]
-    ):
-        """Test that PBC are handled correctly."""
-        state, device, dtype = simple_system
-
-        # Create model with equilibrium at origin
-        equilibrium_pos = torch.zeros((2, 3), dtype=dtype, device=device)
-        frequencies = torch.ones(2, dtype=dtype, device=device) * 1
-
-        model = EinsteinModel(
-            equilibrium_position=equilibrium_pos,
-            frequencies=frequencies,
-            device=device,
-            dtype=dtype,
-        )
-
-        # Place atoms near opposite faces of the cell
-        test_state = state.clone()
-        test_state.positions = torch.tensor(
-            [
-                [0.1, 0.0, 0.0],  # Near one face
-                [9.9, 0.0, 0.0],  # Near opposite face
-            ],
-            dtype=dtype,
-            device=device,
-        )
-
-        results = model(test_state)
-
-        # Should handle PBC correctly - both atoms far from origin
-        # but should compute minimum image distances
-        assert torch.isfinite(results["energy"])
-        assert torch.isfinite(results["forces"]).all()
-
-        spring = frequencies**2  # since mass=1
-        target_energies = 0.5 * spring * (torch.tensor([0.1, -0.1]) ** 2)
-        target_forces = -spring[:, None] * torch.tensor(
-            [[0.1, 0.0, 0.0], [-0.1, 0.0, 0.0]], dtype=dtype, device=device
-        )
-        assert torch.allclose(results["energy"], target_energies.sum(), atol=1e-6)
-        assert torch.allclose(results["forces"], target_forces, atol=1e-6)
-
-    def test_energy_force_consistency(
-        self, simple_system: tuple[ts.SimState, torch.device, torch.dtype]
-    ):
-        """Test that forces are consistent with energy gradients."""
-        state, device, dtype = simple_system
-
-        equilibrium_pos = state.positions.clone()
-        frequencies = torch.ones(2, dtype=dtype, device=device) * 0.1
-
-        model = EinsteinModel(
-            equilibrium_position=equilibrium_pos,
-            frequencies=frequencies,
-            masses=state.masses,
-            device=device,
-            dtype=dtype,
-        )
-
-        # Create a displaced state with gradients enabled
-        test_positions = state.positions.clone() + 0.1
-        test_positions.requires_grad = True
-
-        test_state = state.clone()
-        test_state.positions = test_positions
-
-        results = model(test_state)
-        energy = results["energy"]
-
-        # Compute forces from gradients
-        forces_from_grad = -torch.autograd.grad(
-            energy, test_positions, create_graph=False
-        )[0]
-        forces_direct = results["forces"]
-
-        # Forces should match (within numerical precision)
-        torch.testing.assert_close(forces_direct, forces_from_grad, atol=1e-6, rtol=1e-6)
-
-    def test_get_free_energy(
-        self, simple_system: tuple[ts.SimState, torch.device, torch.dtype]
-    ):
-        """Test free energy calculation."""
-        state, device, dtype = simple_system
-
-        equilibrium_pos = state.positions
-        frequencies = torch.ones(2, dtype=dtype, device=device) * 0.1  # THz
-
-        model = EinsteinModel(
-            equilibrium_position=equilibrium_pos,
-            frequencies=frequencies,
-            masses=state.masses,
-            device=device,
-            dtype=dtype,
-        )
-
-        temperature = 300.0  # K
-        results = model.get_free_energy(temperature)
-
-        # Check that result is a dictionary with free energy
-        assert isinstance(results, dict)
-        assert "free_energy" in results
-        free_energy = results["free_energy"]
-        assert isinstance(free_energy, torch.Tensor)
-        assert free_energy.shape == (1,)  # Single system
-
-        # Free energy should be finite
-        assert torch.isfinite(free_energy).all()
-
-        # At higher temperature, free energy should be lower (more negative)
-        results_high = model.get_free_energy(600.0)
-        free_energy_high = results_high["free_energy"]
-        assert free_energy_high < free_energy
-
-    def test_get_free_energy_batched(
-        self, batched_system: tuple[ts.SimState, torch.device, torch.dtype]
-    ):
-        """Test free energy calculation for batched systems."""
-        state, device, dtype = batched_system
-
-        n_atoms = state.n_atoms
-        equilibrium_pos = state.positions
-        frequencies = torch.ones(n_atoms, dtype=dtype, device=device) * 0.05
-
-        model = EinsteinModel(
-            equilibrium_position=equilibrium_pos,
-            frequencies=frequencies,
-            masses=state.masses,
-            system_idx=state.system_idx,
-            device=device,
-            dtype=dtype,
-        )
-
-        temperature = 300.0
-        results = model.get_free_energy(temperature)
-
-        # Check result format and shape
-        assert isinstance(results, dict)
-        assert "free_energy" in results
-        free_energy = results["free_energy"]
-
-        # Should have one free energy per system
-        assert free_energy.shape == (2,)  # Two systems
-        assert torch.isfinite(free_energy).all()
-
-    def test_sample_method(
-        self, simple_system: tuple[ts.SimState, torch.device, torch.dtype]
-    ):
-        """Test sampling from Einstein model."""
-        state, device, dtype = simple_system
-
-        equilibrium_pos = state.positions
-        frequencies = torch.ones(2, dtype=dtype, device=device) * 0.1
-
-        model = EinsteinModel(
-            equilibrium_position=equilibrium_pos,
-            frequencies=frequencies,
-            masses=state.masses,
-            device=device,
-            dtype=dtype,
-        )
-
-        temperature = 300.0
-        sampled_state = model.sample(state, temperature)
-
-        # Check that sampled state has correct shape and type
-        assert isinstance(sampled_state, ts.SimState)
-        assert sampled_state.positions.shape == state.positions.shape
-        assert sampled_state.positions.dtype == dtype
-        assert sampled_state.positions.device == device
-
-        # Sampled positions should have finite values
-        assert torch.isfinite(sampled_state.positions).all()
+def test_fixed_reference(sites: ts.SimState) -> None:
+    """Reject layout changes and uncontrolled approximations in a skew box."""
+    sites.cell[0, 0, 1] = 2
+    model = EinsteinModel(sites, 0.01)
+    with pytest.raises(ValueError, match="Skew"):
+        model.free_energy(300)
+    assert EinsteinModel(sites, 1).free_energy(300).isfinite().all()
+    sites.pbc[0, 1:] = False
+    partial = EinsteinModel(sites, 0.01).float()
+    sample = partial.sample(sites.to(sites.device, torch.float32), 300)
+    assert sample.dtype == partial.dtype == torch.float32
+    assert (sample.positions[:, 0] - partial.sites[:, 0]).abs().max() < 5
+    sites.masses[0] += 1
+    with pytest.raises(ValueError, match="layout"):
+        model(sites)
+    unconstrained = EinsteinModel(sites, 1)
+    sites.constraints = FixAtoms(atom_idx=[0])
+    with pytest.raises(ValueError, match="unconstrained"):
+        unconstrained.sample(sites, 300)
+    with pytest.raises(ValueError, match="unconstrained"):
+        EinsteinModel(sites, 1)

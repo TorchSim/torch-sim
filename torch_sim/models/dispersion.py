@@ -14,35 +14,18 @@ References:
 
 from __future__ import annotations
 
-import traceback
-import warnings
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
+from nvalchemiops.neighbors.neighbor_utils import estimate_max_neighbors
+from nvalchemiops.torch.interactions.dispersion import D3Parameters
+from nvalchemiops.torch.interactions.dispersion import dftd3 as nvalchemiops_dftd3
 
 from torch_sim import transforms
 from torch_sim._duecredit import dcite
 from torch_sim.models.interface import ModelInterface
 from torch_sim.neighbors import torchsim_nl
 from torch_sim.units import UnitConversion
-
-
-try:
-    from nvalchemiops.torch.interactions.dispersion import D3Parameters
-    from nvalchemiops.torch.interactions.dispersion import dftd3 as nvalchemiops_dftd3
-except (ImportError, ModuleNotFoundError) as exc:
-    warnings.warn(f"nvalchemiops import failed: {traceback.format_exc()}", stacklevel=2)
-
-    class D3Parameters:
-        """Placeholder when nvalchemiops is not installed."""
-
-        def __init__(self, *_a: Any, _err: Exception = exc, **_kw: Any) -> None:
-            """Raise the original import error."""
-            raise _err
-
-    def nvalchemiops_dftd3(*_a: Any, _err: Exception = exc, **_kw: Any) -> Any:
-        """Raise the original import error."""
-        raise _err
 
 
 if TYPE_CHECKING:
@@ -61,6 +44,10 @@ class D3DispersionModel(ModelInterface):
     metal units (Angstrom / eV); unit conversion to and from atomic units
     (Bohr / Hartree) is handled internally.
 
+    The kernels accumulate energy, forces and virial in single precision whatever
+    the dtype of the positions, so results are accurate to about 1e-7 relative
+    also when ``dtype`` is ``torch.float64``.
+
     Functional-dependent BJ damping parameters (``a1``, ``a2``, ``s8``, ``s6``)
     can be looked up from the canonical parameter table:
     https://github.com/dftd3/simple-dftd3/blob/main/assets/parameters.toml
@@ -77,6 +64,9 @@ class D3DispersionModel(ModelInterface):
         compute_forces: Whether to return forces. Defaults to True.
         compute_stress: Whether to return stress. Defaults to True.
         neighbor_list_fn: Neighbor-list constructor. Defaults to ``torchsim_nl``.
+            With the default and no periodic boundaries, the neighbor matrix
+            is sized to the largest system when that is narrower than the
+            bulk-density estimate for ``cutoff``; the bound is exact.
 
     Example::
 
@@ -132,23 +122,26 @@ class D3DispersionModel(ModelInterface):
             **_kwargs: Unused; accepted for interface compatibility.
 
         Returns:
-            dict with ``"energy"`` [n_systems], ``"forces"`` [n_atoms, 3],
-            and (if ``compute_stress``) ``"stress"`` [n_systems, 3, 3].
+            dict with ``"energy"`` [n_systems], (if ``compute_forces``) ``"forces"``
+            [n_atoms, 3], and (if ``compute_stress``) ``"stress"`` [n_systems, 3, 3].
         """
-        edge_index, _mapping_system, unit_shifts = self.neighbor_list_fn(
+        nl_kwargs = {}
+        if self.neighbor_list_fn is torchsim_nl and not bool(state.pbc.any()):
+            # Without images an atom has at most n_atoms - 1 neighbors. Only
+            # narrow the default width, never widen it.
+            n_cap = max(int(state.n_atoms_per_system.max().item()) - 1, 1)
+            if n_cap < estimate_max_neighbors(self.cutoff):
+                nl_kwargs["max_neighbors"] = n_cap
+        edge_index, _, unit_shifts = self.neighbor_list_fn(
             state.positions,
             state.row_vector_cell,
             state.pbc,
             self.cutoff,
             state.system_idx,
+            **nl_kwargs,
         )
-        edge_index_int, neighbor_ptr, unit_shifts_int = (
-            transforms.build_csr_neighbor_list(
-                edge_index,
-                _mapping_system,
-                unit_shifts,
-                state.positions.shape[0],
-            )
+        neighbor_list, neighbor_ptr, csr_shifts = transforms.build_csr_neighbor_list(
+            edge_index, unit_shifts, state.n_atoms
         )
         positions_bohr = state.positions * UnitConversion.Ang_to_Bohr
         cell_bohr = state.row_vector_cell.contiguous() * UnitConversion.Ang_to_Bohr
@@ -161,23 +154,26 @@ class D3DispersionModel(ModelInterface):
             s8=self.s8,
             s6=self.s6,
             d3_params=self.d3_params,
-            neighbor_list=edge_index_int,
+            neighbor_list=neighbor_list,
             neighbor_ptr=neighbor_ptr,
             cell=cell_bohr,
-            unit_shifts=unit_shifts_int,
+            unit_shifts=csr_shifts,
             batch_idx=state.system_idx.to(torch.int32),
             compute_virial=self._compute_stress,
             num_systems=state.n_systems,
         )
 
         results: dict[str, torch.Tensor] = {
-            "energy": (d3_out[0] * UnitConversion.Hartree_to_eV).to(self._dtype).detach(),
-            "forces": (d3_out[1] * _FORCE_CONV).to(self._dtype).detach(),
+            "energy": (d3_out[0] * UnitConversion.Hartree_to_eV).to(self._dtype).detach()
         }
+        if self._compute_forces:  # the kernel always computes them
+            results["forces"] = (d3_out[1] * _FORCE_CONV).to(self._dtype).detach()
         if self._compute_stress:
-            # d3_out[3] is only defined if compute_virial is True
-            # we use [-1] to index it to avoid typing errors.
-            volumes = state.volume.unsqueeze(-1).unsqueeze(-1)
-            stress = (d3_out[-1] * UnitConversion.Hartree_to_eV) / volumes
+            # d3_out[-1] is the virial, only returned with compute_virial=True.
+            volumes = state.volume[:, None, None]
+            # nvalchemiops returns the negative strain-gradient virial; TorchSim stress
+            # follows dE / dstrain / volume, matching ASE and other TorchSim models.
+            stress = -(d3_out[-1] * UnitConversion.Hartree_to_eV) / volumes
+            stress = torch.where(volumes > 0, stress, torch.zeros_like(stress))
             results["stress"] = stress.to(self._dtype).detach()
         return results
