@@ -800,9 +800,7 @@ def test_batch_mixes_cell_filter_settings(
     lj_model: ModelInterface,
     optimizer: str,
 ) -> None:
-    """Systems with different cell filters, strain flags, pressures and cell factors
-    relax in one batch like on their own, from per-system init arguments or from
-    concatenated states, and the init calls the model once."""
+    """Mixed cell settings survive batching, slicing and reinitialization."""
     init_fn, init_kwargs, step_fn = OPTIMIZERS[optimizer]
     systems = [_perturbed(ar_supercell_sim_state), _perturbed(si_sim_state)]
     start = ts.concatenate_states(systems)
@@ -856,14 +854,20 @@ def test_batch_mixes_cell_filter_settings(
         **init_kwargs,
         **batched.cell_filter_kwargs() | {"scalar_pressure": new_pressure},
     )
-    for attr, value in vars(explicit).items():
-        if isinstance(value, torch.Tensor):
-            # exact; NaN marks unset FIRE velocities and dynamic L-BFGS alpha
-            torch.testing.assert_close(
-                getattr(reinitialized, attr), value, rtol=0, atol=0, equal_nan=True
-            )
-    second = init_fn(systems[1].clone(), lj_model, **batched[1].cell_filter_kwargs())
-    assert torch.equal(second.cell_positions, singles[1].cell_positions)
+    second = init_fn(
+        systems[1].clone(), lj_model, **init_kwargs, **batched[1].cell_filter_kwargs()
+    )
+
+    def tensors(state: SimState) -> dict[str, torch.Tensor]:
+        return {
+            key: val for key, val in vars(state).items() if isinstance(val, torch.Tensor)
+        }
+
+    # NaN marks unset FIRE velocities and dynamic L-BFGS alpha.
+    for actual, expected in ((reinitialized, explicit), (second, singles[1])):
+        torch.testing.assert_close(
+            tensors(actual), tensors(expected), rtol=0, atol=0, equal_nan=True
+        )
     batched.cell_factor.requires_grad_()
     ts.state.detach_state_graph(batched)
     assert not batched.cell_factor.requires_grad

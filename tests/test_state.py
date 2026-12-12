@@ -891,7 +891,7 @@ def test_rng_concat_and_split(si_sim_state: SimState) -> None:
 
 
 def test_coerce_prng_none() -> None:
-    """None seed draws a new seed from torch's global generator each time."""
+    """Draw fresh seeds from the global generator and reuse same-device generators."""
     torch.manual_seed(1)
     gen = coerce_prng(None, device=DEVICE)
     assert isinstance(gen, torch.Generator)
@@ -901,6 +901,20 @@ def test_coerce_prng_none() -> None:
     # a generator on the requested device is kept, however the device is spelled
     for device in (DEVICE, str(DEVICE), DEVICE.type):
         assert coerce_prng(gen, device=device) is gen
+    cpu = torch.Generator()
+    assert coerce_prng(cpu, "cpu:0") is cpu
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+def test_coerce_prng_current_cuda_device() -> None:
+    """An unindexed CUDA target follows the current GPU without advancing the source."""
+    source = torch.Generator(device="cuda:0").manual_seed(7)
+    before = source.get_state()
+    with torch.cuda.device(1):
+        target = coerce_prng(source, "cuda")
+        assert target.device == torch.device("cuda:1")
+        assert coerce_prng(target, "cuda") is target
+    assert torch.equal(source.get_state(), before)
 
 
 def _make_nhc(n_systems: int = 1, chain_length: int = 3) -> NoseHooverChain:
