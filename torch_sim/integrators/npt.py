@@ -3,7 +3,7 @@
 import math
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
 import torch
@@ -629,7 +629,144 @@ def npt_langevin_isotropic_step(
 
 
 @dataclass(kw_only=True)
-class NPTNoseHooverIsotropicState(NPTState):
+class _NPTNoseHooverState(NPTState):
+    """Shared state of the Nose-Hoover chain barostats.
+
+    Attributes:
+        cell_momentum (torch.Tensor): Momentum of the cell DOF
+        cell_mass (torch.Tensor): Mass of the cell DOF [n_systems]
+        barostat (NoseHooverChain): Chain thermostat coupled to the cell dynamics
+        thermostat (NoseHooverChain): Chain thermostat coupled to the particles
+    """
+
+    cell_momentum: torch.Tensor
+    cell_mass: torch.Tensor
+
+    thermostat: NoseHooverChain
+    barostat: NoseHooverChain
+
+    _system_attributes: ClassVar[set[str]] = {
+        "cell_momentum",
+        "cell_mass",
+        "thermostat",
+        "barostat",
+    }
+    momentum_conserving: ClassVar[bool] = True
+
+
+def _npt_nose_hoover_init[T: _NPTNoseHooverState](
+    state_cls: type[T],
+    state: SimState,
+    model: ModelInterface,
+    *,
+    kT: EnergyArg,
+    dt: TimeArg,
+    chain_length: int,
+    t_tau: TimeArg | None,
+    b_tau: TimeArg | None,
+    momenta: torch.Tensor | None,
+    atomic_numbers: torch.Tensor | None,
+    barostat_init_fn: Callable[
+        [SimState, torch.Tensor, torch.Tensor, int], NoseHooverChain
+    ],
+    cell_mass_fn: Callable[[SimState, torch.Tensor, torch.Tensor], torch.Tensor],
+    cell_at_rest_fn: Callable[[SimState], dict[str, torch.Tensor]],
+) -> T:
+    """Initialize a Nose-Hoover NPT state with its chains and the cell at rest.
+
+    A ``state`` that is already a ``state_cls`` keeps its cell DOF and the
+    positions and momenta of both chains, so a run continued from it goes on as if
+    not interrupted.
+    """
+    device, dtype = state.device, state.dtype
+    dt_tensor = torch.as_tensor(dt, device=device, dtype=dtype)
+    kT_tensor = torch.as_tensor(kT, device=device, dtype=dtype)
+    t_tau_tensor = torch.as_tensor(
+        10 * dt_tensor if t_tau is None else t_tau, device=device, dtype=dtype
+    )
+    b_tau_tensor = torch.as_tensor(
+        100 * dt_tensor if b_tau is None else b_tau, device=device, dtype=dtype
+    )
+    momenta = sample_momenta(state, kT_tensor, state_cls, momenta)
+    barostat = barostat_init_fn(state, kT_tensor, b_tau_tensor, chain_length)
+    thermostat = nose_hoover_chain_init(
+        momentum_conserving_dof(state), kT_tensor, t_tau_tensor, chain_length
+    )
+    cell_fields: dict[str, torch.Tensor] = {}
+    if isinstance(state, state_cls):
+        # the state's own cell DOF carry over, as do its chains
+        barostat = _continue_chain(barostat, state.barostat)
+        thermostat = _continue_chain(thermostat, state.thermostat)
+    else:
+        cell_fields = cell_at_rest_fn(state)
+
+    model_output = model(state)
+    npt_state = state_cls.from_state(
+        state,
+        momenta=momenta,
+        energy=model_output["energy"],
+        forces=model_output["forces"],
+        stress=model_output["stress"],
+        atomic_numbers=state.atomic_numbers if atomic_numbers is None else atomic_numbers,
+        cell_mass=cell_mass_fn(state, kT_tensor, b_tau_tensor),
+        barostat=barostat,
+        thermostat=thermostat,
+        **cell_fields,
+    )
+    npt_state.store_model_extras(model_output)
+    return npt_state
+
+
+def _npt_nose_hoover_step[T: _NPTNoseHooverState](
+    state: T,
+    model: ModelInterface,
+    *,
+    dt: TimeArg,
+    kT: EnergyArg,
+    external_pressure: PressureArg,
+    chain_steps: int,
+    sy_steps: int,
+    update_masses_fn: Callable[[T, torch.Tensor], None],
+    barostat_half_step_fn: Callable[[T, torch.Tensor, torch.Tensor, dict], None],
+    inner_step_fn: Callable[[T, ModelInterface, torch.Tensor, torch.Tensor], T],
+) -> T:
+    """One Nose-Hoover NPT step: chain half steps around the velocity Verlet step.
+
+    ``update_masses_fn`` sets the barostat chain and cell masses for kT, and
+    ``barostat_half_step_fn`` evolves the barostat chain over dt/2.
+    """
+    device, dtype = state.device, state.dtype
+    dt = torch.as_tensor(dt, device=device, dtype=dtype)
+    kT = torch.as_tensor(kT, device=device, dtype=dtype)
+    external_pressure = torch.as_tensor(external_pressure, device=device, dtype=dtype)
+
+    update_masses_fn(state, kT)
+    state.thermostat = nose_hoover_chain_update_masses(state.thermostat, kT)
+    steps = {"chain_steps": chain_steps, "sy_steps": sy_steps}
+
+    # kinetic energies are computed fresh: a cached one goes stale when kT changes
+    # the cell mass or anything changes the momenta between steps
+    def thermostat_half_step() -> None:
+        state.momenta, state.thermostat = nose_hoover_chain_half_step(
+            state.momenta,
+            _kinetic_energy(state),
+            state.thermostat,
+            kT,
+            dt,
+            state.system_idx,
+            **steps,
+        )
+
+    barostat_half_step_fn(state, kT, dt, steps)
+    thermostat_half_step()
+    state = inner_step_fn(state, model, dt, external_pressure)
+    thermostat_half_step()  # reverse order, so the step is time symmetric
+    barostat_half_step_fn(state, kT, dt, steps)
+    return state
+
+
+@dataclass(kw_only=True)
+class NPTNoseHooverIsotropicState(_NPTNoseHooverState):
     """State of NPT dynamics with Nose-Hoover chain thermostat and barostat.
 
     The cell dynamics use the logarithmic coordinate cell_position = (1/d)ln(V/V_0),
@@ -653,21 +790,8 @@ class NPTNoseHooverIsotropicState(NPTState):
 
     reference_cell: torch.Tensor
     cell_position: torch.Tensor
-    cell_momentum: torch.Tensor
-    cell_mass: torch.Tensor
 
-    thermostat: NoseHooverChain
-    barostat: NoseHooverChain
-
-    _system_attributes: ClassVar[set[str]] = {
-        "reference_cell",
-        "cell_position",
-        "cell_momentum",
-        "cell_mass",
-        "thermostat",
-        "barostat",
-    }
-    momentum_conserving: ClassVar[bool] = True
+    _system_attributes: ClassVar[set[str]] = {"reference_cell", "cell_position"}
 
     @property
     def current_cell(self) -> torch.Tensor:
@@ -685,6 +809,46 @@ def _npt_nose_hoover_isotropic_cell_mass(
     """Cell mass d·(N + 1)·kT·τ_b², setting how fast the volume can change."""
     dim = state.positions.shape[1]
     return dim * (state.n_atoms_per_system + 1) * kT * torch.square(b_tau)
+
+
+def _npt_nose_hoover_isotropic_barostat_init(
+    state: SimState, kT: torch.Tensor, b_tau: torch.Tensor, chain_length: int
+) -> NoseHooverChain:
+    """Barostat chain coupled to the single cell DOF."""
+    barostat_dof = torch.ones(state.n_systems, device=state.device, dtype=state.dtype)
+    return nose_hoover_chain_init(barostat_dof, kT, b_tau, chain_length)
+
+
+def _npt_nose_hoover_isotropic_cell_at_rest(state: SimState) -> dict[str, torch.Tensor]:
+    """Cell DOF at rest at the logarithmic coordinate 0 of the state's cell."""
+    zeros = torch.zeros(state.n_systems, device=state.device, dtype=state.dtype)
+    return {
+        "reference_cell": state.cell.clone(),
+        "cell_position": zeros,
+        "cell_momentum": zeros.unsqueeze(-1).clone(),
+    }
+
+
+def _npt_nose_hoover_isotropic_update_masses(
+    state: NPTNoseHooverIsotropicState, kT: torch.Tensor
+) -> None:
+    """Set the barostat chain and cell masses for kT."""
+    state.barostat = nose_hoover_chain_update_masses(state.barostat, kT)
+    state.cell_mass = _npt_nose_hoover_isotropic_cell_mass(state, kT, state.barostat.tau)
+
+
+def _npt_nose_hoover_isotropic_barostat_half_step(
+    state: NPTNoseHooverIsotropicState,
+    kT: torch.Tensor,
+    dt: torch.Tensor,
+    steps: dict[str, int],
+) -> None:
+    """Evolve the barostat chain over dt/2, rescaling the cell momentum."""
+    cell_system_idx = torch.arange(state.n_systems, device=state.device)
+    cell_KE = torch.square(state.cell_momentum.squeeze(-1)) / (2 * state.cell_mass)
+    state.cell_momentum, state.barostat = nose_hoover_chain_half_step(
+        state.cell_momentum, cell_KE, state.barostat, kT, dt, cell_system_idx, **steps
+    )
 
 
 def _npt_nose_hoover_isotropic_sinhx_x(x: torch.Tensor) -> torch.Tensor:
@@ -852,51 +1016,22 @@ def npt_nose_hoover_isotropic_init(
     Returns:
         NPTNoseHooverIsotropicState: Initialized state
     """
-    device, dtype = state.device, state.dtype
-    dt_tensor = torch.as_tensor(dt, device=device, dtype=dtype)
-    kT_tensor = torch.as_tensor(kT, device=device, dtype=dtype)
-    t_tau_tensor = torch.as_tensor(
-        10 * dt_tensor if t_tau is None else t_tau, device=device, dtype=dtype
-    )
-    b_tau_tensor = torch.as_tensor(
-        100 * dt_tensor if b_tau is None else b_tau, device=device, dtype=dtype
-    )
-    n_systems = state.n_systems
-    momenta = sample_momenta(state, kT_tensor, NPTNoseHooverIsotropicState, momenta)
-    barostat_dof = torch.ones(n_systems, device=device, dtype=dtype)  # the cell
-
-    barostat = nose_hoover_chain_init(barostat_dof, kT_tensor, b_tau_tensor, chain_length)
-    thermostat = nose_hoover_chain_init(
-        momentum_conserving_dof(state), kT_tensor, t_tau_tensor, chain_length
-    )
-    cell_fields: dict[str, torch.Tensor] = {}
-    if isinstance(state, NPTNoseHooverIsotropicState):
-        # the state's own cell DOF carry over, as do its chains
-        barostat = _continue_chain(barostat, state.barostat)
-        thermostat = _continue_chain(thermostat, state.thermostat)
-    else:
-        cell_fields = {
-            "reference_cell": state.cell.clone(),
-            "cell_position": torch.zeros(n_systems, device=device, dtype=dtype),
-            "cell_momentum": torch.zeros(n_systems, 1, device=device, dtype=dtype),
-        }
-
-    model_output = model(state)
     _warn_if_constrained(state, "NPT Nosé Hoover")
-    npt_state = NPTNoseHooverIsotropicState.from_state(
+    return _npt_nose_hoover_init(
+        NPTNoseHooverIsotropicState,
         state,
+        model,
+        kT=kT,
+        dt=dt,
+        chain_length=chain_length,
+        t_tau=t_tau,
+        b_tau=b_tau,
         momenta=momenta,
-        energy=model_output["energy"],
-        forces=model_output["forces"],
-        stress=model_output["stress"],
-        atomic_numbers=state.atomic_numbers if atomic_numbers is None else atomic_numbers,
-        cell_mass=_npt_nose_hoover_isotropic_cell_mass(state, kT_tensor, b_tau_tensor),
-        barostat=barostat,
-        thermostat=thermostat,
-        **cell_fields,
+        atomic_numbers=atomic_numbers,
+        barostat_init_fn=_npt_nose_hoover_isotropic_barostat_init,
+        cell_mass_fn=_npt_nose_hoover_isotropic_cell_mass,
+        cell_at_rest_fn=_npt_nose_hoover_isotropic_cell_at_rest,
     )
-    npt_state.store_model_extras(model_output)
-    return npt_state
 
 
 @dcite("10.1080/00268979600100761")
@@ -1011,43 +1146,18 @@ def npt_nose_hoover_isotropic_step(
         .. [3] Martyna, G. J., et al. "Explicit reversible integrators for extended
            systems dynamics." Mol. Phys. 87(5), 1117-1157 (1996).
     """
-    device, dtype = state.device, state.dtype
-    dt = torch.as_tensor(dt, device=device, dtype=dtype)
-    kT = torch.as_tensor(kT, device=device, dtype=dtype)
-    external_pressure = torch.as_tensor(external_pressure, device=device, dtype=dtype)
-
-    state.barostat = nose_hoover_chain_update_masses(state.barostat, kT)
-    state.thermostat = nose_hoover_chain_update_masses(state.thermostat, kT)
-    state.cell_mass = _npt_nose_hoover_isotropic_cell_mass(state, kT, state.barostat.tau)
-
-    cell_system_idx = torch.arange(state.n_systems, device=device)
-    steps = {"chain_steps": chain_steps, "sy_steps": sy_steps}
-
-    # kinetic energies are computed fresh: a cached one goes stale when kT changes
-    # the cell mass or anything changes the momenta between steps
-    def barostat_half_step() -> None:
-        cell_KE = torch.square(state.cell_momentum.squeeze(-1)) / (2 * state.cell_mass)
-        state.cell_momentum, state.barostat = nose_hoover_chain_half_step(
-            state.cell_momentum, cell_KE, state.barostat, kT, dt, cell_system_idx, **steps
-        )
-
-    def thermostat_half_step() -> None:
-        state.momenta, state.thermostat = nose_hoover_chain_half_step(
-            state.momenta,
-            _kinetic_energy(state),
-            state.thermostat,
-            kT,
-            dt,
-            state.system_idx,
-            **steps,
-        )
-
-    barostat_half_step()
-    thermostat_half_step()
-    state = _npt_nose_hoover_isotropic_inner_step(state, model, dt, external_pressure)
-    thermostat_half_step()  # reverse order, so the step is time symmetric
-    barostat_half_step()
-    return state
+    return _npt_nose_hoover_step(
+        state,
+        model,
+        dt=dt,
+        kT=kT,
+        external_pressure=external_pressure,
+        chain_steps=chain_steps,
+        sy_steps=sy_steps,
+        update_masses_fn=_npt_nose_hoover_isotropic_update_masses,
+        barostat_half_step_fn=_npt_nose_hoover_isotropic_barostat_half_step,
+        inner_step_fn=_npt_nose_hoover_isotropic_inner_step,
+    )
 
 
 def npt_nose_hoover_isotropic_invariant(
@@ -1078,6 +1188,482 @@ def npt_nose_hoover_isotropic_invariant(
     e_tot += external_pressure * volume
     e_tot += torch.square(state.cell_momentum.squeeze(-1)) / (2 * state.cell_mass)
     return e_tot
+
+
+@dataclass(kw_only=True)
+class NPTNoseHooverTriclinicState(_NPTNoseHooverState):
+    """State of fully flexible NPT dynamics with Nose-Hoover chain thermostats.
+
+    The cell matrix h (``cell``, column vectors) is the cell coordinate. It evolves as
+    dh/dt = (p_g/W)·h with the symmetric cell momentum p_g, which changes the cell
+    lengths and angles, d(d+1)/2 = 6 DOF in 3D. Each step deforms the cell by the
+    symmetric exp(p_g·dt/W), which does not rotate it, but a product of such steps
+    can, so e.g. an upper-triangular cell does not stay upper-triangular. The
+    extended system conserves an extended Hamiltonian, see
+    :func:`npt_nose_hoover_triclinic_invariant`.
+
+    Attributes:
+        cell_momentum (torch.Tensor): Symmetric cell momentum p_g [n_systems, d, d]
+        cell_mass (torch.Tensor): Mass W of the cell DOF [n_systems]
+        barostat (NoseHooverChain): One chain per independent component of the cell
+            momentum, with variables [n_systems, d(d+1)/2, chain_length], DOF
+            [n_systems, d(d+1)/2] and tau [n_systems]
+        thermostat (NoseHooverChain): Chain thermostat coupled to the particles
+    """
+
+
+def _npt_nose_hoover_triclinic_cell_mass(
+    state: SimState, kT: torch.Tensor, b_tau: torch.Tensor
+) -> torch.Tensor:
+    """Cell mass (N + 1)·kT·τ_b², the isotropic cell mass divided by d.
+
+    With it a cell momentum p_g = (p_ε/d)·I moves the cell as the isotropic barostat
+    with cell momentum p_ε does.
+    """
+    return (state.n_atoms_per_system + 1) * kT * torch.square(b_tau)
+
+
+def _npt_nose_hoover_triclinic_components(
+    cell_momentum: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Independent components of the symmetric p_g [n_systems, d(d+1)/2].
+
+    The diagonal comes first, then the upper triangle. Also returns how often each
+    component occurs in p_g, 1 on and 2 off the diagonal, so that the cell kinetic
+    energy Tr(p_g^T·p_g)/(2W) is Σ_k count_k·c_k²/(2W).
+    """
+    dim = cell_momentum.shape[-1]
+    upper = torch.triu_indices(dim, dim, 1, device=cell_momentum.device)
+    components = torch.cat(
+        [
+            cell_momentum.diagonal(dim1=-2, dim2=-1),
+            cell_momentum[:, upper[0], upper[1]],
+        ],
+        dim=-1,
+    )
+    counts = torch.ones_like(components[0])
+    counts[dim:] = 2
+    return components, counts
+
+
+def _npt_nose_hoover_triclinic_from_components(
+    components: torch.Tensor, dim: int
+) -> torch.Tensor:
+    """Symmetric p_g [n_systems, d, d] from its independent components."""
+    upper = torch.triu_indices(dim, dim, 1, device=components.device)
+    cell_momentum = torch.diag_embed(components[:, :dim])
+    cell_momentum[:, upper[0], upper[1]] = components[:, dim:]
+    cell_momentum[:, upper[1], upper[0]] = components[:, dim:]
+    return cell_momentum
+
+
+def _flatten_barostat(chain: NoseHooverChain) -> NoseHooverChain:
+    """The per-component barostat chains as one chain row per cell component."""
+    n_components = chain.positions.shape[1]
+    return replace(
+        chain,
+        positions=chain.positions.flatten(0, 1),
+        momenta=chain.momenta.flatten(0, 1),
+        masses=chain.masses.flatten(0, 1),
+        tau=chain.tau.repeat_interleave(n_components),
+        degrees_of_freedom=chain.degrees_of_freedom.flatten(),
+    )
+
+
+def _unflatten_barostat(chain: NoseHooverChain, n_systems: int) -> NoseHooverChain:
+    """Undo :func:`_flatten_barostat`, so the chains slice with their system."""
+    return replace(
+        chain,
+        positions=chain.positions.unflatten(0, (n_systems, -1)),
+        momenta=chain.momenta.unflatten(0, (n_systems, -1)),
+        masses=chain.masses.unflatten(0, (n_systems, -1)),
+        tau=chain.tau.unflatten(0, (n_systems, -1))[:, 0],
+        degrees_of_freedom=chain.degrees_of_freedom.unflatten(0, (n_systems, -1)),
+    )
+
+
+def _npt_nose_hoover_triclinic_barostat_init(
+    state: SimState, kT: torch.Tensor, b_tau: torch.Tensor, chain_length: int
+) -> NoseHooverChain:
+    """One chain of DOF 1 per independent component of the symmetric p_g."""
+    dim = state.positions.shape[1]
+    n_components = dim * (dim + 1) // 2
+    return _unflatten_barostat(
+        nose_hoover_chain_init(
+            torch.ones(
+                state.n_systems * n_components, device=state.device, dtype=state.dtype
+            ),
+            _system_tensor(kT, state).repeat_interleave(n_components),
+            _system_tensor(b_tau, state).repeat_interleave(n_components),
+            chain_length,
+        ),
+        state.n_systems,
+    )
+
+
+def _npt_nose_hoover_triclinic_cell_at_rest(state: SimState) -> dict[str, torch.Tensor]:
+    """Cell momentum p_g = 0 [n_systems, d, d]."""
+    dim = state.positions.shape[1]
+    return {
+        "cell_momentum": torch.zeros(
+            state.n_systems, dim, dim, device=state.device, dtype=state.dtype
+        )
+    }
+
+
+def _npt_nose_hoover_triclinic_update_masses(
+    state: NPTNoseHooverTriclinicState, kT: torch.Tensor
+) -> None:
+    """Set the barostat chain and cell masses for kT."""
+    n_components = state.barostat.positions.shape[1]
+    component_kT = _system_tensor(kT, state).repeat_interleave(n_components)
+    state.barostat = _unflatten_barostat(
+        nose_hoover_chain_update_masses(_flatten_barostat(state.barostat), component_kT),
+        state.n_systems,
+    )
+    state.cell_mass = _npt_nose_hoover_triclinic_cell_mass(state, kT, state.barostat.tau)
+
+
+def _npt_nose_hoover_triclinic_barostat_half_step(
+    state: NPTNoseHooverTriclinicState,
+    kT: torch.Tensor,
+    dt: torch.Tensor,
+    steps: dict[str, int],
+) -> None:
+    """Evolve each component's barostat chain over dt/2, rescaling that component."""
+    n_systems, dim = state.n_systems, state.positions.shape[1]
+    n_components = state.barostat.positions.shape[1]
+    components, counts = _npt_nose_hoover_triclinic_components(state.cell_momentum)
+    component_KE = counts * torch.square(components) / (2 * state.cell_mass[:, None])
+    components, barostat = nose_hoover_chain_half_step(
+        components.reshape(-1, 1),
+        component_KE.flatten(),
+        _flatten_barostat(state.barostat),
+        _system_tensor(kT, state).repeat_interleave(n_components),
+        _system_tensor(dt, state).repeat_interleave(n_components),
+        torch.arange(n_systems * n_components, device=state.device),
+        **steps,
+    )
+    state.barostat = _unflatten_barostat(barostat, n_systems)
+    state.cell_momentum = _npt_nose_hoover_triclinic_from_components(
+        components.reshape(n_systems, n_components), dim
+    )
+
+
+def _npt_nose_hoover_triclinic_compute_cell_force(
+    state: NPTNoseHooverTriclinicState,
+    n_dof: torch.Tensor,
+    momenta: torch.Tensor,
+    stress: torch.Tensor,
+    external_pressure: torch.Tensor,
+) -> torch.Tensor:
+    """Force V·(P_int - P_ext·I) + (2K/N_f)·I on the cell momentum [n_systems, d, d].
+
+    P_int = Σ_i p_i⊗p_i/(m_i·V) - σ is the internal pressure tensor with its kinetic
+    part. The virial is symmetrized, so the cell momentum stays symmetric.
+    """
+    n_systems, dim = state.n_systems, state.positions.shape[1]
+    kinetic = torch.zeros(n_systems, dim, dim, device=state.device, dtype=state.dtype)
+    outer = momenta.unsqueeze(-1) * momenta.unsqueeze(-2)
+    kinetic.index_add_(0, state.system_idx, outer / state.masses[:, None, None])
+    volume = state.volume.reshape(-1, 1, 1)
+    virial = -volume * (stress + stress.mT) / 2
+    two_kinetic = torch.diagonal(kinetic, dim1=-2, dim2=-1).sum(dim=-1)
+    isotropic = two_kinetic / n_dof - external_pressure * state.volume
+    eye = torch.eye(dim, device=state.device, dtype=state.dtype)
+    return kinetic + virial + isotropic.reshape(-1, 1, 1) * eye
+
+
+def _npt_nose_hoover_triclinic_exp_iL1(  # noqa: N802
+    state: NPTNoseHooverTriclinicState,
+    velocities: torch.Tensor,
+    eigvals: torch.Tensor,
+    eigvecs: torch.Tensor,
+    dt: torch.Tensor,
+) -> torch.Tensor:
+    """Position update exp(iL1·dt), not wrapped into the cell.
+
+    In the eigenbasis O of the cell velocity v_g = O·diag(λ)·O^T, with r' = O^T·r
+    and v' = O^T·v, each component k moves as the isotropic update with λ_k:
+    r'_k ← r'_k·exp(x_k) + dt·v'_k·exp(x_k/2)·sinh(x_k/2)/(x_k/2), x_k = λ_k·dt.
+    """
+    dt_atoms = _per_atom(dt, state).expand(state.n_atoms).unsqueeze(-1)
+    x = eigvals[state.system_idx] * dt_atoms
+    basis = eigvecs[state.system_idx]
+    positions = torch.einsum("ni,nik->nk", state.positions, basis)
+    velocities = torch.einsum("ni,nik->nk", velocities, basis)
+    sinh_term = _npt_nose_hoover_isotropic_sinhx_x(x / 2)
+    positions = positions * torch.exp(x) + (
+        dt_atoms * velocities * torch.exp(x / 2) * sinh_term
+    )
+    return torch.einsum("nk,nik->ni", positions, basis)
+
+
+def _npt_nose_hoover_triclinic_exp_iL2(  # noqa: N802
+    state: NPTNoseHooverTriclinicState,
+    kappa: torch.Tensor,
+    eigvecs: torch.Tensor,
+    momenta: torch.Tensor,
+    forces: torch.Tensor,
+    dt_2: torch.Tensor,
+) -> torch.Tensor:
+    """Momentum update exp(iL2·dt/2) for dp/dt = F - (v_g + Tr(v_g)/N_f·I)·p.
+
+    In the eigenbasis O of v_g, with κ_k = λ_k + Tr(v_g)/N_f and x_k = κ_k·dt/2,
+    p'_k ← p'_k·exp(-x_k) + dt/2·F'_k·exp(-x_k/2)·sinh(x_k/2)/(x_k/2).
+    """
+    dt_2_atoms = _per_atom(dt_2, state).expand(state.n_atoms).unsqueeze(-1)
+    x = kappa[state.system_idx] * dt_2_atoms
+    basis = eigvecs[state.system_idx]
+    momenta = torch.einsum("ni,nik->nk", momenta, basis)
+    forces = torch.einsum("ni,nik->nk", forces, basis)
+    sinh_term = _npt_nose_hoover_isotropic_sinhx_x(x / 2)
+    momenta = momenta * torch.exp(-x) + dt_2_atoms * forces * sinh_term * torch.exp(
+        -x / 2
+    )
+    return torch.einsum("nk,nik->ni", momenta, basis)
+
+
+def _npt_nose_hoover_triclinic_inner_step(
+    state: NPTNoseHooverTriclinicState,
+    model: ModelInterface,
+    dt: torch.Tensor,
+    external_pressure: torch.Tensor,
+) -> NPTNoseHooverTriclinicState:
+    """Velocity Verlet step of particles and cell between the chain half steps.
+
+    Half step of cell and particle momenta, full step of positions and cell, force
+    update, and half step of the momenta. ``dt`` is scalar or per-system.
+    """
+    dt_2 = dt / 2
+    dt_2_mat = dt_2.reshape(-1, 1, 1)  # broadcasts with the [n_systems, d, d] p_g
+    n_dof = state.get_number_of_degrees_of_freedom().to(state.dtype)
+
+    # Reuse stress from previous step since positions and cell unchanged
+    cell_force = _npt_nose_hoover_triclinic_compute_cell_force(
+        state, n_dof, state.momenta, state.stress, external_pressure
+    )
+    cell_momentum = state.cell_momentum + dt_2_mat * cell_force
+    cell_velocity = cell_momentum / state.cell_mass.reshape(-1, 1, 1)
+    eigvals, eigvecs = torch.linalg.eigh(cell_velocity)
+    kappa = eigvals + (eigvals.sum(dim=-1) / n_dof).unsqueeze(-1)
+    momenta = _npt_nose_hoover_triclinic_exp_iL2(
+        state, kappa, eigvecs, state.momenta, state.forces, dt_2
+    )
+
+    state.set_constrained_momenta(momenta)
+    state.set_constrained_positions(
+        _npt_nose_hoover_triclinic_exp_iL1(state, state.velocities, eigvals, eigvecs, dt)
+    )
+    # h ← exp(v_g·dt)·h = O·diag(exp(λ·dt))·O^T·h
+    scale = torch.exp(eigvals * dt.reshape(-1, 1)).unsqueeze(-2)
+    state.cell = (eigvecs * scale) @ eigvecs.mT @ state.cell
+    state = _update_from_model(state, model)
+
+    momenta = _npt_nose_hoover_triclinic_exp_iL2(
+        state, kappa, eigvecs, momenta, state.forces, dt_2
+    )
+    cell_force = _npt_nose_hoover_triclinic_compute_cell_force(
+        state, n_dof, momenta, state.stress, external_pressure
+    )
+    state.cell_momentum = cell_momentum + dt_2_mat * cell_force
+    state.set_constrained_momenta(momenta)
+    return state
+
+
+def npt_nose_hoover_triclinic_init(
+    state: SimState,
+    model: ModelInterface,
+    *,
+    kT: EnergyArg,
+    dt: TimeArg,
+    chain_length: int = 3,
+    t_tau: TimeArg | None = None,
+    b_tau: TimeArg | None = None,
+    momenta: torch.Tensor | None = None,
+    atomic_numbers: torch.Tensor | None = None,
+    **_kwargs: Any,
+) -> NPTNoseHooverTriclinicState:
+    """Initialize the fully flexible NPT Nose-Hoover state.
+
+    Sets up separate Nose-Hoover chains for temperature and pressure control, the
+    cell at rest, and momenta drawn from the Maxwell-Boltzmann distribution unless
+    passed in.
+
+    A ``state`` that is already an ``NPTNoseHooverTriclinicState``, e.g. the result
+    of an earlier run, keeps its cell momentum and the positions and momenta of both
+    chains, so the run continues as if it had not been interrupted. To seed the RNG
+    set ``state.rng = seed`` before calling.
+
+    Args:
+        state: Initial system state as SimState containing positions, masses,
+            cell, and PBC information
+        model (ModelInterface): Model to compute forces and energies
+        kT: Target temperature in energy units
+        dt: Integration timestep
+        chain_length: Length of Nose-Hoover chains. Defaults to 3.
+        t_tau: Thermostat relaxation time. Controls how quickly temperature
+            equilibrates. Defaults to 10*dt
+        b_tau: Barostat relaxation time. Controls how quickly pressure equilibrates.
+            Defaults to 100*dt. Much shorter times overstate the cell fluctuations,
+            e.g. by about 10% at 20*dt for a 5 fs timestep
+        momenta: Initial momenta, sampled from Maxwell-Boltzmann if None
+        atomic_numbers: Atomic numbers, defaulting to the state's
+        **_kwargs: Ignored, so step arguments such as ``external_pressure`` can be
+            passed along
+
+    Returns:
+        NPTNoseHooverTriclinicState: Initialized state
+    """
+    _warn_if_constrained(state, "NPT Nosé Hoover")
+    return _npt_nose_hoover_init(
+        NPTNoseHooverTriclinicState,
+        state,
+        model,
+        kT=kT,
+        dt=dt,
+        chain_length=chain_length,
+        t_tau=t_tau,
+        b_tau=b_tau,
+        momenta=momenta,
+        atomic_numbers=atomic_numbers,
+        barostat_init_fn=_npt_nose_hoover_triclinic_barostat_init,
+        cell_mass_fn=_npt_nose_hoover_triclinic_cell_mass,
+        cell_at_rest_fn=_npt_nose_hoover_triclinic_cell_at_rest,
+    )
+
+
+@dcite("10.1080/00268979600100761")
+@dcite("10.1063/1.467468")
+def npt_nose_hoover_triclinic_step(
+    state: NPTNoseHooverTriclinicState,
+    model: ModelInterface,
+    *,
+    dt: TimeArg,
+    kT: EnergyArg,
+    external_pressure: PressureArg,
+    chain_steps: int = 2,
+    sy_steps: int = 3,
+) -> NPTNoseHooverTriclinicState:
+    r"""Perform an NPT step with a fully flexible cell and Nose-Hoover chains.
+
+    Implements the MTK (Martyna-Tobias-Klein) equations of motion for fully flexible
+    cells from Martyna et al. (1994) [11]_ with the explicit reversible integrator
+    of Martyna et al. (1996) [3]_. Cell lengths and angles fluctuate under the
+    hydrostatic ``external_pressure``, so the cell can change shape, e.g. in phase
+    transitions.
+
+    **Equations of motion** (the cell momentum :math:`\mathbf{p}_g` is symmetric, so
+    no step rotates the cell, though rotations can build up over many steps):
+
+    .. math::
+
+        \dot{\mathbf{r}}_i &= \frac{\mathbf{p}_i}{m_i}
+            + \frac{\mathbf{p}_g}{W}\,\mathbf{r}_i \\
+        \dot{\mathbf{p}}_i &= \mathbf{F}_i
+            - \frac{\mathbf{p}_g}{W}\,\mathbf{p}_i
+            - \frac{1}{N_f}\frac{\text{Tr}(\mathbf{p}_g)}{W}\,\mathbf{p}_i \\
+        \dot{\mathbf{h}} &= \frac{\mathbf{p}_g}{W}\,\mathbf{h} \\
+        \dot{\mathbf{p}}_g &= V\,(\mathbf{P}_{\text{int}} - P_{\text{ext}}\mathbf{I})
+            + \frac{1}{N_f}\sum_i \frac{\mathbf{p}_i^2}{m_i}\,\mathbf{I}
+
+    where :math:`\mathbf{h}` is the cell with lattice vectors as columns,
+    :math:`\mathbf{P}_{\text{int}} = \frac{1}{V}\sum_i
+    \frac{\mathbf{p}_i\otimes\mathbf{p}_i}{m_i} - \boldsymbol{\sigma}` the internal
+    pressure tensor, :math:`N_f = 3N - 3` the degrees of freedom and
+    :math:`W = (N + 1)\,k_BT\,\tau_b^2` the cell mass. The Nose-Hoover chains act as
+    in :func:`npt_nose_hoover_isotropic_step`, with one barostat chain for each of
+    the :math:`d(d+1)/2 = 6` independent components of :math:`\mathbf{p}_g`.
+
+    The positions, momenta and cell move as in :func:`npt_nose_hoover_isotropic_step`
+    in the eigenbasis of the cell velocity :math:`\mathbf{p}_g/W`, one eigenvalue per
+    direction. For :math:`\mathbf{p}_g = (p_\epsilon/d)\,\mathbf{I}` the force has
+    trace :math:`G_\epsilon` and the step is the isotropic one.
+
+    Conventions: :math:`N_f` excludes the 3 center-of-mass DOF as in
+    :func:`npt_nose_hoover_isotropic_step`, where MTK count :math:`N_f = dN`. The
+    general MTK cell momentum has :math:`d^2` components; here it is symmetric, with
+    :math:`d(d+1)/2` independent components. MTK, and ASE's ``MTKNPT``, couple one
+    barostat chain to the total cell kinetic energy. Here each component has its
+    own chain (massive thermostatting), so each averages :math:`k_BT/2`: in a nearly
+    harmonic solid the shear components barely exchange energy with the particles
+    or the other components, and a single chain leaves them at their initial energy
+    while overheating the others to hold the total.
+
+    Only hydrostatic pressure is supported, as a scalar or per-system tensor.
+
+    Args:
+        model: Model to compute forces and energies
+        state: Current system state
+        dt: Integration timestep
+        kT: Target temperature
+        external_pressure: Target external pressure, scalar or [n_systems]
+        chain_steps: Chain integration substeps per half step, for both chains.
+            Defaults to 2.
+        sy_steps: Suzuki-Yoshida steps per substep, 1, 3, 5 or 7. Defaults to 3.
+
+    Returns:
+        NPTNoseHooverTriclinicState: Updated state after complete integration step
+
+    Raises:
+        ValueError: If ``external_pressure`` is a stress tensor
+
+    References:
+        .. [11] Martyna, G. J., Tobias, D. J., & Klein, M. L. "Constant pressure
+           molecular dynamics algorithms." J. Chem. Phys. 101(5), 4177-4189 (1994).
+        .. [3] Martyna, G. J., et al. "Explicit reversible integrators for extended
+           systems dynamics." Mol. Phys. 87(5), 1117-1157 (1996).
+    """
+    if torch.as_tensor(external_pressure).ndim > 1:
+        shape = tuple(torch.as_tensor(external_pressure).shape)
+        raise ValueError(
+            "npt_nose_hoover_triclinic_step takes a hydrostatic external_pressure, "
+            f"scalar or [n_systems], got shape {shape}"
+        )
+    return _npt_nose_hoover_step(
+        state,
+        model,
+        dt=dt,
+        kT=kT,
+        external_pressure=external_pressure,
+        chain_steps=chain_steps,
+        sy_steps=sy_steps,
+        update_masses_fn=_npt_nose_hoover_triclinic_update_masses,
+        barostat_half_step_fn=_npt_nose_hoover_triclinic_barostat_half_step,
+        inner_step_fn=_npt_nose_hoover_triclinic_inner_step,
+    )
+
+
+def npt_nose_hoover_triclinic_invariant(
+    state: NPTNoseHooverTriclinicState,
+    kT: torch.Tensor,
+    external_pressure: torch.Tensor,
+) -> torch.Tensor:
+    """Conserved energy of fully flexible NPT Nose-Hoover dynamics.
+
+    Sum of the potential and kinetic energy, the energy of the thermostat chain (DOF
+    3N - 3) and of the barostat chains (DOF 1 each), the PV work and the cell
+    kinetic energy Tr(p_g^T·p_g)/(2W).
+
+    Args:
+        state: Current state of the NPT simulation system.
+        kT: Target thermal energy (Boltzmann constant x temperature).
+        external_pressure: Target external pressure of the system.
+
+    Returns:
+        torch.Tensor: The conserved quantity (extended Hamiltonian) per system
+            [n_systems].
+    """
+    cell_KE = torch.square(state.cell_momentum).sum(dim=(-2, -1)) / (2 * state.cell_mass)
+    e_tot = state.energy + _kinetic_energy(state)
+    e_tot += _chain_energy(state.thermostat, kT, state.get_number_of_degrees_of_freedom())
+    n_components = state.barostat.positions.shape[1]
+    barostat = _flatten_barostat(state.barostat)
+    component_kT = _system_tensor(kT, state).repeat_interleave(n_components)
+    barostat_energy = _chain_energy(barostat, component_kT, barostat.degrees_of_freedom)
+    e_tot += barostat_energy.unflatten(0, (state.n_systems, -1)).sum(dim=-1)
+    e_tot += external_pressure * state.volume
+    return e_tot + cell_KE
 
 
 @dataclass(kw_only=True)

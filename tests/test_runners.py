@@ -286,6 +286,7 @@ DETERMINISTIC_INTEGRATORS = (
     ts.Integrator.nve,
     ts.Integrator.nvt_nose_hoover,
     ts.Integrator.npt_nose_hoover_isotropic,
+    ts.Integrator.npt_nose_hoover_triclinic,
 )
 
 

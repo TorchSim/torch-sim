@@ -26,6 +26,7 @@ Tested integrators:
           like LAMMPS couple=none)
         - npt_langevin_isotropic (isotropic logarithmic strain)
         - npt_nose_hoover_isotropic
+        - npt_nose_hoover_triclinic
         - npt_crescale_isotropic
         - npt_crescale_triclinic
 
@@ -99,6 +100,7 @@ NPT_INTEGRATORS = [
     "npt_langevin_anisotropic",
     "npt_langevin_isotropic",
     "npt_nose_hoover_isotropic",
+    "npt_nose_hoover_triclinic",
     "npt_crescale_isotropic",
     "npt_crescale_triclinic",
 ]
@@ -267,17 +269,21 @@ def _npt_integrator(
             ),
             partial(ts.npt_langevin_isotropic_step, **step_kwargs),
         )
-    if integrator_name == "npt_nose_hoover_isotropic":
+    nose_hoover = {
+        "npt_nose_hoover_isotropic": (
+            ts.npt_nose_hoover_isotropic_init,
+            ts.npt_nose_hoover_isotropic_step,
+        ),
+        "npt_nose_hoover_triclinic": (
+            ts.npt_nose_hoover_triclinic_init,
+            ts.npt_nose_hoover_triclinic_step,
+        ),
+    }
+    if integrator_name in nose_hoover:
+        init_fn, step_fn = nose_hoover[integrator_name]
         return (
-            partial(
-                ts.npt_nose_hoover_isotropic_init,
-                model=model,
-                kT=kT,
-                dt=dt,
-                t_tau=10 * dt,
-                b_tau=100 * dt,
-            ),
-            partial(ts.npt_nose_hoover_isotropic_step, **step_kwargs),
+            partial(init_fn, model=model, kT=kT, dt=dt, t_tau=10 * dt, b_tau=100 * dt),
+            partial(step_fn, **step_kwargs),
         )
     crescale_steps = {
         "npt_crescale_isotropic": ts.npt_crescale_isotropic_step,

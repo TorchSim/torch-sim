@@ -376,6 +376,7 @@ def test_system_constraint_validation_with_unbatched_cell(
         ("nvt_nose_hoover", FixCom([0]), 200),
         ("npt_langevin_anisotropic", FixAtoms(atom_idx=[0, 3]), 200),
         ("npt_nose_hoover_isotropic", FixCom([0]), 200),
+        ("npt_nose_hoover_triclinic", FixCom([0]), 200),
     ],
 )
 def test_integrators_with_constraints(
@@ -482,6 +483,7 @@ def test_momentum_conserving_thermostats_remove_com_dof_once(
     nvt_nh = ts.nvt_nose_hoover_init(state, lj_model, kT=KT, dt=DT)
     nvt_nh_again = ts.nvt_nose_hoover_init(nvt_nh, lj_model, kT=KT, dt=DT)
     npt_nh = ts.npt_nose_hoover_isotropic_init(nvt_nh, lj_model, kT=KT, dt=DT)
+    npt_nh_tri = ts.npt_nose_hoover_triclinic_init(nvt_nh, lj_model, kT=KT, dt=DT)
     vrescale = ts.nvt_vrescale_init(state, lj_model, kT=KT)
     crescale = ts.npt_crescale_init(state, lj_model, kT=KT, dt=DT)
     nve = ts.nve_init(state, lj_model, kT=KT)
@@ -489,8 +491,10 @@ def test_momentum_conserving_thermostats_remove_com_dof_once(
         "nvt_nh_chain": nvt_nh.chain.degrees_of_freedom,
         "nvt_nh_reinit_chain": nvt_nh_again.chain.degrees_of_freedom,
         "npt_nh_reinit_chain": npt_nh.thermostat.degrees_of_freedom,
+        "npt_nh_triclinic_reinit_chain": npt_nh_tri.thermostat.degrees_of_freedom,
         "nvt_nh": nvt_nh.get_number_of_degrees_of_freedom(),
         "npt_nh": npt_nh.get_number_of_degrees_of_freedom(),
+        "npt_nh_triclinic": npt_nh_tri.get_number_of_degrees_of_freedom(),
         "vrescale": vrescale.get_number_of_degrees_of_freedom(),
         "crescale": crescale.get_number_of_degrees_of_freedom(),
         "nve": nve.get_number_of_degrees_of_freedom(),
@@ -530,6 +534,7 @@ def test_single_atom_system_keeps_com_dof(lj_model: LennardJonesModel) -> None:
         ts.npt_langevin_isotropic_init,
         ts.npt_langevin_anisotropic_init,
         ts.npt_nose_hoover_isotropic_init,
+        ts.npt_nose_hoover_triclinic_init,
         ts.npt_crescale_init,
     ],
 )

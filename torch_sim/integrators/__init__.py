@@ -18,6 +18,8 @@ NPT:
     - Anisotropic Langevin barostat (independent cell lengths)
         :func:`npt.npt_langevin_anisotropic_step` [4, 5]
     - Isotropic Nosé-Hoover barostat :func:`npt.npt_nose_hoover_isotropic_step` from [10]
+    - Triclinic Nosé-Hoover barostat (cell lengths and angles)
+        :func:`npt.npt_nose_hoover_triclinic_step` from [3, 11]
     - Isotropic C-Rescale barostat :func:`npt.npt_crescale_isotropic_step`
         from [6, 8, 9]
     - Triclinic C-Rescale barostat (cell lengths and angles)
@@ -57,6 +59,10 @@ References:
         integrator for molecular dynamics simulations in the isothermal-isobaric
         ensemble." Journal of Physics A: Mathematical and General 39.19 (2006): 5629-5651.
 
+    [11] Martyna, G. J., Tobias, D. J., & Klein, M. L. (1994).
+        Constant pressure molecular dynamics algorithms.
+        The Journal of Chemical Physics, 101(5), 4177-4189.
+
 
 Example::
 
@@ -91,6 +97,7 @@ from .npt import (
     NPTLangevinAnisotropicState,
     NPTLangevinIsotropicState,
     NPTNoseHooverIsotropicState,
+    NPTNoseHooverTriclinicState,
     npt_crescale_init,
     npt_crescale_isotropic_step,
     npt_crescale_triclinic_step,
@@ -101,6 +108,9 @@ from .npt import (
     npt_nose_hoover_isotropic_init,
     npt_nose_hoover_isotropic_invariant,
     npt_nose_hoover_isotropic_step,
+    npt_nose_hoover_triclinic_init,
+    npt_nose_hoover_triclinic_invariant,
+    npt_nose_hoover_triclinic_step,
 )
 from .nve import NVEState, nve_init, nve_step
 from .nvt import (
@@ -130,6 +140,8 @@ class Integrator(StrEnum):
                 (independent cell lengths).
         - ``npt_nose_hoover_isotropic``: Isotropic Nosé-Hoover barostat
                 (uniform volume scaling).
+        - ``npt_nose_hoover_triclinic``: Triclinic Nosé-Hoover barostat
+                (full cell flexibility, lengths and angles).
         - ``npt_crescale_isotropic``: Isotropic C-Rescale barostat
                 (uniform volume scaling, fixed cell shape).
         - ``npt_crescale_triclinic``: Triclinic C-Rescale barostat
@@ -143,6 +155,7 @@ class Integrator(StrEnum):
     npt_langevin_anisotropic = "npt_langevin_anisotropic"
     npt_langevin_isotropic = "npt_langevin_isotropic"
     npt_nose_hoover_isotropic = "npt_nose_hoover_isotropic"
+    npt_nose_hoover_triclinic = "npt_nose_hoover_triclinic"
     npt_crescale_isotropic = "npt_crescale_isotropic"
     npt_crescale_triclinic = "npt_crescale_triclinic"
 
@@ -168,6 +181,10 @@ INTEGRATOR_REGISTRY: Final[
     Integrator.npt_nose_hoover_isotropic: (
         npt_nose_hoover_isotropic_init,
         npt_nose_hoover_isotropic_step,
+    ),
+    Integrator.npt_nose_hoover_triclinic: (
+        npt_nose_hoover_triclinic_init,
+        npt_nose_hoover_triclinic_step,
     ),
     Integrator.npt_crescale_isotropic: (npt_crescale_init, npt_crescale_isotropic_step),
     Integrator.npt_crescale_triclinic: (

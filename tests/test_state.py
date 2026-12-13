@@ -14,6 +14,7 @@ from torch_sim.integrators.md import NoseHooverChain
 from torch_sim.integrators.npt import (
     NPTLangevinAnisotropicState,
     NPTNoseHooverIsotropicState,
+    NPTNoseHooverTriclinicState,
 )
 from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
 from torch_sim.monte_carlo import SwapMCState
@@ -932,6 +933,21 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
             "thermostat": _make_nhc(),
             "barostat": _make_nhc(),
         },
+        NPTNoseHooverTriclinicState: md
+        | {
+            "stress": torch.zeros(1, 3, 3),
+            "cell_momentum": torch.zeros(1, 3, 3),
+            "cell_mass": torch.ones(1),
+            "thermostat": _make_nhc(),
+            # one chain per component of the symmetric cell momentum
+            "barostat": NoseHooverChain(
+                positions=torch.zeros(1, 6, 3),
+                momenta=torch.zeros(1, 6, 3),
+                masses=torch.ones(1, 6, 3),
+                tau=torch.ones(1),
+                degrees_of_freedom=torch.ones(1, 6),
+            ),
+        },
         OptimState: optim,
         FireState: optim
         | {
@@ -974,6 +990,7 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
         (NPTLangevinAnisotropicState, True),
         (NVTNoseHooverState, True),
         (NPTNoseHooverIsotropicState, True),
+        (NPTNoseHooverTriclinicState, True),
         (OptimState, [True, True, False]),
         (FireState, True),
         (BFGSState, True),
