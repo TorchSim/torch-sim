@@ -10,7 +10,7 @@ from enum import StrEnum
 from typing import Any, Final, Literal
 
 from torch_sim.optimizers.bfgs import bfgs_init, bfgs_step
-from torch_sim.optimizers.cell_filters import (  # noqa: F401
+from torch_sim.optimizers.cell_filters import (
     CellBFGSState,
     CellFireState,
     CellGradientDescentState,
@@ -23,7 +23,7 @@ from torch_sim.optimizers.gradient_descent import (
     gradient_descent_step,
 )
 from torch_sim.optimizers.lbfgs import lbfgs_init, lbfgs_step
-from torch_sim.optimizers.state import (  # noqa: F401
+from torch_sim.optimizers.state import (
     BFGSState,
     FireState,
     GradientDescentState,

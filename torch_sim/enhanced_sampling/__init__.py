@@ -12,8 +12,6 @@ labels and their diagnostics persist like other user extras. Remove those
 keys from the state when dropping a custom-labeled bias.
 """
 
-# ruff: noqa: F401
-
 from torch_sim.enhanced_sampling.descriptors import (
     AngleDescriptor,
     ConcatenatedDescriptor,

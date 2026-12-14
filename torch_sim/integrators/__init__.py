@@ -77,7 +77,6 @@ Example::
 
 """
 
-# ruff: noqa: F401
 from collections.abc import Callable
 from enum import StrEnum
 from typing import Any, Final

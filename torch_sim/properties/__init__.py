@@ -6,5 +6,4 @@ Currently includes:
 - VelocityAutoCorrelation: Calculator for velocity autocorrelation.
 """
 
-# ruff: noqa: F401
 from .correlations import CorrelationCalculator, VelocityAutoCorrelation
