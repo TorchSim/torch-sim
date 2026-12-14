@@ -65,8 +65,9 @@ _BXD_FIELDS = (
 class BoxedMDState(MDState):
     """Langevin MD state with a BXDE energy boundary per system.
 
-    All fields below have shape [n_systems]. To keep every floor, use a reporter
-    with ``prop_calculators={1: {"energy_floor": lambda state: state.energy_floor}}``.
+    All fields below have shape [n_systems]. To keep every floor, record
+    ``every(1, per_system(lambda state: state.energy_floor, name="energy_floor"))``
+    from ``torch_sim.recording``.
 
     Attributes:
         energy_floor: Lower energy boundary in eV, initially -inf.
@@ -231,6 +232,8 @@ def bxd_langevin_step(
     _check_bxd(model, window_steps)
     prev_positions, prev_momenta = state.positions, state.momenta
     prev_forces, prev_energy = state.forces.clone(), state.energy.clone()
+    prev_stress = state.__dict__.get("_model_stress")
+    prev_stress = None if prev_stress is None else prev_stress.clone()
     # Calculator output buffers may be reused on the trial step.
     prev_system = {key: value.clone() for key, value in state.system_extras.items()}
     prev_atom = {key: value.clone() for key, value in state.atom_extras.items()}
@@ -246,6 +249,9 @@ def bxd_langevin_step(
         state.positions = _restore(atom_reject, prev_positions, state.positions)
         state.forces = _restore(atom_reject, prev_forces, state.forces)
         state.energy = _restore(reject, prev_energy, state.energy)
+        stress = state.__dict__.get("_model_stress")
+        if prev_stress is not None and stress is not None:  # what model_outputs reads
+            state._model_stress = _restore(reject, prev_stress, stress)  # noqa: SLF001
         for extras, prev, mask in (
             (state.system_extras, prev_system, reject),
             (state.atom_extras, prev_atom, atom_reject),

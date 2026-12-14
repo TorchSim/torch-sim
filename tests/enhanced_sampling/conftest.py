@@ -8,7 +8,7 @@ import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
-from torch_sim.trajectory import TrajectoryReporter
+from torch_sim.recording import in_memory, per_system, when
 
 
 PAIRS = torch.tensor([[0, 1], [0, 2], [1, 2]], device=DEVICE)
@@ -74,30 +74,29 @@ def harmonic_model(ethanol_state: ts.SimState) -> HarmonicModel:
     return HarmonicModel(ethanol_state.positions, k=2.0)
 
 
-class RecordingReporter(TrajectoryReporter):
-    """In-memory TrajectoryReporter that keeps every reported state and model."""
+class StateLog:
+    """In-memory recording of every recorded step and a copy of its state.
+
+    Logs one step per call, so it suits single-system runs only.
+    """
 
     def __init__(self) -> None:
-        super().__init__(None)
-        self.steps: list[int | list[int]] = []
+        self.steps: list[int] = []
         self.states: list[ts.SimState] = []
-        self.models: list[ModelInterface | None] = []
+        self.recording = in_memory(when(self._due, per_system(self._log, name="log")))
 
-    def report(
-        self,
-        state: ts.SimState,
-        step: int | list[int],
-        model: ModelInterface | None = None,
-        *,
-        force: bool = False,  # noqa: ARG002
-    ) -> list[dict[str, torch.Tensor]]:
+    def _due(self, step: int) -> bool:
         self.steps.append(step)
+        return True
+
+    def _log(self, state: ts.SimState) -> torch.Tensor:
+        if state.n_systems != 1:
+            raise ValueError("StateLog records single systems only")
         self.states.append(state.clone())
-        self.models.append(model)
-        return []
+        return state.energy
 
 
 @pytest.fixture
-def reporter() -> RecordingReporter:
-    """Reporter that records every reported step and state."""
-    return RecordingReporter()
+def state_log() -> StateLog:
+    """Recording that keeps every recorded step and state."""
+    return StateLog()

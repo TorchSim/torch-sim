@@ -26,7 +26,7 @@ TorchSim's high-level API consists of three primary functions:
 These functions handle:
 * Automatic state initialization from various input formats
 * Memory-efficient GPU operations via autobatching
-* Trajectory reporting and property calculation
+* Trajectory recording and property calculation
 * Custom convergence criteria
 
 Over the course of the tutorial, we will fully explain the example in the README
@@ -87,13 +87,13 @@ final_state = ts.integrate(
 
 # %% [markdown]
 """
-## Trajectory Reporting
+## Trajectory recording
 
-While running simulations, we often want to save trajectory data and calculate
-properties. The easiest way to do this is to simply specify the `filenames`
-argument in the `integrate` function. This will assume some reasonable default
-settings for the trajectory reporter and write to the specified files.
+Use `frames` to save a structure every ten simulation steps. The runner opens the file after setup and closes it when the run finishes.
 """
+
+# %%
+from torch_sim.recording import every, frames, in_memory, quantities as qty, to_file
 
 # %% The remaining examples reuse the NVT settings from above
 nvt_kwargs: dict[str, Any] = dict(
@@ -105,57 +105,28 @@ nvt_kwargs: dict[str, Any] = dict(
 final_state = ts.integrate(
     system=cu_atoms,
     model=lj_model,
-    trajectory_reporter={"filenames": "lj_trajectory.h5"},
+    trajectory=to_file("lj_trajectory.h5", frames(every=10)),
     **nvt_kwargs,
 )
 
 
 # %% [markdown]
 """
-Behind the scenes, the `dict` is used to instantiate a `TrajectoryReporter` object,
-which then handles the reporting. If you need more control over the trajectory
-reporter, you can instantiate it manually and pass it to the `integrate` function.
-
-This makes it easier to customize the trajectory reporter to your needs. Below,
-we show how to periodically report additional quantities and manually specify the
-frequency that the state is saved.
-
-For more detail, see the [trajectory reporter tutorial](./reporting_tutorial.ipynb).
+Use `every` to sample quantities at different step intervals. The [recording tutorial](./reporting_tutorial.ipynb) covers custom functions and model predictions.
 """
 
-# %% Define the output trajectory file
+# %%
 trajectory_file = "lj_trajectory.h5"
-
-# Define property calculators to track energies
-# - Calculate potential energy every 10 steps
-# - Calculate kinetic energy every 20 steps
-prop_calculators = {
-    10: {"potential_energy": lambda state: state.energy},
-    20: {
-        "kinetic_energy": lambda state: ts.calc_kinetic_energy(
-            momenta=state.momenta, masses=state.masses, system_idx=state.system_idx
-        )
-    },
-}
-
-# Create a reporter that saves the state every 10 steps
-reporter = ts.TrajectoryReporter(
-    trajectory_file,
-    state_frequency=10,  # Save the state every 10 steps
-    prop_calculators=prop_calculators,
+samples = (
+    frames(every=10),
+    every(10, qty.potential_energy),
+    every(20, qty.kinetic_energy),
 )
 
-
-# %% [markdown]
-"""
-Now we can run the simulation with trajectory reporting:
-"""
-
-# %% Run the simulation with trajectory reporting
 final_state = ts.integrate(
     system=cu_atoms,
     model=lj_model,
-    trajectory_reporter=reporter,  # Add the reporter
+    trajectory=to_file(trajectory_file, *samples),
     **nvt_kwargs,
 )
 
@@ -170,8 +141,8 @@ trajectory data.
 # %% Open the trajectory file and extract data
 with ts.TorchSimTrajectory(trajectory_file) as traj:
     # Read energy arrays
-    kinetic_energies = traj.get_array("kinetic_energy")
-    potential_energies = traj.get_array("potential_energy")
+    kinetic_energies = traj.get_array(qty.kinetic_energy.name)
+    potential_energies = traj.get_array(qty.potential_energy.name)
     final_energy = potential_energies[-1].item()
 
     # Get the final atomic configuration
@@ -253,18 +224,11 @@ When simulating multiple systems, we can save each to its own trajectory file:
 # %% Create individual filenames for each system
 filenames = [f"tmp/batch_traj_{i}.h5" for i in range(len(systems))]
 
-# Create a reporter that handles multiple trajectories
-batch_reporter = ts.TrajectoryReporter(
-    filenames,
-    state_frequency=10,
-    prop_calculators=prop_calculators,
-)
-
 # Run the simulation with batch reporting
 final_state = ts.integrate(
     system=systems,
     model=mace_model,
-    trajectory_reporter=batch_reporter,
+    trajectory=to_file(filenames, *samples),
     **nvt_kwargs,
 )
 
@@ -277,7 +241,7 @@ We can analyze each trajectory individually:
 # %% Calculate final energy per atom for each system
 for sys_idx, filename in enumerate(filenames):
     with ts.TorchSimTrajectory(filename) as traj:
-        final_energy = traj.get_array("potential_energy")[-1].item()
+        final_energy = traj.get_array(qty.potential_energy.name)[-1].item()
         n_atoms = len(traj.get_atoms(-1))
         print(
             f"System {sys_idx}: {final_energy:.6f} eV, {final_energy / n_atoms:.6f} eV/atom"
@@ -325,7 +289,7 @@ ordering.
 
 In addition to molecular dynamics, TorchSim provides a high-level API for geometry
 optimization. The `optimize` function is similar to `integrate` in that it takes a list
-of systems and a model and support reporting and autobatching. The key difference is
+of systems and a model and supports recording and autobatching. The key difference is
 that instead of taking `n_steps` and `temperature`, `optimize` takes a `convergence_fn`
 that determines when the optimization is converged. By default, the `convergence_fn` will
 wait until the energy difference between steps is less than 1 meV.
@@ -430,23 +394,14 @@ TorchSim also supports static calculations, which are useful for calculating pro
 across a diverse set of systems without any system evolution. This is a great way to compute
 elastic properties or run a benchmark against DFT energies.
 
-The `static` function is similar to `integrate` and `optimize` in that it takes a list of structures
-and a model while supporting batching and reporting. The key difference is that `static` does not
-return a final state, but rather a list of dictionaries containing the outputs of any `prop_calculators`
-specified in the `TrajectoryReporter`.
+`static` returns one dictionary per structure. Choose the quantities to compute at step zero with `in_memory`, or omit `trajectory` to get the model's default outputs.
 """
 
-# %% static will report all of the properties for each system, regardless of frequency
-prop_calculators = {
-    10: {"potential_energy": lambda state: state.energy},
-    20: {"stress": lambda state: state.stress},
-}
-
+# %%
 final_results = ts.static(
     system=systems,
     model=mace_model,
-    # we don't want to save any trajectories this time, just get the properties
-    trajectory_reporter={"filenames": None, "prop_calculators": prop_calculators},
+    trajectory=in_memory(every(1, qty.potential_energy, qty.model.stress)),
 )
 
 assert len(final_results) == len(systems)
@@ -507,7 +462,7 @@ molecular simulations:
 2. The `optimize` function handles geometry optimization with custom convergence
 3. The `static` function handles static calculations with batching and reporting
 4. Built-in support for batch processing multiple systems
-5. Seamless integration with trajectory reporting
+5. Seamless integration with trajectory recording
 6. Compatible with both ASE and PyMatGen structures
 
 By handling the complexity behind the scenes, these high-level functions let you focus

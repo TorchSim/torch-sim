@@ -1,8 +1,8 @@
 """Mean squared displacements and diffusion coefficients.
 
 :class:`MeanSquaredDisplacement` accumulates the MSD of each system of a batched
-state during a simulation, as a property calculator of a
-:class:`~torch_sim.trajectory.TrajectoryReporter`. :func:`mean_squared_displacement`
+state during a simulation, as a stateful recording quantity.
+:func:`mean_squared_displacement`
 computes it from position arrays and :func:`msd_from_trajectory` from a saved
 trajectory. All average over every time origin and unwrap positions across periodic
 boundaries with :func:`~torch_sim.transforms.unwrap_positions`, which is unbiased for
@@ -18,7 +18,7 @@ References:
 """
 
 from collections.abc import Sequence
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -246,26 +246,23 @@ class MeanSquaredDisplacement:
     the cell's width between samples. Costs ``max_lag * n_atoms`` operations and
     ``(max_lag + 1) * n_atoms * 3`` float64 numbers of memory per sample.
 
-    Samples must be equally spaced, so a
-    :class:`~torch_sim.trajectory.TrajectoryReporter` skips the calculator in forced
-    reports off its reporting grid, such as the final state of ``ts.integrate`` when
-    ``n_steps`` is not a multiple of the reporting frequency. The calculator must see
-    the same systems at every call, so it does not work with autobatching, and its
-    sums are not restored when a run is resumed::
+    Samples must be equally spaced, the calculator must see the same systems at
+    every call and its sums are not restored when a run is resumed, so record it as
+    a stateful quantity: those are never sampled off their grid, such as at the
+    final step of ``ts.integrate`` when ``n_steps`` is not a multiple of the
+    interval, and ``ts.integrate`` rejects them with an autobatcher or on resume::
 
         msd_calc = MeanSquaredDisplacement(max_lag=200)
-        reporter = TrajectoryReporter(
-            "md.h5", state_frequency=100, prop_calculators={10: {"msd": msd_calc}}
+        msd_samples = every(10, per_system(msd_calc, name="msd", stateful=True))
+        ts.integrate(
+            ..., n_steps=10_000, timestep=0.002, trajectory=in_memory(msd_samples)
         )
-        ts.integrate(..., n_steps=10_000, timestep=0.002, trajectory_reporter=reporter)
         D = diffusion_coefficient(msd_calc.result.partial, 10 * 0.002, fit_start=50)
 
     Attributes:
         max_lag: Largest lag in samples
         n_frames: Number of states sampled
     """
-
-    sample_off_grid = False  # read by TrajectoryReporter
 
     def __init__(
         self, *, max_lag: int, species: Sequence[int] | torch.Tensor | None = None
@@ -290,12 +287,11 @@ class MeanSquaredDisplacement:
         self._origin = torch.empty(0)
         self._sums = torch.empty(0)  # (n_systems * n_species, max_lag + 1)
 
-    def __call__(self, state: SimState, _model: Any = None) -> torch.Tensor:
+    def __call__(self, state: SimState) -> torch.Tensor:
         """Sample a state and add its displacements from every buffered origin.
 
         Args:
             state: Current simulation state, possibly with several systems
-            _model: Unused model argument (property calculator interface)
 
         Returns:
             torch.Tensor: MSD of each system since the first sample, shape

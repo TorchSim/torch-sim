@@ -28,7 +28,7 @@ orders of magnitude acceleration of popular machine learning potentials.
 
 Here is a quick demonstration of many of the core features of TorchSim:
 native support for GPUs, MLIP models, ASE integration, simple API,
-autobatching, and trajectory reporting, all in under 40 lines of code.
+autobatching, and trajectory recording.
 
 ### Running batched MD
 <!-- tested in tests/test_runners::test_readme_example, update as needed -->
@@ -36,6 +36,7 @@ autobatching, and trajectory reporting, all in under 40 lines of code.
 ```py
 import torch
 import torch_sim as ts
+from torch_sim.recording import every, frames, quantities as qty, to_file
 
 # run natively on gpus
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -51,7 +52,7 @@ from ase.build import bulk
 
 cu_atoms = bulk("Cu", "fcc", a=3.58, cubic=True).repeat((2, 2, 2))
 many_cu_atoms = [cu_atoms] * 50
-trajectory_files = [f"Cu_traj_{i}.h5md" for i in range(len(many_cu_atoms))]
+trajectory_files = [f"Cu_traj_{idx}.h5" for idx in range(len(many_cu_atoms))]
 
 # run them all simultaneously with batching
 final_state = ts.integrate(
@@ -61,7 +62,11 @@ final_state = ts.integrate(
     timestep=0.002,
     temperature=1000,
     integrator=ts.Integrator.nvt_langevin,
-    trajectory_reporter=dict(filenames=trajectory_files, state_frequency=10),
+    trajectory=to_file(
+        trajectory_files,
+        frames(every=10),
+        every(10, qty.potential_energy, qty.kinetic_energy, qty.temperature),
+    ),
 )
 final_atoms_list = final_state.to_atoms()
 
@@ -69,7 +74,7 @@ final_atoms_list = final_state.to_atoms()
 final_energies = []
 for filename in trajectory_files:
     with ts.TorchSimTrajectory(filename) as traj:
-        final_energies.append(traj.get_array("potential_energy")[-1])
+        final_energies.append(traj.get_array(qty.potential_energy.name)[-1])
 
 print(final_energies)
 ```

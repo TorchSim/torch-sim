@@ -20,6 +20,7 @@ from tests.conftest import DEVICE, DTYPE
 from torch_sim.constraints import Constraint, FixAtoms
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.recording import frames, to_file
 from torch_sim.workflows.neb import interpolate_path, neb_forces, run_neb
 
 
@@ -617,7 +618,7 @@ def test_run_neb_reports_every_image(tmp_path: Path) -> None:
             DoubleWellModel(),
             n_images=3,
             max_steps=4,
-            trajectory_reporter={"filenames": filenames, "state_frequency": 1},
+            trajectory=to_file(filenames, frames(every=1)),
         )
 
     for filename in filenames:

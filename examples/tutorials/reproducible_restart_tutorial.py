@@ -32,6 +32,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch_sim as ts
+from torch_sim.recording import frames, to_file
 from ase.build import bulk
 from torch_sim.models.lennard_jones import LennardJonesModel
 
@@ -62,13 +63,7 @@ nvt_kwargs: dict[str, Any] = dict(
 )
 
 
-def make_reporter(filename: str, **kwargs) -> ts.TrajectoryReporter:
-    return ts.TrajectoryReporter(
-        filenames=filename,
-        state_frequency=10,
-        state_kwargs={"save_velocities": True},
-        **kwargs,
-    )
+snapshots = frames(every=10, velocities=True)
 
 
 # %% [markdown]
@@ -85,12 +80,12 @@ checkpoints you wrote yourself.
 """
 
 # %%
-# Run first 50 steps (ts.integrate closes the reporter's files when it returns)
+# Run first 50 steps (ts.integrate closes the trajectory files when it returns)
 trajectory_file_restart = f"{restart_dir}/restart_trajectory.h5"
 state_after_50 = ts.integrate(
     system=initial_state.clone(),
     n_steps=50,
-    trajectory_reporter=make_reporter(trajectory_file_restart),
+    trajectory=to_file(trajectory_file_restart, snapshots),
     **nvt_kwargs,
 )
 
@@ -116,9 +111,7 @@ print(f"Restored state: {restored_state.n_atoms} atoms, RNG matches ✓")
 state_after_100_restart = ts.integrate(
     system=restored_state,
     n_steps=50,
-    trajectory_reporter=make_reporter(
-        trajectory_file_restart, trajectory_kwargs={"mode": "a"}
-    ),
+    trajectory=to_file(trajectory_file_restart, snapshots, mode="a"),
     **nvt_kwargs,
 )
 print("Completed restart simulation: 50 + 50 = 100 steps")
@@ -133,7 +126,7 @@ trajectory_file_continuous = f"{restart_dir}/continuous_trajectory.h5"
 state_after_100_continuous = ts.integrate(
     system=initial_state.clone(),  # same atoms and RNG seed as the restarted run
     n_steps=100,
-    trajectory_reporter=make_reporter(trajectory_file_continuous),
+    trajectory=to_file(trajectory_file_continuous, snapshots),
     **nvt_kwargs,
 )
 print("Completed continuous simulation: 100 steps")
@@ -186,8 +179,7 @@ print("Restarted and continuous trajectories match exactly.")
 2. **Restore with `torch.load(..., weights_only=False)`**: The state comes back as the
    class it was saved as, with its RNG state, without any extra steps.
 
-3. **Use append mode** (`trajectory_kwargs={"mode": "a"}`) in `TrajectoryReporter`
-   to continue an existing trajectory file.
+3. **Use append mode** with `to_file(filename, snapshots, mode="a")` to continue an existing trajectory file.
 
 4. **Pickle caveats**: The pickled state requires `weights_only=False` and may not
    load across PyTorch or TorchSim versions. For portable

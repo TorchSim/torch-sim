@@ -279,9 +279,7 @@ print(f"Final pressure: {final_pressure.item():.3f} GPa")
 ## Velocity Autocorrelation Function
 
 The velocity autocorrelation function (VACF) measures how long atoms remember their
-velocity; its Fourier transform is the vibrational density of states. The
-`VelocityAutoCorrelation` property calculator is passed to a `TrajectoryReporter`, which
-samples it every `correlation_dt` steps and averages over consecutive windows. We run
+velocity; its Fourier transform is the vibrational density of states. The recording schedule samples `VelocityAutoCorrelation` every `correlation_dt` steps and the calculator averages over consecutive windows. We run
 NVE dynamics of solid Argon in float64, with momenta initialized at 50 K. As in the first
 section, the atoms start on their lattice sites, so the temperature settles at roughly
 half of that (near 30 K), and the Lennard-Jones cutoff sits between two neighbor shells.
@@ -322,20 +320,19 @@ vacf_calc = VelocityAutoCorrelation(
     use_running_average=True,
     normalize=True,
 )
-reporter = ts.TrajectoryReporter(
-    "vacf_example.h5",
-    state_frequency=100,
-    prop_calculators={correlation_dt: {"vacf": vacf_calc}},
-)
+from torch_sim.recording import every, frames, per_system, to_file
 
+
+samples = every(correlation_dt, per_system(vacf_calc, name="vacf", stateful=True))
 num_steps = 100 if SMOKE_TEST else 15_000
-for step in range(num_steps):
-    state = ts.nve_step(state=state, model=vacf_lj_model, dt=dt)
-    reporter.report(state, step)
-    if step % 1000 == 0 and not SMOKE_TEST:
-        total_energy = state.energy + kinetic_energy(state)
-        print(f"Step {step}: Total energy: {total_energy.item():.4f} eV")
-reporter.close()
+with to_file("vacf_example.h5", frames(every=100), samples).open() as record:
+    for step in range(num_steps):
+        state = ts.nve_step(state=state, model=vacf_lj_model, dt=dt)
+        record(state, step)
+        if step % 1000 == 0 and not SMOKE_TEST:
+            total_energy = state.energy + kinetic_energy(state)
+            print(f"Step {step}: Total energy: {total_energy.item():.4f} eV")
+
 
 # %% [markdown]
 """
@@ -365,7 +362,7 @@ plt.show()
 ## Structure and Diffusion of Liquid Argon
 
 `torch_sim.properties.structure` and `torch_sim.properties.diffusion` analyze every
-system of a batch separately, either on the fly as property calculators or afterwards
+system of a batch separately, either on the fly as recording quantities or afterwards
 from a saved trajectory. Here we melt Argon at liquid density and 150 K with Langevin
 dynamics and sample, every 10 steps:
 
@@ -376,10 +373,11 @@ dynamics and sample, every 10 steps:
 - `MeanSquaredDisplacement`: the MSD over all time origins, from which
   `diffusion_coefficient` fits the Einstein relation MSD = 6 D t
 
-Each calculator returns the current frame's g(r), S(q) or MSD, which the reporter
-writes to the trajectory file. A first run without reporter melts the crystal, so the
-averages exclude the melting. The MSD needs equally spaced samples, so the reporter
-skips it when `ts.integrate` reports a final state off the reporting interval.
+Each calculator returns the current frame's g(r), S(q) or MSD, which the recording
+writes to the trajectory file. A first run without recording melts the crystal, so the
+averages exclude the melting. The calculators accumulate across calls, so they are
+`stateful=True` quantities: the recording never samples them off their interval, which
+keeps the MSD samples equally spaced.
 """
 
 # %%
@@ -413,10 +411,11 @@ max_lag = 4 if SMOKE_TEST else 100  # in samples
 rdf_calc = RadialDistribution(r_max=8.0, n_bins=80)
 sq_calc = StaticStructureFactor(q_max=4.0, n_bins=40)
 msd_calc = MeanSquaredDisplacement(max_lag=max_lag)
-liquid_reporter = ts.TrajectoryReporter(
-    "liquid_ar.h5",
-    state_frequency=report_every,
-    prop_calculators={report_every: {"rdf": rdf_calc, "sq": sq_calc, "msd": msd_calc}},
+liquid_samples = every(
+    report_every,
+    per_system(rdf_calc, name="rdf", stateful=True),
+    per_system(sq_calc, name="sq", stateful=True),
+    per_system(msd_calc, name="msd", stateful=True),
 )
 liquid_state = ts.integrate(
     system=liquid_state,
@@ -425,7 +424,7 @@ liquid_state = ts.integrate(
     n_steps=100 if SMOKE_TEST else 5_000,
     temperature=150.0,
     timestep=liquid_timestep,
-    trajectory_reporter=liquid_reporter,
+    trajectory=to_file("liquid_ar.h5", frames(every=report_every), liquid_samples),
 )
 
 # %% [markdown]

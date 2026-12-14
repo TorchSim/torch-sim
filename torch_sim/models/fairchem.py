@@ -19,6 +19,3 @@ except ImportError as exc:
         """Placeholder that raises the FairChem ImportError when used."""
 
         import_error = exc
-
-
-__all__ = ["FairChemModel"]

@@ -32,6 +32,3 @@ else:
         for multiple systems and handles the necessary transformations between
         TorchSim's data structures and MACE's expected inputs.
         """
-
-
-__all__ = ["MaceModel"]

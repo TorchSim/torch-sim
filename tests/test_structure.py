@@ -25,6 +25,7 @@ from torch_sim.properties.structure import (
     static_structure_factor,
     structure_factor_from_trajectory,
 )
+from torch_sim.recording import every, frames, per_system, to_file
 
 
 # non-symmetric triclinic cell, lattice vectors as rows (ASE convention)
@@ -325,53 +326,55 @@ def test_on_the_fly_matches_saved_trajectory(
     sq_calc = StaticStructureFactor(**sq_kwargs)
     msd_calc = MeanSquaredDisplacement(max_lag=5, species=species)
     files = [str(tmp_path / f"system_{idx}.h5") for idx in range(2)]
-    reporter = ts.TrajectoryReporter(
-        files,
-        state_frequency=2,
-        prop_calculators={
-            2: {
-                "rdf": rdf_calc,
-                "sq": sq_calc,
-                "msd": msd_calc,
-                "sq_frame": lambda state: static_structure_factor(state, **sq_kwargs).s,
-            }
-        },
-        trajectory_kwargs={"coerce_to_float32": False},
+    samples = every(
+        2,
+        per_system(rdf_calc, name="rdf", stateful=True),
+        per_system(sq_calc, name="sq", stateful=True),
+        per_system(msd_calc, name="msd", stateful=True),
+        per_system(
+            lambda state: static_structure_factor(state, **sq_kwargs).s, name="sq_frame"
+        ),
     )
+    plan = to_file(files, frames(every=2), samples, coerce_to_float32=False)
     ts.integrate(
         system=system,
         model=lj_model,
         integrator=ts.Integrator.nvt_langevin,
-        n_steps=21,  # the final report is forced off the grid, where the MSD skips it
+        n_steps=21,  # the final sample is off the grid, where stateful ones skip it
         temperature=2000.0,
         timestep=0.004,
-        trajectory_reporter=reporter,
+        trajectory=plan,
     )
-    assert rdf_calc.n_frames == sq_calc.n_frames == 12
-    assert msd_calc.n_frames == 11
+    assert rdf_calc.n_frames == sq_calc.n_frames == msd_calc.n_frames == 11
     for idx, filename in enumerate(files):
         with ts.TorchSimTrajectory(filename) as traj:
-            np.testing.assert_array_equal(traj.get_steps("rdf"), [*range(0, 21, 2), 21])
-            np.testing.assert_array_equal(traj.get_steps("msd"), range(0, 21, 2))
+            np.testing.assert_array_equal(
+                traj.get_steps("sq_frame"), [*range(0, 21, 2), 21]
+            )
+            for name in ("rdf", "sq", "msd"):
+                np.testing.assert_array_equal(traj.get_steps(name), range(0, 21, 2))
             # the file holds each frame's total g(r), the calculator their average
-            frames = traj.get_states(device=DEVICE, dtype=DTYPE)
-            per_frame = radial_distribution_function(frames, **rdf_kwargs)
+            frame_states = traj.get_states(device=DEVICE, dtype=DTYPE)
+            on_grid = frame_states[:-1]  # the last frame is the off-grid final step
+            per_frame = radial_distribution_function(on_grid, **rdf_kwargs)
             np.testing.assert_allclose(
                 traj.get_array("rdf")[:, 0], per_frame.g, rtol=1e-12, atol=1e-12
             )
             np.testing.assert_allclose(
                 traj.get_array("sq_frame")[:, 0],
-                static_structure_factor(frames, **sq_kwargs).s,
+                static_structure_factor(frame_states, **sq_kwargs).s,
                 rtol=1e-12,
                 atol=1e-12,
             )
-            rdf = rdf_from_trajectory(traj, frames_per_batch=4, **rdf_kwargs)
-            sq = structure_factor_from_trajectory(traj, frames_per_batch=4, **sq_kwargs)
+            rdf = rdf_from_trajectory(traj, frames_per_batch=4, stop=-1, **rdf_kwargs)
+            sq = structure_factor_from_trajectory(
+                traj, frames_per_batch=4, stop=-1, **sq_kwargs
+            )
             msd = msd_from_trajectory(
                 traj, max_lag=5, species=species, stop=-1, device=DEVICE
             )
             # species default to those in the file, which leaves the total unchanged
-            default = rdf_from_trajectory(traj, r_max=5.0, n_bins=25)
+            default = rdf_from_trajectory(traj, r_max=5.0, n_bins=25, stop=-1)
             assert default.species.tolist() == species[: idx + 1]
             torch.testing.assert_close(default.g, rdf.g, rtol=1e-12, atol=1e-12)
         assert msd.sample_interval == 2

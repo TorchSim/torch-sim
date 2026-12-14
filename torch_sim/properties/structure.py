@@ -5,12 +5,12 @@ separately and returns one row per system, so a batch of independent simulations
 analyzed in one call. There are three ways to use them:
 
 - :func:`radial_distribution_function` and :func:`static_structure_factor` analyze one
-  frame of every system. Property calculators of a
-  :class:`~torch_sim.trajectory.TrajectoryReporter` built from them, such as
-  ``lambda state: radial_distribution_function(state, r_max=8, n_bins=200).g``,
-  write each frame's result to every system's file, which also works with
-  autobatching. Bins of S(q) hold different numbers of q vectors when the cell
-  changes, so write ``n_q`` too and weight frames by it when averaging such files.
+  frame of every system. Recording quantities built from them, such as
+  ``per_system(lambda state: radial_distribution_function(state, r_max=8,
+  n_bins=200).g, name="rdf")``, write each frame's result to every system's file,
+  which also works with autobatching. Bins of S(q) hold different numbers of q
+  vectors when the cell changes, so write ``n_q`` too and weight frames by it when
+  averaging such files.
 - :class:`RadialDistribution` and :class:`StaticStructureFactor` average over the
   frames of a running simulation in float64, without files.
 - :func:`rdf_from_trajectory` and :func:`structure_factor_from_trajectory` average
@@ -33,7 +33,7 @@ References:
 import functools
 import math
 from collections.abc import Callable, Sequence
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import torch
 
@@ -356,18 +356,15 @@ class RadialDistribution:
 
     Each call computes :func:`radial_distribution_function` of the state, adds it to
     the running average and returns each system's instantaneous total g(r), which a
-    :class:`~torch_sim.trajectory.TrajectoryReporter` writes to every system's file.
-    The average weights frames equally, like ``ase.geometry.rdf.get_rdf`` of several
-    images. The calculator must see the same systems at every call, so it does not
-    work with autobatching (build a property calculator from
-    :func:`radial_distribution_function` there), and its average is not restored
-    when a run is resumed::
+    recording writes to every system's file. The average weights frames equally,
+    like ``ase.geometry.rdf.get_rdf`` of several images. The calculator must see the
+    same systems at every call and its average is not restored when a run is
+    resumed, so record it as a stateful quantity, which ``ts.integrate`` rejects with
+    an autobatcher or on resume (use :func:`radial_distribution_function` there)::
 
         rdf_calc = RadialDistribution(r_max=8.0, n_bins=200)
-        reporter = TrajectoryReporter(
-            "md.h5", state_frequency=100, prop_calculators={10: {"rdf": rdf_calc}}
-        )
-        ts.integrate(..., trajectory_reporter=reporter)
+        rdf_samples = every(10, per_system(rdf_calc, name="rdf", stateful=True))
+        ts.integrate(..., trajectory=to_file("md.h5", frames(every=100), rdf_samples))
         rdf = rdf_calc.result
 
     Attributes:
@@ -403,12 +400,11 @@ class RadialDistribution:
         self._systems: tuple[torch.Tensor, ...] | None = None
         self._sum: RDF | None = None
 
-    def __call__(self, state: SimState, _model: Any = None) -> torch.Tensor:
+    def __call__(self, state: SimState) -> torch.Tensor:
         """Add the RDF of a state to the average and return its total g(r).
 
         Args:
             state: Current simulation state, possibly with several systems
-            _model: Unused model argument (property calculator interface)
 
         Returns:
             torch.Tensor: Instantaneous total g(r) of each system,
@@ -445,18 +441,16 @@ class StaticStructureFactor:
     """On-the-fly static structure factor of each system, averaged over frames.
 
     Each call computes :func:`static_structure_factor` of the state and returns each
-    system's instantaneous total S(q) for a
-    :class:`~torch_sim.trajectory.TrajectoryReporter`. The average weights every q
+    system's instantaneous total S(q) for a recording. The average weights every q
     vector of every frame equally, so frames whose cells, and with them their q
     vectors, differ (e.g. at constant pressure) are averaged per bin by their number
     of q vectors. As for :class:`RadialDistribution`, the systems must not change
-    between calls and the average is not restored when a run is resumed::
+    between calls and the average is not restored when a run is resumed, so record
+    it as a stateful quantity::
 
         sq_calc = StaticStructureFactor(q_max=8.0, n_bins=100)
-        reporter = TrajectoryReporter(
-            "md.h5", state_frequency=100, prop_calculators={10: {"sq": sq_calc}}
-        )
-        ts.integrate(..., trajectory_reporter=reporter)
+        sq_samples = every(10, per_system(sq_calc, name="sq", stateful=True))
+        ts.integrate(..., trajectory=to_file("md.h5", frames(every=100), sq_samples))
         sq = sq_calc.result
 
     Attributes:
@@ -483,12 +477,11 @@ class StaticStructureFactor:
         self._systems: tuple[torch.Tensor, ...] | None = None
         self._sums: list[torch.Tensor] = []
 
-    def __call__(self, state: SimState, _model: Any = None) -> torch.Tensor:
+    def __call__(self, state: SimState) -> torch.Tensor:
         """Add the structure factor of a state to the average, return its total S(q).
 
         Args:
             state: Current simulation state, possibly with several systems
-            _model: Unused model argument (property calculator interface)
 
         Returns:
             torch.Tensor: Instantaneous total S(q) of each system, NaN in bins

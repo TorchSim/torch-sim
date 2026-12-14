@@ -19,6 +19,7 @@ from torch_sim.properties.correlations import (
     HeatFluxAutoCorrelation,
     VelocityAutoCorrelation,
 )
+from torch_sim.recording import every, in_memory, per_system
 
 
 class MockState:
@@ -36,10 +37,6 @@ class MockState:
         self.n_atoms_per_system = torch.tensor([self.n_atoms], device=self.device)
         self.system_idx = torch.zeros(self.n_atoms, device=self.device, dtype=torch.int64)
         self.atomic_numbers = torch.ones_like(self.system_idx)
-
-    def split(self) -> list["MockState"]:
-        """Return the single system, as TrajectoryReporter expects."""
-        return [self]
 
 
 def velocity_calc(
@@ -365,34 +362,31 @@ def test_velocity_autocorrelation_is_unbiased() -> None:
     )
 
 
-def test_velocity_autocorrelation_with_trajectory_reporter() -> None:
+def test_velocity_autocorrelation_with_recording(
+    si_sim_state: ts.SimState, lj_model: LennardJonesModel
+) -> None:
     """Only scheduled reports advance the VACF window."""
     window_size = 4
     vacf_calc = VelocityAutoCorrelation(
         window_size=window_size, device=DEVICE, use_running_average=True
     )
 
-    reporter = ts.TrajectoryReporter(
-        None,  # Don't write file
-        state_frequency=100,
-        prop_calculators={5: {"vacf": vacf_calc}},
-    )
-
     torch.manual_seed(42)
     n_steps = 25
-    for step in range(n_steps):
-        state = MockState(torch.randn(4, 3, device=DEVICE))
-        props = reporter.report(state, step)  # ty: ignore[invalid-argument-type]
+    state = ts.nve_init(si_sim_state, lj_model, kT=0.01)
+    samples = every(5, per_system(vacf_calc, name="vacf"), include_final=False)
+    with in_memory(samples).open() as record:
+        for step in range(n_steps):
+            state.momenta = torch.randn_like(state.momenta)
+            props = record(state, step, final=step == n_steps - 1)
 
-        if step % 5 == 0:
-            assert isinstance(props[0]["vacf"], torch.Tensor)
-            assert props[0]["vacf"].shape == (1,)
-            n_samples = step // 5 + 1  # Includes step zero.
-            assert props[0]["vacf"].item() == n_samples // window_size
-        else:
-            assert props == [{}]
-
-    reporter.close()
+            if step % 5 == 0:
+                assert isinstance(props[0]["vacf"], torch.Tensor)
+                assert props[0]["vacf"].shape == (1,)
+                n_samples = step // 5 + 1  # Includes step zero.
+                assert props[0]["vacf"].item() == n_samples // window_size
+            else:
+                assert props == [{}]
 
 
 def test_velocity_autocorrelation_batched(

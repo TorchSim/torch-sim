@@ -8,7 +8,6 @@
   coefficients.
 """
 
-# ruff: noqa: F401
 from .correlations import CorrelationCalculator, VelocityAutoCorrelation
 from .diffusion import (
     MSD,
