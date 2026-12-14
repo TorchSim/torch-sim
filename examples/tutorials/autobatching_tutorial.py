@@ -266,6 +266,63 @@ for _batch, indices in batcher:
 
 # %% [markdown]
 """
+## Multiple Devices
+
+`integrate`, `optimize` and `static` spread their batches over several devices when
+they get a list of model replicas, one per device. A worker thread per device takes
+the next batch whenever it finishes one, so faster devices take more. With several
+devices, the batches are balanced so that every device gets work, and in
+`optimize` all devices share the queue of systems still to relax. The results come
+back in input order on the first replica's device, and each batch keeps its random
+seed and per-system settings wherever it runs.
+
+Build every replica with its own copy of the weights: `MaceModel` moves the module
+it gets to its device in place, so replicas built from one module would share it.
+This cell uses all GPUs if there are several and lets the CPU stand in for two
+devices otherwise.
+"""
+
+# %%
+import copy
+import os
+
+SMOKE_TEST = os.getenv("CI") is not None  # shortens the runs in CI
+n_gpus = torch.cuda.device_count()
+devices = (
+    [torch.device("cuda", idx) for idx in range(n_gpus)]
+    if n_gpus > 1
+    else [torch.device("cpu")] * 2
+)
+replicas = [MaceModel(model=copy.deepcopy(mace), device=device) for device in devices]
+
+md_state = ts.integrate(
+    state,
+    replicas,
+    integrator=ts.Integrator.nvt_langevin,
+    n_steps=5 if SMOKE_TEST else 100,
+    temperature=300,
+    timestep=0.002,
+    autobatcher=True,
+)
+relaxed_state = ts.optimize(
+    state,
+    replicas,
+    optimizer=ts.Optimizer.fire,
+    max_steps=10 if SMOKE_TEST else 1_000,
+    autobatcher=True,
+)
+print(f"Relaxed {relaxed_state.n_systems} systems on {len(devices)} devices")
+
+
+# %% [markdown]
+"""
+Each device runs its own thread, and PyTorch releases Python's global interpreter
+lock while it runs operations, so the devices work at the same time when the batches
+are large enough for the GPU work to outweigh the Python code driving it. Property
+calculators of a `TrajectoryReporter` must then be plain functions, since a stateful
+calculator would see the batches of all devices interleaved. To use several nodes,
+give each node its share of the systems, e.g. `state[rank::world_size]`.
+
 ## Conclusion
 
 TorchSim's autobatching provides powerful tools for GPU-efficient simulation of
@@ -275,6 +332,7 @@ multiple systems:
 2. Use `InFlightAutoBatcher` for optimization problems with varying convergence
    rates
 3. Let the library handle memory management automatically, or specify limits manually
+4. Pass a list of model replicas to spread the batches over several GPUs
 
 By leveraging these tools, you can efficiently process thousands of states on a single
 GPU without running out of memory!
