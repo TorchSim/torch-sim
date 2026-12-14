@@ -3,8 +3,9 @@
 import functools
 import threading
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, NamedTuple
 
 import pytest
 import torch
@@ -455,15 +456,48 @@ def test_probe_model_picks_gpu_with_least_free_memory(
     assert multi_device.probe_model(cpu_models) is cpu_models[0]
 
 
-def test_to_device_rebuilds_containers() -> None:
-    """Tensors in nested containers move, and containers are rebuilt so values shared
-    by several workers are never modified.
+class Params(NamedTuple):
+    scale: torch.Tensor
+    shift: float
+
+
+@dataclass(frozen=True)
+class Converted:
+    scale: torch.Tensor
+    inits: ClassVar[list[int]] = []
+
+    def __post_init__(self) -> None:
+        self.inits.append(1)  # e.g. a unit conversion, which must run once
+
+
+def test_to_device_copies_only_what_moves() -> None:
+    """Values already on the device pass through as they are, and moved ones keep their
+    type, without running dataclass initializers again or modifying the caller's.
     """
-    value = {"a": torch.ones(2), "b": [torch.zeros(1), "label"], "c": (1, 2)}
-    moved = multi_device.to_device(value, torch.device("cpu"))
-    assert moved == {"a": value["a"], "b": value["b"], "c": (1, 2)}
-    assert moved is not value
-    assert moved["b"] is not value["b"]
+    value = {"params": Params(torch.ones(2), 1.0), "conv": Converted(torch.ones(1))}
+    value["tags"] = ["label"]
+    assert multi_device.to_device(value, torch.device("cpu")) is value
+    moved = multi_device.to_device(value, torch.device("meta"))
+    assert type(moved["params"]) is Params
+    assert moved["params"].shift == 1.0
+    assert type(moved["conv"]) is Converted
+    assert Converted.inits == [1]
+    assert moved["params"].scale.is_meta
+    assert moved["conv"].scale.is_meta
+    assert moved["tags"] is value["tags"]
+    assert value["params"].scale.device.type == "cpu"
+    assert value["conv"].scale.device.type == "cpu"
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_state_to_device_continues_random_stream() -> None:
+    """A state moved to another GPU draws the noise it would draw on the first."""
+    state = ar_state([(1, 1, 1)]).to(torch.device("cuda", 0))
+    state.rng = torch.Generator(state.device).manual_seed(7)
+    moved = multi_device.state_to_device(state, torch.device("cuda", 1))
+    expected = torch.randn(4, generator=state.rng, device=state.device)
+    drawn = torch.randn(4, generator=moved.rng, device=moved.device)
+    assert torch.equal(drawn.cpu(), expected.cpu())
 
 
 def accelerator_pairs() -> list[tuple[str, str]]:

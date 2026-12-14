@@ -20,7 +20,9 @@ Notes:
     model architectures and GPU configurations.
 """
 
+import contextlib
 import copy
+import heapq
 import logging
 import math
 import operator
@@ -486,24 +488,26 @@ def _balanced_bins(
 ) -> list[list[int]]:
     """Split groups into batches of similar size that ``n_devices`` devices share.
 
-    Makes ``n_devices * k`` batches for the smallest ``k`` that lets every batch fit
-    the memory ``limit``, filling them by placing the largest remaining group in the
+    Makes ``n_devices * k`` batches for the smallest ``k``, from the number that
+    first-fit decreasing packs the groups into, that lets every batch fit the memory
+    ``limit``. Batches are filled by placing the largest remaining group in the
     lightest batch (longest processing time first). Batches left empty are dropped.
 
     Returns:
         list[list[int]]: The group indices of each batch.
     """
     order = sorted(range(len(scalers)), key=lambda idx: -scalers[idx])
-    n_bins = n_devices * max(1, math.ceil(sum(scalers) / (n_devices * limit)))
+    n_packed = len(to_constant_volume_bins(dict(enumerate(scalers)), max_volume=limit))
+    n_bins = n_devices * math.ceil(n_packed / n_devices)
     while True:
         bins: list[list[int]] = [[] for _ in range(n_bins)]
-        loads = [0.0] * n_bins
+        loads = [(0.0, bin_idx) for bin_idx in range(n_bins)]  # a heap
         for idx in order:
-            lightest = loads.index(min(loads))
+            load, lightest = heapq.heappop(loads)
             bins[lightest].append(idx)
-            loads[lightest] += scalers[idx]
+            heapq.heappush(loads, (load + scalers[idx], lightest))
         # with a batch per group, each batch holds one group, which fits the limit
-        if max(loads) <= limit or n_bins >= len(scalers):
+        if max(loads)[0] <= limit or n_bins >= len(scalers):
             return [index_bin for index_bin in bins if index_bin]
         n_bins += n_devices
 
@@ -994,8 +998,9 @@ class InFlightAutoBatcher[T: SimState]:
         self._batched: T | None = None
         self.states_iterator: Iterator[T] | None = None
         # Replicas on other devices share the pending groups under this lock, and move
-        # the groups they admit to their own device (None: the loaded state's)
-        self._lock = threading.Lock()
+        # the groups they admit to their own device (None: the loaded state's). A lock
+        # can't be pickled, so a batcher for one device holds none.
+        self._lock = threading.Lock() if n_devices > 1 else contextlib.nullcontext()
         self._device: torch.device | None = None
         # Groups waiting for a batch: (group id, memory scaler, state of a streamed
         # group, None for groups that are sliced from the loaded state)

@@ -16,7 +16,7 @@ import operator
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
-from dataclasses import is_dataclass
+from dataclasses import fields, is_dataclass
 from typing import Any
 
 import torch
@@ -27,7 +27,7 @@ from torch_sim.autobatching import (
     _sorted_by_index,
 )
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import SimState, _map_tensor_fields
+from torch_sim.state import SimState
 from torch_sim.trajectory import TrajectoryReporter
 
 
@@ -46,11 +46,15 @@ def check_stop() -> None:
 
 
 def _normalized_device(device: torch.device | str) -> torch.device:
-    """The device, with an unindexed ``cuda`` resolved to the current GPU."""
+    """The device, with an unindexed accelerator resolved to its tensors' index.
+
+    That is the current GPU for ``cuda`` and 0 for others such as ``mps``.
+    """
     device = torch.device(device)
-    if device.type == "cuda" and device.index is None:
-        return torch.device("cuda", torch.cuda.current_device())
-    return device
+    if device.type == "cpu" or device.index is not None:
+        return device
+    index = torch.cuda.current_device() if device.type == "cuda" else 0
+    return torch.device(device.type, index)
 
 
 def as_replicas(
@@ -121,7 +125,7 @@ def _check_weights(models: list[ModelInterface]) -> None:
             f"An accelerator can run one replica only, got devices {devices}: each "
             "worker fills its device's memory with a batch"
         )
-    storages: set[int] = set()
+    storages: set[tuple[torch.device, int]] = set()
     for replica, device in zip(models, devices, strict=True):
         tensors = [*replica.parameters(), *replica.buffers()]
         if any(_normalized_device(tensor.device) != device for tensor in tensors):
@@ -132,7 +136,7 @@ def _check_weights(models: list[ModelInterface]) -> None:
             )
         # empty tensors hold no memory, and all report address 0
         replica_storages = {
-            storage.data_ptr()
+            (device, storage.data_ptr())
             for tensor in tensors
             if (storage := tensor.untyped_storage()).nbytes()
         }
@@ -178,22 +182,39 @@ def check_calculators(trajectory_reporter: TrajectoryReporter | dict | None) -> 
                 )
 
 
-def to_device(value: Any, device: torch.device) -> Any:
+def to_device(value: Any, device: torch.device) -> Any:  # noqa: PLR0911
     """Copy the states and tensors in dicts, lists, tuples and dataclasses to ``device``.
 
-    Containers are always rebuilt, so a value shared by several workers is never
-    modified. States go through :func:`state_to_device`.
+    Only a value holding a tensor that moves is copied, so one already on ``device`` is
+    returned as it is, and the caller's values are never modified. Dataclasses are
+    copied without running ``__init__`` or ``__post_init__`` again. States go through
+    :func:`state_to_device`.
     """
     if isinstance(value, SimState):
         return state_to_device(value, device)
     if isinstance(value, torch.Tensor):
         return value.to(device)
     if isinstance(value, Mapping):
-        return {key: to_device(item, device) for key, item in value.items()}
+        items = {key: to_device(item, device) for key, item in value.items()}
+        moved = any(items[key] is not item for key, item in value.items())
+        return items if moved else value
     if isinstance(value, list | tuple):
-        return type(value)(to_device(item, device) for item in value)
-    if is_dataclass(value):
-        return _map_tensor_fields(value, lambda tensor: tensor.to(device))
+        items = [to_device(item, device) for item in value]
+        if all(new is old for new, old in zip(items, value, strict=True)):
+            return value
+        return value._make(items) if hasattr(value, "_make") else type(value)(items)
+    if is_dataclass(value) and not isinstance(value, type):
+        moved = {
+            field.name: new
+            for field in fields(value)
+            if (new := to_device(old := getattr(value, field.name), device)) is not old
+        }
+        if not moved:
+            return value
+        copied = copy.copy(value)
+        for name, item in moved.items():
+            object.__setattr__(copied, name, item)  # noqa: PLC2801 (frozen dataclasses)
+        return copied
     return value
 
 

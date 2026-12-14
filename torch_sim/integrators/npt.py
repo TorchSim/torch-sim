@@ -88,9 +88,8 @@ def _warn_if_constrained(state: SimState, integrator_name: str) -> None:
             f"with {integrator_name} dynamics. We recommend not using constraints "
             "with NPT dynamics for now."
         )
-        warnings.warn(
-            msg, UserWarning, skip_file_prefixes=(os.path.dirname(tsm.__file__),)
-        )
+        package = os.path.dirname(os.path.dirname(__file__))
+        warnings.warn(msg, UserWarning, skip_file_prefixes=(package + os.sep,))
 
 
 @dataclass(kw_only=True)

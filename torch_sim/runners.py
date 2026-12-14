@@ -512,8 +512,11 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
 
     With a list of model replicas, one per device, the autobatcher's batches run on all
     of their devices at once, see :mod:`torch_sim.multi_device`. Each batch keeps its
-    seed and settings wherever it runs, so the results equal a single-device run over
-    the same batches. The state is returned on the first replica's device.
+    seed and settings wherever it runs. The batches are sized to balance the devices,
+    so they differ from a single-device run's: deterministic integrators give the same
+    results up to floating point, while stochastic ones (e.g. Langevin) draw different
+    noise unless each batch holds one system. The state is returned on the first
+    replica's device.
 
     Args:
         system (StateLike): Input system to simulate
