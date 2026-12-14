@@ -27,6 +27,7 @@ from torch_sim.elastic import full_3x3_to_voigt_6_stress
 from torch_sim.integrators.md import MDState
 from torch_sim.math import _sum_per_system
 from torch_sim.quantities import calc_heat_flux
+from torch_sim.state import SimState
 
 
 class CircularBuffer:
@@ -40,7 +41,7 @@ class CircularBuffer:
         buffer: Storage for the data
         head: Current write position
         count: Number of elements currently stored
-        device: Device where the buffer is stored
+        device: Device where the buffer is stored, by default that of the first value
     """
 
     def __init__(self, size: int, device: torch.device | None = None) -> None:
@@ -55,7 +56,8 @@ class CircularBuffer:
         """Append a value, overwriting the oldest one if the buffer is full."""
         if self.buffer is None:  # the first value sets the buffer's shape and dtype
             shape = (self.size, *value.shape)
-            self.buffer = torch.zeros(shape, device=self.device, dtype=value.dtype)
+            device = self.device or value.device
+            self.buffer = torch.zeros(shape, device=device, dtype=value.dtype)
         self.buffer[self.head] = value
         self.head = (self.head + 1) % self.size
         self.count = min(self.count + 1, self.size)
@@ -116,6 +118,39 @@ def _correlate(data1: torch.Tensor, data2: torch.Tensor | None = None) -> torch.
     for start in range(chunk, n_cols, chunk):
         corr[:, start : start + chunk] = correlate_cols(start, start + chunk)
     return corr.reshape(data1.shape)
+
+
+def check_same_systems(
+    calculator: object,
+    systems: tuple[torch.Tensor, ...] | None,
+    state: SimState,
+) -> tuple[torch.Tensor, ...]:
+    """Check that a stateful calculator samples the same systems at every call.
+
+    Args:
+        calculator: Calculator named in the error message
+        systems: Atoms per system and atomic numbers of the first sample, or None
+            at the first sample
+        state: State of the current sample
+
+    Returns:
+        The atoms per system and atomic numbers of the first sample
+
+    Raises:
+        ValueError: If the atoms per system or atomic numbers differ from the first
+            sample, e.g. when an autobatched run swaps systems in and out
+    """
+    current = (state.n_atoms_per_system, state.atomic_numbers)
+    if systems is None:
+        return tuple(tensor.clone() for tensor in current)
+    if not all(map(torch.equal, systems, current)):
+        raise ValueError(
+            f"{type(calculator).__name__} must see the same systems at every step, got "
+            f"atoms per system {current[0].tolist()} after {systems[0].tolist()} (or "
+            "other atomic numbers). Use one calculator per batch rather than sharing "
+            "it across autobatched runs."
+        )
+    return systems
 
 
 def _normalize(acf: torch.Tensor, dim: int = -1) -> torch.Tensor:
@@ -316,16 +351,7 @@ class _WindowedAutoCorrelation:
             ValueError: If the atoms per system or atomic numbers differ from the
                 first sample, e.g. when an autobatched run swaps systems in and out
         """
-        systems = (state.n_atoms_per_system, state.atomic_numbers)
-        if self._systems is None:
-            self._systems = tuple(tensor.clone() for tensor in systems)
-        elif not all(map(torch.equal, self._systems, systems)):
-            raise ValueError(
-                f"{type(self).__name__} must see the same systems at every step, got "
-                f"atoms per system {systems[0].tolist()} after "
-                f"{self._systems[0].tolist()} (or other atomic numbers). Use one "
-                "calculator per batch rather than sharing it across autobatched runs."
-            )
+        self._systems = check_same_systems(self, self._systems, state)
         self.corr_calc.update(state)
 
         if self.corr_calc.buffers[self._name].is_full:

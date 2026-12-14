@@ -187,7 +187,9 @@ class TrajectoryReporter:
                 leading dim alone, so a whole-batch vector whose length happens to equal
                 ``n_systems`` (e.g. a batch-COM of shape ``(3,)`` for 3 systems) is
                 split per system. If ``n_atoms == n_systems`` (only single-atom
-                systems), per-atom and per-system rows coincide.
+                systems), per-atom and per-system rows coincide. Forced reports, such
+                as the final state of ``ts.integrate`` off the reporting grid, call
+                every calculator unless its ``sample_off_grid`` attribute is False.
                 Defaults to None.
             state_kwargs (dict, optional): Additional arguments for state writing.
                 Passed to the `TorchSimTrajectory.write_state` method. These can be
@@ -451,7 +453,9 @@ class TrajectoryReporter:
             state (SimState): Batched system state.
             steps (list[int]): Current simulation step per system.
             model (ModelInterface, optional): Model used for simulation.
-            bypass_cadence (bool): Bypass cadence for enabled property calculators.
+            bypass_cadence (bool): Bypass cadence for enabled property calculators,
+                except those whose ``sample_off_grid`` attribute is False, such as
+                calculators that need equally spaced samples.
             trajectories (list[TorchSimTrajectory], optional): The systems' files. A
                 property already recorded at or beyond a system's step is not
                 recomputed for it, so forced reports don't sample stateful
@@ -463,11 +467,12 @@ class TrajectoryReporter:
         n_sys, n_atoms = state.n_systems, state.n_atoms
         all_props: list[dict[str, torch.Tensor]] = [{} for _ in range(n_sys)]
         for frequency, calculators in self.prop_calculators.items():
-            due = [
-                frequency != 0 and (bypass_cadence or value % frequency == 0)
-                for value in steps
-            ]
             for prop_name, prop_fn in calculators.items():
+                off_grid = bypass_cadence and getattr(prop_fn, "sample_off_grid", True)
+                due = [
+                    frequency != 0 and (off_grid or value % frequency == 0)
+                    for value in steps
+                ]
                 prop_due = [
                     is_due
                     and not (
