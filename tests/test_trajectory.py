@@ -557,20 +557,35 @@ def test_multi_batch_reporter_filenames_none(
 ) -> None:
     """In-memory reports select properties by each system's step or force."""
     enabled = prop_calculators[1]
+
+    def on_grid(state: SimState) -> torch.Tensor:  # one argument, wrapped for the model
+        return torch.ones(state.n_systems, dtype=state.dtype)
+
+    def on_grid_with_model(state: SimState, _model: object = None) -> torch.Tensor:
+        return torch.ones(state.n_systems, dtype=state.dtype)
+
+    on_grid.sample_off_grid = False  # ty: ignore[missing-attribute]
+    on_grid_with_model.sample_off_grid = False  # ty: ignore[missing-attribute]
+    grid_only = {"on_grid": on_grid, "on_grid_with_model": on_grid_with_model}
     reporter = TrajectoryReporter(
         None,
-        prop_calculators={2: enabled, 0: {"disabled": enabled["ones"]}},
+        prop_calculators={
+            2: {**enabled, **grid_only},
+            0: {"disabled": enabled["ones"]},
+        },
     )
 
     first, second = reporter.report(si_double_sim_state, 0)
-    assert first.keys() == second.keys() == enabled.keys()
+    assert first.keys() == second.keys() == enabled.keys() | grid_only.keys()
 
     first, second = reporter.report(si_double_sim_state, [2, 3])
-    assert first.keys() == enabled.keys()
+    assert first.keys() == enabled.keys() | grid_only.keys()
     assert second == {}
 
-    first, second = reporter.report(si_double_sim_state, [3, 5], force=True)
-    assert first.keys() == second.keys() == enabled.keys()
+    # forced reports off the grid skip calculators that need equal spacing
+    first, second = reporter.report(si_double_sim_state, [4, 5], force=True)
+    assert first.keys() == enabled.keys() | grid_only.keys()
+    assert second.keys() == enabled.keys()
 
 
 def test_multi_batch_reporter(

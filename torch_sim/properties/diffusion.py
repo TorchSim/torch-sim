@@ -144,7 +144,7 @@ def mean_squared_displacement(
         MSD: MSDs of each system for lags ``0..max_lag``
 
     Raises:
-        ValueError: If max_lag is out of range
+        ValueError: If max_lag or atoms_per_batch is out of range
     """
     n_frames = len(positions)
     max_lag = n_frames - 1 if max_lag is None else max_lag
@@ -152,6 +152,8 @@ def mean_squared_displacement(
         raise ValueError(f"max_lag must be in [0, {n_frames - 1}], got {max_lag}")
     means = _SpeciesMean(system_idx, atomic_numbers, len(pbc), species)
     cells = cells.double()
+    if atoms_per_batch is not None and atoms_per_batch < 1:
+        raise ValueError(f"atoms_per_batch must be >= 1, got {atoms_per_batch}")
     batch = atoms_per_batch or max(1, _ATOM_FRAMES_PER_BATCH // n_frames)
     sums = cells.new_zeros(means.n_groups, max_lag + 1)
     for first in range(0, len(system_idx), batch):

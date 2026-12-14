@@ -277,3 +277,8 @@ def test_msd_from_trajectory(tmp_path: Path) -> None:
             msd_from_trajectory(traj, max_lag=11, stop=-1)
         with pytest.raises(ValueError, match="step must be >= 1"):
             msd_from_trajectory(traj, max_lag=2, step=-1)
+        for atoms_per_batch in (0, -2):
+            with pytest.raises(ValueError, match="atoms_per_batch must be >= 1"):
+                msd_from_trajectory(
+                    traj, max_lag=2, stop=-1, atoms_per_batch=atoms_per_batch
+                )

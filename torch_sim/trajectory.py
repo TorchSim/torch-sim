@@ -119,9 +119,14 @@ def _holds_step(trajectory: "TorchSimTrajectory", name: str, step: int) -> bool:
 
 def _with_model_arg(prop_fn: Callable) -> Callable:
     """Let a property calculator that only takes the state also accept the model."""
-    if len(inspect.signature(prop_fn).parameters) == 1:
-        return lambda state, _model=None: prop_fn(state)
-    return prop_fn
+    if len(inspect.signature(prop_fn).parameters) != 1:
+        return prop_fn
+
+    def with_model(state: "SimState", _model: object = None) -> torch.Tensor:
+        return prop_fn(state)
+
+    with_model.sample_off_grid = getattr(prop_fn, "sample_off_grid", True)  # ty: ignore[missing-attribute]
+    return with_model
 
 
 class TrajectoryReporter:
