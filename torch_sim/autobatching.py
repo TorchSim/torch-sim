@@ -1131,8 +1131,6 @@ class InFlightAutoBatcher[T: SimState]:
             InFlightAutoBatcher | None: The replica with its first batch admitted, or
                 None if no groups are left.
         """
-        if self._batched is None:
-            raise ValueError("Only a batcher loaded with a list or state has replicas")
         replica = copy.copy(self)
         replica._device = device  # noqa: SLF001
         replica.current_scalers, replica.current_idx = [], []

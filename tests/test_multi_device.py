@@ -354,10 +354,13 @@ def test_as_replicas_checks_replicas(
     device of its own (unless that device is the CPU).
     """
     if error is None:
-        assert multi_device.as_replicas(models) == models
+        assert (
+            multi_device.as_replicas(models, autobatcher=True, trajectory_reporter=None)
+            == models
+        )
         return
     with pytest.raises(error, match=match):
-        multi_device.as_replicas(models)
+        multi_device.as_replicas(models, autobatcher=True, trajectory_reporter=None)
 
 
 @pytest.mark.parametrize("runner", ["integrate", "optimize", "static"])
@@ -420,7 +423,7 @@ def test_workers_inherit_thread_local_modes(mode: Callable[[], Any]) -> None:
     thread-local.
     """
 
-    def modes(_model: object) -> tuple[bool, bool, bool]:
+    def modes(_model: object, _reporter: object) -> tuple[bool, bool, bool]:
         return (
             torch.is_grad_enabled(),
             torch.is_inference_mode_enabled(),
@@ -433,7 +436,7 @@ def test_workers_inherit_thread_local_modes(mode: Callable[[], Any]) -> None:
 
     replicas = [Idle(), Idle()]
     with mode():
-        expected = modes(None)
+        expected = modes(None, None)
         results = multi_device.run_workers(replicas, modes, ar_state([(1, 1, 1)]))
     assert results == [expected] * 2
 

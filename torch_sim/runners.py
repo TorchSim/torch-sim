@@ -118,11 +118,8 @@ def _configure_batches_iterator(
     memory limit on the device with the least free memory.
     """
     if autobatcher is False:
-        if len(models) > 1:
-            raise ValueError("Several model replicas need an autobatcher")
         return [(state, [])]
-    for replica in models:
-        _require_reorderable_model(replica)
+    _require_reorderable_model(models[0])
     if autobatcher is True:
         autobatcher = BinningAutoBatcher[SimState](
             model=multi_device.probe_model(models), max_memory_padding=0.9
@@ -481,43 +478,6 @@ def _progress_bar(
     return tqdm(total=total, **{"desc": desc, "disable": None, **pbar_kwargs})
 
 
-def _map_batches[R](
-    models: list[ModelInterface],
-    batcher: BinningAutoBatcher,
-    run_batches: Callable[
-        [ModelInterface, Iterable[tuple[SimState, list[int]]], TrajectoryReporter | None],
-        list[R],
-    ],
-    trajectory_reporter: TrajectoryReporter | None,
-) -> list[R]:
-    """Run ``run_batches`` on every replica's device, with a reporter of its own.
-
-    The caller's reporter has created its files. It closes them, so the workers can
-    reopen the files of their batches, and keeps them listed, so its ``filenames`` and
-    ``last_written_steps`` cover all systems after the run.
-
-    Returns:
-        list[R]: One result per batch in the batcher's order, states moved to the
-            first replica's device.
-    """
-    if trajectory_reporter is not None:
-        trajectory_reporter.finish()
-
-    def work(
-        model: ModelInterface, batches: Iterable[tuple[SimState, list[int]]]
-    ) -> list[R]:
-        with multi_device.worker_reporter(trajectory_reporter) as reporter:
-            return run_batches(model, batches, reporter)
-
-    device = models[0].device
-    return [
-        multi_device.state_to_device(result, device)
-        if isinstance(result, SimState)
-        else multi_device.to_device(result, device)
-        for result in multi_device.map_batches(models, batcher, work)
-    ]
-
-
 def integrate[T: SimState](  # noqa: C901, PLR0915
     system: StateLike,
     model: ModelInterface | Sequence[ModelInterface],
@@ -591,10 +551,10 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
     with contextlib.ExitStack() as stack:
         if isinstance(trajectory_reporter, TrajectoryReporter):
             stack.enter_context(trajectory_reporter)
-        models = multi_device.as_replicas(model)
+        models = multi_device.as_replicas(
+            model, autobatcher=autobatcher, trajectory_reporter=trajectory_reporter
+        )
         model = models[0]
-        if len(models) > 1:
-            multi_device.check_calculators(trajectory_reporter)
         if stop_when is not None and autobatcher:
             raise ValueError("stop_when requires autobatcher=False")
         if n_steps < 0:
@@ -742,12 +702,9 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
                         tqdm_pbar.update(state.n_systems)
             return final_states
 
-        if isinstance(batch_iterator, BinningAutoBatcher) and len(models) > 1:
-            final_states = _map_batches(
-                models, batch_iterator, run_batches, trajectory_reporter
-            )
-        else:
-            final_states = run_batches(model, batch_iterator, trajectory_reporter)
+        final_states = multi_device.map_batches(
+            models, batch_iterator, run_batches, trajectory_reporter
+        )
 
     if isinstance(batch_iterator, BinningAutoBatcher):
         reordered = batch_iterator.restore_original_order(final_states)
@@ -912,7 +869,7 @@ def _chunked_apply[T: SimState](
     def run_batches(
         model: ModelInterface,
         batches: Iterable[tuple[SimState, list[int]]],
-        _reporter: TrajectoryReporter | None = None,
+        _reporter: TrajectoryReporter | None,
     ) -> list[T]:
         # The bins are held until all are done. Models such as UMA return a
         # graph-carrying energy, so without detaching, each held bin would pin its
@@ -930,10 +887,7 @@ def _chunked_apply[T: SimState](
             for system, system_indices in batches
         ]
 
-    if len(models) == 1:
-        initialized_states = run_batches(models[0], autobatcher)
-    else:
-        initialized_states = _map_batches(models, autobatcher, run_batches, None)
+    initialized_states = multi_device.map_batches(models, autobatcher, run_batches, None)
 
     ordered_states = autobatcher.restore_original_order(initialized_states)
     return ts.concatenate_states(ordered_states), autobatcher.max_memory_scaler
@@ -993,7 +947,7 @@ def generate_energy_convergence_fn[T: MDState | OptimState](
     return convergence_fn
 
 
-def optimize[T: OptimState](  # noqa: C901, PLR0915
+def optimize[T: OptimState](  # noqa: C901
     system: StateLike,
     model: ModelInterface | Sequence[ModelInterface],
     *,
@@ -1067,12 +1021,10 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     with contextlib.ExitStack() as stack:
         if isinstance(trajectory_reporter, TrajectoryReporter):
             stack.enter_context(trajectory_reporter)
-        models = multi_device.as_replicas(model)
+        models = multi_device.as_replicas(
+            model, autobatcher=autobatcher, trajectory_reporter=trajectory_reporter
+        )
         model = models[0]
-        if len(models) > 1:
-            if autobatcher is False:
-                raise ValueError("Several model replicas need an autobatcher")
-            multi_device.check_calculators(trajectory_reporter)
         if steps_between_swaps < 1:  # a swap without steps would never retire a system
             raise ValueError(
                 f"steps_between_swaps must be positive, got {steps_between_swaps}"
@@ -1101,8 +1053,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
 
         # Even a single optimization batch drops systems as they converge.
         if initial_state.n_systems > 1 or autobatcher is not False:
-            for replica in models:
-                _require_reorderable_model(replica)
+            _require_reorderable_model(model)
         autobatcher = _configure_in_flight_autobatcher(
             initial_state, multi_device.probe_model(models), autobatcher=autobatcher
         )
@@ -1160,17 +1111,9 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             og_filenames=og_filenames,
             tqdm_pbar=tqdm_pbar,
         )
-        if len(models) == 1:
-            all_converged_states, n_unconverged = run(
-                autobatcher, model, step, trajectory_reporter
-            )
-            final_states_ordered = autobatcher.restore_original_order(
-                all_converged_states
-            )
-        else:
-            final_states_ordered, n_unconverged = _run_in_flight_on_devices(
-                autobatcher, models, step, trajectory_reporter, run
-            )
+        final_states_ordered, n_unconverged = multi_device.run_in_flight(
+            models, autobatcher, step, trajectory_reporter, run
+        )
     if n_unconverged:
         grouped = initial_state.n_groups < initial_state.n_systems
         msg = (
@@ -1297,49 +1240,6 @@ def _run_in_flight[T: OptimState](  # noqa: C901
         convergence_tensor = convergence_tensor | exceeded
 
 
-def _run_in_flight_on_devices[T: OptimState](
-    autobatcher: InFlightAutoBatcher[T],
-    models: list[ModelInterface],
-    step: torch.Tensor,
-    trajectory_reporter: TrajectoryReporter | None,
-    run: Callable[..., tuple[list[T], torch.Tensor | int]],
-) -> tuple[list[T], int]:
-    """Share the groups of a loaded in-flight batcher among the replicas' devices.
-
-    The batcher steps on the first replica's device, and replicas of it on the others
-    admit groups from the same queue as their own retire.
-
-    Returns:
-        tuple[list[T], int]: The retired groups' states in their original order, on
-            the first replica's device, and the number that retired unconverged.
-    """
-    batchers = {id(models[0]): autobatcher}
-    for replica in models[1:]:
-        # devices left without groups (fewer groups than devices) sit out
-        if (batcher := autobatcher._replica(replica.device)) is not None:  # noqa: SLF001
-            batchers[id(replica)] = batcher
-    if trajectory_reporter is not None:
-        trajectory_reporter.finish()  # the workers reopen the files of their batches
-
-    def work(model: ModelInterface) -> tuple[list[T], list[int], int]:
-        batcher = batchers[id(model)]
-        with multi_device.worker_reporter(trajectory_reporter) as reporter:
-            states, n_unconverged = run(batcher, model, step.to(model.device), reporter)
-        return states, batcher.completed_idx_og_order, int(n_unconverged)
-
-    workers = [model for model in models if id(model) in batchers]
-    sample = autobatcher._first_batch[0]  # noqa: SLF001
-    results = multi_device.run_workers(workers, work, sample)
-    device = models[0].device
-    group_ids = [group_id for _, ids, _ in results for group_id in ids]
-    states = [
-        multi_device.state_to_device(group_state, device)
-        for group_states, _, _ in results
-        for group_state in group_states
-    ]
-    return _sorted_by_index(group_ids, states), sum(n for *_, n in results)
-
-
 def _add_extra_model_outputs(
     props: list[dict[str, torch.Tensor]],
     model_outputs: dict[str, torch.Tensor],
@@ -1412,10 +1312,10 @@ def static(  # noqa: C901
     with contextlib.ExitStack() as stack:
         if isinstance(trajectory_reporter, TrajectoryReporter):
             stack.enter_context(trajectory_reporter)
-        models = multi_device.as_replicas(model)
+        models = multi_device.as_replicas(
+            model, autobatcher=autobatcher, trajectory_reporter=trajectory_reporter
+        )
         model = models[0]
-        if len(models) > 1:
-            multi_device.check_calculators(trajectory_reporter)
         state: SimState = ts.initialize_state(system, model.device, model.dtype)
         logger.info("static: n_systems=%d", state.n_systems)
         batch_iterator = _configure_batches_iterator(
@@ -1495,12 +1395,9 @@ def static(  # noqa: C901
                         tqdm_pbar.update(static_state.n_systems)
             return results
 
-        if isinstance(batch_iterator, BinningAutoBatcher) and len(models) > 1:
-            results = _map_batches(
-                models, batch_iterator, run_batches, trajectory_reporter
-            )
-        else:
-            results = run_batches(model, batch_iterator, trajectory_reporter)
+        results = multi_device.map_batches(
+            models, batch_iterator, run_batches, trajectory_reporter
+        )
         original_indices = [
             idx for system_indices, _ in results for idx in system_indices
         ]
