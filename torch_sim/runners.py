@@ -129,7 +129,7 @@ def _configure_batches_iterator(
         raise TypeError(
             f"Invalid {autobatcher_type=}, must be bool or BinningAutoBatcher."
         )
-    autobatcher.load_states(state, n_devices=len(models))
+    autobatcher.load_states(state)
     return autobatcher
 
 
@@ -512,11 +512,11 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
 
     With a list of model replicas, one per device, the autobatcher's batches run on all
     of their devices at once, see :mod:`torch_sim.multi_device`. Each batch keeps its
-    seed and settings wherever it runs. The batches are sized to balance the devices,
-    so they differ from a single-device run's: deterministic integrators give the same
-    results up to floating point, while stochastic ones (e.g. Langevin) draw different
-    noise unless each batch holds one system. The state is returned on the first
-    replica's device.
+    seed and settings wherever it runs, and the batches are those of a single-device
+    run, so the results equal one up to floating point. Devices pull batches as they
+    finish one, so a run with fewer batches than devices leaves some idle (lower
+    the autobatcher's ``max_memory_scaler`` for more batches). The state is returned
+    on the first replica's device.
 
     Args:
         system (StateLike): Input system to simulate
@@ -864,7 +864,7 @@ def _chunked_apply[T: SimState](
     autobatcher = BinningAutoBatcher(
         model=multi_device.probe_model(models), **batcher_kwargs
     )
-    autobatcher.load_states(states, n_devices=len(models))
+    autobatcher.load_states(states)
     # optimizer inits forward their extra kwargs to the cell filter init
     kwarg_scopes = _kwarg_scopes(cell_filter_settings) | _kwarg_scopes(fn)
     init_for_batch = _prepare_batch_kwargs(init_kwargs, kwarg_scopes, states)

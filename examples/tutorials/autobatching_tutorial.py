@@ -270,11 +270,12 @@ for _batch, indices in batcher:
 
 `integrate`, `optimize` and `static` spread their batches over several devices when
 they get a list of model replicas, one per device. A worker thread per device takes
-the next batch whenever it finishes one, so faster devices take more. With several
-devices, the batches are balanced so that every device gets work, and in
-`optimize` all devices share the queue of systems still to relax. The results come
-back in input order on the first replica's device, and each batch keeps its random
-seed and per-system settings wherever it runs.
+the next batch whenever it finishes one, so faster devices take more, and in
+`optimize` all devices share the queue of systems still to relax. The batches are
+those a single device would run, so a run needs at least as many batches as devices
+to keep them all busy. The results come back in input order on the first replica's
+device, equal to a single-device run, and each batch keeps its random seed and
+per-system settings wherever it runs.
 
 Build every replica with its own copy of the weights: `MaceModel` moves the module
 it gets to its device in place, so replicas built from one module would share it.

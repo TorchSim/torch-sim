@@ -22,7 +22,6 @@ Notes:
 
 import contextlib
 import copy
-import heapq
 import logging
 import math
 import operator
@@ -483,35 +482,6 @@ def _padded_memory_limit(
     return max(limit * batcher.max_memory_padding, *scalers)
 
 
-def _balanced_bins(
-    scalers: Sequence[float], limit: float, n_devices: int
-) -> list[list[int]]:
-    """Split groups into batches of similar size that ``n_devices`` devices share.
-
-    Makes ``n_devices * k`` batches for the smallest ``k``, from the number that
-    first-fit decreasing packs the groups into, that lets every batch fit the memory
-    ``limit``. Batches are filled by placing the largest remaining group in the
-    lightest batch (longest processing time first). Batches left empty are dropped.
-
-    Returns:
-        list[list[int]]: The group indices of each batch.
-    """
-    order = sorted(range(len(scalers)), key=lambda idx: -scalers[idx])
-    n_packed = len(to_constant_volume_bins(dict(enumerate(scalers)), max_volume=limit))
-    n_bins = n_devices * math.ceil(n_packed / n_devices)
-    while True:
-        bins: list[list[int]] = [[] for _ in range(n_bins)]
-        loads = [(0.0, bin_idx) for bin_idx in range(n_bins)]  # a heap
-        for idx in order:
-            load, lightest = heapq.heappop(loads)
-            bins[lightest].append(idx)
-            heapq.heappush(loads, (load + scalers[idx], lightest))
-        # with a batch per group, each batch holds one group, which fits the limit
-        if max(loads)[0] <= limit or n_bins >= len(scalers):
-            return [index_bin for index_bin in bins if index_bin]
-        n_bins += n_devices
-
-
 def estimate_max_memory_scaler(
     states: SimState | Sequence[SimState],
     model: ModelInterface,
@@ -674,7 +644,7 @@ class BinningAutoBatcher[T: SimState]:
         self.max_memory_padding = max_memory_padding
         self.oom_error_message = oom_error_message
 
-    def load_states(self, states: T | Sequence[T], *, n_devices: int = 1) -> float:
+    def load_states(self, states: T | Sequence[T]) -> float:
         """Load new states into the batcher.
 
         Processes the input states, computes memory scaling metrics for each,
@@ -686,10 +656,6 @@ class BinningAutoBatcher[T: SimState]:
                 list of individual SimState objects or a single batched SimState. The
                 batcher works in units of optimizer groups (one per system by default),
                 so multi-system groups are kept together in the same batch.
-            n_devices (int): Number of devices the batches are shared among. With
-                several, the groups are split into a multiple of ``n_devices``
-                batches of similar memory scaler, the fewest that fit the limit, so
-                no device idles while another runs a larger batch. Defaults to 1.
 
         Returns:
             float: Maximum memory scaling metric that fits in GPU memory.
@@ -735,15 +701,10 @@ class BinningAutoBatcher[T: SimState]:
             )
 
         self.index_to_scaler = dict(enumerate(self.memory_scalers))
-        if n_devices > 1:
-            self.index_bins = _balanced_bins(
-                self.memory_scalers, self.max_memory_scaler, n_devices
-            )
-        else:
-            index_bins = to_constant_volume_bins(
-                self.index_to_scaler, max_volume=self.max_memory_scaler
-            )  # list[dict[original_index: int, memory_scale:float]]
-            self.index_bins = [list(batch.keys()) for batch in index_bins]
+        index_bins = to_constant_volume_bins(
+            self.index_to_scaler, max_volume=self.max_memory_scaler
+        )  # list[dict[original_index: int, memory_scale:float]]
+        self.index_bins = [list(batch.keys()) for batch in index_bins]
         # Batches are sliced from the loaded state when they are requested
         offsets = _group_system_offsets(batched)
         self._bin_system_idx = [

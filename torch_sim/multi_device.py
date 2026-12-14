@@ -254,6 +254,12 @@ def run_workers[R](
     First, each replica evaluates ``sample`` in the caller's thread, one after the
     other: libraries that compile or load kernels on first use, such as Warp, which
     the default neighbor list runs on, fail when several threads do so at once.
+    Workers then compile nothing: they run code ``torch.compile`` compiled for the
+    warm-up or earlier, and run code that would need a new compilation eagerly
+    (``torch.compiler.set_stance("eager_on_recompile")``, which applies to the whole
+    process until the workers are done). While Dynamo compiles in one thread, it
+    flags the process as compiling, which makes host-only code running in another
+    thread fail, such as the default neighbor list's shift count.
     Workers run on their replica's device, in the caller's grad, inference and
     autocast modes, which are thread-local. Once one fails, the others stop at their
     next :func:`check_stop`. This returns after all workers have stopped.
@@ -316,13 +322,14 @@ def run_workers[R](
 
     pool = ThreadPoolExecutor(len(models), thread_name_prefix="torch_sim_device")
     futures = []
-    try:
-        futures = [pool.submit(run, model) for model in models]
-        wait(futures, return_when=FIRST_EXCEPTION)
-    finally:
-        # after a failure, or when the caller is interrupted while waiting
-        stop.set()
-        pool.shutdown(wait=True, cancel_futures=True)
+    with torch.compiler.set_stance("eager_on_recompile"):
+        try:
+            futures = [pool.submit(run, model) for model in models]
+            wait(futures, return_when=FIRST_EXCEPTION)
+        finally:
+            # after a failure, or when the caller is interrupted while waiting
+            stop.set()
+            pool.shutdown(wait=True)
     errors = [
         error
         for future in futures
@@ -399,8 +406,9 @@ def run_in_flight[T: SimState](
 
     The batcher steps on the first replica's device, and replicas of it on the others
     admit groups from the same queue as their own retire. Each worker calls
-    ``run(batcher, model, step, reporter)`` with its own copy of the per-system steps.
-    A single model runs the batcher in the caller's thread.
+    ``run(batcher, model, step, reporter)`` with the per-system steps on its device.
+    A single model runs the batcher in the caller's thread. Replicas on the CPU
+    share ``step``, of which each advances the entries of its own groups.
 
     Returns:
         tuple[list[T], int]: The retired groups' states in their original order, on

@@ -1162,43 +1162,6 @@ def ar_supercells(sizes: list[int]) -> ts.SimState:
     return ts.io.atoms_to_state(atoms, DEVICE, DTYPE)
 
 
-@pytest.mark.parametrize(
-    ("sizes", "limit", "n_devices", "expected"),
-    [
-        pytest.param(  # all fit one batch: one batch per device, balanced
-            [1] * 10, 40, 4, [[0, 4, 8], [1, 5, 9], [2, 6], [3, 7]], id="small"
-        ),
-        pytest.param(  # two batches per device, the fewest fitting the limit
-            [1] * 10, 12, 2, [[0, 4, 8], [1, 5, 9], [2, 6], [3, 7]], id="large"
-        ),
-        pytest.param(  # two balanced batches would exceed the limit: one each
-            [5, 4, 3], 24, 2, [[0], [1], [2]], id="raise-batches"
-        ),
-        pytest.param(  # a single device packs batches up to the limit as before
-            [1] * 10, 12, 1, [[0, 1, 2], [3, 4, 5], [6, 7, 8], [9]], id="one-device"
-        ),
-    ],
-)
-def test_binning_auto_batcher_balances_batches_over_devices(
-    lj_model: LennardJonesModel,
-    sizes: list[int],
-    limit: float,
-    n_devices: int,
-    expected: list[list[int]],
-) -> None:
-    """With several devices, groups split into the fewest batches that fit the limit
-    and come in a multiple of the devices, largest group to the lightest batch.
-    """
-    batcher = BinningAutoBatcher(
-        lj_model, memory_scales_with="n_atoms", max_memory_scaler=limit
-    )
-    batcher.load_states(ar_supercells(sizes), n_devices=n_devices)
-    assert batcher.index_bins == expected
-    assert all(
-        sum(4 * sizes[idx] for idx in index_bin) <= limit for index_bin in expected
-    )
-
-
 def test_in_flight_auto_batcher_replicas_share_pending_groups(
     lj_model: LennardJonesModel,
 ) -> None:

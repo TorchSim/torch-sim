@@ -26,11 +26,11 @@ N_DEVICES = 3
 
 
 class ReplicaLJ(LennardJonesModel):
-    """LJ replica that counts its calls and waits for the others in its first worker
-    call (after the warm-up call in the caller's thread).
+    """LJ replica that counts its calls in worker threads, which skips the warm-up in
+    the caller's thread, and waits for the others in its first one.
 
     The barrier makes every replica draw work before any finishes, so a fast first
-    worker can't drain the queue alone. A replica can fail on a given call.
+    worker can't drain the queue alone. A replica can fail on a given worker call.
     """
 
     def __init__(
@@ -42,15 +42,14 @@ class ReplicaLJ(LennardJonesModel):
         self.barrier, self.fail_on_call, self.n_calls = barrier, fail_on_call, 0
 
     def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
-        """Count the call, fail or wait for the other replicas, then evaluate LJ."""
-        self.n_calls += 1
-        if self.n_calls == self.fail_on_call:
-            raise RuntimeError("device failure")
-        if self.barrier is not None and threading.current_thread().name.startswith(
-            "torch_sim_device"
-        ):
-            barrier, self.barrier = self.barrier, None
-            barrier.wait()
+        """Count a worker call, fail or wait for the other replicas, then evaluate LJ."""
+        if threading.current_thread().name.startswith("torch_sim_device"):
+            self.n_calls += 1
+            if self.n_calls == self.fail_on_call:
+                raise RuntimeError("device failure")
+            if self.barrier is not None:
+                barrier, self.barrier = self.barrier, None
+                barrier.wait()
         return super().forward(state, **kwargs)
 
 
@@ -118,7 +117,7 @@ def test_integrate_matches_one_device(tmp_path: Path) -> None:
     """Langevin MD over three replicas equals one device: per-system temperatures,
     timesteps and gammas, random seeds and trajectory files follow their systems.
     """
-    # one system per batch, so a single device makes the same batches and seeds
+    # several systems per batch, batched and seeded as on a single device
     state = ar_state([(3, 2, 1), (2, 2, 2), (3, 3, 1), (2, 2, 2)] * 2)
     n_systems = state.n_systems
     kwargs: dict[str, Any] = {
@@ -133,7 +132,7 @@ def test_integrate_matches_one_device(tmp_path: Path) -> None:
     for model, name in ((replicas[0], "one"), (share_barrier(replicas), "many")):
         files = [tmp_path / f"{name}_{idx}.h5" for idx in range(n_systems)]
         batcher = BinningAutoBatcher(
-            replicas[0], memory_scales_with="n_atoms", max_memory_scaler=36
+            replicas[0], memory_scales_with="n_atoms", max_memory_scaler=72
         )
         reporter = TrajectoryReporter(
             files,
@@ -202,6 +201,8 @@ def test_optimize_matches_one_device(tmp_path: Path) -> None:
     and trajectory files.
     """
     state = ar_state([(1, 1, 1), (2, 1, 1), (2, 2, 1), (2, 2, 2)] * 3)
+    # the largest, most rattled systems first, so later ones retire before them
+    state = state[list(reversed(range(state.n_systems)))]
     max_step = torch.linspace(0.05, 0.2, state.n_systems)
     replicas = make_replicas()
     results, filenames = [], []
@@ -254,7 +255,7 @@ def test_device_failure_surfaces(runner: str, tmp_path: Path) -> None:
     """
     state = ar_state([(2, 2, 1)] * 6)
     replicas = share_barrier(make_replicas())
-    replicas[1].fail_on_call = 3
+    replicas[1].fail_on_call = 2  # its second batch or step, in a worker
     n_steps = 200
     runs: dict[str, Callable[..., object]] = {
         "integrate": functools.partial(
@@ -413,6 +414,22 @@ def test_check_calculators_unwraps_callable_objects() -> None:
     reporter = TrajectoryReporter(None, prop_calculators={1: {"count": Counter()}})
     with pytest.raises(ValueError, match="'count' is a Counter"):
         multi_device.check_calculators(reporter)
+
+
+def test_workers_compile_nothing() -> None:
+    """Workers run batches of new shapes without compiling: while Dynamo compiles in
+    one thread, host-only code of the default neighbor list fails in the others.
+    """
+    torch._dynamo.reset()  # forget shapes that earlier tests compiled
+    state = ar_state([(1, 1, 1), (2, 1, 1), (2, 2, 1), (3, 1, 1), (3, 2, 1)] * 2)
+    replicas = make_replicas()
+    batcher = BinningAutoBatcher(
+        replicas[0], memory_scales_with="n_atoms", max_memory_scaler=30
+    )
+    props = ts.static(state, replicas, autobatcher=batcher)
+    expected = ts.static(state, replicas[0])
+    for actual, ref in zip(props, expected, strict=True):
+        torch.testing.assert_close(actual["potential_energy"], ref["potential_energy"])
 
 
 @pytest.mark.parametrize(
