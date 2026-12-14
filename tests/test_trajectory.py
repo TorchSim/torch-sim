@@ -465,6 +465,28 @@ def test_get_state(
         with pytest.raises(ValueError, match=f"frame={bad_frame} is out of range"):
             trajectory.get_state(frame=bad_frame)
 
+    # get_states batches a slice of frames as systems, sharing the static arrays
+    for (start, stop, step), expected in (
+        ((None, None, 1), frames),
+        ((1, None, 1), frames[1:]),
+        ((None, None, 2), frames[::2]),
+        ((-2, -1, 1), frames[1:2]),
+    ):
+        states = trajectory.get_states(start, stop, step, device=device, dtype=dtype)
+        assert states.n_systems == len(expected)
+        assert states.positions.dtype == states.cell.dtype == dtype
+        assert torch.equal(states.pbc, random_state.pbc.expand(len(expected), 3))
+        for idx, frame in enumerate(expected):
+            state = states[idx]
+            np.testing.assert_allclose(state.positions, frame.positions, rtol=1e-6)
+            np.testing.assert_allclose(state.cell, frame.cell, rtol=1e-6)
+            np.testing.assert_allclose(state.masses, frame.masses, rtol=1e-6)
+            assert torch.equal(state.atomic_numbers, frame.atomic_numbers.int())
+    with pytest.raises(ValueError, match="No frames in"):
+        trajectory.get_states(3)
+    with pytest.raises(ValueError, match="step must be >= 1"):
+        trajectory.get_states(None, None, -1)
+
 
 def test_write_ase_trajectory(
     tmp_path: Path, trajectory: TorchSimTrajectory, random_state: MDState
