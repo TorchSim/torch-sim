@@ -115,10 +115,10 @@ def _atom_partners(state: SimState, partner: torch.Tensor) -> torch.Tensor:
 
 
 def _check_ladders(state: SimState, kT: torch.Tensor, *, constant_volume: bool) -> None:
-    """Raise unless each ladder holds replicas of one system at rising temperatures.
+    """Raise unless each ladder holds replicas of one system at ordered temperatures.
 
-    At constant volume the replicas must also share their cell. At constant pressure
-    temperatures may stay level, for ladders that differ in pressure.
+    Temperatures rise strictly at constant volume, where the replicas must also share
+    their cell. At constant pressure they may stay level, for ladders of pressures.
     """
     if state.constraints:
         raise ValueError("Parallel tempering does not support constraints")
@@ -132,7 +132,8 @@ def _check_ladders(state: SimState, kT: torch.Tensor, *, constant_volume: bool) 
     falling = kT[1:] <= kT[:-1] if constant_volume else kT[1:] < kT[:-1]
     if bool(falling[position[1:] > 0].any()):
         raise ValueError(
-            "Temperatures must increase strictly along each ladder at constant volume"
+            "Temperatures must increase strictly along each ladder at constant volume, "
+            "level temperatures need a constant-pressure integrator"
             if constant_volume
             else "Temperatures must not decrease along a ladder"
         )
@@ -249,13 +250,14 @@ def parallel_tempering(
     two replicas every ``2 * exchange_interval`` steps.
 
     Build ladders with :func:`replica_ladder`. Under constant pressure a ladder may
-    also hold one temperature at several pressures, ordered as the
-    ``external_pressure`` passed per replica. Replicas of a ladder must share their
-    atoms and Hamiltonian, including any per-system parameters of the model. A state
-    returned by a run with the same integrator continues that run, like a registered
-    integrator does: its walkers, counters and thermostat carry over, and init
-    settings can't be passed. Deciding whether a step exchanges reads one value from
-    the device per step.
+    also hold one temperature at several pressures: repeat the temperature and pass
+    one ``external_pressure`` per replica, ordered by pressure. Replicas at equal
+    temperature and pressure accept every swap and add nothing. Replicas of a ladder
+    must share their atoms and Hamiltonian, including any per-system parameters of
+    the model. A state returned by a run with the same integrator continues that run,
+    like a registered integrator does: its walkers, counters and thermostat carry
+    over, and init settings can't be passed. Deciding whether a step exchanges reads
+    one value from the device per step.
 
     Args:
         integrator: ``nvt_langevin``, ``nvt_vrescale``, ``nvt_nose_hoover`` or
@@ -355,8 +357,9 @@ def replica_ladder(
     Each ladder is an optimizer group of consecutive replicas, so autobatching keeps
     it in one batch. Only the configurations and extras are kept, so integrators
     sample momenta at each replica's temperature. Replica-exchange extras of an
-    earlier run are dropped. Repeat a temperature for ladders of pressures under
-    constant pressure.
+    earlier run are dropped. For ladders of pressures under constant pressure, repeat
+    a temperature and pass ``external_pressure`` per replica in the same layout, e.g.
+    ``torch.tensor(pressures).repeat(state.n_systems)``.
 
     Args:
         state: Systems to sample, without constraints

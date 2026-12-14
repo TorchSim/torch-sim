@@ -178,7 +178,7 @@ def test_swap_moves_whole_configurations(
         state=ladder, model=lj, **{k: v for k, v in settings.items() if k in accepted}
     )
     # every attribute of the state is classified, so a new one has to be placed here
-    # (or in _REPLICA_FIELDS) before swaps carry it along by default
+    # or in replica_fields (mirroring _REPLICA_FIELDS) before swaps carry it along
     index_fields = {"system_idx", "group_idx", "_rng"}  # not swapped
     shared = {"atomic_numbers", "masses", "pbc"}  # equal along a ladder
     configuration = {"positions", "momenta", "forces", "cell", "energy"}
@@ -573,8 +573,6 @@ def _one_ladder(state: ts.SimState) -> ts.SimState:
     ("change", "temperatures", "match"),
     [
         (lambda s: setattr(s, "group_idx", None) or s, None, "at least two replicas"),
-        (None, [20.0, 10.0, 30.0, 40.0], "increase strictly"),
-        (None, [10.0, 10.0, 30.0, 40.0], "increase strictly"),
         (None, 20.0, "one temperature per replica"),
         (_one_ladder, [10.0, 20.0, 30.0, 40.0], "same atoms"),
         (_set_charges, None, "same total_charge"),
@@ -602,6 +600,36 @@ def test_invalid_ladders_raise(
             temperature=temps if temperatures is None else temperatures,
             timestep=0.002,
             n_steps=1,
+        )
+
+
+@pytest.mark.parametrize(
+    ("integrator", "temperatures", "match"),
+    [
+        (ts.Integrator.nvt_langevin, [20.0, 10.0, 30.0, 40.0], "increase strictly"),
+        (ts.Integrator.nvt_langevin, [10.0, 10.0, 30.0, 40.0], "increase strictly"),
+        (ts.Integrator.npt_crescale_isotropic, [20.0, 10.0, 30.0, 40.0], "not decrease"),
+    ],
+)
+def test_ladder_temperature_order(
+    lj: LennardJonesModel,
+    integrator: ts.Integrator,
+    temperatures: list[float],
+    match: str,
+) -> None:
+    """Temperatures rise strictly at constant volume and never fall at constant P."""
+    ladder, _ = replica_ladder(_argon((1, 1, 1), (1, 1, 2)), [10.0, 20.0])
+    npt = integrator == ts.Integrator.npt_crescale_isotropic
+    pressure: dict[str, Any] = {"external_pressure": 0.0} if npt else {}
+    with pytest.raises(ValueError, match=match):
+        ts.integrate(
+            ladder,
+            lj,
+            integrator=parallel_tempering(integrator, exchange_interval=2),
+            temperature=temperatures,
+            timestep=0.002,
+            n_steps=1,
+            **pressure,
         )
 
 
