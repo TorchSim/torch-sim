@@ -21,6 +21,10 @@ from torch_sim.enhanced_sampling import (
     PairDistanceDescriptor,
     RMSDBiasModel,
     SkewencoderConfig,
+    demux_walkers,
+    exchange_acceptance,
+    parallel_tempering,
+    replica_ladder,
     run_loxodynamics,
 )
 from torch_sim.models.interface import ModelInterface, SumModel
@@ -121,10 +125,7 @@ To demultiplex trajectories by walker, record `state.replica_walker` at the same
 """
 
 # %%
-from torch_sim.enhanced_sampling import demux_walkers, exchange_acceptance
-
-
-ladder, ladder_temps = ts.replica_ladder(initial, [300, 520, 900, 1560])
+ladder, ladder_temps = replica_ladder(initial, [300, 520, 900, 1560])
 frames, walkers = [], []
 
 
@@ -138,7 +139,7 @@ def record(state: ts.SimState) -> torch.Tensor:
 tempered_state = ts.integrate(
     ladder,
     potential,
-    integrator=ts.parallel_tempering(ts.Integrator.nvt_langevin, exchange_interval=50),
+    integrator=parallel_tempering(ts.Integrator.nvt_langevin, exchange_interval=50),
     temperature=ladder_temps,
     timestep=0.001,
     n_steps=N_STEPS,

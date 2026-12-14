@@ -23,15 +23,17 @@ memory.
 Example::
 
     import torch_sim as ts
-    from torch_sim.enhanced_sampling import exchange_acceptance
+    from torch_sim.enhanced_sampling import (
+        exchange_acceptance,
+        parallel_tempering,
+        replica_ladder,
+    )
 
-    ladder, temperatures = ts.replica_ladder(state, [300, 400, 530, 700])
+    ladder, temperatures = replica_ladder(state, [300, 400, 530, 700])
     final = ts.integrate(
         ladder,
         model,
-        integrator=ts.parallel_tempering(
-            ts.Integrator.nvt_langevin, exchange_interval=100
-        ),
+        integrator=parallel_tempering(ts.Integrator.nvt_langevin, exchange_interval=100),
         temperature=temperatures,
         timestep=0.002,
         n_steps=10_000,
@@ -55,7 +57,7 @@ import torch
 
 from torch_sim._duecredit import dcite
 from torch_sim.integrators import INTEGRATOR_REGISTRY, Integrator
-from torch_sim.integrators.md import MDState, _update_from_model
+from torch_sim.integrators.md import MDState, _check_stress, _update_from_model
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState, _declared_attrs, _take, concatenate_states
 from torch_sim.typing import SystemExtras
@@ -115,7 +117,7 @@ def _check_ladders(state: SimState, kT: torch.Tensor) -> None:
     if bool((sizes < 2).any()):
         raise ValueError(
             "Every ladder (optimizer group) needs at least two replicas, build ladders "
-            "with ts.replica_ladder"
+            "with replica_ladder"
         )
     position, bottom = _ladder_layout(state)
     if bool((kT[1:] <= kT[:-1])[position[1:] > 0].any()):
@@ -204,10 +206,9 @@ def _exchange[T: MDState](
     partner = torch.where(
         accepted, systems + 1, torch.where(accepted.roll(1), systems - 1, systems)
     )
-    if bool(accepted.any()):
-        _swap_systems(state, partner, replica_fields | {"group_idx", "system_idx"})
-        scale = torch.sqrt(kT / kT[partner])[state.system_idx]
-        state.momenta = state.momenta * scale.unsqueeze(-1)
+    _swap_systems(state, partner, replica_fields | {"group_idx", "system_idx"})
+    scale = torch.sqrt(kT / kT[partner])[state.system_idx]
+    state.momenta = state.momenta * scale.unsqueeze(-1)
     state.system_extras[ATTEMPTS] = state.system_extras[ATTEMPTS] + lower
     state.system_extras[ACCEPTS] = state.system_extras[ACCEPTS] + accepted
     return state
@@ -227,7 +228,8 @@ def parallel_tempering(
     walker in each replica (``state.replica_walker``), the steps since
     initialization (``state.replica_step``) and the attempted and accepted swaps of
     each replica with the next (:func:`exchange_acceptance`). Random numbers come
-    from ``state.rng``.
+    from ``state.rng``. A pair is proposed every second attempt, so in a ladder of
+    two replicas every ``2 * exchange_interval`` steps.
 
     Build ladders with :func:`replica_ladder`. Replicas of a ladder must share their
     atoms and Hamiltonian, including any per-system parameters of the model. A state
@@ -249,7 +251,8 @@ def parallel_tempering(
     """
     if integrator not in _REPLICA_FIELDS:
         raise ValueError(
-            f"Parallel tempering supports {sorted(_REPLICA_FIELDS)}, got {integrator!r}. "
+            f"Parallel tempering supports {', '.join(sorted(_REPLICA_FIELDS))}, got "
+            f"{integrator}. "
             "Other NPT integrators carry barostat momenta and kT-dependent masses, "
             "NVE has no temperature and BXDE's energy floors belong to each walker."
         )
@@ -300,6 +303,7 @@ def _init(
     """Initialize a run, or continue one of a ``state_cls`` with replica extras."""
     if model.md_biases:
         raise ValueError("Parallel tempering does not support history-dependent biases")
+    _check_stress(state_cls, model)
     _check_ladders(state, _replica_temperatures(kwargs["kT"], state))
     if type(state) is state_cls and WALKER in state.system_extras:
         if settings := sorted(kwargs.keys() - {"kT", "dt"}):
@@ -323,7 +327,9 @@ def replica_ladder(
     """Repeat each system of ``state`` once per temperature as a ladder of replicas.
 
     Each ladder is an optimizer group of consecutive replicas, so autobatching keeps
-    it in one batch. Replica-exchange extras of an earlier run are dropped.
+    it in one batch. Only the configurations and extras are kept, so integrators
+    sample momenta at each replica's temperature. Replica-exchange extras of an
+    earlier run are dropped.
 
     Args:
         state: Systems to sample, without constraints
@@ -338,7 +344,7 @@ def replica_ladder(
         raise ValueError(
             f"Need at least two strictly increasing temperatures, got {temperatures}"
         )
-    state = state.clone()
+    state = SimState.from_state(state)
     for key in (WALKER, *_COUNTERS):
         state.system_extras.pop(key, None)
     replicas = [system for system in state.split() for _ in temps]
