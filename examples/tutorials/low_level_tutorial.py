@@ -159,18 +159,18 @@ for step in range(5 if SMOKE_TEST else 20):
 
 # %% [markdown]
 """
-Fixed parameters can usually be passed to the `init_fn` and parameters that vary over
-the course of the simulation can be passed to the `step_fn`. In the `optimize`
-function, you set these with the `init_kwargs` and `optimizer_kwargs` arguments.
+All optimizer settings are passed to the `init_fn`, which stores them on the state, so
+the `step_fn` takes only the state and the model. In the `optimize` function, you pass
+them as keyword arguments.
 """
 
 # %%
 state = ts.fire_init(
-    state=state, model=model, dt_start=0.02, cell_filter=ts.CellFilter.unit
+    state=state, model=model, dt_start=0.02, dt_max=0.1, cell_filter=ts.CellFilter.unit
 )
 
 for step in range(2 if SMOKE_TEST else 5):
-    state = ts.fire_step(state=state, model=model, dt_max=0.1)
+    state = ts.fire_step(state=state, model=model)
 
 
 # %% [markdown]

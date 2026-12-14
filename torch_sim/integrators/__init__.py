@@ -13,13 +13,15 @@ NVT:
     - Langevin thermostat integrator :func:`nvt.nvt_langevin_step`
         using BAOAB scheme [2]
     - Nosé-Hoover thermostat integrator :func:`nvt.nvt_nose_hoover_step` from [3]
+    - Langevin thermostat with boxed MD in energy space (BXDE)
+        :func:`bxd.bxd_langevin_step` from [11]
 NPT:
     - Isotropic Langevin barostat :func:`npt.npt_langevin_isotropic_step` [4, 5]
     - Anisotropic Langevin barostat (independent cell lengths)
         :func:`npt.npt_langevin_anisotropic_step` [4, 5]
     - Isotropic Nosé-Hoover barostat :func:`npt.npt_nose_hoover_isotropic_step` from [10]
     - Triclinic Nosé-Hoover barostat (cell lengths and angles)
-        :func:`npt.npt_nose_hoover_triclinic_step` from [3, 11]
+        :func:`npt.npt_nose_hoover_triclinic_step` from [3, 12]
     - Isotropic C-Rescale barostat :func:`npt.npt_crescale_isotropic_step`
         from [6, 8, 9]
     - Triclinic C-Rescale barostat (cell lengths and angles)
@@ -59,7 +61,11 @@ References:
         integrator for molecular dynamics simulations in the isothermal-isobaric
         ensemble." Journal of Physics A: Mathematical and General 39.19 (2006): 5629-5651.
 
-    [11] Martyna, G. J., Tobias, D. J., & Klein, M. L. (1994).
+    [11]Shannon, Robin J., et al. "Adaptively accelerating reactive molecular dynamics
+        using boxed molecular dynamics in energy space." J. Chem. Theory Comput.
+        14.9 (2018): 4541-4552. https://doi.org/10.1021/acs.jctc.8b00515
+
+    [12] Martyna, G. J., Tobias, D. J., & Klein, M. L. (1994).
         Constant pressure molecular dynamics algorithms.
         The Journal of Chemical Physics, 101(5), 4177-4189.
 
@@ -82,6 +88,7 @@ from collections.abc import Callable
 from enum import StrEnum
 from typing import Any, Final
 
+from .bxd import BoxedMDState, bxd_langevin_init, bxd_langevin_step
 from .md import (
     InversePressureArg,
     InverseTimeArg,
@@ -134,6 +141,8 @@ class Integrator(StrEnum):
         - ``nvt_vrescale``: Velocity rescaling thermostat for constant temperature.
         - ``nvt_langevin``: Langevin thermostat for constant temperature.
         - ``nvt_nose_hoover``: Nosé-Hoover thermostat for constant temperature.
+        - ``bxd_langevin``: Langevin thermostat under a rising lower bound on
+            the potential energy (boxed MD in energy space).
         - ``npt_langevin_isotropic``: Isotropic Langevin barostat
             (uniform volume scaling).
         - ``npt_langevin_anisotropic``: Anisotropic Langevin barostat
@@ -152,6 +161,7 @@ class Integrator(StrEnum):
     nvt_vrescale = "nvt_vrescale"
     nvt_langevin = "nvt_langevin"
     nvt_nose_hoover = "nvt_nose_hoover"
+    bxd_langevin = "bxd_langevin"
     npt_langevin_anisotropic = "npt_langevin_anisotropic"
     npt_langevin_isotropic = "npt_langevin_isotropic"
     npt_nose_hoover_isotropic = "npt_nose_hoover_isotropic"
@@ -170,6 +180,7 @@ INTEGRATOR_REGISTRY: Final[
     Integrator.nvt_vrescale: (nvt_vrescale_init, nvt_vrescale_step),
     Integrator.nvt_langevin: (nvt_langevin_init, nvt_langevin_step),
     Integrator.nvt_nose_hoover: (nvt_nose_hoover_init, nvt_nose_hoover_step),
+    Integrator.bxd_langevin: (bxd_langevin_init, bxd_langevin_step),
     Integrator.npt_langevin_anisotropic: (
         npt_langevin_anisotropic_init,
         npt_langevin_anisotropic_step,

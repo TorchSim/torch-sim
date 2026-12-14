@@ -85,7 +85,7 @@ relaxed_state = ts.optimize(
     model=mace_model,
     optimizer=ts.Optimizer.fire,
     autobatcher=True,
-    init_kwargs=dict(cell_filter=ts.CellFilter.frechet),
+    cell_filter=ts.CellFilter.frechet,
 )
 
 print(relaxed_state.energy)

@@ -24,14 +24,14 @@ def matrix_exp(matrices: torch.Tensor) -> torch.Tensor:
 def expm_frechet(
     A: torch.Tensor,
     E: torch.Tensor,
-    method: str | None = None,
+    method: str = "SPS",
     *,
     check_finite: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Frechet derivative of the matrix exponential of A in the direction E.
 
-    Optimized for batched 3x3 matrices. Also handles single 3x3 matrices by
-    auto-adding a batch dimension.
+    SPS accepts a single 3x3 matrix or a batch of them. BE requires a batch
+    of square matrices, including a leading dimension of 1 for a single matrix.
 
     Method notes:
         - ``SPS`` uses scaling-Pade-squaring for the matrix exponential and its
@@ -41,10 +41,9 @@ def expm_frechet(
           See :func:`expm_frechet_block_enlarge`.
 
     Args:
-        A: (B, 3, 3) or (3, 3) tensor. Matrix of which to take the matrix exponential.
-        E: (B, 3, 3) or (3, 3) tensor. Matrix direction in which to take the Frechet
-            derivative. Must have same shape as A.
-        method: str, optional. Choice of algorithm. Should be one of
+        A: Input of shape (3, 3) or (B, 3, 3) for SPS, (B, N, N) for BE.
+        E: Direction of the Frechet derivative. Must have the same shape as A.
+        method: Choice of algorithm, one of
             - `SPS` - Scaling-Pade-squaring (default)
             - `BE` - Block-enlarge
         check_finite: bool, optional. Whether to check that the input matrix contains
@@ -67,10 +66,7 @@ def expm_frechet(
     if A.shape != E.shape:
         raise ValueError("expected A and E to be the same shape")
 
-    if method is None:
-        method = "SPS"
-
-    if method in {"BE", "blockEnlarge"}:  # "blockEnlarge" is deprecated
+    if method == "BE":
         if A.dim() != 3 or A.shape[1] != A.shape[2]:
             raise ValueError("expected A to be (B, N, N)")
         return expm_frechet_block_enlarge(A, E)

@@ -1,19 +1,19 @@
 """Optimizers for geometry relaxations.
 
 This module provides optimization algorithms for atomic structures in a batched format,
-enabling efficient relaxation of multiple atomic structures simultaneously. It uses a
-filter-based design where cell optimization constraints and parameterizations are
-handled by separate filter functions.
+enabling efficient relaxation of multiple atomic structures simultaneously. Cell
+relaxation is a per-system cell filter setting of the optimizer states.
 """
 
 from collections.abc import Callable
 from enum import StrEnum
-from typing import Any, Final, Literal, get_args
+from typing import Any, Final, Literal
 
 from torch_sim.optimizers.bfgs import bfgs_init, bfgs_step
 from torch_sim.optimizers.cell_filters import (  # noqa: F401
     CellBFGSState,
     CellFireState,
+    CellGradientDescentState,
     CellLBFGSState,
     CellOptimState,
 )
@@ -23,11 +23,16 @@ from torch_sim.optimizers.gradient_descent import (
     gradient_descent_step,
 )
 from torch_sim.optimizers.lbfgs import lbfgs_init, lbfgs_step
-from torch_sim.optimizers.state import BFGSState, FireState, LBFGSState, OptimState  # noqa: F401
+from torch_sim.optimizers.state import (  # noqa: F401
+    BFGSState,
+    FireState,
+    GradientDescentState,
+    LBFGSState,
+    OptimState,
+)
 
 
 FireFlavor = Literal["vv_fire", "ase_fire"]
-vv_fire_key, ase_fire_key = get_args(FireFlavor)
 
 
 class Optimizer(StrEnum):

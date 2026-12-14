@@ -1,45 +1,27 @@
 import copy
+import math
 from collections.abc import Callable
 from typing import Any, get_args
+from unittest.mock import patch
 
 import pytest
 import torch
+from ase import Atoms
 from ase.build import bulk
 from ase.cluster import Icosahedron
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE, make_left_handed
+from tests.conftest import DEVICE, DTYPE, OPTIMIZERS, make_left_handed
 from torch_sim.constraints import FixSymmetry
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.optimizers import BFGSState, FireFlavor, FireState, LBFGSState, OptimState
-from torch_sim.optimizers.cell_filters import CellLBFGSState, CellOptimState
+from torch_sim.optimizers.cell_filters import (
+    CellLBFGSState,
+    CellOptimState,
+    _frechet_cell_forces,
+)
 from torch_sim.state import SimState
-
-
-OPTIMIZERS: dict[str, tuple[Callable, dict[str, Any], Callable, dict[str, Any]]] = {
-    # each optimizer maps to its init_fn, init kwargs, step_fn and step kwargs
-    "gradient_descent": (
-        ts.gradient_descent_init,
-        {},
-        ts.gradient_descent_step,
-        {"pos_lr": 0.01, "cell_lr": 0.1},
-    ),
-    "vv_fire": (
-        ts.fire_init,
-        {"dt_start": 0.1},
-        ts.fire_step,
-        {"dt_max": 0.3, "fire_flavor": "vv_fire"},
-    ),
-    "ase_fire": (
-        ts.fire_init,
-        {"dt_start": 0.1},
-        ts.fire_step,
-        {"dt_max": 0.3, "fire_flavor": "ase_fire"},
-    ),
-    "bfgs": (ts.bfgs_init, {}, ts.bfgs_step, {}),
-    "lbfgs": (ts.lbfgs_init, {}, ts.lbfgs_step, {}),
-}
 
 
 def _relax[T: OptimState](
@@ -94,13 +76,13 @@ def test_optimizer_minimizes_energy(
     sim_state = _perturbed(ar_supercell_sim_state)
     if cell_filter is not None:
         sim_state.cell = sim_state.cell + torch.randn_like(sim_state.cell) * 0.01
-    init_fn, init_kwargs, step_fn, step_kwargs = OPTIMIZERS[optimizer]
+    init_fn, init_kwargs, step_fn = OPTIMIZERS[optimizer]
     state = init_fn(sim_state, lj_model, cell_filter=cell_filter, **init_kwargs)
     initial_energy = state.energy.item()
 
     state, _ = _relax(
         state,
-        lambda st: step_fn(state=st, model=lj_model, **step_kwargs),
+        lambda st: step_fn(state=st, model=lj_model),
         # gradient descent takes about 1500 steps
         max_steps=2000 if optimizer == "gradient_descent" else 1000,
     )
@@ -119,14 +101,16 @@ def test_vv_fire_mixes_velocities_past_n_min(
     ar_supercell_sim_state: SimState, lj_model: ModelInterface
 ) -> None:
     """A vv_fire step past n_min mixes velocities with the current alpha, then decays."""
-    check = ts.fire_init(_perturbed(ar_supercell_sim_state), lj_model, dt_start=0.1)
+    check = ts.fire_init(
+        _perturbed(ar_supercell_sim_state), lj_model, dt_start=0.1, fire_flavor="vv_fire"
+    )
     check.n_pos = torch.full_like(check.n_pos, 10)
     inv_mass = 1 / check.masses.unsqueeze(-1)
     # Not parallel to the forces, so the mixing changes it
     check.velocities = (check.forces + check.forces.roll(1, dims=1)) * inv_mass
     alpha, dt, forces = check.alpha.clone(), check.dt.clone(), check.forces.clone()
     velocities = check.velocities.clone()
-    check = ts.fire_step(state=check, model=lj_model, fire_flavor="vv_fire")
+    check = ts.fire_step(state=check, model=lj_model)
     velocities += 0.5 * dt * (forces + check.forces) * inv_mass
     expected = (1 - alpha) * velocities + alpha * check.forces * (
         velocities.norm() / check.forces.norm()
@@ -178,9 +162,9 @@ def test_fire_steps_each_group_as_one_system(
         )
 
     def relax(state: SimState) -> torch.Tensor:
-        state = ts.fire_init(state, model)
+        state = ts.fire_init(state, model, fire_flavor=fire_flavor)
         for _ in range(20):
-            state = ts.fire_step(state, model, fire_flavor=fire_flavor)
+            state = ts.fire_step(state, model)
         return state.positions
 
     model = AtomwiseWellModel()
@@ -231,16 +215,16 @@ def test_fire_group_of_copies_relaxes_like_one_copy(
         opt_state = ts.fire_init(
             init_state,
             lj_model,
+            fire_flavor=fire_flavor,
             dt_start=dt_start,
+            max_step=max_step,
             cell_filter=cell_filter,
         )
         # ase_fire caps the step in its parameters: reference-frame positions and the
         # cell positions, so measure the first step there rather than in Cartesians
         assert isinstance(opt_state, CellOptimState)
         frac, cell = opt_state.frac_positions(), opt_state.cell_positions.clone()
-        opt_state = ts.fire_step(
-            opt_state, lj_model, fire_flavor=fire_flavor, max_step=max_step
-        )
+        opt_state = ts.fire_step(opt_state, lj_model)
         assert isinstance(opt_state, CellOptimState)
         first_step = torch.cat(
             [
@@ -249,9 +233,7 @@ def test_fire_group_of_copies_relaxes_like_one_copy(
             ]
         )
         for _ in range(9):
-            opt_state = ts.fire_step(
-                opt_state, lj_model, fire_flavor=fire_flavor, max_step=max_step
-            )
+            opt_state = ts.fire_step(opt_state, lj_model)
         return opt_state, first_step
 
     grouped, _ = relax(
@@ -339,9 +321,9 @@ def test_lbfgs_skips_negative_curvature_pairs(lj_model: ModelInterface) -> None:
         (ts.gradient_descent_init, ts.gradient_descent_step),
     ],
 )
-@pytest.mark.parametrize("filter_kwarg", ["hydrostatic_strain", "constant_volume"])
+@pytest.mark.parametrize("cell_strain", ["hydrostatic", "constant_volume"])
 def test_cell_filter_constraints_keep_model_dtype(
-    init_fn: Callable, step_fn: Callable, filter_kwarg: str
+    init_fn: Callable, step_fn: Callable, cell_strain: str
 ) -> None:
     """Constrained cell filters run a float32 model under a float64 torch default."""
     model = LennardJonesModel(
@@ -358,7 +340,7 @@ def test_cell_filter_constraints_keep_model_dtype(
     torch.set_default_dtype(torch.float64)  # as mace_mp(default_dtype="float64") does
     try:
         opt_state = init_fn(
-            state, model, cell_filter=ts.CellFilter.unit, **{filter_kwarg: True}
+            state, model, cell_filter=ts.CellFilter.unit, cell_strain=cell_strain
         )
         opt_state = step_fn(state=opt_state, model=model)
     finally:
@@ -369,11 +351,9 @@ def test_cell_filter_constraints_keep_model_dtype(
 @pytest.mark.parametrize(
     ("init_fn", "kwargs", "match"),
     [
-        # the FIRE flavor is a fire_step argument, fire_init used to drop it
-        (ts.fire_init, {"fire_flavor": "vv_fire"}, "need a cell_filter"),
-        # max_step is an lbfgs_step argument, lbfgs_init used to drop it
-        (ts.lbfgs_init, {"max_step": 0.002}, "need a cell_filter"),
-        (ts.gradient_descent_init, {"pos_lr": 0.1}, "need a cell_filter"),
+        (ts.fire_init, {"max_history": 5}, "need a cell_filter"),
+        (ts.lbfgs_init, {"scalar_pressure": 0.1}, "need a cell_filter"),
+        (ts.gradient_descent_init, {"cell_lr": 0.1}, "need a cell_filter"),
         (
             ts.fire_init,
             {"cell_filter": ts.CellFilter.unit, "hydrostatic": True},
@@ -413,14 +393,14 @@ def test_unit_cell_multi_batch(
     """Batched unit cell relaxation of identical copies lowers both energies equally."""
     perturbed = _perturbed(ar_supercell_sim_state)
     multi_state = ts.concatenate_states([perturbed, perturbed.clone()])
-    init_fn, init_kwargs, step_fn, step_kwargs = OPTIMIZERS[optimizer]
+    init_fn, init_kwargs, step_fn = OPTIMIZERS[optimizer]
     initial_state = init_fn(
         multi_state, lj_model, cell_filter=ts.CellFilter.unit, **init_kwargs
     )
 
     state, n_steps = _relax(
         initial_state.clone(),
-        lambda st: step_fn(state=st, model=lj_model, **step_kwargs),
+        lambda st: step_fn(state=st, model=lj_model),
         max_steps=500,
     )
 
@@ -522,28 +502,43 @@ def test_optimizer_invalid_fire_flavor(
     lj_model: ModelInterface,
     ar_supercell_sim_state: SimState,
 ) -> None:
-    """fire_step with an invalid fire_flavor raises ValueError."""
-    state = ts.fire_init(ar_supercell_sim_state, lj_model, cell_filter=cell_filter)
+    """An invalid fire_flavor raises, given to fire_init or written onto the state."""
     with pytest.raises(ValueError, match="Unknown fire_flavor"):
-        ts.fire_step(state, lj_model, fire_flavor="invalid_flavor")  # ty: ignore[invalid-argument-type]
+        ts.fire_init(
+            ar_supercell_sim_state,
+            lj_model,
+            cell_filter=cell_filter,
+            fire_flavor="invalid_flavor",  # ty: ignore[invalid-argument-type]
+        )
+    state = ts.fire_init(ar_supercell_sim_state, lj_model, cell_filter=cell_filter)
+    state.fire_flavor = "vv"  # ty: ignore[invalid-assignment]
+    with pytest.raises(ValueError, match=r"Unknown state.fire_flavor='vv'"):
+        ts.fire_step(state, lj_model)
 
 
 def test_fire_ase_negative_power_branch(
     ar_supercell_sim_state: SimState, lj_model: ModelInterface
 ) -> None:
     """ase_fire stops, shrinks dt and resets alpha when the power turns negative."""
-    f_dec, alpha_start, dt_start = 0.5, 0.1, 0.1
+    # alpha_start differs from its default, which an uphill step used to reset to
+    f_dec, alpha_start, dt_start = 0.5, 0.3, 0.1
+    # a large max_step keeps the step cap out of the velocity check
     state = ts.fire_init(
-        ar_supercell_sim_state, lj_model, alpha_start=alpha_start, dt_start=dt_start
+        ar_supercell_sim_state,
+        lj_model,
+        alpha_start=alpha_start,
+        dt_start=dt_start,
+        f_dec=f_dec,
+        max_step=10.0,
     )
+    state.alpha.fill_(0.05)
     # non-trivial forces and velocities opposite to them, so the power is negative
     state.forces += torch.sign(state.forces + 1e-6) * 1e-2
     state.forces[torch.abs(state.forces) < 1e-3] = 1e-3
     state.velocities = -state.forces * 0.1
     forces = state.forces.clone()
 
-    # a large max_step keeps the step cap out of the velocity check
-    updated = ts.fire_step(state, lj_model, f_dec=f_dec, dt_max=1.0, max_step=10.0)
+    updated = ts.fire_step(state, lj_model)
 
     expected_dt = torch.tensor(dt_start * f_dec, device=DEVICE, dtype=DTYPE)
     assert torch.allclose(updated.dt[0], expected_dt)
@@ -559,21 +554,22 @@ def test_fire_vv_negative_power_branch(
     ar_supercell_sim_state: SimState, lj_model: ModelInterface
 ) -> None:
     """vv_fire stops, shrinks dt and resets alpha when the power turns negative."""
-    f_dec, alpha_start, dt_start = 0.5, 0.1, 0.1
+    f_dec, alpha_start, dt_start = 0.5, 0.3, 0.1
     state = ts.fire_init(
         _perturbed(ar_supercell_sim_state),
         lj_model,
+        fire_flavor="vv_fire",
         alpha_start=alpha_start,
         dt_start=dt_start,
+        f_dec=f_dec,
+        n_min=0,
     )
     state.alpha.fill_(0.05)
     state.n_pos.fill_(3)
     # uphill velocities, fast enough to stay uphill through both half steps
     state.velocities = -10 * state.forces / state.masses.unsqueeze(-1)
 
-    updated = ts.fire_step(
-        state=state, model=lj_model, f_dec=f_dec, n_min=0, fire_flavor="vv_fire"
-    )
+    updated = ts.fire_step(state=state, model=lj_model)
 
     assert updated.dt.tolist() == [dt_start * f_dec]
     assert updated.alpha.tolist() == [alpha_start]
@@ -601,17 +597,17 @@ def test_fire_nan_velocities_dont_affect_other_systems(
         [ar_supercell_sim_state, copy.deepcopy(ar_supercell_sim_state)]
     )
 
-    init_kwargs: dict[str, Any] = {}
     if cell_filter is not None:
         multi.cell = multi.cell * 0.85
         multi.positions = multi.positions * 0.85
-        init_kwargs["cell_filter"] = cell_filter
 
-    state = ts.fire_init(state=multi, model=lj_model, **init_kwargs)
+    state = ts.fire_init(
+        state=multi, model=lj_model, fire_flavor=fire_flavor, cell_filter=cell_filter
+    )
 
     # Evolve 10 steps so system 0 has non-trivial FIRE state (dt, alpha, n_pos)
     for _ in range(10):
-        state = ts.fire_step(state=state, model=lj_model, fire_flavor=fire_flavor)
+        state = ts.fire_step(state=state, model=lj_model)
 
     # Clone, then inject NaN into system 1 of one copy
     state_clean = copy.deepcopy(state)
@@ -623,8 +619,8 @@ def test_fire_nan_velocities_dont_affect_other_systems(
         state_mixed.cell_velocities[1] = float("nan")
 
     # One step each
-    state_clean = ts.fire_step(state=state_clean, model=lj_model, fire_flavor=fire_flavor)
-    state_mixed = ts.fire_step(state=state_mixed, model=lj_model, fire_flavor=fire_flavor)
+    state_clean = ts.fire_step(state=state_clean, model=lj_model)
+    state_mixed = ts.fire_step(state=state_mixed, model=lj_model)
 
     # System 0 must be identical regardless of system 1's NaN velocities
     sys0 = state_clean.system_idx == 0
@@ -652,7 +648,9 @@ def test_vv_fire_nan_cell_velocities_with_finite_atomic_velocities(
     """Cell NaNs reset that system's cell velocity independently of atomic NaNs."""
     ar_double_sim_state.cell *= 0.85
     ar_double_sim_state.positions *= 0.85
-    state = ts.fire_init(ar_double_sim_state, lj_model, cell_filter=cell_filter)
+    state = ts.fire_init(
+        ar_double_sim_state, lj_model, fire_flavor="vv_fire", cell_filter=cell_filter
+    )
     state.velocities.fill_(0.01)
     state.cell_velocities.fill_(0.02)
 
@@ -661,8 +659,8 @@ def test_vv_fire_nan_cell_velocities_with_finite_atomic_velocities(
     expected.cell_velocities[1] = 0
     state.cell_velocities[1, 0, 0] = float("nan")
 
-    expected = ts.fire_step(state=expected, model=lj_model, fire_flavor="vv_fire")
-    actual = ts.fire_step(state=state, model=lj_model, fire_flavor="vv_fire")
+    expected = ts.fire_step(state=expected, model=lj_model)
+    actual = ts.fire_step(state=state, model=lj_model)
 
     for attr in (
         "positions",
@@ -728,12 +726,13 @@ def test_unit_cell_fire_survives_aggressive_steps(
         model=lj_model,
         dt_start=1.0,
         alpha_start=0.99,
+        dt_max=5.0,
+        max_step=2.0,
+        f_dec=0.99,
         cell_filter=ts.CellFilter.unit,
     )
     for _ in range(5):
-        state = ts.fire_step(
-            state=state, model=lj_model, dt_max=5.0, max_step=2.0, f_dec=0.99
-        )
+        state = ts.fire_step(state=state, model=lj_model)
     assert torch.isfinite(state.positions).all()
     assert torch.isfinite(state.cell).all()
     assert state.volume.item() > 0
@@ -761,9 +760,9 @@ def test_cell_optim_state_deform_grad_forces(
     torch.testing.assert_close(state.deform_grad_forces(), state.forces / scale)
 
 
-@pytest.mark.parametrize("filter_kwarg", ["hydrostatic_strain", "constant_volume"])
+@pytest.mark.parametrize("cell_strain", ["hydrostatic", "constant_volume", "fixed"])
 def test_unit_cell_forces_are_projected_after_deform_grad_transform(
-    ar_supercell_sim_state: SimState, lj_model: ModelInterface, filter_kwarg: str
+    ar_supercell_sim_state: SimState, lj_model: ModelInterface, cell_strain: str
 ) -> None:
     """Like ASE's UnitCellFilter, the unit filter projects the cell forces of a deformed
     cell, not the virial they are transformed from."""
@@ -771,7 +770,7 @@ def test_unit_cell_forces_are_projected_after_deform_grad_transform(
         _perturbed(ar_supercell_sim_state),
         lj_model,
         cell_filter=ts.CellFilter.unit,
-        **{filter_kwarg: True},
+        cell_strain=cell_strain,
     )
     assert isinstance(state, CellOptimState)
     deformation = torch.tensor(
@@ -783,43 +782,135 @@ def test_unit_cell_forces_are_projected_after_deform_grad_transform(
     ts.optimizers.cell_filters.compute_cell_forces(lj_model(state), state)
 
     cell_forces = state.cell_forces[0]
+    if cell_strain == "fixed":
+        assert not cell_forces.any()
+        return
     assert cell_forces.abs().max() > 1e-5
     isotropic = cell_forces.diagonal().mean() * torch.eye(3, device=DEVICE, dtype=DTYPE)
     # exact up to round-off of the 1e-3 eV/A cell forces
-    expected = isotropic if filter_kwarg == "hydrostatic_strain" else cell_forces * 0
-    projected = cell_forces if filter_kwarg == "hydrostatic_strain" else isotropic
+    expected = isotropic if cell_strain == "hydrostatic" else cell_forces * 0
+    projected = cell_forces if cell_strain == "hydrostatic" else isotropic
     torch.testing.assert_close(projected, expected, rtol=0, atol=1e-17)
 
 
-@pytest.mark.parametrize(
-    ("first_kwargs", "second_kwargs", "setting"),
-    [
-        ({"cell_filter": "unit"}, {"cell_filter": "frechet"}, "cell_filter"),
-        (
-            {"cell_filter": "unit"},
-            {"cell_filter": "unit", "hydrostatic_strain": True},
-            "hydrostatic_strain",
-        ),
-        (
-            {"cell_filter": "frechet", "constant_volume": True},
-            {"cell_filter": "frechet"},
-            "constant_volume",
-        ),
-    ],
-)
-def test_concatenate_rejects_states_with_different_cell_filter_settings(
+@pytest.mark.parametrize("optimizer", list(OPTIMIZERS))
+def test_batch_mixes_cell_filter_settings(
     ar_supercell_sim_state: SimState,
+    si_sim_state: SimState,
     lj_model: ModelInterface,
-    first_kwargs: dict[str, Any],
-    second_kwargs: dict[str, Any],
-    setting: str,
+    optimizer: str,
 ) -> None:
-    """Settings a batch shares can't differ between the states it is built from."""
-    first = ts.fire_init(ar_supercell_sim_state, lj_model, **first_kwargs)
-    second = ts.fire_init(ar_supercell_sim_state, lj_model, **second_kwargs)
-    with pytest.raises(ValueError, match=f"states with different {setting}"):
-        ts.concatenate_states([first, second])
-    assert ts.concatenate_states([first, first.clone()]).n_systems == 2
+    """Mixed cell settings survive batching, slicing and reinitialization."""
+    init_fn, init_kwargs, step_fn = OPTIMIZERS[optimizer]
+    systems = [_perturbed(ar_supercell_sim_state), _perturbed(si_sim_state)]
+    start = ts.concatenate_states(systems)
+    per_system: dict[str, list[Any]] = {
+        "cell_filter": ["unit", ts.CellFilter.frechet],
+        "cell_strain": ["constant_volume", ts.CellStrain.hydrostatic],
+        "scalar_pressure": [0.0, 0.01],
+        "cell_factor": [20.0, 5.0],
+    }
+    batch_kwargs: dict[str, Any] = {
+        name: per_system[name] for name in ("cell_filter", "cell_strain")
+    }
+    for name in ("scalar_pressure", "cell_factor"):
+        batch_kwargs[name] = torch.tensor(per_system[name], device=DEVICE, dtype=DTYPE)
+
+    singles = [
+        init_fn(
+            system.clone(),
+            lj_model,
+            **init_kwargs,
+            **{name: values[system_idx] for name, values in per_system.items()},
+        )
+        for system_idx, system in enumerate(systems)
+    ]
+    with patch.object(lj_model, "forward", wraps=lj_model.forward) as forward:
+        batched = init_fn(start.clone(), lj_model, **init_kwargs, **batch_kwargs)
+    assert forward.call_count == 1
+    assert batched.cell_filter.tolist() == [ts.CellFilter.unit, ts.CellFilter.frechet]
+    for name, replacement in (
+        ("cell_filter", ts.CellFilter.frechet),
+        ("cell_factor", 10.0),
+        ("cell_strain", ts.CellStrain.fixed),
+        ("pressure", 0.02),
+    ):
+        original = getattr(batched, name)
+        with pytest.raises(ValueError, match=f"Changing {name}.*to the init instead"):
+            setattr(batched, name, replacement)
+        assert getattr(batched, name) is original
+    # reinitializing from the exported settings with a new pressure matches an
+    # explicit init, also for a reordered single system
+    new_pressure = torch.tensor([0.02, -0.01], device=DEVICE, dtype=DTYPE)
+    explicit = init_fn(
+        start.clone(),
+        lj_model,
+        **init_kwargs,
+        **batch_kwargs | {"scalar_pressure": new_pressure},
+    )
+    reinitialized = init_fn(
+        ts.SimState.from_state(batched),
+        lj_model,
+        **init_kwargs,
+        **batched.cell_filter_kwargs() | {"scalar_pressure": new_pressure},
+    )
+    second = init_fn(
+        systems[1].clone(), lj_model, **init_kwargs, **batched[1].cell_filter_kwargs()
+    )
+
+    def tensors(state: SimState) -> dict[str, torch.Tensor]:
+        return {
+            key: val for key, val in vars(state).items() if isinstance(val, torch.Tensor)
+        }
+
+    # NaN marks unset FIRE velocities and dynamic L-BFGS alpha.
+    for actual, expected in ((reinitialized, explicit), (second, singles[1])):
+        torch.testing.assert_close(
+            tensors(actual), tensors(expected), rtol=0, atol=0, equal_nan=True
+        )
+    batched.cell_factor.requires_grad_()
+    ts.state.detach_state_graph(batched)
+    assert not batched.cell_factor.requires_grad
+    concatenated = ts.concatenate_states([single.clone() for single in singles])
+
+    for _ in range(5):
+        singles = [step_fn(single, lj_model) for single in singles]
+        batched = step_fn(batched, lj_model)
+        concatenated = step_fn(concatenated, lj_model)
+    assert (batched.positions - start.positions).abs().max() > 1e-4
+    # every cell moves, by 3e-6 A for vv_fire, whose cell DOFs carry the system mass
+    assert (batched.cell - start.cell).abs().amax(dim=(1, 2)).min() > 1e-6
+    # BFGS's batched eigh differs from the single-system one by round-off, measured
+    # at 1e-13 A after 12 steps. The other optimizers agree exactly.
+    for attr in ("positions", "cell", "cell_positions"):
+        expected = torch.cat([getattr(single, attr) for single in singles])
+        for state in (batched, concatenated):
+            torch.testing.assert_close(getattr(state, attr), expected, rtol=0, atol=1e-12)
+
+    for option in (*ts.CellFilter, *ts.CellStrain):  # print as names, all truthy
+        assert option
+        assert str(option) == f"{option}" == option.name
+    for bogus in ("bogus", "Frechet"):  # exact member names
+        with pytest.raises(ValueError, match=r"must be one of \['unit', 'frechet'\]"):
+            init_fn(systems[0], lj_model, cell_filter=bogus)
+    with pytest.raises(ValueError, match="cell_filter must have 1 values, got 2"):
+        init_fn(systems[0], lj_model, cell_filter=per_system["cell_filter"])
+    # a state without Frechet systems takes a frechet_method too, as a batch of a mixed
+    # autobatched run does, and concatenates with the default
+    unit_only = init_fn(
+        systems[0], lj_model, **init_kwargs, cell_filter="unit", frechet_method="SPS"
+    )
+    assert unit_only.frechet_method == singles[1].frechet_method == "SPS"
+    ts.concatenate_states([unit_only, singles[1]])
+    with pytest.raises(ValueError, match="frechet_method must be 'SPS' or 'BE'"):
+        init_fn(
+            systems[1], lj_model, cell_filter="frechet", frechet_method="blockEnlarge"
+        )
+    other_method = init_fn(  # differs from singles[1] only in frechet_method
+        systems[1], lj_model, **init_kwargs, cell_filter="frechet", frechet_method="BE"
+    )
+    with pytest.raises(ValueError, match="states with different frechet_method"):
+        ts.concatenate_states([singles[1], other_method])
 
 
 @pytest.mark.parametrize("cell_filter", list(ts.CellFilter))
@@ -856,31 +947,35 @@ def test_lbfgs_cell_history_takes_each_gradient_at_its_own_deform_grad(
 @pytest.mark.parametrize(
     "param", ["dt_max", "n_min", "f_inc", "f_dec", "alpha_start", "f_alpha", "max_step"]
 )
-def test_fire_step_params_take_one_value_per_group(
+def test_fire_settings_take_one_value_per_group(
     ar_double_sim_state: SimState,
     lj_model: ModelInterface,
     fire_flavor: FireFlavor,
     param: str,
 ) -> None:
-    """Step parameters of shape (n_groups, 1) act like (n_groups,) ones and don't
-    broadcast dt and alpha to (n_groups, n_groups); other sizes raise."""
+    """Settings of shape (n_groups, 1) act like (n_groups,) ones and don't broadcast
+    dt and alpha to (n_groups, n_groups); other sizes raise."""
     values = torch.tensor([2.0, 3.0] if param == "n_min" else [0.3, 0.6], dtype=DTYPE)
 
     def relax(value: torch.Tensor) -> FireState:
         state = ts.fire_init(
-            _perturbed(ar_double_sim_state), lj_model, cell_filter=ts.CellFilter.unit
+            _perturbed(ar_double_sim_state),
+            lj_model,
+            fire_flavor=fire_flavor,
+            cell_filter=ts.CellFilter.unit,
+            **{param: value},
         )
         for _ in range(8):
-            state = ts.fire_step(
-                state, lj_model, fire_flavor=fire_flavor, **{param: value}
-            )
+            state = ts.fire_step(state, lj_model)
         return state
 
     flat, column = relax(values), relax(values.view(2, 1))
     assert column.dt.shape == column.alpha.shape == column.n_pos.shape == (2,)
     assert torch.equal(column.positions, flat.positions)
     assert torch.equal(column.dt, flat.dt)
-    with pytest.raises(ValueError, match=f"{param} must have 2 values, got 3"):
+    with pytest.raises(
+        ValueError, match=rf"{param} must have 2 values.*got shape \(3,\)"
+    ):
         relax(torch.ones(3, dtype=DTYPE))
 
 
@@ -926,10 +1021,10 @@ def test_optimizer_batch_consistency(
         perturbed.cell = perturbed.cell + 0.01 * noise
 
     def relax(state: SimState) -> OptimState:
-        opt_state = ts.fire_init(state, lj_model, dt_start=0.1, cell_filter=cell_filter)
-        return _relax(
-            opt_state, lambda st: ts.fire_step(state=st, model=lj_model, dt_max=0.3)
-        )[0]
+        opt_state = ts.fire_init(
+            state, lj_model, dt_start=0.1, dt_max=0.3, cell_filter=cell_filter
+        )
+        return _relax(opt_state, lambda st: ts.fire_step(state=st, model=lj_model))[0]
 
     single = relax(perturbed)
     multi = ts.concatenate_states([perturbed, perturbed.clone()])
@@ -954,14 +1049,11 @@ def test_fire_fixed_cell_unit_cell_consistency(
     energies = []
     unit_cell_kwargs: dict[str, Any] = {
         "cell_filter": ts.CellFilter.unit,
-        "hydrostatic_strain": True,
-        "constant_volume": True,
+        "cell_strain": ts.CellStrain.fixed,
     }
     for cell_kwargs in (unit_cell_kwargs, {}):
-        state = ts.fire_init(perturbed, lj_model, dt_start=0.1, **cell_kwargs)
-        state, _ = _relax(
-            state, lambda st: ts.fire_step(state=st, model=lj_model, dt_max=0.3)
-        )
+        state = ts.fire_init(perturbed, lj_model, dt_start=0.1, dt_max=0.3, **cell_kwargs)
+        state, _ = _relax(state, lambda st: ts.fire_step(state=st, model=lj_model))
         energies.append(state.energy.item())
     assert abs(energies[0] - energies[1]) < 1e-4, f"{energies=}"
 
@@ -993,13 +1085,13 @@ def test_optimizer_preserves_charge_spin(
     )
     sim_state.store_model_extras({"charge": charge.clone(), "spin": spin.clone()})
 
-    init_fn, init_kwargs, step_fn, step_kwargs = OPTIMIZERS[optimizer]
+    init_fn, init_kwargs, step_fn = OPTIMIZERS[optimizer]
     opt_state = init_fn(sim_state, lj_model, cell_filter=cell_filter, **init_kwargs)
     for n_steps in range(4):
         assert torch.allclose(opt_state.charge, charge), f"{n_steps=}"
         assert torch.allclose(opt_state.spin, spin), f"{n_steps=}"
         if n_steps < 3:
-            opt_state = step_fn(state=opt_state, model=lj_model, **step_kwargs)
+            opt_state = step_fn(state=opt_state, model=lj_model)
 
 
 @pytest.mark.parametrize("cell_filter", list(ts.CellFilter))
@@ -1010,10 +1102,12 @@ def test_gradient_descent_cell_step_scales_atoms(
     lattice sites, where they feel no forces."""
     strained = ar_supercell_sim_state.clone()
     strained.cell, strained.positions = strained.cell * 1.05, strained.positions * 1.05
-    state = ts.gradient_descent_init(strained, lj_model, cell_filter=cell_filter)
+    state = ts.gradient_descent_init(
+        strained, lj_model, cell_lr=0.1, cell_filter=cell_filter
+    )
     frac_positions = torch.linalg.solve(state.cell[0], state.positions.T)
     for _ in range(5):
-        state = ts.gradient_descent_step(state, lj_model, cell_lr=0.1)
+        state = ts.gradient_descent_step(state, lj_model)
 
     assert state.volume.item() < 0.999 * strained.volume.item()
     # forces cancel to round-off, kept Cartesian positions gave 2e-4 eV/A
@@ -1028,14 +1122,30 @@ def test_gradient_descent_cell_step_scales_atoms(
 
 @pytest.mark.parametrize("max_history", [0, 2])
 def test_lbfgs_history_is_capped(
-    ar_supercell_sim_state: SimState, lj_model: ModelInterface, max_history: int
+    ar_supercell_sim_state: SimState,
+    lj_model: ModelInterface,
+    max_history: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """L-BFGS keeps the last max_history (s, y) pairs, none gives steepest descent."""
     alpha = 70.0
-    state = ts.lbfgs_init(_perturbed(ar_supercell_sim_state), lj_model, alpha=alpha)
+    sim_state = _perturbed(ar_supercell_sim_state)
+    # A model may return the same output buffer on every call.
+    force_buffer = torch.empty_like(sim_state.positions)
+    forward = lj_model.forward
+
+    def reuse_forces(state: SimState) -> dict[str, torch.Tensor]:
+        output = forward(state)
+        output["forces"] = force_buffer.copy_(output["forces"])
+        return output
+
+    monkeypatch.setattr(lj_model, "forward", reuse_forces)
+    state = ts.lbfgs_init(
+        sim_state, lj_model, alpha=alpha, max_history=max_history, max_step=1.0
+    )
     for n_steps in range(1, 5):
         positions, forces = state.positions.clone(), state.forces.clone()
-        state = ts.lbfgs_step(state, lj_model, max_history=max_history, max_step=1.0)
+        state = ts.lbfgs_step(state, lj_model)
         n_pairs = min(n_steps, max_history)
         assert state.s_history.shape[1] == state.y_history.shape[1] == n_pairs
         if max_history == 0:
@@ -1044,12 +1154,50 @@ def test_lbfgs_history_is_capped(
             torch.testing.assert_close(
                 state.s_history[0, -1], state.positions - positions
             )
-    with pytest.raises(ValueError, match="max_step must have 1 values, got 2"):
-        ts.lbfgs_step(state, lj_model, max_step=torch.ones(2, dtype=DTYPE))
+            assert torch.equal(state.y_history[0, -1], forces - state.forces)
+    with pytest.raises(
+        ValueError, match=r"max_step must have 1 values.*got shape \(2,\)"
+    ):
+        ts.lbfgs_init(sim_state, lj_model, max_step=torch.ones(2, dtype=DTYPE))
 
 
-def test_lbfgs_prev_cell_positions_stored_before_step(lj_model: ModelInterface) -> None:
-    """prev_cell_positions captures start-of-step, prev_positions use adjusted frame."""
+def test_lbfgs_dynamic_h0_is_a_nan_alpha_not_a_small_alpha(
+    ar_supercell_sim_state: SimState, lj_model: ModelInterface
+) -> None:
+    """Only a NaN alpha rescales H0 dynamically, any positive alpha fixes it at
+    1/alpha, and systems of either kind batch together."""
+    sim_state = _perturbed(ar_supercell_sim_state)
+    dynamic = ts.lbfgs_init(sim_state, lj_model)
+    assert dynamic.alpha.isnan().tolist() == [True]
+    # alpha below 1e-6 used to count as dynamic: a first step along the forces, here
+    # of 0.18 A. As a fixed H0 = 1e7 A^2/eV, the step runs into the 0.2 A max_step cap.
+    soft = ts.lbfgs_init(sim_state, lj_model, alpha=1e-7)
+    assert soft.alpha.isnan().tolist() == [False]
+    for bad_alpha in (0.0, math.inf):  # an infinite alpha would never move
+        with pytest.raises(ValueError, match="alpha must be positive and finite"):
+            ts.lbfgs_init(sim_state, lj_model, alpha=bad_alpha)
+    two = ts.concatenate_states([sim_state, sim_state.clone()])
+    with pytest.raises(ValueError, match="alpha must be positive and finite"):
+        ts.lbfgs_init(two, lj_model, alpha=torch.tensor([70.0, -1.0], dtype=DTYPE))
+
+    singles = [dynamic, soft]
+    batched = ts.concatenate_states([single.clone() for single in singles])
+    for n_steps in range(3):
+        singles = [ts.lbfgs_step(single, lj_model) for single in singles]
+        batched = ts.lbfgs_step(batched, lj_model)
+        if n_steps == 0:
+            dynamic_step, soft_step = (
+                (single.positions - sim_state.positions).norm(dim=1).max().item()
+                for single in singles
+            )
+            assert dynamic_step < 0.19
+            assert soft_step == pytest.approx(0.2, rel=1e-12)
+    positions = torch.cat([single.positions for single in singles])
+    torch.testing.assert_close(batched.positions, positions, rtol=0, atol=0)
+
+
+def test_lbfgs_history_gets_resynced_cell_displacement(lj_model: ModelInterface) -> None:
+    """The cell rows of an L-BFGS (s, y) pair hold the displacement constraints leave."""
     atoms = bulk("Ti", "hcp", a=2.95, c=4.68).repeat([2, 2, 2])
     state = ts.io.atoms_to_state(atoms, lj_model.device, lj_model.dtype)
     constraint = FixSymmetry.from_state(state, symprec=0.01)
@@ -1064,25 +1212,11 @@ def test_lbfgs_prev_cell_positions_stored_before_step(lj_model: ModelInterface) 
     opt_state = ts.lbfgs_step(state=opt_state, model=lj_model)
     assert isinstance(opt_state, CellLBFGSState)
 
-    # prev_cell_positions is the start-of-step value, not the post-resync one, which
-    # would make s_new_cell zero on this compressed structure
-    torch.testing.assert_close(
-        opt_state.prev_cell_positions, cell_pos_before, rtol=1e-5, atol=1e-6
-    )
-    assert not torch.allclose(
-        opt_state.prev_cell_positions, opt_state.cell_positions, atol=1e-6
-    )
-
-    # prev_positions are fractional coordinates in the adjusted cell frame
-    cur_deform_grad = torch.linalg.solve(
-        opt_state.reference_cell.mT, opt_state.row_vector_cell
-    ).mT
-    expected_prev = torch.linalg.solve(
-        cur_deform_grad[opt_state.system_idx], opt_state.positions.unsqueeze(-1)
-    ).squeeze(-1)
-    torch.testing.assert_close(
-        opt_state.prev_positions, expected_prev, rtol=1e-5, atol=1e-5
-    )
+    # measured from the start-of-step cell positions to the resynced ones, which is
+    # non-zero on this compressed structure
+    cell_displacement = opt_state.cell_positions - cell_pos_before
+    assert cell_displacement.abs().max() > 1e-6
+    assert torch.equal(opt_state.s_history[:, -1, state.n_atoms :], cell_displacement)
 
 
 @pytest.mark.parametrize("cell_filter", [ts.CellFilter.unit, ts.CellFilter.frechet])
@@ -1120,7 +1254,7 @@ def test_cell_optimization_is_independent_of_cell_handedness(
             model=lj_model,
             optimizer=ts.Optimizer.fire,
             convergence_fn=convergence_fn,
-            init_kwargs={"cell_filter": cell_filter},
+            cell_filter=cell_filter,
             max_steps=1000,
         )
         if convergence_fn is not None:
@@ -1138,13 +1272,92 @@ def test_cell_optimization_is_independent_of_cell_handedness(
     torch.testing.assert_close(final["left"].positions, final["right"].positions)
 
 
-@pytest.mark.parametrize("cell_filter", list(ts.CellFilter))
-def test_get_cell_filter_resolves_names(cell_filter: ts.CellFilter) -> None:
-    """Cell filters resolve from the enum or its string value; unknown names raise."""
-    get_cell_filter = ts.optimizers.cell_filters.get_cell_filter
-    funcs = ts.optimizers.cell_filters.CELL_FILTER_REGISTRY[cell_filter]
-    assert get_cell_filter(cell_filter) == funcs
-    assert get_cell_filter(str(cell_filter)) == funcs
-    assert get_cell_filter(funcs) == funcs
-    with pytest.raises(ValueError, match="Unknown cell_filter='bogus'"):
-        get_cell_filter("bogus")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("optimizer", list(OPTIMIZERS))
+def test_fixed_cells_in_a_mixed_batch(optimizer: str, dtype: torch.dtype) -> None:
+    """Fixed skew and absent cells stay fixed alongside a relaxing crystal, exactly,
+    also in float32, where the fixed cells drifted by up to 1e-5 A when recomputed."""
+    lj_model = LennardJonesModel(
+        sigma=3.405, epsilon=0.0104, cutoff=2.5 * 3.405, dtype=dtype, compute_stress=True
+    )
+    crystal = bulk("Ar", "fcc", a=5.0, cubic=True)
+    molecule = Atoms("Ar2", positions=[[0, 0, 0], [3.6, 0, 0]])
+    state = ts.io.atoms_to_state([crystal, molecule, crystal], DEVICE, dtype)
+    # float32 round-off, as in BFGS's differently sized eigensolve
+    atol = 1e-12 if dtype == torch.float64 else 1e-4
+    state.cell[0, 0, 1] = 0.3
+    state.cell[0, 1, 0] = 0.4
+    init_fn, settings, step_fn = OPTIMIZERS[optimizer]
+    batched = init_fn(
+        state,
+        lj_model,
+        **settings,
+        cell_filter=["unit", "frechet", "unit"],
+        cell_strain=["fixed", "fixed", "full"],
+    )
+    single = init_fn(state[1], lj_model, **settings)
+    for _ in range(3):
+        step_fn(batched, lj_model)
+        step_fn(single, lj_model)
+    assert torch.equal(batched.cell[:2], state.cell[:2])
+    assert not torch.equal(batched.cell[2], state.cell[2])
+    # The extra cell DOFs change the size of the BFGS eigensolve.
+    torch.testing.assert_close(batched[1].positions, single.positions, rtol=0, atol=atol)
+    # a fixed crystal's atoms still follow a rescaled cell (0.26 A off when its
+    # transform was the identity), up to the solve's 3e-17 A round-off near the origin
+    before = batched.positions.clone()
+    batched.set_cell(batched.cell * 1.1, scale_atoms=True)
+    crystal_atoms = batched.system_idx == 0
+    torch.testing.assert_close(
+        batched.positions[crystal_atoms],
+        before[crystal_atoms] * 1.1,
+        rtol=1e-14 if dtype == torch.float64 else 1e-6,
+        atol=1e-15 if dtype == torch.float64 else 1e-6,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_frechet_cell_forces_adjoint(dtype: torch.dtype) -> None:
+    """The adjoint contraction agrees with all nine derivatives, for both methods."""
+    log_deform = torch.randn(4, 3, 3, dtype=dtype) * 0.1
+    log_deform[0].zero_()
+    log_deform[-1].diagonal().copy_(torch.tensor([2.0, -2.0, 0.0]))
+    gradient = torch.randn_like(log_deform)
+    expected = torch.empty_like(gradient)
+    for idx, direction in enumerate(torch.eye(9, dtype=dtype).view(9, 3, 3)):
+        _, deriv = ts.math.expm_frechet(log_deform, direction.expand_as(log_deform))
+        expected.flatten(1)[:, idx] = (deriv * gradient).sum((1, 2))
+    # Two 3x3 solves and nine terms in the contraction; allow 32 eps at unit scale.
+    tolerance = 32 * torch.finfo(dtype).eps
+    for method in ("SPS", "BE"):
+        torch.testing.assert_close(
+            _frechet_cell_forces(log_deform, gradient, method),
+            expected,
+            rtol=tolerance,
+            atol=tolerance,
+        )
+
+
+def test_lbfgs_alpha_mixes_dynamic_and_fixed_h0_through_init(
+    ar_supercell_sim_state: SimState, lj_model: ModelInterface
+) -> None:
+    """A NaN entry of alpha makes that system's H0 dynamic, in a batch as alone."""
+    sim_state = _perturbed(ar_supercell_sim_state)
+    both = ts.concatenate_states([sim_state, sim_state.clone()])
+    alpha = torch.tensor([torch.nan, 70.0], dtype=DTYPE, requires_grad=True)
+    mixed = ts.lbfgs_init(both, lj_model, alpha=alpha)
+    assert mixed.alpha.isnan().tolist() == [True, False]
+    singles = [
+        ts.lbfgs_init(sim_state, lj_model),
+        ts.lbfgs_init(sim_state, lj_model, alpha=70.0),
+    ]
+    for _ in range(3):
+        mixed = ts.lbfgs_step(mixed, lj_model)
+        singles = [ts.lbfgs_step(single, lj_model) for single in singles]
+    positions = torch.cat([single.positions for single in singles])
+    # the two kinds take different steps, so the mix isn't trivially one of them
+    assert (singles[0].positions - singles[1].positions).abs().max() > 1e-3
+    torch.testing.assert_close(mixed.positions, positions, rtol=0, atol=0)
+    gradient = torch.autograd.grad(mixed.positions.sum(), alpha)[0]
+    assert gradient[0] == 0
+    assert gradient[1].isfinite()

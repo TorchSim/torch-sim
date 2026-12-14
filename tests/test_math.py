@@ -106,14 +106,16 @@ class TestExpmFrechet:
     @pytest.mark.parametrize(
         ("A_shape", "E_shape", "method", "match"),
         [
-            ((3, 3), (2, 3, 3), None, "expected A and E to be the same shape"),
+            ((3, 3), (2, 3, 3), "SPS", "expected A and E to be the same shape"),
             ((3, 3), (3, 3), "bogus", "Unknown method='bogus'"),
+            ((3, 3), (3, 3), None, "Unknown method=None"),
+            ((3, 3), (3, 3), "blockEnlarge", "Unknown method='blockEnlarge'"),
             ((3, 3), (3, 3), "BE", r"expected A to be \(B, N, N\)"),
             ((2, 2), (2, 2), "SPS", r"expected A, E to be \(3, 3\) or \(B, 3, 3\)"),
         ],
     )
     def test_invalid_inputs_raise(
-        self, A_shape: tuple, E_shape: tuple, method: str | None, match: str
+        self, A_shape: tuple, E_shape: tuple, method: str, match: str
     ) -> None:
         """Mismatched shapes, unknown methods and non-finite values raise ValueError."""
         A = torch.ones(A_shape, dtype=DTYPE, device=device)
@@ -143,7 +145,7 @@ class TestExpmFrechet:
         A = torch.from_numpy(A).to(device=device, dtype=DTYPE)
         E = torch.from_numpy(E).to(device=device, dtype=DTYPE)
         block_expm, block_frechet = fm.expm_frechet(
-            A.unsqueeze(0), E.unsqueeze(0), method="blockEnlarge"
+            A.unsqueeze(0), E.unsqueeze(0), method="BE"
         )
         assert_allclose(sps_expm, block_expm[0].detach().cpu().numpy())
         assert_allclose(sps_frechet, block_frechet[0].detach().cpu().numpy())

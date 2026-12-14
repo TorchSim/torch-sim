@@ -21,39 +21,41 @@ FORCES = torch.tensor([[0.1, -0.2, 0.3], [-0.1, 0.2, -0.3]], dtype=F64)
                 "dt": torch.tensor([0.01], dtype=F64),
                 "alpha": torch.tensor([0.1], dtype=F64),
                 "n_pos": torch.tensor([5], dtype=torch.int32),
+                "dt_max": torch.tensor([1.0], dtype=F64),
+                "n_min": torch.tensor([5.0], dtype=F64),
+                "f_inc": torch.tensor([1.1], dtype=F64),
+                "f_dec": torch.tensor([0.5], dtype=F64),
+                "alpha_start": torch.tensor([0.1], dtype=F64),
+                "f_alpha": torch.tensor([0.99], dtype=F64),
+                "max_step": torch.tensor([0.2], dtype=F64),
+                "fire_flavor": "vv_fire",
             },
         ),
         (
             BFGSState,
             {
                 "hessian": torch.eye(6, dtype=F64).unsqueeze(0),
-                "prev_forces": FORCES.clone(),
-                "prev_positions": POSITIONS.clone(),
                 "alpha": torch.tensor([70.0], dtype=F64),
                 "max_step": torch.tensor([0.2], dtype=F64),
-                "n_iter": torch.tensor([0], dtype=torch.int32),
-                "atom_idx_in_system": torch.arange(2),
-                "max_atoms": torch.tensor([2]),
             },
         ),
         (
             LBFGSState,
             {
-                "prev_forces": FORCES.clone(),
-                "prev_positions": POSITIONS.clone(),
                 "s_history": torch.zeros((1, 0, 2, 3), dtype=F64),  # [S, H, M, 3]
                 "y_history": torch.zeros((1, 0, 2, 3), dtype=F64),
                 "step_size": torch.tensor([1.0], dtype=F64),
                 "alpha": torch.tensor([70.0], dtype=F64),
-                "n_iter": torch.tensor([0], dtype=torch.int32),
-                "max_atoms": torch.tensor([2]),
+                "max_step": torch.tensor([0.2], dtype=F64),
+                "max_history": 20,
+                "curvature_eps": 1e-12,
             },
         ),
     ],
     ids=["optim", "fire", "bfgs", "lbfgs"],
 )
 def test_optimizer_state_stores_fields(
-    state_cls: type[OptimState], extra_data: dict[str, torch.Tensor]
+    state_cls: type[OptimState], extra_data: dict[str, torch.Tensor | str | float]
 ) -> None:
     """Optimizer states keep every field they are constructed with."""
     sim_state = SimState(
@@ -74,4 +76,8 @@ def test_optimizer_state_stores_fields(
     state = state_cls(**sim_state.attributes, **data)
 
     for name, value in data.items():
-        assert torch.equal(getattr(state, name), value), name
+        stored = getattr(state, name)
+        if isinstance(value, torch.Tensor):
+            assert torch.equal(stored, value), name
+        else:
+            assert stored == value, name

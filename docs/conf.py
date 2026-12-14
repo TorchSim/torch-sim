@@ -61,13 +61,17 @@ myst_enable_extensions = [
     "html_image",
 ]
 
+# the packages torch_sim/models/*.py import, so wrappers of uninstalled models show their
+# own docstrings instead of their ImportError placeholder's
 autodoc_mock_imports = [
     "fairchem",
     "mace",
     "mattersim",
-    "metatomic",
-    "orb",
-    "sevennet",
+    "metatomic_torchsim",
+    "nequip",
+    "nequix",
+    "orb_models",
+    "sevenn",
 ]
 
 # use type hints

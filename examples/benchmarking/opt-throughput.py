@@ -108,10 +108,10 @@ def parse_args() -> argparse.Namespace:
 
 
 def clear_gpu_memory() -> None:
-    """Empty CUDA cache and run Python GC."""
+    """Run the Python GC and empty the CUDA cache."""
     if torch.cuda.is_available():
+        gc.collect()  # first, so the cache can release what it frees
         torch.cuda.empty_cache()
-        gc.collect()
         torch.cuda.synchronize()
 
 
@@ -186,13 +186,11 @@ def run_torchsim_optimization(
         model=model, memory_scales_with="n_atoms", max_memory_scaler=args.max_atoms
     )
     relax_cell = args.cell_filter != "none"
-    init_kwargs: dict[str, Any] = (
+    optimizer_kwargs: dict[str, Any] = (
         {"cell_filter": ts.CellFilter[args.cell_filter]} if relax_cell else {}
     )
-    step_kwargs: dict[str, Any] = {}
     if args.optimizer == "lbfgs":  # ASE's LBFGS: fixed initial Hessian, memory of 100
-        init_kwargs["alpha"] = 70.0
-        step_kwargs["max_history"] = 100
+        optimizer_kwargs |= {"alpha": 70.0, "max_history": 100}
     # Like ASE's cell filters, also converge the cell forces. ASE tests the atomic
     # forces times the deformation gradient, torch-sim the forces themselves, which
     # moves the last step of about 1 in 10 relaxations.
@@ -209,8 +207,7 @@ def run_torchsim_optimization(
         convergence_fn=convergence_fn,
         steps_between_swaps=1,  # like ASE, test convergence after every step
         autobatcher=autobatcher,
-        init_kwargs=init_kwargs,
-        **step_kwargs,
+        **optimizer_kwargs,
     )
     if model.device.type == "cuda":
         torch.cuda.synchronize()

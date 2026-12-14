@@ -9,6 +9,7 @@ from torch_sim import (
     autobatching,
     constraints,
     elastic,
+    enhanced_sampling,
     io,
     math,
     models,
@@ -62,6 +63,7 @@ from torch_sim.optimizers import (
     OPTIM_REGISTRY,
     BFGSState,
     FireState,
+    GradientDescentState,
     LBFGSState,
     Optimizer,
     OptimState,
@@ -75,13 +77,13 @@ from torch_sim.optimizers import (
     lbfgs_step,
 )
 from torch_sim.optimizers.cell_filters import (
-    CELL_FILTER_REGISTRY,
     CellBFGSState,
     CellFilter,
     CellFireState,
+    CellGradientDescentState,
     CellLBFGSState,
     CellOptimState,
-    get_cell_filter,
+    CellStrain,
 )
 from torch_sim.properties.correlations import CorrelationCalculator
 from torch_sim.quantities import (
@@ -115,7 +117,6 @@ TORCH_SIM_CONFIG_DIR = Path.home() / ".torchsim"
 
 __version__ = version("torch-sim-atomistic")
 __all__ = [
-    "CELL_FILTER_REGISTRY",
     "INTEGRATOR_REGISTRY",
     "OPTIM_REGISTRY",
     "BFGSState",
@@ -123,10 +124,13 @@ __all__ = [
     "CellBFGSState",
     "CellFilter",
     "CellFireState",
+    "CellGradientDescentState",
     "CellLBFGSState",
     "CellOptimState",
+    "CellStrain",
     "CorrelationCalculator",
     "FireState",
+    "GradientDescentState",
     "InFlightAutoBatcher",
     "Integrator",
     "LBFGSState",
@@ -152,11 +156,11 @@ __all__ = [
     "constraints",
     "detach_state_graph",
     "elastic",
+    "enhanced_sampling",
     "fire_init",
     "fire_step",
     "generate_energy_convergence_fn",
     "generate_force_convergence_fn",
-    "get_cell_filter",
     "get_pressure",
     "gradient_descent_init",
     "gradient_descent_step",

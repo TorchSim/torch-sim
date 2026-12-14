@@ -343,7 +343,7 @@ final_state = ts.optimize(
     model=mace_model,
     optimizer=ts.Optimizer.fire,
     max_steps=20 if SMOKE_TEST else 10_000,
-    init_kwargs=dict(cell_filter=ts.CellFilter.unit),
+    cell_filter=ts.CellFilter.unit,
 )
 
 
@@ -387,7 +387,7 @@ final_state = ts.optimize(
     optimizer=ts.Optimizer.fire,
     convergence_fn=default_energy_convergence,
     max_steps=20 if SMOKE_TEST else 100,
-    init_kwargs=dict(cell_filter=ts.CellFilter.unit),
+    cell_filter=ts.CellFilter.unit,
 )
 
 print(f"Final energies: {[round(e, 4) for e in final_state.energy.tolist()]} eV")
@@ -414,7 +414,7 @@ final_state = ts.optimize(
     optimizer=ts.Optimizer.fire,
     convergence_fn=force_convergence_fn,  # Custom convergence function
     max_steps=40 if SMOKE_TEST else 10_000,
-    init_kwargs=dict(cell_filter=ts.CellFilter.unit),
+    cell_filter=ts.CellFilter.unit,
 )
 
 # Check per-system convergence on the returned state

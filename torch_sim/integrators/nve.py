@@ -1,6 +1,6 @@
 """Implementations of NVE integrators."""
 
-from typing import Any, ClassVar
+from typing import ClassVar
 
 from torch_sim.integrators.md import (
     EnergyArg,
@@ -29,7 +29,6 @@ def nve_init(
     model: ModelInterface,
     *,
     kT: EnergyArg,
-    **_kwargs: Any,
 ) -> NVEState:
     """Initialize an NVE state with the model's energy and forces.
 
@@ -48,9 +47,7 @@ def nve_init(
     return _init_md_state(NVEState, state, model, kT)
 
 
-def nve_step[T: MDState](
-    state: T, model: ModelInterface, *, dt: TimeArg, **_kwargs: Any
-) -> T:
+def nve_step[T: MDState](state: T, model: ModelInterface, *, dt: TimeArg) -> T:
     r"""Perform one complete NVE (microcanonical) integration step.
 
     Implements the velocity Verlet algorithm for NVE dynamics, which provides

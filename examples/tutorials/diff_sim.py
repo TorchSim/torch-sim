@@ -177,9 +177,9 @@ def relax(
         pbc=True,
         atomic_numbers=species,
     )
-    state = gradient_descent_init(state, model)
+    state = gradient_descent_init(state, model, pos_lr=0.1)
     for _ in range(n_steps):
-        state = gradient_descent_step(state, model, pos_lr=0.1)
+        state = gradient_descent_step(state, model)
     return box_size, model(state)["energy"], state.positions
 
 

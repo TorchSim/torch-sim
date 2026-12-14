@@ -90,10 +90,10 @@ def parse_args() -> argparse.Namespace:
 
 
 def clear_gpu_memory() -> None:
-    """Empty the CUDA cache and run the Python GC."""
+    """Run the Python GC and empty the CUDA cache."""
     if torch.cuda.is_available():
+        gc.collect()  # first, so the cache can release what it frees
         torch.cuda.empty_cache()
-        gc.collect()
         torch.cuda.synchronize()
 
 

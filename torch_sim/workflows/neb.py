@@ -301,7 +301,7 @@ def run_neb(
     """
     if optimizer not in {Optimizer.fire, Optimizer.gradient_descent}:
         raise ValueError(f"NEB supports FIRE and gradient descent, got {optimizer!r}.")
-    if "cell_filter" in (optimize_kwargs.get("init_kwargs") or {}):
+    if optimize_kwargs.get("cell_filter") is not None:
         raise ValueError("NEB keeps the cell fixed, so cell filters are not supported.")
     if not (math.isfinite(spring_constant) and spring_constant >= 0):
         raise ValueError(
