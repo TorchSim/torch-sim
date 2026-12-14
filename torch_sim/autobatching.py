@@ -20,8 +20,11 @@ Notes:
     model architectures and GPU configurations.
 """
 
+import copy
 import logging
+import math
 import operator
+import threading
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from itertools import accumulate, chain
@@ -190,15 +193,16 @@ def measure_model_memory_forward(state: SimState, model: ModelInterface) -> floa
         "Model Memory Estimation: Running forward pass on state with "
         f"{state.n_atoms} atoms and {state.n_systems} systems.",
     )
-    # Clear GPU memory
-    torch.cuda.synchronize()
+    # Clear GPU memory, measuring on the model's GPU rather than the current one
+    device = model.device
+    torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     torch.cuda.ipc_collect()
-    torch.cuda.reset_peak_memory_stats()
+    torch.cuda.reset_peak_memory_stats(device)
 
     model(state)
 
-    return torch.cuda.max_memory_allocated() / 1024**3  # Convert to GB
+    return torch.cuda.max_memory_allocated(device) / 1024**3  # Convert to GB
 
 
 def determine_max_batch_size(
@@ -477,6 +481,33 @@ def _padded_memory_limit(
     return max(limit * batcher.max_memory_padding, *scalers)
 
 
+def _balanced_bins(
+    scalers: Sequence[float], limit: float, n_devices: int
+) -> list[list[int]]:
+    """Split groups into batches of similar size that ``n_devices`` devices share.
+
+    Makes ``n_devices * k`` batches for the smallest ``k`` that lets every batch fit
+    the memory ``limit``, filling them by placing the largest remaining group in the
+    lightest batch (longest processing time first). Batches left empty are dropped.
+
+    Returns:
+        list[list[int]]: The group indices of each batch.
+    """
+    order = sorted(range(len(scalers)), key=lambda idx: -scalers[idx])
+    n_bins = n_devices * max(1, math.ceil(sum(scalers) / (n_devices * limit)))
+    while True:
+        bins: list[list[int]] = [[] for _ in range(n_bins)]
+        loads = [0.0] * n_bins
+        for idx in order:
+            lightest = loads.index(min(loads))
+            bins[lightest].append(idx)
+            loads[lightest] += scalers[idx]
+        # with a batch per group, each batch holds one group, which fits the limit
+        if max(loads) <= limit or n_bins >= len(scalers):
+            return [index_bin for index_bin in bins if index_bin]
+        n_bins += n_devices
+
+
 def estimate_max_memory_scaler(
     states: SimState | Sequence[SimState],
     model: ModelInterface,
@@ -524,6 +555,8 @@ def estimate_max_memory_scaler(
         max_state = states[_systems_of_groups([max_idx], offsets)]
     else:
         min_state, max_state = states[min_idx], states[max_idx]
+    # probe on the model's device, which may differ from the states' (several devices)
+    min_state, max_state = min_state.to(model.device), max_state.to(model.device)
 
     print(  # noqa: T201
         "Model Memory Estimation: Estimating memory from worst case of "
@@ -637,7 +670,7 @@ class BinningAutoBatcher[T: SimState]:
         self.max_memory_padding = max_memory_padding
         self.oom_error_message = oom_error_message
 
-    def load_states(self, states: T | Sequence[T]) -> float:
+    def load_states(self, states: T | Sequence[T], *, n_devices: int = 1) -> float:
         """Load new states into the batcher.
 
         Processes the input states, computes memory scaling metrics for each,
@@ -649,6 +682,10 @@ class BinningAutoBatcher[T: SimState]:
                 list of individual SimState objects or a single batched SimState. The
                 batcher works in units of optimizer groups (one per system by default),
                 so multi-system groups are kept together in the same batch.
+            n_devices (int): Number of devices the batches are shared among. With
+                several, the groups are split into a multiple of ``n_devices``
+                batches of similar memory scaler, the fewest that fit the limit, so
+                no device idles while another runs a larger batch. Defaults to 1.
 
         Returns:
             float: Maximum memory scaling metric that fits in GPU memory.
@@ -694,10 +731,15 @@ class BinningAutoBatcher[T: SimState]:
             )
 
         self.index_to_scaler = dict(enumerate(self.memory_scalers))
-        index_bins = to_constant_volume_bins(
-            self.index_to_scaler, max_volume=self.max_memory_scaler
-        )  # list[dict[original_index: int, memory_scale:float]]
-        self.index_bins = [list(batch.keys()) for batch in index_bins]
+        if n_devices > 1:
+            self.index_bins = _balanced_bins(
+                self.memory_scalers, self.max_memory_scaler, n_devices
+            )
+        else:
+            index_bins = to_constant_volume_bins(
+                self.index_to_scaler, max_volume=self.max_memory_scaler
+            )  # list[dict[original_index: int, memory_scale:float]]
+            self.index_bins = [list(batch.keys()) for batch in index_bins]
         # Batches are sliced from the loaded state when they are requested
         offsets = _group_system_offsets(batched)
         self._bin_system_idx = [
@@ -909,7 +951,9 @@ class InFlightAutoBatcher[T: SimState]:
         self.max_memory_padding = max_memory_padding
         self.oom_error_message = oom_error_message
 
-    def load_states(self, states: Sequence[T] | Iterator[T] | T) -> float | None:
+    def load_states(
+        self, states: Sequence[T] | Iterator[T] | T, *, n_devices: int = 1
+    ) -> float | None:
         """Load new states into the batcher.
 
         Processes the input states, computes memory scaling metrics for each,
@@ -923,6 +967,10 @@ class InFlightAutoBatcher[T: SimState]:
                 A list or batched state is concatenated into one state, sized up
                 front and sliced lazily by optimizer group. An iterator is consumed
                 lazily, one item at a time as batch room frees up.
+            n_devices (int): Number of devices that share the groups, through
+                replicas of this batcher. A batch then stops admitting groups once it
+                holds ``1 / n_devices`` of the total memory scaler, so that every
+                device gets groups. Needs a list or batched state. Defaults to 1.
 
         Raises:
             ValueError: If any individual state has a memory scaling metric greater
@@ -945,10 +993,16 @@ class InFlightAutoBatcher[T: SimState]:
         """
         self._batched: T | None = None
         self.states_iterator: Iterator[T] | None = None
+        # Replicas on other devices share the pending groups under this lock, and move
+        # the groups they admit to their own device (None: the loaded state's)
+        self._lock = threading.Lock()
+        self._device: torch.device | None = None
         # Groups waiting for a batch: (group id, memory scaler, state of a streamed
         # group, None for groups that are sliced from the loaded state)
         self._pending: deque[tuple[int, float, T | None]] = deque()
         if isinstance(states, Iterator):
+            if n_devices > 1:
+                raise ValueError("Sharing groups among devices needs a list or state")
             self.states_iterator = states
             self.memory_scalers = []
             self._group_offsets = [0]
@@ -977,6 +1031,8 @@ class InFlightAutoBatcher[T: SimState]:
                 )
             # fail before any work is done, not when the largest group's turn comes
             self._check_fits(max(self.memory_scalers))
+        # a device's share of the groups, which a batch may overshoot by one group
+        self._share = sum(self.memory_scalers) / n_devices if n_devices > 1 else math.inf
         self.iteration_count = [0] * len(self.memory_scalers)
 
         self.current_scalers = []
@@ -1033,21 +1089,26 @@ class InFlightAutoBatcher[T: SimState]:
         total_scaler = sum(self.current_scalers)
         new_idx: list[int] = []
         new_states: list[T] = []
-        while (pending := self._peek_group()) is not None:
-            group_id, scaler, group_state = pending
-            self._check_fits(scaler)
-            if total_scaler + scaler > self.max_memory_scaler:
-                break
-            self._pending.popleft()
-            total_scaler += scaler
-            self.current_scalers.append(scaler)
-            self.current_idx.append(group_id)
-            new_idx.append(group_id)
-            if group_state is not None:
-                new_states.append(group_state)
+        with self._lock:  # replicas pop the shared pending groups one batch at a time
+            while (pending := self._peek_group()) is not None:
+                group_id, scaler, group_state = pending
+                self._check_fits(scaler)
+                if (
+                    total_scaler + scaler > self.max_memory_scaler
+                    or total_scaler >= self._share
+                ):
+                    break
+                self._pending.popleft()
+                total_scaler += scaler
+                self.current_scalers.append(scaler)
+                self.current_idx.append(group_id)
+                new_idx.append(group_id)
+                if group_state is not None:
+                    new_states.append(group_state)
         if self._batched is not None and new_idx:
-            # pending groups are admitted in order, so they are consecutive systems
-            return [
+            # pending groups are admitted in order and popped under the lock, so they
+            # are consecutive systems
+            new_states = [
                 _slice_system_range(
                     self._batched,
                     self._group_offsets[new_idx[0]],
@@ -1055,7 +1116,34 @@ class InFlightAutoBatcher[T: SimState]:
                     self._system_atom_offsets,
                 )
             ]
+        if self._device is not None:
+            new_states = [state.to(self._device) for state in new_states]
         return new_states
+
+    def _replica(self, device: torch.device) -> "InFlightAutoBatcher[T] | None":
+        """A batcher on ``device`` that admits groups from this batcher's pending ones.
+
+        Replicas share the loaded state and the queue of pending groups, so each device
+        takes groups as its own converge. Group indices stay those of the loaded
+        state, while each replica tracks its own batch and completed groups.
+
+        Returns:
+            InFlightAutoBatcher | None: The replica with its first batch admitted, or
+                None if no groups are left.
+        """
+        if self._batched is None:
+            raise ValueError("Only a batcher loaded with a list or state has replicas")
+        replica = copy.copy(self)
+        replica._device = device  # noqa: SLF001
+        replica.current_scalers, replica.current_idx = [], []
+        replica.completed_idx_og_order = []
+        replica.iteration_count = [0] * len(self.memory_scalers)
+        replica.first_batch_returned = False
+        states = replica._admit_groups()  # noqa: SLF001
+        if not states:
+            return None
+        replica._first_batch = ts.concatenate_states(states)  # noqa: SLF001
+        return replica
 
     def _get_first_batch(self) -> T:
         """The first batch, estimating the memory limit first if it isn't set."""

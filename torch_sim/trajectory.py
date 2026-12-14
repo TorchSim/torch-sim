@@ -27,6 +27,7 @@ Notes:
     for visualization and analysis.
 """
 
+import functools
 import inspect
 import json
 import logging
@@ -120,7 +121,12 @@ def _holds_step(trajectory: "TorchSimTrajectory", name: str, step: int) -> bool:
 def _with_model_arg(prop_fn: Callable) -> Callable:
     """Let a property calculator that only takes the state also accept the model."""
     if len(inspect.signature(prop_fn).parameters) == 1:
-        return lambda state, _model=None: prop_fn(state)
+        # wrapped, so a check for stateful calculators finds the caller's object
+        @functools.wraps(prop_fn, updated=())
+        def with_model(state: SimState, _model: ModelInterface | None = None) -> Any:
+            return prop_fn(state)
+
+        return with_model
     return prop_fn
 
 

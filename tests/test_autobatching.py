@@ -1154,3 +1154,83 @@ def test_states_split_and_batch_on_mps(
             model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=5
         )
         assert batcher.load_states(state) == 5
+
+
+def ar_supercells(sizes: list[int]) -> ts.SimState:
+    """Argon cells of the given numbers of conventional cells along x (4 atoms each)."""
+    atoms = [bulk("Ar", "fcc", a=5.26, cubic=True).repeat((n, 1, 1)) for n in sizes]
+    return ts.io.atoms_to_state(atoms, DEVICE, DTYPE)
+
+
+@pytest.mark.parametrize(
+    ("sizes", "limit", "n_devices", "expected"),
+    [
+        pytest.param(  # all fit one batch: one batch per device, balanced
+            [1] * 10, 40, 4, [[0, 4, 8], [1, 5, 9], [2, 6], [3, 7]], id="small"
+        ),
+        pytest.param(  # two batches per device, the fewest fitting the limit
+            [1] * 10, 12, 2, [[0, 4, 8], [1, 5, 9], [2, 6], [3, 7]], id="large"
+        ),
+        pytest.param(  # two balanced batches would exceed the limit: one each
+            [5, 4, 3], 24, 2, [[0], [1], [2]], id="raise-batches"
+        ),
+        pytest.param(  # a single device packs batches up to the limit as before
+            [1] * 10, 12, 1, [[0, 1, 2], [3, 4, 5], [6, 7, 8], [9]], id="one-device"
+        ),
+    ],
+)
+def test_binning_auto_batcher_balances_batches_over_devices(
+    lj_model: LennardJonesModel,
+    sizes: list[int],
+    limit: float,
+    n_devices: int,
+    expected: list[list[int]],
+) -> None:
+    """With several devices, groups split into the fewest batches that fit the limit
+    and come in a multiple of the devices, largest group to the lightest batch.
+    """
+    batcher = BinningAutoBatcher(
+        lj_model, memory_scales_with="n_atoms", max_memory_scaler=limit
+    )
+    batcher.load_states(ar_supercells(sizes), n_devices=n_devices)
+    assert batcher.index_bins == expected
+    assert all(
+        sum(4 * sizes[idx] for idx in index_bin) <= limit for index_bin in expected
+    )
+
+
+def test_in_flight_auto_batcher_replicas_share_pending_groups(
+    lj_model: LennardJonesModel,
+) -> None:
+    """Replicas admit groups from the queue they share with the loaded batcher, each
+    stopping once it holds its share, and track their own batches.
+    """
+    state = ar_supercells([3, 1, 1, 1, 2])  # scalers 12, 4, 4, 4, 8: share 16
+    batcher = InFlightAutoBatcher(
+        lj_model, memory_scales_with="n_atoms", max_memory_scaler=32
+    )
+    batcher.load_states(state, n_devices=2)
+    replica = batcher._replica(DEVICE)
+    assert replica is not None
+    # the batch overshoots its share by the group that reaches it
+    assert (batcher.current_idx, replica.current_idx) == ([0, 1], [2, 3, 4])
+    assert batcher._replica(DEVICE) is None  # no groups left
+    for attr in ("_pending", "_batched", "memory_scalers", "_group_offsets", "_lock"):
+        assert getattr(replica, attr) is getattr(batcher, attr)
+    for attr in ("current_idx", "current_scalers", "completed_idx_og_order"):
+        assert getattr(replica, attr) is not getattr(batcher, attr)
+
+    completed: dict[int, ts.SimState] = {}
+    for shared in (batcher, replica):
+        first, _ = shared.next_batch(None, None)
+        assert first is not None
+        done = torch.ones(first.n_systems, dtype=torch.bool)
+        remaining, retired = shared.next_batch(first, done)
+        assert remaining is None
+        completed |= dict(zip(shared.completed_idx_og_order, retired, strict=True))
+    assert sorted(completed) == list(range(state.n_systems))
+    for idx, system in completed.items():
+        torch.testing.assert_close(system.positions, state[idx].positions)
+
+    with pytest.raises(ValueError, match="needs a list or state"):
+        batcher.load_states(iter([state]), n_devices=2)
