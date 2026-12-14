@@ -2,10 +2,11 @@
 
 The replicas of a physical system are systems of one batch that form a *ladder*: an
 optimizer group (``state.group_idx``) of consecutive systems ordered by increasing
-temperature. A single forward pass advances every replica of every ladder. Every
-``exchange_interval`` steps neighboring replicas of each ladder try to swap their
-configurations with the Metropolis criterion of Sugita and Okamoto [1]_, alternating
-between the pairs starting at even and odd ladder positions [2]_.
+temperature, or at one temperature by pressure under constant pressure. A single
+forward pass advances every replica of every ladder. Every ``exchange_interval``
+steps neighboring replicas of each ladder try to swap their configurations with the
+Metropolis criterion of Sugita and Okamoto [1]_, alternating between the pairs
+starting at even and odd ladder positions [2]_.
 
 Each replica keeps its temperature, its integrator settings and its trajectory file,
 so the files of ``ts.integrate`` hold one temperature each. What moves is the
@@ -113,10 +114,11 @@ def _atom_partners(state: SimState, partner: torch.Tensor) -> torch.Tensor:
     return starts[partner[state.system_idx]] + local
 
 
-def _check_ladders(state: SimState, kT: torch.Tensor, *, same_cell: bool) -> None:
+def _check_ladders(state: SimState, kT: torch.Tensor, *, constant_volume: bool) -> None:
     """Raise unless each ladder holds replicas of one system at rising temperatures.
 
-    With ``same_cell``, for constant volume, the replicas must also share their cell.
+    At constant volume the replicas must also share their cell. At constant pressure
+    temperatures may stay level, for ladders that differ in pressure.
     """
     if state.constraints:
         raise ValueError("Parallel tempering does not support constraints")
@@ -127,8 +129,13 @@ def _check_ladders(state: SimState, kT: torch.Tensor, *, same_cell: bool) -> Non
             "with replica_ladder"
         )
     position, bottom = _ladder_layout(state)
-    if bool((kT[1:] <= kT[:-1])[position[1:] > 0].any()):
-        raise ValueError("Temperatures must increase strictly along each ladder")
+    falling = kT[1:] <= kT[:-1] if constant_volume else kT[1:] < kT[:-1]
+    if bool(falling[position[1:] > 0].any()):
+        raise ValueError(
+            "Temperatures must increase strictly along each ladder at constant volume"
+            if constant_volume
+            else "Temperatures must not decrease along a ladder"
+        )
     counts = state.n_atoms_per_system
     if not torch.equal(counts, counts[bottom]):
         raise ValueError("All replicas of a ladder must have the same atoms")
@@ -138,7 +145,7 @@ def _check_ladders(state: SimState, kT: torch.Tensor, *, same_cell: bool) -> Non
         "masses": (state.masses, reference),
         "pbc": (state.pbc, bottom),
     }
-    if same_cell:
+    if constant_volume:
         shared["cell"] = (state.cell, bottom)
     shared |= {
         key: (state.system_extras[key], bottom)
@@ -241,7 +248,9 @@ def parallel_tempering(
     from ``state.rng``. A pair is proposed every second attempt, so in a ladder of
     two replicas every ``2 * exchange_interval`` steps.
 
-    Build ladders with :func:`replica_ladder`. Replicas of a ladder must share their
+    Build ladders with :func:`replica_ladder`. Under constant pressure a ladder may
+    also hold one temperature at several pressures, ordered as the
+    ``external_pressure`` passed per replica. Replicas of a ladder must share their
     atoms and Hamiltonian, including any per-system parameters of the model. A state
     returned by a run with the same integrator continues that run, like a registered
     integrator does: its walkers, counters and thermostat carry over, and init
@@ -321,7 +330,7 @@ def _init(
     _require_energy(model)
     _check_stress(state_cls, model)
     kT = _replica_temperatures(kwargs["kT"], state)
-    _check_ladders(state, kT, same_cell=not issubclass(state_cls, NPTState))
+    _check_ladders(state, kT, constant_volume=not issubclass(state_cls, NPTState))
     if type(state) is state_cls and WALKER in state.system_extras:
         if settings := sorted(kwargs.keys() - {"kT", "dt"}):
             raise ValueError(
@@ -346,20 +355,21 @@ def replica_ladder(
     Each ladder is an optimizer group of consecutive replicas, so autobatching keeps
     it in one batch. Only the configurations and extras are kept, so integrators
     sample momenta at each replica's temperature. Replica-exchange extras of an
-    earlier run are dropped.
+    earlier run are dropped. Repeat a temperature for ladders of pressures under
+    constant pressure.
 
     Args:
         state: Systems to sample, without constraints
-        temperatures: Strictly increasing temperatures in K, at least two
+        temperatures: Non-decreasing temperatures in K, at least two
 
     Returns:
         The ladders and the temperature of each replica in K, for the
         ``temperature`` argument of ``ts.integrate``
     """
     temps = torch.as_tensor(temperatures, device=state.device, dtype=state.dtype)
-    if temps.ndim != 1 or len(temps) < 2 or bool((temps.diff() <= 0).any()):
+    if temps.ndim != 1 or len(temps) < 2 or bool((temps.diff() < 0).any()):
         raise ValueError(
-            f"Need at least two strictly increasing temperatures, got {temperatures}"
+            f"Need at least two non-decreasing temperatures, got {temperatures}"
         )
     state = SimState.from_state(state)
     for key in (WALKER, *_COUNTERS):
@@ -401,11 +411,3 @@ def demux_walkers(values: torch.Tensor, walkers: torch.Tensor) -> torch.Tensor:
     replica_of_walker = torch.argsort(walkers, dim=1)
     index = replica_of_walker.view(*walkers.shape, *[1] * (values.ndim - 2))
     return values.gather(1, index.expand_as(values))
-
-
-__all__ = [
-    "demux_walkers",
-    "exchange_acceptance",
-    "parallel_tempering",
-    "replica_ladder",
-]

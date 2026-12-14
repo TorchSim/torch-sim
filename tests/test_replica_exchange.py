@@ -113,6 +113,8 @@ def _pairs(
         # exp(-Δ(βP) ΔV)
         ((0.01, 0.02), (0.0, 0.0), (1000.0, 1010.0), (0.0, 0.002), 1.0),
         ((0.01, 0.02), (0.0, 0.0), (1010.0, 1000.0), (0.0, 0.002), math.exp(-1.0)),
+        # one temperature: only the pressures differ, βP of 0 and 0.1 / Å³ again
+        ((0.02, 0.02), (0.0, 1.0), (1010.0, 1000.0), (0.0, 0.002), math.exp(-1.0)),
     ],
 )
 def test_exchange_acceptance_follows_metropolis(
@@ -175,6 +177,14 @@ def test_swap_moves_whole_configurations(
     state = init(
         state=ladder, model=lj, **{k: v for k, v in settings.items() if k in accepted}
     )
+    # every attribute of the state is classified, so a new one has to be placed here
+    # (or in _REPLICA_FIELDS) before swaps carry it along by default
+    index_fields = {"system_idx", "group_idx", "_rng"}  # not swapped
+    shared = {"atomic_numbers", "masses", "pbc"}  # equal along a ladder
+    configuration = {"positions", "momenta", "forces", "cell", "energy"}
+    configuration |= {"stress"} if hasattr(state, "stress") else set()
+    scoped = type(state)._get_scoped_attributes()
+    assert scoped == index_fields | shared | configuration | replica_fields
     position = torch.arange(state.n_systems) % 3
     # distinct cells, thermostats and barostat settings, so any that moves wrongly
     # shows
@@ -392,11 +402,17 @@ class IdealGas(ModelInterface):
         }
 
 
-def test_crescale_ladders_sample_ideal_gas_volumes() -> None:
+@pytest.mark.parametrize(
+    ("temperatures", "pressures"),
+    [([30.0, 40.0, 53.0], [100.0, 150.0, 180.0]), ([40.0] * 3, [100.0, 120.0, 144.0])],
+)
+def test_crescale_ladders_sample_ideal_gas_volumes(
+    temperatures: list[float], pressures: list[float]
+) -> None:
     """C-Rescale replicas of an ideal gas at their own T and P have <V> = N kT / P.
 
     The 3N - 3 thermalized DOF give V^(N-1) exp(-PV/kT), i.e. mean volume N kT / P.
-    The ladder's pressures fall with temperature, so swaps exchange volumes.
+    Swaps exchange volumes between temperature ladders and pressure-only ladders.
     """
     n_atoms, n_ladders = 16, 128
     gas = ts.SimState(
@@ -406,7 +422,6 @@ def test_crescale_ladders_sample_ideal_gas_volumes() -> None:
         pbc=True,
         atomic_numbers=torch.full((n_atoms,), 18),
     )
-    temperatures, pressures = [30.0, 40.0, 53.0], torch.tensor([100.0, 150.0, 180.0])
     ladder, temps = replica_ladder(ts.concatenate_states([gas] * n_ladders), temperatures)
     ladder.rng = 302
     run: dict[str, Any] = {
@@ -415,7 +430,7 @@ def test_crescale_ladders_sample_ideal_gas_volumes() -> None:
         ),
         "temperature": temps,
         "timestep": 0.004,
-        "external_pressure": pressures.repeat(n_ladders),
+        "external_pressure": torch.tensor(pressures).repeat(n_ladders),
     }
     model = IdealGas()
     state = ts.integrate(
@@ -428,7 +443,7 @@ def test_crescale_ladders_sample_ideal_gas_volumes() -> None:
     state = ts.integrate(state, model, n_steps=3000, trajectory_reporter=reporter, **run)
     mean_volume = torch.stack(volumes).view(len(volumes), n_ladders, 3).mean((0, 1))
     kT = torch.tensor(temperatures, dtype=DTYPE) * MetalUnits.temperature
-    expected = n_atoms * kT / (pressures.to(DTYPE) * MetalUnits.pressure)
+    expected = n_atoms * kT / (torch.tensor(pressures, dtype=DTYPE) * MetalUnits.pressure)
     rate = exchange_acceptance(state)
     assert rate[~rate.isnan()].min() > 0.3
     torch.testing.assert_close(mean_volume, expected, rtol=0.01, atol=0)
@@ -559,6 +574,7 @@ def _one_ladder(state: ts.SimState) -> ts.SimState:
     [
         (lambda s: setattr(s, "group_idx", None) or s, None, "at least two replicas"),
         (None, [20.0, 10.0, 30.0, 40.0], "increase strictly"),
+        (None, [10.0, 10.0, 30.0, 40.0], "increase strictly"),
         (None, 20.0, "one temperature per replica"),
         (_one_ladder, [10.0, 20.0, 30.0, 40.0], "same atoms"),
         (_set_charges, None, "same total_charge"),
@@ -645,5 +661,7 @@ def test_replica_ladder_layout() -> None:
     assert ladder.n_atoms_per_system.tolist() == [4, 4, 4, 8, 8, 8]
     assert temps.tolist() == [10.0, 20.0, 30.0] * 2
     assert SystemExtras.REPLICA_WALKER not in ladder.system_extras
-    with pytest.raises(ValueError, match="strictly increasing"):
-        replica_ladder(state, [10.0, 10.0])
+    with pytest.raises(ValueError, match="non-decreasing"):
+        replica_ladder(state, [20.0, 10.0])
+    _, level = replica_ladder(state, [10.0, 10.0])  # for pressure ladders
+    assert level.tolist() == [10.0] * 4
