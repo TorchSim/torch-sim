@@ -2,7 +2,7 @@
 """
 # Exploring a double well with enhanced sampling
 
-Two carbon-mass sites prefer separations of 1 and 2 Å. Starting in the shorter well, can a trajectory pass the saddle at 1.5 Å and reach the longer well? Compare ordinary Langevin dynamics with RMSD metadynamics and boxed MD in energy space (BXDE). Then learn a coordinate with Loxodynamics and restart its training.
+Two carbon-mass sites prefer separations of 1 and 2 Å. Starting in the shorter well, can a trajectory pass the saddle at 1.5 Å and reach the longer well? Compare ordinary Langevin dynamics with RMSD metadynamics, parallel tempering and boxed MD in energy space (BXDE). Then learn a coordinate with Loxodynamics and restart its training.
 
 This is an exploration test. A biased first-passage time cannot be interpreted as a physical rate.
 """
@@ -113,6 +113,47 @@ print("Retained references per system", final.rmsd_bias_n_refs[0].item())
 
 # %% [markdown]
 """
+## Let hotter replicas carry the dimer across
+
+Parallel tempering runs replicas of each dimer at a ladder of temperatures in one batch. Every 50 steps neighboring replicas try to swap configurations with the Metropolis criterion, so a configuration that crossed the barrier at 1560 K can descend to 300 K. Each replica keeps its temperature and trajectory file, while `replica_walker` records which starting replica's configuration it holds. Unlike the biased runs, the 300 K replicas sample the unbiased Boltzmann distribution.
+
+To demultiplex trajectories by walker, record `replica_walker` at the same steps as the frames and pass both to `demux_walkers`.
+"""
+
+# %%
+from torch_sim.enhanced_sampling import demux_walkers, exchange_acceptance, replica_walker
+
+
+ladder, ladder_temps = ts.replica_ladder(initial, [300, 520, 900, 1560])
+frames, walkers = [], []
+
+
+def record(state: ts.SimState) -> torch.Tensor:
+    """Record the separations and walkers of all replicas."""
+    frames.append((state.positions[1::2] - state.positions[::2]).norm(dim=1))
+    walkers.append(replica_walker(state))
+    return frames[-1]
+
+
+tempered_state = ts.integrate(
+    ladder,
+    potential,
+    integrator=ts.parallel_tempering(ts.Integrator.nvt_langevin, exchange_interval=50),
+    temperature=ladder_temps,
+    timestep=0.001,
+    n_steps=N_STEPS,
+    trajectory_reporter=TrajectoryReporter(None, prop_calculators={1: {"d": record}}),
+)
+replica_distances = torch.stack(frames)  # (n_frames, 4 * N_SYSTEMS)
+tempered = replica_distances[:, ::4]  # the 300 K replica of each ladder
+acceptance = exchange_acceptance(tempered_state).view(N_SYSTEMS, 4)[:, :3]
+print("Swap acceptance of neighboring temperatures", acceptance.mean(dim=0).tolist())
+# the separation of the configuration that started at 300 K in the first ladder
+walker_distances = demux_walkers(replica_distances[:, :4], torch.stack(walkers)[:, :4])
+print("Furthest separation of the first walker", walker_distances[:, 0].max().item())
+
+# %% [markdown]
+"""
 ## Raise the energy floor, then release it
 
 BXDE rejects moves below a rising potential-energy floor. A floor that helps reach the saddle can also block the descent into the product well. Compare keeping the floor with switching to plain Langevin dynamics for the last quarter of the run. Both continuations start with the same momenta and random stream.
@@ -124,7 +165,7 @@ For a stopping rule based on the number of boundaries, pass `stop_when=lambda st
 tail_steps = N_STEPS // 4
 prefix, boxed_state = sample(initial, potential, N_STEPS - tail_steps, boxed=True)
 print("Mean rejected trials", boxed_state.n_rejected.double().mean().item())
-paths = {"NVT": ordinary, "RMSD": biased}
+paths = {"NVT": ordinary, "RMSD": biased, "PT (300 K)": tempered}
 for name, keep_floor in (("BXDE", True), ("BXDE then NVT", False)):
     tail, _ = sample(boxed_state, potential, tail_steps, boxed=keep_floor)
     paths[name] = torch.cat((prefix, tail[1:]))

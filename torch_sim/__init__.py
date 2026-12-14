@@ -24,6 +24,10 @@ from torch_sim import (
     units,
 )
 from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
+from torch_sim.enhanced_sampling.replica_exchange import (
+    parallel_tempering,
+    replica_ladder,
+)
 from torch_sim.integrators import (
     INTEGRATOR_REGISTRY,
     Integrator,
@@ -189,7 +193,9 @@ __all__ = [
     "nvt_vrescale_step",
     "optimize",
     "optimizers",
+    "parallel_tempering",
     "quantities",
+    "replica_ladder",
     "require_full_pbc",
     "runners",
     "state",
