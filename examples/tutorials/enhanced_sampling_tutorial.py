@@ -121,7 +121,7 @@ print("Retained references per system", final.rmsd_bias_n_refs[0].item())
 
 Parallel tempering runs replicas of each dimer at a ladder of temperatures in one batch. Every 50 steps neighboring replicas try to swap configurations with the Metropolis criterion, so a configuration that crossed the barrier at 1560 K can descend to 300 K. Each replica keeps its temperature and trajectory file, while `state.replica_walker` records which starting replica's configuration it holds. Unlike the biased runs, the 300 K replicas sample the unbiased Boltzmann distribution.
 
-To demultiplex trajectories by walker, record `state.replica_walker` at the same steps as the frames and pass both to `demux_walkers`.
+To demultiplex trajectories by walker, record `state.replica_walker` at the same steps as the frames and pass both to `demux_walkers`. Trajectory files don't store it, so record it with a prop calculator. In the table below, the PT row counts ladders whose 300 K replica held a stretched configuration at some frame, possibly brought down by a swap, rather than the furthest point of one continuous trajectory.
 """
 
 # %%

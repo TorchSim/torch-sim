@@ -13,8 +13,10 @@ configuration, the *walker*: positions, cell, momenta, forces, energy and model
 extras. Momenta that move from temperature T_j to T_i are scaled by sqrt(T_i/T_j), so
 the kinetic energies cancel from the acceptance probability. Thermostat variables,
 such as a Nosé-Hoover chain, belong to the heat bath and stay with the replica, so
-the Nosé-Hoover invariant jumps at accepted exchanges. Record ``state.replica_walker``
-at the state cadence to follow a walker through the ladder with :func:`demux_walkers`.
+the Nosé-Hoover invariant jumps at accepted exchanges. Trajectory files don't store
+extras, so record ``state.replica_walker`` with a prop calculator at the state cadence
+to follow a walker through the ladder with :func:`demux_walkers`. At constant volume
+all replicas of a ladder share one cell.
 
 ``BinningAutoBatcher`` keeps the systems of a group in one batch, so each ladder runs
 in a single batch and its replicas share every step. A whole ladder must fit in
@@ -58,8 +60,10 @@ import torch
 from torch_sim._duecredit import dcite
 from torch_sim.integrators import INTEGRATOR_REGISTRY, Integrator
 from torch_sim.integrators.md import MDState, _check_stress, _update_from_model
+from torch_sim.integrators.npt import NPTState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState, _declared_attrs, _take, concatenate_states
+from torch_sim.steered_md import _require_energy
 from torch_sim.typing import SystemExtras
 
 
@@ -109,8 +113,11 @@ def _atom_partners(state: SimState, partner: torch.Tensor) -> torch.Tensor:
     return starts[partner[state.system_idx]] + local
 
 
-def _check_ladders(state: SimState, kT: torch.Tensor) -> None:
-    """Raise unless each ladder holds replicas of one system at rising temperatures."""
+def _check_ladders(state: SimState, kT: torch.Tensor, *, same_cell: bool) -> None:
+    """Raise unless each ladder holds replicas of one system at rising temperatures.
+
+    With ``same_cell``, for constant volume, the replicas must also share their cell.
+    """
     if state.constraints:
         raise ValueError("Parallel tempering does not support constraints")
     sizes = torch.bincount(state.group_idx, minlength=state.n_groups)
@@ -130,7 +137,10 @@ def _check_ladders(state: SimState, kT: torch.Tensor) -> None:
         "atomic_numbers": (state.atomic_numbers, reference),
         "masses": (state.masses, reference),
         "pbc": (state.pbc, bottom),
-    } | {
+    }
+    if same_cell:
+        shared["cell"] = (state.cell, bottom)
+    shared |= {
         key: (state.system_extras[key], bottom)
         for key in _HAMILTONIAN_EXTRAS
         if key in state.system_extras
@@ -247,27 +257,32 @@ def parallel_tempering(
         The init and step functions
 
     Raises:
-        ValueError: For other integrators or a non-positive ``exchange_interval``
+        ValueError: For other integrators or an ``exchange_interval`` that isn't a
+            positive integer
     """
     if integrator not in _REPLICA_FIELDS:
         raise ValueError(
             f"Parallel tempering supports {', '.join(sorted(_REPLICA_FIELDS))}, got "
             f"{integrator}. "
-            "Other NPT integrators carry barostat momenta and kT-dependent masses, "
-            "NVE has no temperature and BXDE's energy floors belong to each walker."
+            "Langevin and Nosé-Hoover NPT carry barostat momenta and kT-dependent "
+            "masses, triclinic C-Rescale samples an anisotropic stress the exchange "
+            "criterion lacks, NVE has no temperature and BXDE's energy floors belong "
+            "to each walker."
         )
-    if exchange_interval < 1:
-        raise ValueError(f"exchange_interval must be positive, got {exchange_interval}")
+    if not isinstance(exchange_interval, int) or exchange_interval < 1:
+        raise ValueError(
+            f"exchange_interval must be a positive integer, got {exchange_interval}"
+        )
     base_init, base_step = INTEGRATOR_REGISTRY[integrator]
     replica_fields = _REPLICA_FIELDS[integrator]
     state_cls = typing.get_type_hints(base_init)["return"]
 
     @functools.wraps(base_init)
-    def init(state: SimState, model: ModelInterface, **kwargs: Any) -> SimState:
+    def init(*, state: SimState, model: ModelInterface, **kwargs: Any) -> SimState:
         return _init(base_init, state_cls, state, model, **kwargs)
 
     @functools.wraps(base_step)
-    def step(state: MDState, model: ModelInterface, **kwargs: Any) -> MDState:
+    def step(*, state: MDState, model: ModelInterface, **kwargs: Any) -> MDState:
         state = base_step(state=state, model=model, **kwargs)
         steps = state.system_extras[STEP] + 1
         state.system_extras[STEP] = steps
@@ -303,8 +318,10 @@ def _init(
     """Initialize a run, or continue one of a ``state_cls`` with replica extras."""
     if model.md_biases:
         raise ValueError("Parallel tempering does not support history-dependent biases")
+    _require_energy(model)
     _check_stress(state_cls, model)
-    _check_ladders(state, _replica_temperatures(kwargs["kT"], state))
+    kT = _replica_temperatures(kwargs["kT"], state)
+    _check_ladders(state, kT, same_cell=not issubclass(state_cls, NPTState))
     if type(state) is state_cls and WALKER in state.system_extras:
         if settings := sorted(kwargs.keys() - {"kT", "dt"}):
             raise ValueError(
@@ -372,8 +389,15 @@ def demux_walkers(values: torch.Tensor, walkers: torch.Tensor) -> torch.Tensor:
 
     Returns:
         The frames of each walker [n_frames, n_walkers, ...]
+
+    Raises:
+        ValueError: Unless each frame's walkers are 0, ..., n_replicas - 1, as for
+            the replicas of one ladder
     """
     values, walkers = torch.as_tensor(values), torch.as_tensor(walkers)
+    walker_ids = torch.arange(walkers.shape[1], device=walkers.device)
+    if not torch.equal(walkers.sort(dim=1).values, walker_ids.expand_as(walkers)):
+        raise ValueError("Demux one ladder at a time: walkers must be 0, ..., n - 1")
     replica_of_walker = torch.argsort(walkers, dim=1)
     index = replica_of_walker.view(*walkers.shape, *[1] * (values.ndim - 2))
     return values.gather(1, index.expand_as(values))

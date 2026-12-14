@@ -1,7 +1,9 @@
 """Tests for parallel tempering (replica exchange MD)."""
 
 import functools
+import inspect
 import math
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -23,6 +25,7 @@ from torch_sim.integrators import MDState
 from torch_sim.models.einstein import EinsteinModel
 from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.models.pair_potential import PairForcesModel
 from torch_sim.typing import SystemExtras
 from torch_sim.units import MetalUnits
 
@@ -49,12 +52,16 @@ def _argon(*repeats: tuple[int, int, int]) -> ts.SimState:
     return ts.initialize_state(atoms, DEVICE, DTYPE)
 
 
-def _rattled_ladders(temperatures: list[float]) -> tuple[ts.SimState, torch.Tensor]:
-    """Ladders of a 4- and an 8-atom crystal, colder replicas rattled further.
+def _rattled_ladders(
+    temperatures: list[float],
+    repeats: tuple[tuple[int, int, int], ...] = ((1, 1, 1), (1, 1, 2)),
+) -> tuple[ts.SimState, torch.Tensor]:
+    """Ladders of argon crystals, by default of 4 and 8 atoms, colder replicas rattled
+    further.
 
-    Colder replicas hold higher LJ energies, so every proposed swap is accepted.
+    Colder replicas hold higher LJ energies, so a first swap is always accepted.
     """
-    ladder, temps = replica_ladder(_argon((1, 1, 1), (1, 1, 2)), temperatures)
+    ladder, temps = replica_ladder(_argon(*repeats), temperatures)
     position = torch.arange(ladder.n_systems) % len(temperatures)
     amplitude = 0.05 * (len(temperatures) - position).to(DTYPE)
     noise = torch.randn(
@@ -101,11 +108,11 @@ def _pairs(
         # keeps it with exp(-P (1/kT_c - 1/kT_h) (V_c - V_s))
         ((0.01, 0.02), (0.0, 0.0), (1000.0, 1001.0), 0.01, math.exp(-0.5)),
         ((0.01, 0.02), (0.0, 0.0), (1001.0, 1000.0), 0.01, 1.0),
-        # same temperature (a pressure ladder, which only the criterion supports),
-        # pressures 0 and 0.002 eV/Å³: the high-pressure replica holding the larger
-        # volume always gives it away, else exp(-β ΔP ΔV)
-        ((0.02, 0.02), (0.0, 0.0), (1000.0, 1010.0), (0.0, 0.002), 1.0),
-        ((0.02, 0.02), (0.0, 0.0), (1010.0, 1000.0), (0.0, 0.002), math.exp(-1.0)),
+        # pressures 0 and 0.002 eV/Å³ give βP of 0 and 0.1 / Å³: the replica of
+        # higher βP holding the larger volume always gives it away, else
+        # exp(-Δ(βP) ΔV)
+        ((0.01, 0.02), (0.0, 0.0), (1000.0, 1010.0), (0.0, 0.002), 1.0),
+        ((0.01, 0.02), (0.0, 0.0), (1010.0, 1000.0), (0.0, 0.002), math.exp(-1.0)),
     ],
 )
 def test_exchange_acceptance_follows_metropolis(
@@ -135,22 +142,58 @@ def test_exchange_acceptance_follows_metropolis(
 
 
 @pytest.mark.parametrize("lower_position", [0, 1])
+@pytest.mark.parametrize(
+    ("integrator", "replica_fields"),
+    [
+        (ts.Integrator.nvt_langevin, set()),
+        (ts.Integrator.nvt_vrescale, set()),
+        (ts.Integrator.nvt_nose_hoover, {"chain"}),
+        (
+            ts.Integrator.npt_crescale_isotropic,
+            {
+                "isothermal_compressibility",
+                "tau_p",
+                "initial_cell",
+                "initial_cell_inv",
+                "initial_volume",
+            },
+        ),
+    ],
+)
 def test_swap_moves_whole_configurations(
-    lj: LennardJonesModel, lower_position: int
+    lj: LennardJonesModel,
+    integrator: ts.Integrator,
+    replica_fields: set[str],
+    lower_position: int,
 ) -> None:
-    """A swap moves configurations with rescaled momenta and leaves thermostats."""
+    """A swap moves configurations with rescaled momenta and leaves replica fields."""
     ladder, temps = _rattled_ladders([10.0, 30.0, 90.0])
-    init, _ = parallel_tempering(ts.Integrator.nvt_nose_hoover, exchange_interval=1)
+    init, _ = parallel_tempering(integrator, exchange_interval=1)
     kT = temps * MetalUnits.temperature
-    state = init(ladder, lj, kT=kT, dt=torch.tensor(0.002))
-    # distinct thermostat states, so a swapped chain would show
-    state.chain.momenta = torch.rand_like(state.chain.momenta)
+    settings = {"kT": kT, "dt": torch.tensor(0.002)}
+    accepted = inspect.signature(init).parameters
+    state = init(
+        state=ladder, model=lj, **{k: v for k, v in settings.items() if k in accepted}
+    )
+    position = torch.arange(state.n_systems) % 3
+    # distinct cells, thermostats and barostat settings, so any that moves wrongly
+    # shows
+    scale = 1 + 0.01 * position.to(DTYPE)
+    state.cell = state.cell * scale[:, None, None]
+    state.positions = state.positions * scale[state.system_idx, None]
+    state.energy, state.forces = lj(state)["energy"], lj(state)["forces"]
+    if hasattr(state, "stress"):
+        state.stress = lj(state)["stress"]
+    for name in replica_fields - {"chain"}:
+        value = getattr(state, name)
+        factor = 1 + torch.rand(state.n_systems, dtype=DTYPE)
+        setattr(state, name, value * factor.view(-1, *[1] * (value.ndim - 1)))
+    if "chain" in replica_fields:
+        state.chain.momenta = torch.rand_like(state.chain.momenta)
     state.atom_extras["partial_charges"] = torch.rand(state.n_atoms, dtype=DTYPE)
     before = state.clone()
-    position = torch.arange(state.n_systems) % 3
     lower = position == lower_position
-    replica_fields = _REPLICA_FIELDS[ts.Integrator.nvt_nose_hoover]
-    state = _exchange(state, kT, lower, None, replica_fields)
+    state = _exchange(state, kT, lower, None, _REPLICA_FIELDS[integrator])
 
     partner = torch.arange(state.n_systems)
     partner[lower] += 1
@@ -158,14 +201,18 @@ def test_swap_moves_whole_configurations(
     atom = torch.cat(
         [torch.nonzero(before.system_idx == sys).squeeze(1) for sys in partner.tolist()]
     )
-    torch.testing.assert_close(state.positions, before.positions[atom], rtol=0, atol=0)
-    torch.testing.assert_close(state.energy, before.energy[partner], rtol=0, atol=0)
+    assert torch.equal(state.positions, before.positions[atom])
     assert torch.equal(state.partial_charges, before.partial_charges[atom])
-    assert torch.equal(state.replica_walker, before.replica_walker[partner])
-    # the stored energy and forces are those of the new configurations
+    moved = ["cell", "energy", "replica_walker"] + ["stress"] * hasattr(state, "stress")
+    for name in moved:
+        assert torch.equal(getattr(state, name), getattr(before, name)[partner]), name
+    # the stored energy, forces and stress are those of the new configurations
     output = lj(state)
-    torch.testing.assert_close(state.energy, output["energy"], rtol=0, atol=1e-12)
-    torch.testing.assert_close(state.forces, output["forces"], rtol=0, atol=1e-12)
+    for name in ("energy", "forces", "stress"):
+        if hasattr(state, name):
+            torch.testing.assert_close(
+                getattr(state, name), output[name], rtol=0, atol=1e-12
+            )
     # momenta from kT_j arrive at kT_i with kinetic energy scaled by kT_i / kT_j
     kinetic = ts.calc_kinetic_energy(
         masses=state.masses, momenta=state.momenta, system_idx=state.system_idx
@@ -176,10 +223,11 @@ def test_swap_moves_whole_configurations(
     torch.testing.assert_close(
         kinetic / kinetic_before[partner], kT / kT[partner], rtol=1e-12, atol=0
     )
-    for name in ("positions", "momenta", "masses", "tau"):
-        torch.testing.assert_close(
-            getattr(state.chain, name), getattr(before.chain, name)
-        )
+    for name in replica_fields - {"chain"}:
+        assert torch.equal(getattr(state, name), getattr(before, name)), name
+    if "chain" in replica_fields:
+        for name in ("positions", "momenta", "masses", "tau"):
+            assert torch.equal(getattr(state.chain, name), getattr(before.chain, name))
     assert torch.equal(state.replica_exchange_attempts, lower.long())
     assert torch.equal(state.replica_exchange_accepts, lower.long())
 
@@ -420,11 +468,14 @@ def test_demuxed_walkers_move_continuously(lj: LennardJonesModel) -> None:
     per_walker = demux_walkers(per_replica, torch.stack(walkers))
     assert max_jump(per_walker) < 0.05
     assert max_jump(per_replica) > 0.1
+    # walker ids count within a ladder, so frames of two ladders can't be demuxed
+    with pytest.raises(ValueError, match="one ladder at a time"):
+        demux_walkers(torch.zeros(1, 4), torch.tensor([[1, 0, 0, 1]]))
 
 
 def test_autobatched_ladders_stay_together(lj: LennardJonesModel) -> None:
     """Autobatching runs each ladder in one batch and restores the input order."""
-    ladder, temps = replica_ladder(_argon((1, 1, 1), (1, 1, 2), (1, 1, 1)), [10, 20])
+    ladder, temps = _rattled_ladders([10.0, 20.0], ((1, 1, 1), (1, 1, 2), (1, 1, 1)))
     batcher = ts.BinningAutoBatcher(
         model=lj, memory_scales_with="n_atoms", max_memory_scaler=16
     )
@@ -442,8 +493,11 @@ def test_autobatched_ladders_stay_together(lj: LennardJonesModel) -> None:
     assert torch.equal(state.n_atoms_per_system, ladder.n_atoms_per_system)
     assert torch.equal(state.group_idx, ladder.group_idx)
     assert torch.equal(state.replica_exchange_attempts, torch.tensor([2, 0] * 3))
-    walkers = state.replica_walker.view(3, 2).sort(dim=1).values
-    assert torch.equal(walkers, torch.tensor([[0, 1]] * 3))
+    # each ladder's walkers moved with its own accepted swaps
+    accepts = state.replica_exchange_accepts.view(3, 2)[:, 0]
+    assert bool((accepts > 0).all())
+    walkers = torch.stack([accepts % 2, 1 - accepts % 2], dim=1).flatten()
+    assert torch.equal(state.replica_walker, walkers)
 
 
 @pytest.mark.parametrize("integrator", NVT_INTEGRATORS)
@@ -483,6 +537,18 @@ def _fix_first_atom(state: ts.SimState) -> ts.SimState:
     return state
 
 
+def _change_second_replica(name: str, value: Any) -> Callable[[ts.SimState], Any]:
+    """Change attribute ``name`` of the second replica's atoms or system to ``value``."""
+
+    def change(state: ts.SimState) -> ts.SimState:
+        values = getattr(state, name).clone()
+        values[4 if values.shape[0] == state.n_atoms else 1] = value
+        setattr(state, name, values)
+        return state
+
+    return change
+
+
 def _one_ladder(state: ts.SimState) -> ts.SimState:
     state.group_idx = torch.zeros(state.n_systems, dtype=torch.long)
     return state
@@ -496,6 +562,10 @@ def _one_ladder(state: ts.SimState) -> ts.SimState:
         (None, 20.0, "one temperature per replica"),
         (_one_ladder, [10.0, 20.0, 30.0, 40.0], "same atoms"),
         (_set_charges, None, "same total_charge"),
+        (_change_second_replica("atomic_numbers", 36), None, "same atomic_numbers"),
+        (_change_second_replica("masses", 80.0), None, "same masses"),
+        (_change_second_replica("pbc", value=False), None, "same pbc"),
+        (_change_second_replica("cell", 6 * torch.eye(3)), None, "same cell"),
         (_fix_first_atom, None, "constraints"),
     ],
 )
@@ -527,6 +597,7 @@ def test_invalid_ladders_raise(
         (ts.Integrator.npt_crescale_triclinic, 10, "supports"),
         (ts.Integrator.bxd_langevin, 10, "supports"),
         (ts.Integrator.nvt_langevin, 0, "exchange_interval"),
+        (ts.Integrator.nvt_langevin, 2.5, "exchange_interval"),
     ],
 )
 def test_unsupported_settings_raise(
@@ -537,8 +608,12 @@ def test_unsupported_settings_raise(
         parallel_tempering(integrator, exchange_interval=interval)
 
 
-def test_resume_rejects_init_settings_and_biases(lj: LennardJonesModel) -> None:
-    """A continued run refuses new init settings, and biased models are refused."""
+def test_resume_rejects_init_settings_and_unsuitable_models(
+    lj: LennardJonesModel,
+) -> None:
+    """A continued run refuses new init settings, and biased or energy-less models
+    are refused.
+    """
     ladder, temps = _rattled_ladders([10.0, 20.0])
     run: dict[str, Any] = {
         "integrator": parallel_tempering(
@@ -553,6 +628,10 @@ def test_resume_rejects_init_settings_and_biases(lj: LennardJonesModel) -> None:
     biased = SumModel(lj, RMSDBiasModel(0.05, 16.0, update_interval=10))
     with pytest.raises(ValueError, match="history-dependent"):
         ts.integrate(ladder, biased, n_steps=2, **run)
+    # direct pair forces report zero energies, which would accept every swap
+    pair_forces = PairForcesModel(lambda dr, _zi, _zj: -dr, cutoff=5.0, dtype=DTYPE)
+    with pytest.raises(ValueError, match="potential energy"):
+        ts.integrate(ladder, pair_forces, n_steps=2, **run)
 
 
 def test_replica_ladder_layout() -> None:
