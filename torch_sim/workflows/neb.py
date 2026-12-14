@@ -289,7 +289,7 @@ def run_neb(
             assume forces that are the gradient of the energy, which NEB forces are
             not.
         **optimize_kwargs: Passed to :func:`torch_sim.optimize`, e.g. ``max_steps``,
-            ``autobatcher``, optimizer settings, or ``trajectory_reporter`` with one
+            ``autobatcher``, optimizer settings, or a ``trajectory`` schedule with one
             file per image. ``steps_between_swaps`` defaults to 1, so converged bands
             stop moving right away. Cell filters and ``convergence_fn`` are not
             supported.

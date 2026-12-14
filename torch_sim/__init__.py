@@ -16,6 +16,7 @@ from torch_sim import (
     neighbors,
     optimizers,
     quantities,
+    recording,
     runners,
     state,
     trajectory,
@@ -38,6 +39,7 @@ from torch_sim.integrators import (
     nvt_vrescale_init,
     nvt_vrescale_step,
 )
+from torch_sim.integrators.md import MDState
 from torch_sim.integrators.npt import (
     NPTLangevinAnisotropicState,
     NPTLangevinIsotropicState,
@@ -102,7 +104,7 @@ from torch_sim.state import (
     initialize_state,
     require_full_pbc,
 )
-from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
+from torch_sim.trajectory import TorchSimTrajectory
 
 
 PKG_DIR = os.path.dirname(__file__)
@@ -129,6 +131,7 @@ __all__ = [
     "InFlightAutoBatcher",
     "Integrator",
     "LBFGSState",
+    "MDState",
     "NPTLangevinAnisotropicState",
     "NPTLangevinIsotropicState",
     "NPTNoseHooverIsotropicState",
@@ -139,7 +142,6 @@ __all__ = [
     "SimState",
     "SwapMCState",
     "TorchSimTrajectory",
-    "TrajectoryReporter",
     "autobatching",
     "bfgs_init",
     "bfgs_step",
@@ -188,6 +190,7 @@ __all__ = [
     "optimize",
     "optimizers",
     "quantities",
+    "recording",
     "require_full_pbc",
     "runners",
     "state",

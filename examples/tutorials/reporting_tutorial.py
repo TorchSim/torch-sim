@@ -8,32 +8,10 @@
 
 # %% [markdown]
 """
-# Understanding Reporting
+# Recording trajectories
 
-This tutorial explains how to save and analyze trajectory data from molecular dynamics
-simulations using TorchSim's trajectory module. Though reporting can be automatically
-handled by the `integrate`, `optimize`, and `static` functions, understanding the
-reporting interface is helpful for developing more complex workflows.
+Use `torch_sim.recording` to choose which quantities to record, when to sample each one, and where to store the results. Use `TorchSimTrajectory` for direct access to an HDF5 file.
 
-## Introduction
-
-TorchSim provides two classes for handling trajectories:
-
-`TorchSimTrajectory` is a flexible low-level interface for reading/writing HDF5 files.
-The TorchSimTrajectory is two things, 1) a file format for storing simulation data,
-equivalent to the ASE `.traj` file format or the classical MD `.dcd` file format, and
-2) a simple interface for storing and retrieving trajectory data from HDF5 files.
-
-`TrajectoryReporter` builds on `TorchSimTrajectory` to make it easier to record
-simulation data. It provides a high-level interface for saving states at regular
-intervals, calculating and saving properties during simulation, and handling
-batches of several systems.
-
-We'll start with the low-level interface to understand the fundamentals.
-"""
-
-# %% [markdown]
-"""
 ## TorchSimTrajectory: Low-Level Interface
 
 The TorchSimTrajectory does not aim to be a new trajectory standard, but rather
@@ -141,219 +119,94 @@ with ts.TorchSimTrajectory("random_state.h5", mode="r") as traj:
 
 # %% [markdown]
 """
-## TrajectoryReporter: High-Level Interface
+## Recording structures and quantities
 
-While TorchSimTrajectory is powerful, it is low-level and requires too much
-code to do the things that are most common in atomistic simulation. To bridge the gap
-TorchSim provides the TrajectoryReporter, which makes it easier to save states at
-regular intervals, calculate and save properties during simulation, and handle
-batches of several systems.
-
-### Basic State Saving
-
-Let's start with the simplest use case - saving states periodically:
-"""
-
-# %% Initialize a basic reporter
-reporter = ts.TrajectoryReporter(
-    filenames="reported_traj.h5",
-    state_frequency=5,  # Save full state every 5 steps
-)
-
-# Run a simple "simulation" that reports the same state every step
-for step in range(50):
-    reporter.report(state, step + 1)
-
-# under the hood, the reporter is using TorchSimTrajectory
-traj = reporter.trajectories[0]
-print(traj)
-
-reporter.close()
-
-
-# %% [markdown]
-"""
-### Property Calculators
-
-Often we want to calculate and save properties during simulation. Property calculators
-are functions that:
-1. Take a SimState as their first argument
-2. Optionally take a model as their second argument
-3. Return a tensor that will be saved in the trajectory
-
-The property calculators are organized in a dictionary that maps frequencies to
-property names and their calculator functions:
-
-```py
-prop_calculators = {
-    frequency1: {
-        "prop1": calc_fn1,
-        "prop2": calc_fn2,
-    },
-    frequency2: {
-        "prop3": calc_fn3,
-    }
-}
-```
-
-Let's see an example:
+A recording plan describes a run without opening its files. The runners `integrate`, `optimize` and `static` accept a plan through `trajectory=`. For multiple systems, pass one filename per system, in input order.
 """
 
 # %%
 from torch_sim.models.lennard_jones import LennardJonesModel
-from torch_sim.models.interface import ModelInterface
+from torch_sim.recording import at, every, frames, in_memory, per_atom, per_system
+from torch_sim.recording import quantities as qty
+from torch_sim.recording import to_file
 
-
-# Define some property calculators
-def calculate_com(state: ts.SimState) -> torch.Tensor:
-    """Calculate each system's center of mass - only needs state"""
-    weighted = torch.zeros(state.n_systems, 3, dtype=state.dtype, device=state.device)
-    weighted.index_add_(0, state.system_idx, state.positions * state.masses[:, None])
-    total_mass = torch.zeros(state.n_systems, dtype=state.dtype, device=state.device)
-    total_mass.index_add_(0, state.system_idx, state.masses)
-    return weighted / total_mass[:, None]  # one row per system
-
-
-def calculate_energy(state: ts.SimState, model: ModelInterface) -> torch.Tensor:
-    """Calculate energy - needs both state and model"""
-    return model(state)["energy"]
-
-
-# Create a reporter with property calculators
-reporter = ts.TrajectoryReporter(
-    filenames="traj_with_props.h5",
-    state_frequency=50,  # Save full state every 50 steps
-    prop_calculators={
-        10: {"center_of_mass": calculate_com},
-        20: {"energy": calculate_energy},
-    },
-)
 
 lj_model = LennardJonesModel(device=state.device, dtype=state.dtype)
+state.rng = 42
+thermo = every(10, qty.temperature, qty.kinetic_energy, qty.potential_energy)
+structures = frames(every=20, velocities=True)
+plan = to_file("md.h5", structures, thermo, metadata={"temperature_K": 300})
 
-for step in range(100):
-    reporter.report(state, step + 1, model=lj_model)
-
-traj = reporter.trajectories[0]
-print(traj)
-
-reporter.close()
-
+final = ts.integrate(
+    state,
+    lj_model,
+    integrator=ts.Integrator.nvt_langevin,
+    temperature=300,
+    timestep=0.001,
+    n_steps=25,
+    trajectory=plan,
+)
+with ts.TorchSimTrajectory("md.h5") as traj:
+    print(traj.get_steps("positions"))  # [0, 20, 25]
+    print(traj.get_steps(qty.temperature.name))  # [0, 10, 20, 25]
 
 # %% [markdown]
 """
-We can see that the center of mass is saved 10 times, the energy 5 times, and the state
-twice, as we expect from the reporting frequency.
+`every` uses absolute step numbers starting at zero. The runners also save the final sample even when it falls between intervals. For a strict grid, as needed by a correlation function, pass `include_final=False` to `every`. Use `at([0, 10, 25], qty.volume)` to select exact steps or `when(predicate, qty.volume)` for a custom rule.
 
-### Other Trajectory Writing Options
+To continue from a saved simulation state, pass `mode="a"` to `to_file`. The [restart tutorial](./reproducible_restart_tutorial.ipynb) shows how to preserve the random number generator as well.
 
-The TrajectoryReporter also accepts `state_kwargs` that are passed to the
-`TorchSimTrajectory.write_state` method, allowing us to save velocities, forces,
-and other properties that might be part of the SimState. Note that velocities and
-forces are not attributes of the base SimState but are attributes of the MDState,
-which inherits from it.
+## Custom quantities and raw predictions
 
-We can also save metadata about the simulation, which will be saved in the HDF5 file
-and can be accessed later.
+Type `qty.` in your editor to discover built-in quantities. They are also callable directly. `qty.forces` reads forces from the state, while `qty.model.forces` reads the model's original prediction before constraints. Model quantities reuse the current evaluation and raise if the model did not return the requested tensor.
+
+Custom functions run once on the batch. Specify the leading dimension with `per_system` or `per_atom`. The function name becomes the dataset name. Use `per_system(calculator, name="vacf")` for callable objects without a function name. Schedules retain the calculator you supply, so create a fresh calculator for independent correlation windows.
+"""
+
+
+# %%
+@per_system
+def volume_per_atom(batch: ts.SimState) -> torch.Tensor:
+    """Volume per atom in Å³."""
+    return batch.volume / batch.n_atoms_per_system
+
+
+@per_atom
+def speed(batch: ts.MDState) -> torch.Tensor:
+    """Speed of each atom in internal units."""
+    return batch.velocities.norm(dim=-1)
+
+
+print(qty.center_of_mass(final))
+print(volume_per_atom(final))
+
+# %% [markdown]
+"""
+## Custom loops
+
+Use `plan.open()` to manage files in your own loop. The callable returns one dictionary per system, containing only the quantities sampled on this step. With `in_memory`, no files are opened.
 """
 
 # %%
-reporter = ts.TrajectoryReporter(
-    filenames="state_options.h5",
-    state_frequency=100,
-    metadata={"author": "John Doe"},
-    state_kwargs={
-        "save_velocities": True,
-        "save_forces": True,
-        "variable_cell": True,
-        "variable_masses": False,
-        "variable_atomic_numbers": False,
-    },
-)
-
-traj = reporter.trajectories[0]
-print(traj.metadata)
-
-reporter.close()
-
+samples = every(5, speed, volume_per_atom)
+predictions = at([0, 10], qty.model.energy)
+with to_file("custom.h5", structures, samples, predictions).open() as record:
+    dt = torch.tensor(
+        0.001 * ts.units.MetalUnits.time, device=final.device, dtype=final.dtype
+    )
+    for step in range(11):
+        if step:
+            final = ts.nve_step(state=final, model=lj_model, dt=dt)
+        values = record(final, step, final=step == 10)
+        print(step, list(values[0]))
 
 # %% [markdown]
 """
-### Batched Simulations
-
-When simulating multiple systems simultaneously, the reporter can split the data across
-multiple trajectory files:
-"""
-
-# %% Create a 5-system batched state
-multi_state = ts.concatenate_states([state.clone() for _ in range(5)])
-
-# Create a reporter with multiple files
-reporter = ts.TrajectoryReporter(
-    filenames=[f"system{i}.h5" for i in range(5)],
-    state_frequency=100,
-    prop_calculators={10: {"energy": calculate_energy}},
-)
-
-# Report state and properties
-for step in range(5):
-    reporter.report(multi_state, step, lj_model)
-
-print(f"We now have {len(reporter.trajectories)} trajectories.")
-reporter.close()
-
-
-# %% [markdown]
-"""
-### Reusing model predictions without writing files
-
-Use `model_properties` to select predictions by frequency. In a custom loop, pass the current predictions to `report` so it can return the energy alongside the center of mass without calling the model again. Setting `filenames=None` keeps the results in memory.
-
-The `static`, `integrate` and `optimize` runners supply predictions automatically. For example, `model_properties={10: ["stress"]}` records stress every ten steps even during NVT dynamics, provided the model computes stress.
+For manually evaluated states, supply predictions explicitly. Use `qty.model.per_atom(key)` or `qty.model.per_system(key)` for additional outputs specific to a model.
 """
 
 # %%
-reporter = ts.TrajectoryReporter(
-    filenames=None,
-    prop_calculators={10: {"center_of_mass": calculate_com}},
-    model_properties={20: ["energy"]},
-)
-
-predictions = lj_model(state)
-props = reporter.report(state, 0, model_outputs=predictions)
-print(f"We calculated the following properties: {[list(prop) for prop in props]}")
-
-reporter.close()
-
-
-# %% [markdown]
-"""
-## Conclusion
-
-TorchSim's complementary interfaces `TorchSimTrajectory` and `TrajectoryReporter`
-provide a flexible and efficient way to save and analyze simulation data.
-
-1. Use `TrajectoryReporter` for saving simulation data to files.
-2. Use `TorchSimTrajectory` for opening and reading the trajectory files
-you generate.
-
-### HDF5 File Structure
-
-For experienced HDF5 users, the HDF5 files created by both classes follow this
-structure:
-```
-/
-├── header/           # File metadata
-├── metadata/         # User metadata
-├── data/            # Array data
-│   ├── positions
-│   ├── velocities
-│   ├── any_other_array
-│   └── ...
-└── steps/           # Step numbers
-    ├── positions
-    ├── velocities
-    ├── any_other_array
-    └── ...
-```
-"""
+outputs = lj_model(state)
+with in_memory(predictions).open() as record:
+    values = record(state, 0, model_outputs=outputs)
+    print(values[0][qty.model.energy.name])

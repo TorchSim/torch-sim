@@ -13,11 +13,12 @@ from ase import Atoms
 import torch_sim as ts
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.einstein import EinsteinModel
-from torch_sim.models.interface import ModelInterface, SumModel
+from torch_sim.models.interface import SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.particle_life import ParticleLifeModel
+from torch_sim.recording import every, frames, per_system, to_file
 from torch_sim.steered_md import SteeredMDResult, run_steered_md, switching_path
-from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
+from torch_sim.trajectory import TorchSimTrajectory
 from torch_sim.units import MetalUnits
 from torch_sim.workflows.free_energy_prediction import (
     compute_einstein_frequencies_from_nvt,
@@ -69,7 +70,13 @@ def test_switching_path(name: str, midpoint: float) -> None:
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_switching_step(crystal: ts.SimState, tmp_path: Path, *, reverse: bool) -> None:
+def test_switching_step(
+    crystal: ts.SimState,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reverse: bool,
+) -> None:
     """Switch before both half-kicks and record the work at the old positions."""
 
     @dataclass(kw_only=True)
@@ -89,26 +96,38 @@ def test_switching_step(crystal: ts.SimState, tmp_path: Path, *, reverse: bool) 
     expected = nvt_langevin_init(crystal.clone(), target, kT=thermal)
     expected = nvt_langevin_step(expected, target, dt=0.001 * MetalUnits.time, kT=thermal)
 
-    def probe_energy(state: ts.SimState, model: ModelInterface) -> torch.Tensor:
-        probe = state.clone()
-        probe.positions[0, 0] += 1
-        return model(probe)["energy"]
+    # Capture the actual mixed model to probe a different geometry during recording.
+    from torch_sim.steered_md import _MixedModel
+
+    forward = _MixedModel.forward
+    active_model: _MixedModel
+
+    def track(model: _MixedModel, state: ts.SimState) -> dict[str, torch.Tensor]:
+        nonlocal active_model
+        active_model = model
+        return forward(model, state)
+
+    monkeypatch.setattr(_MixedModel, "forward", track)
+
+    @per_system
+    def probe(state: ts.SimState) -> torch.Tensor:
+        other = state.clone()
+        other.positions[0, 0] += 1
+        return active_model(other)["energy"]
+
+    @per_system
+    def coupling(state: ts.SimState) -> torch.Tensor:
+        return state.system_extras["lambda_"]
 
     filename = tmp_path / "switch.h5"
-    reporter = TrajectoryReporter(
-        filenames=filename,
-        state_frequency=10,
-        prop_calculators={
-            1: {"coupling": lambda state: state.lambda_, "probe": probe_energy}
-        },
-    )
+    plan = to_file(filename, frames(every=10), every(1, coupling, probe))
     result = run_steered_md(
         crystal,
         first,
         second,
         lambdas=path,
         temperature=300,
-        trajectory_reporter=reporter,
+        trajectory=plan,
     )
     original = path.clone()
     path.zero_()
@@ -257,10 +276,10 @@ def test_retain_graph_and_invalid_protocol(crystal: ts.SimState, tmp_path: Path)
     )
     assert switched.reverse_work is not None
     assert not switched.reverse_work.requires_grad
-    reporter = TrajectoryReporter(filenames=tmp_path / "invalid.h5", state_frequency=1)
+    plan = to_file(tmp_path / "invalid.h5", frames(every=1))
     with pytest.raises(ValueError, match="lambdas"):
-        steer(lambdas=torch.tensor([0, 2]), trajectory_reporter=reporter)
-    assert not reporter.trajectories[0].is_open
+        steer(lambdas=torch.tensor([0, 2]), trajectory=plan)
+    assert not (tmp_path / "invalid.h5").is_file()
     with pytest.raises(ValueError, match="potential energy"):
         run_switching_from_einstein(
             crystal, SumModel(reference, ParticleLifeModel(sigma=4.5)), 300, frequencies=1

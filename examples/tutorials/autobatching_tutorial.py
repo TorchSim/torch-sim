@@ -251,7 +251,7 @@ assert len(final_states) == state.n_systems  # all states were processed
 
 Both batchers can return the original indices of states, which is useful for
 tracking the progress of individual states. This is especially critical when
-using the `TrajectoryReporter`, because the files must be regularly updated.
+recording trajectories, as each system keeps its own output file.
 """
 
 # %% Initialize batcher
