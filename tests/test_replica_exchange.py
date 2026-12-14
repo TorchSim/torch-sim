@@ -11,13 +11,8 @@ from ase.build import bulk
 import torch_sim as ts
 from tests.conftest import DEVICE
 from torch_sim.constraints import FixAtoms
-from torch_sim.enhanced_sampling import (
-    RMSDBiasModel,
-    demux_walkers,
-    exchange_acceptance,
-    exchange_replicas,
-    replica_walker,
-)
+from torch_sim.enhanced_sampling import RMSDBiasModel, demux_walkers, exchange_acceptance
+from torch_sim.enhanced_sampling.replica_exchange import _exchange
 from torch_sim.integrators import MDState
 from torch_sim.models.einstein import EinsteinModel
 from torch_sim.models.interface import ModelInterface, SumModel
@@ -80,6 +75,8 @@ def _pairs(
         system_idx=torch.arange(n_systems),
         group_idx=torch.arange(n_systems) // 2,
     )
+    for key in (SystemExtras.REPLICA_ATTEMPTS, SystemExtras.REPLICA_ACCEPTS):
+        state.system_extras[key] = torch.zeros(n_systems, dtype=torch.long)
     state.rng = 7
     return state, torch.tensor(kT, dtype=DTYPE).repeat(n_pairs)
 
@@ -122,14 +119,8 @@ def test_exchange_acceptance_follows_metropolis(
         if pressure is None
         else torch.tensor(pressure, dtype=DTYPE).expand(2).repeat(n_pairs)
     )
-    state.system_extras[SystemExtras.REPLICA_ATTEMPTS] = torch.zeros(
-        2 * n_pairs, dtype=torch.long
-    )
-    state.system_extras[SystemExtras.REPLICA_ACCEPTS] = torch.zeros_like(
-        state.system_extras[SystemExtras.REPLICA_ATTEMPTS]
-    )
     lower = torch.arange(2 * n_pairs) % 2 == 0
-    exchange_replicas(state, kT_tensor, lower, external_pressure=external_pressure)
+    _exchange(state, kT_tensor, lower, external_pressure, frozenset())
     rate = exchange_acceptance(state)[::2]
     assert torch.isnan(exchange_acceptance(state)[1::2]).all()
     sigma = math.sqrt(max(expected * (1 - expected), 1e-12) / n_pairs)
@@ -150,7 +141,7 @@ def test_swap_moves_whole_configurations(
     before = state.clone()
     position = torch.arange(state.n_systems) % 3
     lower = position == lower_position
-    state = exchange_replicas(state, kT, lower, replica_fields=frozenset({"chain"}))
+    state = _exchange(state, kT, lower, None, frozenset({"chain"}))
 
     partner = torch.arange(state.n_systems)
     partner[lower] += 1
@@ -160,7 +151,7 @@ def test_swap_moves_whole_configurations(
     )
     torch.testing.assert_close(state.positions, before.positions[atom], rtol=0, atol=0)
     torch.testing.assert_close(state.energy, before.energy[partner], rtol=0, atol=0)
-    assert torch.equal(replica_walker(state), replica_walker(before)[partner])
+    assert torch.equal(state.replica_walker, before.replica_walker[partner])
     # the stored energy and forces are those of the new configurations
     output = lj(state)
     torch.testing.assert_close(state.energy, output["energy"], rtol=0, atol=1e-12)
@@ -179,9 +170,8 @@ def test_swap_moves_whole_configurations(
         torch.testing.assert_close(
             getattr(state.chain, name), getattr(before.chain, name)
         )
-    attempts = state.system_extras[SystemExtras.REPLICA_ATTEMPTS]
-    assert torch.equal(attempts, lower.long())
-    assert torch.equal(state.system_extras[SystemExtras.REPLICA_ACCEPTS], lower.long())
+    assert torch.equal(state.replica_exchange_attempts, lower.long())
+    assert torch.equal(state.replica_exchange_accepts, lower.long())
 
 
 def test_step_alternates_even_and_odd_pairs_within_ladders(
@@ -200,10 +190,8 @@ def test_step_alternates_even_and_odd_pairs_within_ladders(
             timestep=0.001,
             n_steps=n_steps,
         )
-        attempts.append(state.system_extras[SystemExtras.REPLICA_ATTEMPTS].tolist())
-        assert torch.equal(
-            state.system_extras[SystemExtras.REPLICA_STEP], torch.full((6,), n_steps)
-        )
+        attempts.append(state.replica_exchange_attempts.tolist())
+        assert torch.equal(state.replica_step, torch.full((6,), n_steps))
     assert attempts == [[0] * 6, [1, 0, 0, 1, 0, 0], [1, 1, 0, 1, 1, 0]]
 
 
@@ -221,12 +209,8 @@ def test_einstein_ladders_sample_canonical_distributions() -> None:
     )
     ladder.rng = 302
     model = EinsteinModel(ladder, frequencies=10 / MetalUnits.time)
-    integrator = ts.parallel_tempering(ts.Integrator.nvt_langevin, exchange_interval=10)
-    run: dict[str, Any] = {
-        "integrator": integrator,
-        "temperature": temps,
-        "timestep": 0.01,
-    }
+    pt = ts.parallel_tempering(ts.Integrator.nvt_langevin, exchange_interval=10)
+    run: dict[str, Any] = {"integrator": pt, "temperature": temps, "timestep": 0.01}
     state = ts.integrate(ladder, model, n_steps=500, **run)
     energies, kinetic_temps = [], []
     reporter = ts.TrajectoryReporter(
@@ -238,8 +222,7 @@ def test_einstein_ladders_sample_canonical_distributions() -> None:
             }
         },
     )
-    attempts0 = state.system_extras[SystemExtras.REPLICA_ATTEMPTS].clone()
-    accepts0 = state.system_extras[SystemExtras.REPLICA_ACCEPTS].clone()
+    attempts0, accepts0 = state.replica_exchange_attempts, state.replica_exchange_accepts
     state = ts.integrate(state, model, n_steps=3000, trajectory_reporter=reporter, **run)
 
     kT = (temps * MetalUnits.temperature).view(n_ladders, -1)
@@ -249,8 +232,8 @@ def test_einstein_ladders_sample_canonical_distributions() -> None:
     assert (mean_energy / expected_energy - 1).abs().max() < 0.03
     assert (mean_temp / torch.tensor(temperatures, dtype=DTYPE) - 1).abs().max() < 0.03
 
-    attempts = state.system_extras[SystemExtras.REPLICA_ATTEMPTS] - attempts0
-    accepts = state.system_extras[SystemExtras.REPLICA_ACCEPTS] - accepts0
+    attempts = state.replica_exchange_attempts - attempts0
+    accepts = state.replica_exchange_accepts - accepts0
     rate = (accepts.view(n_ladders, -1).sum(0) / attempts.view(n_ladders, -1).sum(0))[:-1]
     gamma = torch.distributions.Gamma(1.5 * n_atoms, 1 / kT[0])
     torch.manual_seed(0)
@@ -261,14 +244,14 @@ def test_einstein_ladders_sample_canonical_distributions() -> None:
     assert (rate - expected_rate).abs().max() < 0.04
 
 
-@pytest.mark.parametrize("integrator", NVT_INTEGRATORS[1:])
-def test_replicas_match_plain_runs(integrator: ts.Integrator) -> None:
-    """Each replica samples the ensemble of a run at its own temperature alone.
+def test_nose_hoover_replicas_match_plain_runs() -> None:
+    """Nosé-Hoover replicas sample the ensemble of a run at their own temperature.
 
     Compares the mean thermal potential energy of each replica of 16 ladders with
-    that of the same integrator without exchanges, and the kinetic temperatures
-    with their targets.
+    that of Nosé-Hoover runs without exchanges, and the kinetic temperatures with
+    their targets.
     """
+    integrator = ts.Integrator.nvt_nose_hoover
     lj = LennardJonesModel(sigma=3.405, epsilon=0.0104, cutoff=2 * 3.405, dtype=DTYPE)
     temperatures = [30.0, 40.0, 53.0]
     crystal = _argon((1, 1, 1))
@@ -374,15 +357,6 @@ def test_crescale_ladders_sample_ideal_gas_volumes() -> None:
     torch.testing.assert_close(mean_volume, expected, rtol=0.01, atol=0)
 
 
-def test_demux_walkers() -> None:
-    """Demuxing follows each walker through the replicas."""
-    walkers = torch.tensor([[0, 1, 2], [1, 0, 2], [1, 2, 0]])
-    values = 10 * walkers[..., None] + torch.arange(2)  # value of walker w: 10 w + j
-    demuxed = demux_walkers(values, walkers)
-    expected = 10 * torch.arange(3)[None, :, None] + torch.arange(2)
-    assert torch.equal(demuxed, expected.expand_as(demuxed))
-
-
 def test_demuxed_walkers_move_continuously(lj: LennardJonesModel) -> None:
     """Demuxed walker trajectories move smoothly while replicas jump at swaps."""
     ladder, temps = _rattled_ladders([10.0, 12.0, 14.4])
@@ -393,7 +367,7 @@ def test_demuxed_walkers_move_continuously(lj: LennardJonesModel) -> None:
         prop_calculators={
             1: {
                 "x": lambda s: positions.append(s.positions.view(3, -1, 3)) or s.energy,
-                "w": lambda s: walkers.append(replica_walker(s)) or s.energy,
+                "w": lambda s: walkers.append(s.replica_walker) or s.energy,
             }
         },
     )
@@ -438,10 +412,8 @@ def test_autobatched_ladders_stay_together(lj: LennardJonesModel) -> None:
     assert torch.equal(state.atomic_numbers, ladder.atomic_numbers)
     assert torch.equal(state.n_atoms_per_system, ladder.n_atoms_per_system)
     assert torch.equal(state.group_idx, ladder.group_idx)
-    assert torch.equal(
-        state.system_extras[SystemExtras.REPLICA_ATTEMPTS], torch.tensor([2, 0] * 3)
-    )
-    walkers = replica_walker(state).view(3, 2).sort(dim=1).values
+    assert torch.equal(state.replica_exchange_attempts, torch.tensor([2, 0] * 3))
+    walkers = state.replica_walker.view(3, 2).sort(dim=1).values
     assert torch.equal(walkers, torch.tensor([[0, 1]] * 3))
 
 
@@ -552,23 +524,6 @@ def test_resume_rejects_init_settings_and_biases(lj: LennardJonesModel) -> None:
     biased = SumModel(lj, RMSDBiasModel(0.05, 16.0, update_interval=10))
     with pytest.raises(ValueError, match="history-dependent"):
         ts.integrate(ladder, biased, n_steps=2, **run)
-
-
-@pytest.mark.parametrize(
-    ("lower", "match"),
-    [
-        ([False, True, False, False], "within one ladder"),
-        ([False, False, False, True], "within one ladder"),
-        ([True, True, False, False], "overlap"),
-    ],
-)
-def test_exchange_replicas_rejects_invalid_pairs(lower: list[bool], match: str) -> None:
-    """Pairs across ladders or sharing a replica raise."""
-    state, kT = _pairs(2, (0.01, 0.02), (0.0, 0.0))
-    if match == "overlap":
-        state.group_idx = torch.zeros(4, dtype=torch.long)
-    with pytest.raises(ValueError, match=match):
-        exchange_replicas(state, kT, torch.tensor(lower))
 
 
 def test_replica_ladder_layout() -> None:

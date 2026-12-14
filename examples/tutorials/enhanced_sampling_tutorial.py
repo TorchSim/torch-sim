@@ -115,13 +115,13 @@ print("Retained references per system", final.rmsd_bias_n_refs[0].item())
 """
 ## Let hotter replicas carry the dimer across
 
-Parallel tempering runs replicas of each dimer at a ladder of temperatures in one batch. Every 50 steps neighboring replicas try to swap configurations with the Metropolis criterion, so a configuration that crossed the barrier at 1560 K can descend to 300 K. Each replica keeps its temperature and trajectory file, while `replica_walker` records which starting replica's configuration it holds. Unlike the biased runs, the 300 K replicas sample the unbiased Boltzmann distribution.
+Parallel tempering runs replicas of each dimer at a ladder of temperatures in one batch. Every 50 steps neighboring replicas try to swap configurations with the Metropolis criterion, so a configuration that crossed the barrier at 1560 K can descend to 300 K. Each replica keeps its temperature and trajectory file, while `state.replica_walker` records which starting replica's configuration it holds. Unlike the biased runs, the 300 K replicas sample the unbiased Boltzmann distribution.
 
-To demultiplex trajectories by walker, record `replica_walker` at the same steps as the frames and pass both to `demux_walkers`.
+To demultiplex trajectories by walker, record `state.replica_walker` at the same steps as the frames and pass both to `demux_walkers`.
 """
 
 # %%
-from torch_sim.enhanced_sampling import demux_walkers, exchange_acceptance, replica_walker
+from torch_sim.enhanced_sampling import demux_walkers, exchange_acceptance
 
 
 ladder, ladder_temps = ts.replica_ladder(initial, [300, 520, 900, 1560])
@@ -131,7 +131,7 @@ frames, walkers = [], []
 def record(state: ts.SimState) -> torch.Tensor:
     """Record the separations and walkers of all replicas."""
     frames.append((state.positions[1::2] - state.positions[::2]).norm(dim=1))
-    walkers.append(replica_walker(state))
+    walkers.append(state.replica_walker)
     return frames[-1]
 
 

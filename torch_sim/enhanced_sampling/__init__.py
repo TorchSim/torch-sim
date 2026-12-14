@@ -30,9 +30,7 @@ from torch_sim.enhanced_sampling.metadynamics import LogFermiWallModel, RMSDBias
 from torch_sim.enhanced_sampling.replica_exchange import (
     demux_walkers,
     exchange_acceptance,
-    exchange_replicas,
     parallel_tempering,
     replica_ladder,
-    replica_walker,
 )
 from torch_sim.enhanced_sampling.skewencoder import SkewencoderConfig

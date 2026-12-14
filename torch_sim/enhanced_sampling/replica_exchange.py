@@ -13,7 +13,7 @@ configuration, the *walker*: positions, cell, momenta, forces, energy and model
 extras. Momenta that move from temperature T_j to T_i are scaled by sqrt(T_i/T_j), so
 the kinetic energies cancel from the acceptance probability. Thermostat variables,
 such as a Nosé-Hoover chain, belong to the heat bath and stay with the replica, so
-the Nosé-Hoover invariant jumps at accepted exchanges. Record :func:`replica_walker`
+the Nosé-Hoover invariant jumps at accepted exchanges. Record ``state.replica_walker``
 at the state cadence to follow a walker through the ladder with :func:`demux_walkers`.
 
 ``BinningAutoBatcher`` keeps the systems of a group in one batch, so each ladder runs
@@ -124,19 +124,17 @@ def _check_ladders(state: SimState, kT: torch.Tensor) -> None:
     if not torch.equal(counts, counts[bottom]):
         raise ValueError("All replicas of a ladder must have the same atoms")
     reference = _atom_partners(state, bottom)
-    per_system = {"pbc": state.pbc} | {
-        key: state.system_extras[key]
+    shared = {
+        "atomic_numbers": (state.atomic_numbers, reference),
+        "masses": (state.masses, reference),
+        "pbc": (state.pbc, bottom),
+    } | {
+        key: (state.system_extras[key], bottom)
         for key in _HAMILTONIAN_EXTRAS
         if key in state.system_extras
     }
-    for name, values in {
-        "atomic_numbers": state.atomic_numbers[reference],
-        "masses": state.masses[reference],
-    }.items():
-        if not torch.equal(getattr(state, name), values):
-            raise ValueError(f"All replicas of a ladder must have the same {name}")
-    for name, values in per_system.items():
-        if not torch.equal(values, values[bottom]):
+    for name, (values, index) in shared.items():
+        if not torch.equal(values, values[index]):
             raise ValueError(f"All replicas of a ladder must have the same {name}")
 
 
@@ -172,56 +170,32 @@ def _replica_temperatures(kT: Any, state: SimState) -> torch.Tensor:
 
 
 @dcite("10.1016/S0009-2614(99)01123-9")
-def exchange_replicas[T: MDState](
+def _exchange[T: MDState](
     state: T,
     kT: torch.Tensor,
     lower: torch.Tensor,
-    *,
-    external_pressure: torch.Tensor | None = None,
-    replica_fields: frozenset[str] = frozenset(),
+    external_pressure: torch.Tensor | None,
+    replica_fields: frozenset[str],
 ) -> T:
-    r"""Try to swap the configurations of replica pairs (i, i + 1) at once.
+    r"""Swap the configurations of the pairs (i, i + 1) of the ``lower`` replicas i.
 
-    A pair whose lower replica is marked in ``lower`` swaps with probability
+    A pair swaps with probability
 
     .. math::
 
         \min\left(1, \exp\left[(\beta_i - \beta_{i+1})(U_i - U_{i+1})
             + (\beta_i P_i - \beta_{i+1} P_{i+1})(V_i - V_{i+1})\right]\right)
 
-    with the potential energies ``state.energy``, volumes ``state.volume`` and, at
-    constant pressure, the external pressures P. Accepted pairs swap every per-atom
-    and per-system attribute and extra except ``replica_fields`` and the exchange
-    counters, and momenta are scaled by sqrt(kT_new / kT_old). Random numbers come
-    from ``state.rng``. Updates the counters of :func:`parallel_tempering` if the
-    state has them.
-
-    Args:
-        state: Batch whose pairs have equal atoms and Hamiltonians
-        kT: Temperature of each replica in energy units [n_systems]
-        lower: Lower replica of each proposed pair, disjoint pairs [n_systems]
-        external_pressure: Pressure of each replica in internal units, scalar or
-            [n_systems]. None for constant volume.
-        replica_fields: Names of attributes that stay with the replica
-
-    Returns:
-        The state with accepted pairs swapped, modified in place
+    with potential energies U, volumes V and, at constant pressure, external
+    pressures P. Accepted pairs swap all attributes and extras except
+    ``replica_fields`` and the counters, and momenta are scaled by
+    sqrt(kT_new / kT_old).
     """
-    upper = lower.roll(1)
-    group = state.group_idx
-    if bool(lower[-1]) or not bool((group[1:] == group[:-1])[lower[:-1]].all()):
-        raise ValueError("Each proposed pair must lie within one ladder")
-    if bool((lower & upper).any()):
-        raise ValueError("Proposed pairs must not overlap")
-
     beta = 1 / kT
     log_ratio = (beta - beta.roll(-1)) * (state.energy - state.energy.roll(-1))
     if external_pressure is not None:
-        pressure = external_pressure.expand(state.n_systems)
-        volume = state.volume
-        log_ratio += (beta * pressure - (beta * pressure).roll(-1)) * (
-            volume - volume.roll(-1)
-        )
+        beta_p = beta * external_pressure.expand(state.n_systems)
+        log_ratio += (beta_p - beta_p.roll(-1)) * (state.volume - state.volume.roll(-1))
     uniform = torch.rand(
         state.n_systems, generator=state.rng, device=state.device, dtype=state.dtype
     )
@@ -234,9 +208,8 @@ def exchange_replicas[T: MDState](
         _swap_systems(state, partner, replica_fields | {"group_idx", "system_idx"})
         scale = torch.sqrt(kT / kT[partner])[state.system_idx]
         state.momenta = state.momenta * scale.unsqueeze(-1)
-    if ATTEMPTS in state.system_extras:
-        state.system_extras[ATTEMPTS] = state.system_extras[ATTEMPTS] + lower
-        state.system_extras[ACCEPTS] = state.system_extras[ACCEPTS] + accepted
+    state.system_extras[ATTEMPTS] = state.system_extras[ATTEMPTS] + lower
+    state.system_extras[ACCEPTS] = state.system_extras[ACCEPTS] + accepted
     return state
 
 
@@ -248,11 +221,13 @@ def parallel_tempering(
     Returns an ``(init, step)`` pair for the ``integrator`` argument of
     ``ts.integrate``. They take the integrator's own arguments, with one temperature
     per replica. Every ``exchange_interval`` steps, neighboring replicas of each
-    ladder try to swap configurations (see :func:`exchange_replicas`), alternating
-    between pairs at even and odd ladder positions. The state records in its system
-    extras the walker in each replica (:func:`replica_walker`), the steps since
-    initialization and the attempted and accepted swaps of each replica with the
-    next (:func:`exchange_acceptance`).
+    ladder try to swap configurations with the Metropolis criterion of Sugita and
+    Okamoto, plus (β_i P_i − β_j P_j)(V_i − V_j) at constant pressure, alternating
+    between pairs at even and odd ladder positions. The state's extras record the
+    walker in each replica (``state.replica_walker``), the steps since
+    initialization (``state.replica_step``) and the attempted and accepted swaps of
+    each replica with the next (:func:`exchange_acceptance`). Random numbers come
+    from ``state.rng``.
 
     Build ladders with :func:`replica_ladder`. Replicas of a ladder must share their
     atoms and Hamiltonian, including any per-system parameters of the model. A state
@@ -302,17 +277,16 @@ def parallel_tempering(
             [state.group_idx[1:] == state.group_idx[:-1], torch.zeros_like(due[:1])]
         )
         pressure = kwargs.get("external_pressure")
-        return exchange_replicas(
+        if pressure is not None:
+            pressure = torch.as_tensor(pressure, device=state.device, dtype=state.dtype)
+        return _exchange(
             state,
             _replica_temperatures(kwargs["kT"], state),
             due & has_next & (position % 2 == parity),
-            external_pressure=None if pressure is None else torch.as_tensor(pressure),
-            replica_fields=replica_fields,
+            pressure,
+            replica_fields,
         )
 
-    for wrapper, base in ((init, base_init), (step, base_step)):
-        name = f"parallel_tempering_{getattr(base, '__name__', 'integrator')}"
-        wrapper.__name__ = wrapper.__qualname__ = name
     return init, step
 
 
@@ -327,11 +301,7 @@ def _init(
     if model.md_biases:
         raise ValueError("Parallel tempering does not support history-dependent biases")
     _check_ladders(state, _replica_temperatures(kwargs["kT"], state))
-    if (
-        isinstance(state, state_cls)
-        and type(state) is state_cls
-        and WALKER in (state.system_extras)
-    ):
+    if type(state) is state_cls and WALKER in state.system_extras:
         if settings := sorted(kwargs.keys() - {"kT", "dt"}):
             raise ValueError(
                 f"A parallel tempering state continues its run with the init settings "
@@ -379,15 +349,6 @@ def replica_ladder(
     return ladder, temps.repeat(state.n_systems)
 
 
-def replica_walker(state: SimState) -> torch.Tensor:
-    """The walker in each replica, its ladder position at initialization.
-
-    Use as a ``TrajectoryReporter`` property calculator at the state cadence to
-    demultiplex the trajectories with :func:`demux_walkers`.
-    """
-    return state.system_extras[WALKER]
-
-
 def exchange_acceptance(state: SimState) -> torch.Tensor:
     """Acceptance rate of swaps between each replica and the next, NaN if never tried."""
     attempts = state.system_extras[ATTEMPTS].to(state.dtype)
@@ -401,7 +362,7 @@ def demux_walkers(values: torch.Tensor, walkers: torch.Tensor) -> torch.Tensor:
         values: Frames of each replica [n_frames, n_replicas, ...], e.g. the
             positions read from the replicas' trajectory files, stacked on dim 1
         walkers: Walker in each replica and frame [n_frames, n_replicas], as
-            recorded by :func:`replica_walker`
+            recorded from ``state.replica_walker``
 
     Returns:
         The frames of each walker [n_frames, n_walkers, ...]
@@ -415,8 +376,6 @@ def demux_walkers(values: torch.Tensor, walkers: torch.Tensor) -> torch.Tensor:
 __all__ = [
     "demux_walkers",
     "exchange_acceptance",
-    "exchange_replicas",
     "parallel_tempering",
     "replica_ladder",
-    "replica_walker",
 ]
