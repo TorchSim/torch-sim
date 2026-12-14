@@ -280,6 +280,9 @@ def test_retain_graph_and_invalid_protocol(crystal: ts.SimState, tmp_path: Path)
     with pytest.raises(ValueError, match="lambdas"):
         steer(lambdas=torch.tensor([0, 2]), trajectory=plan)
     assert not (tmp_path / "invalid.h5").is_file()
+    with pytest.raises(ValueError, match="finite and positive"):  # checked before opening
+        steer(lambdas=torch.tensor([0, 1]), trajectory=plan, timestep=-1)
+    assert not (tmp_path / "invalid.h5").is_file()
     with pytest.raises(ValueError, match="potential energy"):
         run_switching_from_einstein(
             crystal, SumModel(reference, ParticleLifeModel(sigma=4.5)), 300, frequencies=1

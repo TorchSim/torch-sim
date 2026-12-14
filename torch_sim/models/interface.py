@@ -31,6 +31,7 @@ from __future__ import annotations
 import traceback
 import warnings
 from abc import ABC, abstractmethod
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Self
 
 import torch
@@ -42,6 +43,7 @@ from torch_sim.state import _CANONICAL_MODEL_KEYS
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from torch_sim.enhanced_sampling.metadynamics import RMSDBiasModel
     from torch_sim.state import SimState
     from torch_sim.typing import MemoryScaling
 
@@ -100,6 +102,11 @@ class ModelInterface(torch.nn.Module, ABC):
     _compute_forces: bool
     # True for models with parameters or history bound to an ordered batch.
     requires_fixed_batch: bool = False
+
+    @property
+    def md_biases(self) -> tuple[RMSDBiasModel, ...]:
+        """Biases that MD seeds and advances independently of model evaluations."""
+        return ()
 
     @property
     def device(self) -> torch.device:
@@ -249,6 +256,13 @@ class SumModel(ModelInterface):
         self._compute_stress = all(m.compute_stress for m in models)
         self._compute_forces = all(m.compute_forces for m in models)
         self.requires_fixed_batch = any(model.requires_fixed_batch for model in models)
+
+    @cached_property
+    def md_biases(self) -> tuple[RMSDBiasModel, ...]:
+        """Advance a shared history only once, even in nested sums."""
+        return tuple(
+            dict.fromkeys(bias for model in self._children() for bias in model.md_biases)
+        )
 
     def _children(self) -> list[ModelInterface]:
         """Return child models with proper typing for static analysis."""

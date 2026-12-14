@@ -80,7 +80,7 @@ checkpoints you wrote yourself.
 """
 
 # %%
-# Run first 50 steps (ts.integrate closes the reporter's files when it returns)
+# Run first 50 steps (ts.integrate closes the trajectory files when it returns)
 trajectory_file_restart = f"{restart_dir}/restart_trajectory.h5"
 state_after_50 = ts.integrate(
     system=initial_state.clone(),

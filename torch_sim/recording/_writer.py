@@ -7,10 +7,11 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Generic, Literal
 
 import torch
 
+from torch_sim.recording._schedule import State_contra
 from torch_sim.state import SimState
 from torch_sim.trajectory import TorchSimTrajectory
 
@@ -26,11 +27,15 @@ _FRAME_NAMES = ("positions", "cell", "masses", "atomic_numbers", "pbc")
 
 
 @dataclass(frozen=True, slots=True)
-class Recording[State: SimState]:
-    """Reusable instructions. Files open only inside a runner or `with plan.open()`."""
+class Recording(Generic[State_contra]):  # noqa: UP046
+    """Instructions to record a run. Files open only in a runner or `plan.open()`.
+
+    A plan can drive several runs unless it holds stateful quantities, which keep
+    accumulating across runs.
+    """
 
     filenames: tuple[str, ...]
-    schedules: tuple[Schedule[State], ...]
+    schedules: tuple[Schedule[State_contra], ...]
     mode: Literal["w", "a"] = "w"
     compress_data: bool = True
     coerce_to_float32: bool = True
@@ -56,11 +61,20 @@ class Recording[State: SimState]:
                     raise ValueError(f"Property {name!r} is already scheduled")
                 names.add(name)
 
+    @property
+    def stateful(self) -> bool:
+        """Whether any scheduled quantity accumulates across calls."""
+        return any(qty.stateful for sch in self.schedules for qty in sch.quantities)
+
     @contextmanager
     def open(
         self, n_systems: int | None = None
-    ) -> Generator[_Recorder[State], None, None]:
-        """Yield a callable accepting a batch and a shared or per-system step."""
+    ) -> Generator[_Recorder[State_contra], None, None]:
+        """Yield a callable accepting a batch and a shared or per-system step.
+
+        Every file is created (or truncated in mode "w") up front, but only the files
+        of the systems in the current batch stay open.
+        """
         if self.filenames and n_systems is not None and n_systems != len(self.filenames):
             raise ValueError(f"Expected {n_systems} filenames, got {len(self.filenames)}")
         with ExitStack() as stack:
@@ -69,18 +83,10 @@ class Recording[State: SimState]:
     @property
     def last_written_steps(self) -> list[int | None]:
         """Last sample or completed step in each file, for resuming a run."""
-        return self._steps("last_written_step")
-
-    @property
-    def last_steps(self) -> list[int | None]:
-        """Last structure frame in each file."""
-        return self._steps("last_step")
-
-    def _steps(self, attr: Literal["last_written_step", "last_step"]) -> list[int | None]:
         values = []
         for filename in self.filenames:
             with TorchSimTrajectory(filename) as trajectory:
-                values.append(getattr(trajectory, attr))
+                values.append(trajectory.last_written_step)
         return values
 
     def truncate_to_step(self, step: int) -> None:
@@ -100,17 +106,17 @@ class Recording[State: SimState]:
                 trajectory.truncate_to_step(step)
 
 
-def to_file[State: SimState](
+def to_file[S: SimState](
     filenames: _Path | Sequence[_Path],
-    first: Schedule[State],
+    first: Schedule[S],
     /,
-    *others: Schedule[State],
+    *others: Schedule[S],
     mode: Literal["w", "a"] = "w",
     compress_data: bool = True,
     coerce_to_float32: bool = True,
     coerce_to_int32: bool = False,
     metadata: Mapping[str, object] | None = None,
-) -> Recording[State]:
+) -> Recording[S]:
     """Plan one HDF5 file per system, in input order.
 
     Opening the plan overwrites existing files by default. Use mode="a" to
@@ -131,65 +137,75 @@ def to_file[State: SimState](
     )
 
 
-def in_memory[State: SimState](
-    first: Schedule[State], /, *others: Schedule[State]
-) -> Recording[State]:
-    """Compute per-system results without writing files."""
+def in_memory[S: SimState](first: Schedule[S], /, *others: Schedule[S]) -> Recording[S]:
+    """Compute per-system results without writing files.
+
+    ``static`` and custom loops return the values. ``integrate`` and ``optimize``
+    discard them, so there an in-memory plan only drives stateful quantities.
+    """
     return Recording((), (first, *others))
 
 
-class _Recorder[State: SimState]:
-    """Open files and per-run state. The same schedule can drive independent runs."""
+class _Recorder(Generic[State_contra]):  # noqa: UP046
+    """Files of the systems in the current batch, opened lazily."""
 
-    def __init__(self, plan: Recording[State], stack: ExitStack) -> None:
+    def __init__(self, plan: Recording[State_contra], stack: ExitStack) -> None:
         self._plan = plan
         self._stack = stack
         self.files: list[TorchSimTrajectory] = []
-        self._indices = {idx: idx for idx in range(len(plan.filenames))}
-        self._open(plan.filenames, plan.mode)
+        self._indices: dict[int, int] = {}  # original system index -> open file
+        self._last_written: list[int | None] = []
+        for name in plan.filenames:  # create, or truncate in mode "w"
+            with self._trajectory(name, plan.mode) as trajectory:
+                self._last_written.append(trajectory.last_written_step)
 
-    def _open(self, filenames: Sequence[str], mode: Literal["w", "a"]) -> None:
+    def _trajectory(self, name: str, mode: Literal["w", "a"]) -> TorchSimTrajectory:
         plan = self._plan
-        self.files = [
-            self._stack.enter_context(
-                TorchSimTrajectory(
-                    name,
-                    mode=mode,
-                    compress_data=plan.compress_data,
-                    coerce_to_float32=plan.coerce_to_float32,
-                    coerce_to_int32=plan.coerce_to_int32,
-                    metadata=dict(plan.metadata) if plan.metadata else None,
-                )
-            )
-            for name in filenames
-        ]
+        return TorchSimTrajectory(
+            name,
+            mode=mode,
+            compress_data=plan.compress_data,
+            coerce_to_float32=plan.coerce_to_float32,
+            coerce_to_int32=plan.coerce_to_int32,
+            metadata=dict(plan.metadata) if plan.metadata else None,
+        )
+
+    def steps_at_open(self) -> list[int | None]:
+        """Last step each file held when the plan was opened."""
+        return list(self._last_written)
 
     def select(self, indices: Sequence[int]) -> None:
-        """Follow an autobatcher's active subset, reopening files only in append mode."""
-        if self.files and list(self._indices) != indices:
-            self._indices = {idx: pos for pos, idx in enumerate(indices)}
-            names = [self._plan.filenames[idx] for idx in indices]
+        """Open the files of a batch's systems in append mode, closing the others."""
+        if self._plan.filenames and list(self._indices) != list(indices):
             self._stack.close()
-            self._open(names, "a")
+            self._indices = {idx: pos for pos, idx in enumerate(indices)}
+            self.files = [
+                self._stack.enter_context(
+                    self._trajectory(self._plan.filenames[idx], "a")
+                )
+                for idx in indices
+            ]
 
-    def finish_system(self, index: int, state: State, step: int) -> None:
+    def finish_system(self, index: int, state: State_contra, step: int) -> None:
         """Flush off-grid quantities for a system retiring from an optimizer batch."""
         if state.n_systems != 1:
             raise ValueError(f"Expected a single system, got {state.n_systems}")
-        files = [self.files[self._indices[index]]] if self.files else []
+        files = [self.files[self._indices[index]]] if self._plan.filenames else []
         if files and files[0].completed_step == step:
             return  # resumed at the step limit, without taking a step
         self._record(state, [step], files, None, final=True, retiring=True)
 
     def __call__(
         self,
-        state: State,
+        state: State_contra,
         step: int | Sequence[int],
         *,
         model_outputs: Mapping[str, torch.Tensor] | None = None,
         final: bool = False,
     ) -> list[_Values]:
         """Return each system's due quantities, writing them when files are configured."""
+        if not self._indices:
+            self.select(range(state.n_systems))
         if self.files and state.n_systems != len(self.files):
             raise ValueError(f"Expected {state.n_systems} files, got {len(self.files)}")
         steps = [step] * state.n_systems if isinstance(step, int) else step
@@ -202,7 +218,7 @@ class _Recorder[State: SimState]:
 
     def _record(
         self,
-        state: State,
+        state: State_contra,
         steps: Sequence[int],
         files: list[TorchSimTrajectory],
         model_outputs: Mapping[str, torch.Tensor] | None,
@@ -217,20 +233,18 @@ class _Recorder[State: SimState]:
             # Retiring systems already ran their regular schedules at this step.
             if retiring and (not schedule.include_final or schedule.due(steps[0])):
                 continue
-            due = [
-                idx
-                for idx, step in enumerate(steps)
-                if (final and schedule.include_final) or schedule.due(step)
-            ]
-            if not due:
-                continue
-            if schedule.frame_options is not None:
+            on_grid = [idx for idx, step in enumerate(steps) if schedule.due(step)]
+            due = list(range(len(steps))) if final and schedule.include_final else on_grid
+            if schedule.frame_options is not None and due:
                 frame = schedule.frame_options, due
             for qty in schedule.quantities:
+                # stateful quantities need equal spacing, so never sample off the grid
+                if not (on_grid if qty.stateful else due):
+                    continue
                 if isinstance(qty.source, str) and model_outputs is None:
                     model_outputs = state.model_outputs
                 parts = split(qty(state, model_outputs=model_outputs), qty.scope)
-                for idx in due:
+                for idx in on_grid if qty.stateful else due:
                     values[idx][qty.name] = parts[idx]
 
         # Validate the entire batch before writing any arrays.

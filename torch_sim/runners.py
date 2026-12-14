@@ -21,7 +21,8 @@ from torch_sim.autobatching import (
     _sorted_by_index,
 )
 from torch_sim.integrators import INTEGRATOR_REGISTRY, Integrator
-from torch_sim.integrators.md import MDState, _update_from_model
+from torch_sim.integrators.bxd import _check_bxd, bxd_langevin_step
+from torch_sim.integrators.md import MDState, _check_stress, _update_from_model
 from torch_sim.integrators.npt import _check_system_shape
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
@@ -144,6 +145,7 @@ def _accepted(kwargs: dict[str, Any], func: Callable[..., Any]) -> dict[str, Any
 def _resolve_integrator(
     integrator: Integrator | tuple[Callable[..., Any], Callable[..., Any]],
     state: SimState,
+    model: ModelInterface,
     kwargs: dict[str, Any],
 ) -> tuple[Callable[..., Any], Callable[..., Any], dict[str, Any], dict[str, Any]]:
     """Look up ``ts.integrate``'s functions and split its kwargs between them.
@@ -181,9 +183,11 @@ def _resolve_integrator(
         )
 
     # a registered integrator continues a state of the type its init builds
-    resume = isinstance(integrator, Integrator) and (
-        type(state) is typing.get_type_hints(init_func)["return"]
-    )
+    resume = False
+    if isinstance(integrator, Integrator):
+        state_cls = typing.get_type_hints(init_func)["return"]
+        _check_stress(state_cls, model)
+        resume = type(state) is state_cls
     if resume and init_kwargs:
         raise ValueError(
             f"A {type(state).__name__} continues its run with the init settings it "
@@ -193,8 +197,9 @@ def _resolve_integrator(
             "SimState.from_state(state) to start a new run."
         )
     _check_required_kwargs(step_func, step_kwargs)
-    if resume:
-        return _update_from_model, step_func, init_kwargs, step_kwargs
+    # BXDE refreshes its own state to check the floor even on a zero-step run.
+    if resume and integrator != Integrator.bxd_langevin:
+        return _update_from_model, step_func, {"initial": True}, step_kwargs
     _check_required_kwargs(init_func, init_kwargs)
     return init_func, step_func, init_kwargs, step_kwargs
 
@@ -278,13 +283,28 @@ def _annotations(func: Callable[..., Any]) -> dict[str, object]:
 
 def _resumed_steps[State: SimState](record: _Recorder[State] | None) -> list[int]:
     """Resume after the latest sample across all arrays of each file."""
-    return [file.last_written_step or 0 for file in record.files] if record else []
+    return [step or 0 for step in record.steps_at_open()] if record else []
+
+
+def _check_stateful_resume(trajectory: Recording | None, initial_step: int) -> None:
+    """Reject resuming stateful quantities, whose sums are not on file."""
+    if trajectory and trajectory.stateful and initial_step > 1:
+        raise ValueError(
+            "Stateful quantities can't resume: their sums from the earlier run "
+            "are not on file"
+        )
 
 
 def _determine_initial_step_for_integrate[State: SimState](
     record: _Recorder[State] | None,
 ) -> int:
     """First step of an integration: 1, or one past the steps already on file."""
+    on_file = record.steps_at_open() if record else []
+    if None in on_file and any(step is not None for step in on_file):
+        raise ValueError(
+            "Some trajectory files are empty and others are not, so the systems "
+            "can't resume from one step"
+        )
     last_steps = _resumed_steps(record)
     if len(set(last_steps)) > 1:
         raise ValueError(
@@ -361,7 +381,7 @@ def _write_initial_state[State: SimState](
     record: _Recorder[State] | None, state: State
 ) -> None:
     """Start at step zero only for an empty batch of files."""
-    if record and all(file.last_written_step is None for file in record.files):
+    if record and all(step is None for step in record.steps_at_open()):
         record(state, 0)
 
 
@@ -390,6 +410,7 @@ def integrate(
     trajectory: Recording[MDState] | None = None,
     autobatcher: BinningAutoBatcher | bool = False,
     pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[MDState], bool] | None = None,
     **integrator_kwargs: Any,
 ) -> MDState: ...
 
@@ -406,11 +427,12 @@ def integrate[T: SimState](
     trajectory: Recording[T] | None = None,
     autobatcher: BinningAutoBatcher | bool = False,
     pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[T], bool] | None = None,
     **integrator_kwargs: Any,
 ) -> T: ...
 
 
-def integrate[T: SimState](
+def integrate[T: SimState](  # noqa: C901, PLR0915
     system: StateLike,
     model: ModelInterface,
     *,
@@ -421,6 +443,7 @@ def integrate[T: SimState](
     trajectory: Recording[T] | None = None,
     autobatcher: BinningAutoBatcher | bool = False,
     pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[T], bool] | None = None,
     **integrator_kwargs: Any,
 ) -> T:
     """Simulate a system using a model and integrator.
@@ -462,6 +485,10 @@ def integrate[T: SimState](
         autobatcher (BinningAutoBatcher | bool): Optional autobatcher to use
         pbar (bool | dict[str, Any], optional): Show a progress bar. If a dict is given,
             it's passed to `tqdm` as kwargs.
+        stop_when: Stop the whole run when this predicate returns true on the
+            initial state or after any step. Requires autobatching to be disabled.
+            For example, stop BXDE after any system places five boundaries with
+            ``lambda state: bool((state.n_floors >= 5).any())``.
         **integrator_kwargs: Settings of the integrator's init or step function
 
     Returns:
@@ -469,6 +496,12 @@ def integrate[T: SimState](
     """
     # close the trajectory files however the run ends, so a failed run can be retried
     with contextlib.ExitStack() as stack:
+        if stop_when is not None and autobatcher:
+            raise ValueError("stop_when requires autobatcher=False")
+        if trajectory and trajectory.stateful and autobatcher:
+            raise ValueError(
+                "Stateful quantities must see one fixed batch, use autobatcher=False"
+            )
         if n_steps < 0:
             raise ValueError(f"n_steps must be non-negative, got {n_steps}")
         unit_system = UnitSystem.metal
@@ -487,8 +520,10 @@ def integrate[T: SimState](
         )
 
         init_func, step_func, init_kwargs, step_kwargs = _resolve_integrator(
-            integrator, initial_state, integrator_kwargs
+            integrator, initial_state, model, integrator_kwargs
         )
+        if step_func is bxd_langevin_step:
+            _check_bxd(model, step_kwargs["window_steps"])
         dt = (
             torch.as_tensor(
                 timestep, dtype=initial_state.dtype, device=initial_state.device
@@ -522,6 +557,7 @@ def integrate[T: SimState](
             else None
         )
         initial_step = _determine_initial_step_for_integrate(record)
+        _check_stateful_resume(trajectory, initial_step)
 
         final_states: list[T] = []
 
@@ -559,8 +595,9 @@ def integrate[T: SimState](
                 "leave": False,
                 **pbar_kwargs,
             }
+            budget = 0 if stop_when is not None and stop_when(state) else n_steps
             for step in tqdm(
-                range(initial_step, initial_step + n_steps), **inner_pbar_kwargs
+                range(initial_step, initial_step + budget), **inner_pbar_kwargs
             ):
                 inputs["kT"] = batch_kT[step - initial_step]
                 state = step_func(
@@ -570,8 +607,12 @@ def integrate[T: SimState](
                     **batch_step_kwargs,
                 )
 
+                stop = stop_when is not None and stop_when(state)
                 if record:
-                    record(state, step, final=step == initial_step + n_steps - 1)
+                    last = step == initial_step + n_steps - 1
+                    record(state, step, final=stop or last)
+                if stop:
+                    break
 
             final_states.append(state)
             if tqdm_pbar:
@@ -873,6 +914,11 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             raise ValueError(
                 f"steps_between_swaps must be positive, got {steps_between_swaps}"
             )
+        if trajectory and trajectory.stateful:
+            raise ValueError(
+                "optimize retires converged systems from the batch, so it can't drive "
+                "stateful quantities"
+            )
         initial_state = ts.initialize_state(system, model.device, model.dtype)
         logger.info(
             "optimize: n_systems=%d, max_steps=%d, optimizer=%s",
@@ -939,7 +985,13 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         if resumed_steps := _resumed_steps(record):
             step += torch.tensor(resumed_steps, dtype=torch.long, device=state.device)
 
-        _write_initial_state(record, state)
+        # one system at a time, so only its file is open
+        if record and trajectory and trajectory.filenames:
+            for idx, single in enumerate(state.split()):
+                record.select([idx])
+                _write_initial_state(record, single)
+        else:
+            _write_initial_state(record, state)
 
         last_energy = None
         all_converged_states: list[T] = []
@@ -1097,6 +1149,12 @@ def static(
     """
     # close the trajectory files however the run ends, so a failed run can be retried
     with contextlib.ExitStack() as stack:
+        if trajectory and trajectory.stateful and autobatcher:
+            raise ValueError(
+                "Stateful quantities must see one fixed batch, use autobatcher=False"
+            )
+        if trajectory and not all(sch.due(0) for sch in trajectory.schedules):
+            raise ValueError("static records step 0 only, so every schedule must be due")
         state: SimState = ts.initialize_state(system, model.device, model.dtype)
         logger.info("static: n_systems=%d", state.n_systems)
         batch_iterator = _configure_batches_iterator(

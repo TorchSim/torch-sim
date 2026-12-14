@@ -106,6 +106,16 @@ class SystemExtras(StrEnum):
     EXTERNAL_H_FIELD = "external_H_field"
     MAGNETIC_SUSCEPTIBILITY = "magnetic_susceptibility"
     TOTAL_MAGNETIZATION = "total_magnetization"
+    LOG_FERMI_WALL_ENERGY = "log_fermi_wall_energy"
+    RMSD_BIAS_ENERGY = "rmsd_bias_energy"
+    RMSD_BIAS_N_REFS = "rmsd_bias_n_refs"
+    RMSD_BIAS_DEPOSITED = "rmsd_bias_deposited"
+    LOXODYNAMICS_WALL_ENERGY = "loxodynamics_wall_energy"
+    LOXODYNAMICS_CV = "loxodynamics_cv"
+    REPLICA_WALKER = "replica_walker"
+    REPLICA_STEP = "replica_step"
+    REPLICA_ATTEMPTS = "replica_exchange_attempts"
+    REPLICA_ACCEPTS = "replica_exchange_accepts"
 
 
 class BravaisType(StrEnum):

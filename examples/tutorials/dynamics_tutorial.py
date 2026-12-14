@@ -323,7 +323,7 @@ vacf_calc = VelocityAutoCorrelation(
 from torch_sim.recording import every, frames, per_system, to_file
 
 
-samples = every(correlation_dt, per_system(vacf_calc, name="vacf"), include_final=False)
+samples = every(correlation_dt, per_system(vacf_calc, name="vacf", stateful=True))
 num_steps = 100 if SMOKE_TEST else 15_000
 with to_file("vacf_example.h5", frames(every=100), samples).open() as record:
     for step in range(num_steps):

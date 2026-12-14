@@ -93,6 +93,3 @@ except ImportError as exc:
         """Placeholder that raises the Orb ImportError when used."""
 
         import_error = exc
-
-
-__all__ = ["OrbModel"]

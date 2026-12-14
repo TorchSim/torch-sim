@@ -542,7 +542,7 @@ def test_per_system_schedules(
     schedules = (
         every(2, ones, qty.center_of_mass),
         at([2, 4], qty.volume),
-        when(lambda step: step == 3, qty.model.energy),
+        when(lambda step: step == 3, qty.model.per_system("energy")),
     )
     paths = [tmp_path / "first.h5", tmp_path / "second.h5"]
     plan = to_file(paths, *schedules) if write_files else in_memory(*schedules)
@@ -563,6 +563,25 @@ def test_per_system_schedules(
         assert first.keys() == enabled | {"energy"}
         assert first["energy"].item() == 2
         assert second.keys() == enabled
+
+
+def test_recorder_opens_only_batch_files(
+    si_double_sim_state: SimState, tmp_path: Path
+) -> None:
+    """Opening a plan creates every file but keeps only the batch's files open."""
+    paths = [tmp_path / f"system_{idx}.h5" for idx in range(3)]
+    paths[1].write_bytes(b"stale")  # truncated in mode "w"
+    with to_file(paths, frames(every=1)).open(3) as record:
+        assert all(path.is_file() for path in paths)
+        assert record.files == []
+        record.select([2, 0])
+        assert [file.filename for file in record.files] == [str(paths[2]), str(paths[0])]
+        record(si_double_sim_state, 0)
+        record.select([1])
+        assert [file.filename for file in record.files] == [str(paths[1])]
+    for idx, path in enumerate(paths):
+        with TorchSimTrajectory(path) as traj:
+            assert ("positions" in traj.array_registry) == (idx != 1)
 
 
 @pytest.mark.parametrize("interval", [0, -1, True, 2.5])
@@ -637,7 +656,6 @@ def test_built_in_quantities(si_double_sim_state: SimState) -> None:
     )
     assert torch.equal(qty.max_force(md), md.energy.new_tensor([2, 2]))
     assert torch.equal(qty.potential_energy(md), md.energy)
-    assert torch.equal(qty.forces(md), md.forces)
     assert torch.equal(qty.temperature(md), md.calc_temperature())
     expected_ke = torch.stack([(2 / part.masses).sum() for part in md.split()])
     torch.testing.assert_close(
@@ -743,21 +761,21 @@ def test_property_model_consistency(
         return state.masses.sum()
 
     with in_memory(every(1, total_mass)).open() as record:
-        with pytest.raises(ValueError, match=r"Quantity 'total_mass' has shape \(1,\)"):
+        with pytest.raises(ValueError, match=r"Quantity 'total_mass' has shape \(\)"):
             record(double_state, 0)
         with pytest.raises(ValueError, match="Expected a single system, got 2"):
             record.finish_system(0, double_state, 0)
 
+    # a single system still needs its row: an unbatched vector is not one
     @per_system
     def pos_sum(state: SimState) -> torch.Tensor:
         return state.positions.sum(dim=0)
 
-    assert si_sim_state.n_atoms != 3
-    with to_file(tmp_path / "single_vector.hdf5", every(1, pos_sum)).open() as record:
+    with (
+        in_memory(every(1, pos_sum)).open() as record,
+        pytest.raises(ValueError, match=r"Quantity 'pos_sum' has shape \(3,\)"),
+    ):
         record(si_sim_state, 0)
-        stored = record.files[0].get_array("pos_sum")
-    expected = si_sim_state.positions.sum(dim=0).cpu().numpy()
-    np.testing.assert_allclose(stored, expected[None], rtol=1e-6, atol=0)
 
 
 def test_recording_mixed_pbc_batch(
@@ -1008,7 +1026,10 @@ def test_truncate_recording(integrated_plan: Recording[MDState]) -> None:
     with pytest.raises(ValueError, match=r"Step must be greater than 0\. Got step=-2"):
         plan.truncate_to_step(-2)
     plan.truncate_to_step(3)
-    assert plan.last_written_steps == plan.last_steps == [3, 3]
+    assert plan.last_written_steps == [3, 3]
+    for filename in plan.filenames:  # frames are truncated too
+        with TorchSimTrajectory(filename) as traj:
+            assert traj.last_step == 3
 
 
 def test_integrate_uneven_trajectory_append(

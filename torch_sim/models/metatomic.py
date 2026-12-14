@@ -15,6 +15,3 @@ except ImportError as exc:
         """Placeholder that raises the metatomic-torchsim ImportError when used."""
 
         import_error = exc
-
-
-__all__ = ["MetatomicModel"]

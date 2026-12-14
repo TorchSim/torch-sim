@@ -36,7 +36,6 @@ from torch_sim.integrators.md import (
     nose_hoover_chain_half_step,
     nose_hoover_chain_init,
     nose_hoover_chain_update_masses,
-    sample_momenta,
 )
 from torch_sim.integrators.nvt import _vrescale_update
 from torch_sim.models.interface import ModelInterface
@@ -875,7 +874,6 @@ def npt_nose_hoover_isotropic_init(
         100 * dt_tensor if b_tau is None else b_tau, device=device, dtype=dtype
     )
     n_systems = state.n_systems
-    momenta = sample_momenta(state, kT_tensor, NPTNoseHooverIsotropicState, momenta)
     barostat_dof = torch.ones(n_systems, device=device, dtype=dtype)  # the cell
 
     barostat = nose_hoover_chain_init(barostat_dof, kT_tensor, b_tau_tensor, chain_length)
@@ -894,21 +892,18 @@ def npt_nose_hoover_isotropic_init(
             "cell_momentum": torch.zeros(n_systems, 1, device=device, dtype=dtype),
         }
 
-    model_output = model(state)
     _warn_if_constrained(state, "NPT Nosé Hoover")
-    npt_state = NPTNoseHooverIsotropicState.from_state(
+    return _init_md_state(
+        NPTNoseHooverIsotropicState,
         state,
+        model,
+        kT_tensor,
         momenta=momenta,
-        energy=model_output["energy"],
-        forces=model_output["forces"],
-        stress=model_output["stress"],
         cell_mass=_npt_nose_hoover_isotropic_cell_mass(state, kT_tensor, b_tau_tensor),
         barostat=barostat,
         thermostat=thermostat,
         **cell_fields,
     )
-    npt_state.store_model_extras(model_output)
-    return npt_state
 
 
 @dcite("10.1080/00268979600100761")

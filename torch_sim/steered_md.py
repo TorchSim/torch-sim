@@ -13,7 +13,11 @@ from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.models.pair_potential import PairForcesModel
 from torch_sim.optimizers.state import OptimState
 from torch_sim.recording import Recording
-from torch_sim.runners import _determine_initial_step_for_integrate, _write_initial_state
+from torch_sim.runners import (
+    _check_stateful_resume,
+    _determine_initial_step_for_integrate,
+    _write_initial_state,
+)
 from torch_sim.state import SimState, detach_state_graph
 from torch_sim.units import MetalUnits
 
@@ -197,9 +201,11 @@ def run_steered_md(
         raise ValueError("gamma must be nonnegative and finite")
     initial = _sampling_state(system, model_a)
     path = _coupling_grid(initial, lambdas)
+    # validate before opening, so invalid input leaves existing files untouched
+    dt, thermal = _langevin_units(initial, temperature, timestep)
     with trajectory.open(initial.n_systems) if trajectory else nullcontext() as record:
         first_step = _determine_initial_step_for_integrate(record)
-        dt, thermal = _langevin_units(initial, temperature, timestep)
+        _check_stateful_resume(trajectory, first_step)
         friction = None if gamma is None else dt.new_tensor(gamma / MetalUnits.time)
         model = _MixedModel(model_a, model_b, path[:, 0])
         state = nvt_langevin_init(initial, model, kT=thermal)

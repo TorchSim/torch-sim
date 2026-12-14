@@ -152,15 +152,15 @@ with ts.TorchSimTrajectory("md.h5") as traj:
 
 # %% [markdown]
 """
-`every` uses absolute step numbers starting at zero. The runners also save the final sample even when it falls between intervals. For a strict grid, as needed by a correlation function, pass `include_final=False` to `every`. Use `at([0, 10, 25], qty.volume)` to select exact steps or `when(predicate, qty.volume)` for a custom rule.
+`every` uses absolute step numbers starting at zero. The runners also save the final sample even when it falls between intervals; pass `include_final=False` to `every` for a strict grid. Quantities marked `stateful=True`, such as a correlation function, always stay on their grid. Use `at([0, 10, 25], qty.volume)` to select exact steps or `when(predicate, qty.volume)` for a custom rule.
 
 To continue from a saved simulation state, pass `mode="a"` to `to_file`. The [restart tutorial](./reproducible_restart_tutorial.ipynb) shows how to preserve the random number generator as well.
 
 ## Custom quantities and raw predictions
 
-Type `qty.` in your editor to discover built-in quantities. They are also callable directly. `qty.forces` reads forces from the state, while `qty.model.forces` reads the model's original prediction before constraints. Model quantities reuse the current evaluation and raise if the model did not return the requested tensor.
+Type `qty.` in your editor to discover built-in quantities. They are also callable directly. `qty.model.forces` reads the model's original prediction, before constraints or cell filters project it. Model quantities reuse the current evaluation and raise if the model did not return the requested tensor.
 
-Custom functions run once on the batch. Specify the leading dimension with `per_system` or `per_atom`. The function name becomes the dataset name. Use `per_system(calculator, name="vacf")` for callable objects without a function name. Schedules retain the calculator you supply, so create a fresh calculator for independent correlation windows.
+Custom functions run once on the batch. Specify the leading dimension with `per_system` or `per_atom`. The function name becomes the dataset name. Use `per_system(calculator, name="vacf", stateful=True)` for a calculator that accumulates across calls. Runners reject stateful quantities when they would split, reorder or resume the batch, and a plan holding one keeps accumulating across runs, so create a fresh calculator for each run.
 """
 
 
@@ -189,7 +189,7 @@ Use `plan.open()` to manage files in your own loop. The callable returns one dic
 
 # %%
 samples = every(5, speed, volume_per_atom)
-predictions = at([0, 10], qty.model.energy)
+predictions = at([0, 10], qty.model.forces)
 with to_file("custom.h5", structures, samples, predictions).open() as record:
     dt = torch.tensor(
         0.001 * ts.units.MetalUnits.time, device=final.device, dtype=final.dtype
@@ -209,4 +209,4 @@ For manually evaluated states, supply predictions explicitly. Use `qty.model.per
 outputs = lj_model(state)
 with in_memory(predictions).open() as record:
     values = record(state, 0, model_outputs=outputs)
-    print(values[0][qty.model.energy.name])
+    print(values[0][qty.model.forces.name].shape)

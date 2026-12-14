@@ -14,7 +14,6 @@ def per_system(key: str, *, name: str | None = None) -> _Quantity[_SimState]:
     return _Quantity(key if name is None else name, "system", key)
 
 
-energy = per_system("energy")
 stress = per_system("stress")
 forces = per_atom("forces")
 energies = per_atom("energies")

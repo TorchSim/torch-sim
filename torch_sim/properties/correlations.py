@@ -367,7 +367,7 @@ class VelocityAutoCorrelation(_WindowedAutoCorrelation):
             use_running_average=True,
         )
 
-        samples = every(10, per_system(vacf_calc, name="vacf"), include_final=False)
+        samples = every(10, per_system(vacf_calc, name="vacf", stateful=True))
         trajectory = to_file("simulation_vacf.h5", samples)
     """
 
@@ -452,7 +452,7 @@ class HeatFluxAutoCorrelation(_WindowedAutoCorrelation):
             model=model,
         )
 
-        samples = every(10, per_system(hfacf_calc, name="hfacf"), include_final=False)
+        samples = every(10, per_system(hfacf_calc, name="hfacf", stateful=True))
         trajectory = to_file("simulation_hfacf.h5", samples)
     """
 

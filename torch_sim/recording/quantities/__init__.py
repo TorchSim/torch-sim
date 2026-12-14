@@ -63,18 +63,19 @@ def volume(state: SimState) -> torch.Tensor:
 
 
 @_schedule.per_system
-def max_force(state: MDState | OptimState) -> torch.Tensor:
-    """Largest force norm per system in eV/Å."""
-    return _physics.system_wise_max_force(state)
+def max_force(state: MDState | OptimState | StaticState) -> torch.Tensor:
+    """Largest norm per system in eV/Å of the forces used for stepping.
+
+    These include constraint and cell-filter projections. Record the raw prediction
+    with ``quantities.model.forces``.
+    """
+    norms = state.forces.norm(dim=1)
+    return norms.new_zeros(state.n_systems).scatter_reduce(
+        0, state.system_idx, norms, reduce="amax"
+    )
 
 
 @_schedule.per_atom
 def velocities(state: MDState) -> torch.Tensor:
     """Atomic velocities in Å per internal time unit."""
     return state.velocities
-
-
-@_schedule.per_atom
-def forces(state: MDState | OptimState | StaticState) -> torch.Tensor:
-    """Forces used for stepping in eV/Å, including constraint projections."""
-    return state.forces
