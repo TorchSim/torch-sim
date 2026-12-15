@@ -13,11 +13,7 @@ from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.models.pair_potential import PairForcesModel
 from torch_sim.optimizers.state import OptimState
 from torch_sim.recording import Recording
-from torch_sim.runners import (
-    _check_stateful_resume,
-    _determine_initial_step_for_integrate,
-    _write_initial_state,
-)
+from torch_sim.runners import _determine_initial_step_for_integrate, _write_initial_state
 from torch_sim.state import SimState, detach_state_graph
 from torch_sim.units import MetalUnits
 
@@ -207,7 +203,6 @@ def run_steered_md(
         if record is not None:
             record.check_resumable()
         first_step = _determine_initial_step_for_integrate(record)
-        _check_stateful_resume(trajectory, first_step)
         friction = None if gamma is None else dt.new_tensor(gamma / MetalUnits.time)
         model = _MixedModel(model_a, model_b, path[:, 0])
         state = nvt_langevin_init(initial, model, kT=thermal)

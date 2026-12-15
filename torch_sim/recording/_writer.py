@@ -199,24 +199,24 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
     def __init__(
         self, plan: Recording[State_contra], stack: ExitStack, *, keep: bool = False
     ) -> None:
-        self._plan = plan
+        self.plan = plan
         self._stack = stack
         self._keep = keep
         # original system index -> quantity name -> steps and values
         self.samples: dict[int, dict[str, tuple[list[int], list[torch.Tensor]]]] = {}
         self.files: list[TorchSimTrajectory] = []
         self._indices: dict[int, int] = {}  # original system index -> batch position
-        self._last_written: list[int | None] = []
+        self.steps_at_open: list[int | None] = []  # last step each file held
         self._interrupted: dict[str, int] = {}  # file -> last frame, before other samples
         for name in plan.filenames:  # create, or truncate in mode "w"
             with self._trajectory(name, plan.mode) as trajectory:
                 last, frame = trajectory.last_written_step, trajectory.last_step
                 if frame is not None and last not in {frame, trajectory.completed_step}:
                     self._interrupted[name] = frame
-                self._last_written.append(last)
+                self.steps_at_open.append(last)
 
     def _trajectory(self, name: str, mode: Literal["w", "a"]) -> TorchSimTrajectory:
-        plan = self._plan
+        plan = self.plan
         return TorchSimTrajectory(
             name,
             mode=mode,
@@ -225,10 +225,6 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
             coerce_to_int32=plan.coerce_to_int32,
             metadata=dict(plan.metadata) if plan.metadata else None,
         )
-
-    def steps_at_open(self) -> list[int | None]:
-        """Last step each file held when the plan was opened."""
-        return list(self._last_written)
 
     def check_resumable(self) -> None:
         """Reject files of interrupted runs that hold samples past their last frame.
@@ -254,19 +250,17 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
         if list(self._indices) != list(indices):
             self._stack.close()
             self._indices = {idx: pos for pos, idx in enumerate(indices)}
-            if self._plan.filenames:
+            if self.plan.filenames:
                 self.files = [
                     self._stack.enter_context(
-                        self._trajectory(self._plan.filenames[idx], "a")
+                        self._trajectory(self.plan.filenames[idx], "a")
                     )
                     for idx in indices
                 ]
 
     def finish_system(self, index: int, state: State_contra, step: int) -> None:
         """Flush off-grid quantities for a system retiring from an optimizer batch."""
-        if state.n_systems != 1:
-            raise ValueError(f"Expected a single system, got {state.n_systems}")
-        files = [self.files[self._indices[index]]] if self._plan.filenames else []
+        files = [self.files[self._indices[index]]] if self.plan.filenames else []
         if files and files[0].completed_step == step:
             return  # resumed at the step limit, without taking a step
         self._record(state, [step], [index], files, None, final=True, retiring=True)
@@ -309,7 +303,7 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
         values: list[_Values] = [{} for _ in steps]
         split = _splitter(state)
         frame = None
-        for schedule in self._plan.schedules:
+        for schedule in self.plan.schedules:
             # Retiring systems already ran their regular schedules at this step.
             if retiring and (not schedule.include_final or schedule.due(steps[0])):
                 continue

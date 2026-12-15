@@ -51,6 +51,11 @@ if TYPE_CHECKING:
     from torch_sim.models.interface import ModelInterface  # noqa: TC004
 
 
+run_nve = functools.partial(
+    ts.integrate, integrator=ts.Integrator.nve, temperature=10, timestep=0.001
+)
+
+
 def ke_recording(filenames: list[Path]) -> Recording[MDState]:
     """Record each frame and its kinetic energy in one file per system."""
     return to_file(filenames, frames(every=1), every(1, qty.kinetic_energy))
@@ -1596,13 +1601,7 @@ def test_stateful_quantities(
 
     stateful = per_system(counter("stateful"), name="stateful", stateful=True)
     plain = per_system(counter("plain"), name="plain")
-    md = functools.partial(
-        ts.integrate,
-        model=lj_model,
-        integrator=ts.Integrator.nve,
-        temperature=100,
-        timestep=0.001,
-    )
+    md = functools.partial(run_nve, model=lj_model)
     md(ar_double_sim_state, n_steps=15, trajectory=in_memory(every(10, stateful, plain)))
     # the final step 15 is off the grid: only the plain quantity samples it
     assert batches == {"stateful": [2, 2], "plain": [2, 2, 2]}
@@ -1678,13 +1677,7 @@ def test_integrate_rejects_inconsistent_files(
 ) -> None:
     """Resuming needs every file at the same last step, none of them empty."""
     files = [tmp_path / "first.h5", tmp_path / "second.h5"]
-    md = functools.partial(
-        ts.integrate,
-        model=lj_model,
-        integrator=ts.Integrator.nve,
-        temperature=100,
-        timestep=0.001,
-    )
+    md = functools.partial(run_nve, model=lj_model)
     md(ar_double_sim_state, n_steps=2, trajectory=to_file(files, frames(every=1)))
     with TorchSimTrajectory(files[1], mode="a") as traj:
         traj.truncate_to_step(1)
@@ -1708,42 +1701,26 @@ def test_resume_rejects_interrupted_run(
     schedules = frames(every=2), every(1, qty.volume)
     resume = to_file(path, *schedules, mode="a")
 
-    def run(state: SimState) -> None:
-        if runner == "integrate":
-            ts.integrate(
-                state,
-                lj_model,
-                integrator=ts.Integrator.nve,
-                n_steps=2,
-                temperature=10,
-                timestep=0.001,
-                trajectory=resume,
-            )
-        elif runner == "optimize":
-            fire = ts.Optimizer.fire
-            ts.optimize(state, lj_model, optimizer=fire, trajectory=resume, max_steps=4)
-        else:
-            lambdas = torch.linspace(0, 1, 3)
-            run_steered_md(
-                state,
-                lj_model,
-                lj_model,
-                lambdas=lambdas,
-                temperature=10,
-                trajectory=resume,
-            )
-
+    steered = {"model_b": lj_model, "lambdas": torch.linspace(0, 1, 3)}
+    runs: dict[str, Callable[..., object]] = {
+        "integrate": functools.partial(run_nve, n_steps=2),
+        "optimize": functools.partial(
+            ts.optimize, optimizer=ts.Optimizer.fire, max_steps=4
+        ),
+        "steered_md": functools.partial(run_steered_md, temperature=10, **steered),
+    }
+    run = functools.partial(runs[runner], trajectory=resume)
     for n_steps, match in ((2, "Start over"), (4, r"truncate_to_step\(2\)")):
         with to_file(path, *schedules).open() as record:  # dies without final=True
             for step in range(n_steps):
                 record(ar_supercell_sim_state, step)
         with pytest.raises(ValueError, match=match):
-            run(ar_supercell_sim_state)
+            run(ar_supercell_sim_state, lj_model)
     with TorchSimTrajectory(path, mode="a") as traj:
         assert traj.get_steps("volume").tolist() == [0, 1, 2, 3]  # left untouched
         traj.truncate_to_step(2)
         last_frame = traj.get_state(-1)
-    run(last_frame)
+    run(last_frame, lj_model)
     with TorchSimTrajectory(path) as traj:
         assert traj.get_steps("positions")[:2].tolist() == [0, 2]
         assert traj.get_steps("volume")[:4].tolist() == [0, 1, 2, 3]
@@ -1756,15 +1733,8 @@ def test_resume_accepts_finished_run_without_final_frame(
     path = tmp_path / "uniform.h5"
     state: SimState = ar_supercell_sim_state
     for mode in ("w", "a"):
-        state = ts.integrate(
-            state,
-            lj_model,
-            integrator=ts.Integrator.nve,
-            n_steps=3,
-            temperature=10,
-            timestep=0.001,
-            trajectory=to_file(path, frames(every=2, include_final=False), mode=mode),
-        )
+        plan = to_file(path, frames(every=2, include_final=False), mode=mode)
+        state = run_nve(state, lj_model, n_steps=3, trajectory=plan)
     with TorchSimTrajectory(path) as traj:
         assert traj.get_steps("positions").tolist() == [0, 2, 4, 6]
 
@@ -1853,45 +1823,29 @@ def test_in_memory_results_match_files(
     cells = [ar_atoms, ar_atoms.repeat((2, 1, 1)), ar_atoms.copy()]
     for seed, atoms in enumerate(cells):
         atoms.rattle(0.05 * (seed + 1), seed=seed)
-    schedules = (
-        every(2, qty.potential_energy, qty.model.forces),
-        at([1], qty.volume, include_final=True),
-    )
-    if runner == "static":
-        schedules = schedules[:1]
+    sizes: dict[str, Any] = {
+        "model": lj_model,
+        "max_memory_scaler": len(cells[1]),
+        "memory_scales_with": "n_atoms",
+    }
+    binning, in_flight = BinningAutoBatcher(**sizes), InFlightAutoBatcher(**sizes)
+    fire = ts.Optimizer.fire
+    runs: dict[str, Callable[..., object]] = {
+        "integrate": functools.partial(run_nve, n_steps=5, autobatcher=binning),
+        "optimize": functools.partial(
+            ts.optimize, optimizer=fire, max_steps=7, autobatcher=in_flight
+        ),
+        "static": functools.partial(ts.static, autobatcher=binning),
+    }
+    schedules = [every(2, qty.potential_energy, qty.model.forces)]
+    if runner != "static":  # which records step 0 only
+        schedules.append(at([1], qty.volume, include_final=True))
     files = [tmp_path / f"{idx}.h5" for idx in range(len(cells))]
     log = in_memory(*schedules)
     for plan in (to_file(files, *schedules, coerce_to_float32=False), log):
         state = ts.initialize_state(cells, DEVICE, DTYPE)
         state.rng = 0
-        sizes: dict[str, Any] = {
-            "model": lj_model,
-            "max_memory_scaler": len(cells[1]),
-            "memory_scales_with": "n_atoms",
-        }
-        if runner == "optimize":
-            ts.optimize(
-                state,
-                lj_model,
-                optimizer=ts.Optimizer.fire,
-                max_steps=7,
-                trajectory=plan,
-                autobatcher=InFlightAutoBatcher(**sizes),
-            )
-        elif runner == "integrate":
-            ts.integrate(
-                state,
-                lj_model,
-                integrator=ts.Integrator.nve,
-                n_steps=5,
-                temperature=50,
-                timestep=0.002,
-                trajectory=plan,
-                autobatcher=BinningAutoBatcher(**sizes),
-            )
-        else:
-            batcher = BinningAutoBatcher(**sizes)
-            ts.static(state, lj_model, trajectory=plan, autobatcher=batcher)
+        runs[runner](state, lj_model, trajectory=plan)
     assert len(log.results) == len(files)
     for file, result in zip(files, log.results, strict=True):
         with TorchSimTrajectory(file) as traj:

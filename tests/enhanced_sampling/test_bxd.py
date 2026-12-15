@@ -230,7 +230,7 @@ def test_bxd_keeps_moving_at_a_floor() -> None:
     recording = in_memory(every(1, per_system(positions)))
     final = _bxd(state, model, n_steps=1500, window_steps=10, trajectory=recording)
     path = torch.cat([system["positions"].values for system in recording.results], dim=1)
-    assert len(path) == 1501
+    assert path.shape == (1501, 3, 27)  # steps, systems, coordinates
     repeated = (path[1:] == path[:-1]).all(dim=-1)
     for column in repeated.T.tolist():
         assert max(sum(group) for _, group in groupby(column)) < 100

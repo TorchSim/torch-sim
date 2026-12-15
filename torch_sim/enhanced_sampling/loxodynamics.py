@@ -30,11 +30,7 @@ from torch_sim.enhanced_sampling.skewencoder import (
 from torch_sim.integrators.md import MDState, _detach_md_state
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.interface import ModelInterface, SumModel
-from torch_sim.runners import (
-    _check_stateful_resume,
-    _determine_initial_step_for_integrate,
-    _unit_kwargs,
-)
+from torch_sim.runners import _determine_initial_step_for_integrate, _unit_kwargs
 from torch_sim.typing import SystemExtras
 from torch_sim.units import UnitSystem
 
@@ -608,9 +604,8 @@ def _run(  # noqa: C901, PLR0915
         )
         if record is not None:
             first_step = _determine_initial_step_for_integrate(record)
-            _check_stateful_resume(trajectory, first_step)
             if previous is None and any(
-                last is not None for last in record.steps_at_open()
+                last is not None for last in record.steps_at_open
             ):
                 raise ValueError("Nonempty trajectory. Use result.resume() to append.")
             if first_step > step + 1:

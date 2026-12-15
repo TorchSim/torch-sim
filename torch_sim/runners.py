@@ -289,41 +289,31 @@ def _annotations(func: Callable[..., Any]) -> dict[str, object]:
     return hints
 
 
-def _resumed_steps[State: SimState](record: _Recorder[State] | None) -> list[int]:
-    """Resume after the latest sample across all arrays of each file."""
-    return [step or 0 for step in record.steps_at_open()] if record else []
-
-
-def _check_stateful_resume(trajectory: Recording | None, initial_step: int) -> None:
-    """Reject resuming stateful quantities, whose sums are not on file."""
-    if trajectory and trajectory.stateful and initial_step > 1:
-        raise ValueError(
-            "Stateful quantities can't resume: their sums from the earlier run "
-            "are not on file"
-        )
-
-
 def _determine_initial_step_for_integrate[State: SimState](
     record: _Recorder[State] | None,
 ) -> int:
     """First step of an integration: 1, or one past the steps already on file."""
-    on_file = record.steps_at_open() if record else []
-    if None in on_file and any(step is not None for step in on_file):
+    last_steps = set(record.steps_at_open) if record else set()
+    if None in last_steps and len(last_steps) > 1:
         raise ValueError(
             "Some trajectory files are empty and others are not, so the systems "
             "can't resume from one step"
         )
-    last_steps = _resumed_steps(record)
-    if len(set(last_steps)) > 1:
+    if len(last_steps) > 1:
         raise ValueError(
-            f"Trajectory files have different last steps: {set(last_steps)}. "
+            f"Trajectory files have different last steps: {last_steps}. "
             "Cannot resume integration from inconsistent states. "
             "You can truncate the trajectories to the same step using:\n\n"
             "    trajectory.truncate_to_step(min(trajectory.last_written_steps))\n\n"
             "before calling integrate again."
         )
-    last_step = last_steps[0] if last_steps else 0
-    if last_step > 0:
+    last_step = next(iter(last_steps), None) or 0
+    if record and last_step:
+        if record.plan.stateful:
+            raise ValueError(
+                "Stateful quantities can't resume: their sums from the earlier run "
+                "are not on file"
+            )
         logger.info(
             "Detected existing trajectory with last step %s. Resuming integration "
             "from step %s.",
@@ -389,7 +379,7 @@ def _write_initial_state[State: SimState](
     record: _Recorder[State] | None, state: State
 ) -> None:
     """Start at step zero only for an empty batch of files."""
-    if record and all(step is None for step in record.steps_at_open()):
+    if record and all(step is None for step in record.steps_at_open):
         record(state, 0)
 
 
@@ -708,7 +698,6 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         if record:
             record.check_resumable()
         initial_step = _determine_initial_step_for_integrate(record)
-        _check_stateful_resume(trajectory, initial_step)
 
         final_states: list[T] = []
 
@@ -1298,20 +1287,16 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             stack.enter_context(trajectory.open(state.n_systems)) if trajectory else None
         )
 
-        if record:
-            record.check_resumable()
         # Per-system next step, continuing the steps already on file when resuming
         step = torch.ones(state.n_systems, dtype=torch.long, device=state.device)
-        if resumed_steps := _resumed_steps(record):
-            step += torch.tensor(resumed_steps, dtype=torch.long, device=state.device)
-
-        # one system at a time, so only its file is open
-        if record and trajectory and trajectory.filenames:
+        if record:
+            record.check_resumable()
+            if record.steps_at_open:
+                step += step.new_tensor([last or 0 for last in record.steps_at_open])
+            # one system at a time, so only its file is open
             for idx, single in enumerate(state.split()):
                 record.select([idx])
                 _write_initial_state(record, single)
-        else:
-            _write_initial_state(record, state)
 
         last_energy = None
         all_converged_states: list[T] = []
