@@ -356,3 +356,68 @@ plt.axhline(y=0, color="k", linestyle="--", alpha=0.3)
 plt.grid(visible=True, alpha=0.3)
 plt.tight_layout()
 plt.show()
+
+# %% [markdown]
+"""
+## Structure and Diffusion of Liquid Argon
+
+Melt argon at liquid density and 150 K, then save a frame every 10 steps of an NVE run, as a thermostat's friction would slow diffusion. `include_final=False` keeps the frames equally spaced, which the mean squared displacement (MSD) needs.
+"""
+
+# %%
+from torch_sim.properties.diffusion import msd_from_trajectory
+from torch_sim.properties.structure import (
+    radial_distribution_function,
+    static_structure_factor,
+)
+
+
+liquid = ts.io.atoms_to_state(
+    bulk("Ar", "fcc", a=5.8, cubic=True).repeat(3), device=device, dtype=vacf_dtype
+)
+save_frames = to_file("liquid_ar.h5", frames(every=10, include_final=False))
+for integrator, n_steps, trajectory in (
+    (ts.Integrator.nvt_langevin, 2_500, None),
+    (ts.Integrator.nve, 5_000, save_frames),
+):
+    liquid = ts.integrate(
+        liquid,
+        vacf_lj_model,
+        integrator=integrator,
+        n_steps=100 if SMOKE_TEST else n_steps,
+        temperature=150,
+        timestep=0.004,  # ps
+        trajectory=trajectory,
+    )
+
+# %% [markdown]
+"""
+The radial distribution function g(r) and static structure factor S(q) treat each frame as one system of a batch, so averaging over systems averages over time. The diffusion coefficient is a sixth of the MSD's slope after the ballistic regime.
+"""
+
+# %%
+with ts.TorchSimTrajectory("liquid_ar.h5") as traj:
+    n_frames = len(traj)
+    max_lag = min(100, n_frames - 1)
+    msd = msd_from_trajectory(traj, max_lag=max_lag).mean(dim=0)  # over atoms
+    states = [traj.get_state(idx, device=device) for idx in range(n_frames)]
+batch = ts.concatenate_states(states)
+rdf = radial_distribution_function(batch, r_max=8, n_bins=80)
+sq = static_structure_factor(batch, q_max=4, n_bins=40)
+
+times = 10 * 0.004 * np.arange(max_lag + 1)  # ps
+fit = slice(max_lag // 2, None)
+diffusion = np.polyfit(times[fit], msd[fit], 1)[0] / 6
+print(f"First peak of g(r) at {rdf.r[rdf.g.mean(dim=0).argmax()]:.2f} Å")
+print(f"Diffusion coefficient: {diffusion * 1e-4:.2e} cm²/s")
+
+fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+for ax, x, y, labels in (
+    (axes[0], rdf.r.cpu(), rdf.g.mean(dim=0).cpu(), ("r (Å)", "g(r)")),
+    (axes[1], sq.q.cpu(), sq.s.mean(dim=0).cpu(), ("q (1/Å)", "S(q)")),
+    (axes[2], times, msd, ("t (ps)", "MSD (Å²)")),
+):
+    ax.plot(x, y)
+    ax.set(xlabel=labels[0], ylabel=labels[1])
+plt.tight_layout()
+plt.show()

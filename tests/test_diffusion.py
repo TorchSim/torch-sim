@@ -1,0 +1,79 @@
+"""Tests for mean squared displacements."""
+
+from pathlib import Path
+
+import pytest
+import torch
+
+import torch_sim as ts
+from tests.conftest import DTYPE
+from torch_sim.properties import diffusion
+from torch_sim.properties.diffusion import mean_squared_displacement, msd_from_trajectory
+
+
+# non-symmetric triclinic cell, lattice vectors as columns (SimState convention)
+CELL = torch.tensor([[8.0, 1.5, -0.7], [0.0, 7.5, 1.1], [0.0, 0.0, 9.0]], dtype=DTYPE)
+
+
+@pytest.mark.parametrize(
+    ("cell_noise", "pbc"),
+    [(0.0, [True] * 3), (0.03, [True] * 3), (0.0, [True, True, False])],
+    ids=["fixed_cell", "npt_cell", "slab"],
+)
+def test_msd_from_trajectory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cell_noise: float, pbc: list[bool]
+) -> None:
+    """MSDs of wrapped frames match a direct sum over the origins of unwrapped paths.
+
+    Each step strains the wrapped positions x and the cell by a random A, as a barostat
+    does, and moves the atoms by v. The unwrapped path moves by (A - I) x + v. The slab
+    has no third lattice vector, as ASE builds them.
+    """
+    monkeypatch.setattr(diffusion, "_ATOM_FRAMES_PER_CHUNK", 200)  # a few atoms
+    n_atoms, max_lag = 10, 30
+    gen = torch.Generator().manual_seed(0)
+    velocities = 0.3 * torch.randn(n_atoms, 3, generator=gen, dtype=DTYPE)
+    cell, wrapped = CELL, torch.rand(n_atoms, 3, generator=gen, dtype=DTYPE) @ CELL.T
+    path = [wrapped]
+    filename = tmp_path / "msd.h5"
+    with ts.TorchSimTrajectory(filename, mode="w", coerce_to_float32=False) as traj:
+        for frame in range(80):
+            state = ts.SimState(
+                positions=wrapped,
+                masses=torch.ones(n_atoms, dtype=DTYPE),
+                cell=(cell * torch.tensor(pbc))[None],
+                pbc=pbc,
+                atomic_numbers=torch.ones(n_atoms, dtype=torch.int),
+            )
+            # a final frame off the grid, as ts.integrate writes
+            step = 2 * frame - (frame == 79)
+            traj.write_state(state, step, variable_cell=cell_noise > 0)
+            noise = cell_noise * torch.randn(3, 3, generator=gen, dtype=DTYPE)
+            strain = torch.eye(3, dtype=DTYPE) + noise
+            moved = wrapped @ strain.T + velocities
+            path.append(path[-1] + moved - wrapped)
+            cell = strain @ cell
+            images = torch.linalg.solve(cell, moved.T).floor().T * torch.tensor(pbc)
+            wrapped = moved - images @ cell.T
+    unwrapped = torch.stack(path[:-1])
+    assert (unwrapped[-1] - unwrapped[0]).abs().max() > 10  # atoms cross the cell
+
+    with ts.TorchSimTrajectory(filename) as traj:
+        with pytest.raises(ValueError, match=r"got intervals of \[1, 2\] steps"):
+            msd_from_trajectory(traj)
+        with pytest.raises(ValueError, match=r"max_lag must be in \[0, 78\], got 79"):
+            msd_from_trajectory(traj, max_lag=79, frames=slice(None, -1))
+        # a varying cell is unwrapped frame by frame, so skipping frames changes the path
+        for frames in (slice(None, -1), slice(5, -1, 1 if cell_noise else 2)):
+            actual = msd_from_trajectory(traj, max_lag=max_lag, frames=frames)
+            assert (actual >= 0).all()  # no round-off below zero at zero lag
+            selected = unwrapped[frames]
+            # positions far from the origin lose no accuracy
+            far = mean_squared_displacement(selected + 1e4, max_lag)
+            torch.testing.assert_close(far, actual, rtol=1e-10, atol=1e-9)
+            for lag in range(max_lag + 1):
+                steps = selected[lag:] - selected[: len(selected) - lag]
+                expected = steps.square().sum(dim=-1).mean(dim=0)
+                torch.testing.assert_close(
+                    actual[:, lag], expected, rtol=1e-10, atol=1e-9
+                )

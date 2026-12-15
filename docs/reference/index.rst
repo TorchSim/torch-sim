@@ -14,6 +14,8 @@ Overview of the TorchSim API.
 
     autobatching
     properties.correlations
+    properties.diffusion
+    properties.structure
     elastic
     enhanced_sampling
     io
