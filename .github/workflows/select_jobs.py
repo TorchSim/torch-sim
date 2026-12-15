@@ -11,8 +11,7 @@ import re
 import sys
 
 
-# test-model matrix entries: (extra name in pyproject, test file); test.yml excludes
-# some by these exact values
+# test-model matrix entries: (extra name in pyproject, test file)
 MODEL_TESTS = (
     ("fairchem", "tests/models/test_fairchem.py"),
     ("mace", "tests/models/test_mace.py"),

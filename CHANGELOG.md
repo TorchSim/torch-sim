@@ -1,6 +1,85 @@
 <!-- markdownlint-disable -->
 # Changelog
 
+## v0.8.0
+
+This release removes the PyTables dependency and with it the critical vulnerability CVE-2026-134019. It adds typed trajectory recording, parallel tempering, metadynamics, crystal free energies, structure and diffusion analysis, and Nosé-Hoover NPT for anisotropic and triclinic cells. It also contains many breaking changes: `TrajectoryReporter` is replaced by recording plans, optimizer settings move to the init functions, and `integrate` and `optimize` no longer take `init_kwargs`. See Breaking Changes below for migration notes.
+
+### 🔒 Security Fixes
+* Replace PyTables with `h5py` in `TorchSimTrajectory`, which resolves CVE-2026-134019 (code execution when opening a crafted HDF5 file). Existing trajectory files can still be read and appended to. Pickled metadata in them is returned as raw `bytes` and never unpickled, and new metadata is stored as JSON. (@NeelayS in [#663](https://github.com/TorchSim/torch-sim/pull/663))
+
+### 💥 Breaking Changes
+* Replace `TrajectoryReporter` with recording plans: pass `trajectory=to_file("md.h5", frames(every=100), every(10, per_system(fn, name="pe")))` from `torch_sim.recording` to `integrate`, `optimize` and `static` instead of `trajectory_reporter=` by @janosh in [#672](https://github.com/TorchSim/torch-sim/pull/672)
+* `integrate` and `optimize` take all settings as keyword arguments instead of `init_kwargs`, and raise on unknown ones by @janosh in [#669](https://github.com/TorchSim/torch-sim/pull/669)
+* Optimizer settings such as `max_step`, `dt_max`, `fire_flavor`, `pos_lr` and `cell_lr` are arguments of `*_init` and stored on the state. `*_step` only takes the state and the model. (@janosh in [#669](https://github.com/TorchSim/torch-sim/pull/669))
+* `integrate` and `optimize` continue a state of their own integrator or optimizer with its stored settings, and raise if init settings are passed along. Start over with `SimState.from_state(state)`. (@janosh in [#669](https://github.com/TorchSim/torch-sim/pull/669))
+* Cell filters are a per-system setting: `CellFilter` is an `IntEnum`, and `cell_strain="hydrostatic"`, `"constant_volume"` or `"fixed"` replaces `hydrostatic_strain` and `constant_volume`. `get_cell_filter`, `CELL_FILTER_REGISTRY` and `(init_fn, step_fn)` cell filters are gone. (@janosh in [#669](https://github.com/TorchSim/torch-sim/pull/669))
+* `calculate_elastic_tensor` returns shape `(n_systems, 6, 6)` and `calculate_elastic_moduli` an `ElasticModuli` named tuple by @janosh in [#669](https://github.com/TorchSim/torch-sim/pull/669)
+* The public `*_symmetry` wrappers and `symmetrize.refine_symmetry` are gone by @janosh in [#667](https://github.com/TorchSim/torch-sim/pull/667)
+* `npt_nose_hoover_isotropic_{init,step,invariant}`, `NPTNoseHooverIsotropicState` and `Integrator.npt_nose_hoover_isotropic` lose the `_isotropic`/`Isotropic` part of their names. The state drops `reference_cell`, `cell_position` and `current_cell` (use `cell`). (@giovanni-br in [#673](https://github.com/TorchSim/torch-sim/pull/673))
+* Nosé-Hoover chains are plain functions (`nose_hoover_chain_init`, `nose_hoover_chain_update_masses`, `nose_hoover_chain_half_step`) instead of `construct_nose_hoover_chain`. `chain_steps` and `sy_steps` are arguments of the step functions. (@janosh in [#666](https://github.com/TorchSim/torch-sim/pull/666))
+* Remove `npt_crescale_anisotropic_step` (use the triclinic step) and `swap_mc_step(seed=)` (pass `rng=`) by @janosh in [#666](https://github.com/TorchSim/torch-sim/pull/666)
+* ASE and pymatgen constraints are kept on conversion, so runs on constrained structures change. Constraints without a TorchSim equivalent, such as fixed bond lengths, raise. `state.to_atoms()` returns constrained `Atoms`. (@janosh in [#677](https://github.com/TorchSim/torch-sim/pull/677))
+* Swap Monte Carlo raises for constraints other than `FixAtoms` and `FixCom` by @janosh in [#677](https://github.com/TorchSim/torch-sim/pull/677)
+* Custom constraints implement `split(n_atoms_per_system)` instead of `select_sub_constraint`. `state.constraints` holds copies, so change constraints by assigning them. Negative constraint indices raise. (@janosh in [#678](https://github.com/TorchSim/torch-sim/pull/678))
+* The `n_atoms_x_density` memory estimate of slabs and wires changes, so determine a hand-set `max_memory_scaler` for them again by @janosh in [#678](https://github.com/TorchSim/torch-sim/pull/678)
+* Pair functions such as `lennard_jones_pair` take every parameter after `dr, zi, zj` by keyword. `UnbatchedLennardJonesModel` and the soft-sphere `DEFAULT_*` constants are gone. (@janosh in [#670](https://github.com/TorchSim/torch-sim/pull/670))
+* Ewald and PME raise for charged wires, and for charged slabs with too little vacuum by @janosh in [#670](https://github.com/TorchSim/torch-sim/pull/670)
+* `build_linked_cell_neighborhood_batched` is renamed to `build_linked_cell_neighborhood`, and the serial version and its helpers are gone. `build_csr_neighbor_list` and `sort_neighbors_for_csr` drop `system_mapping`. `get_pair_displacements` returns `r_j - r_i`. Use `torch.div` and `%` instead of `math.torch_divmod`. (@janosh in [#664](https://github.com/TorchSim/torch-sim/pull/664))
+
+### 🎉 New Features
+* Typed recording plans: `to_file` and `in_memory` record frames and quantities on the schedules `every`, `at` and `when`. `SimState.model_outputs` records model predictions such as stress without calling the model again. (@janosh in [#672](https://github.com/TorchSim/torch-sim/pull/672))
+* Parallel tempering for batched MD with `replica_ladder` and `parallel_tempering`, at several temperatures or pressures by @janosh in [#674](https://github.com/TorchSim/torch-sim/pull/674)
+* RMSD metadynamics (`RMSDBiasModel`), boxed MD in energy space (`Integrator.bxd_langevin`) and Loxodynamics (`run_loxodynamics`), plus `stop_when` in `integrate` by @amateurcat in [#581](https://github.com/TorchSim/torch-sim/pull/581)
+* Helmholtz free energies of crystals by switching from an Einstein crystal or by thermodynamic integration, and steered MD with `run_steered_md` by @thomasloux in [#263](https://github.com/TorchSim/torch-sim/pull/263)
+* Nosé-Hoover NPT for anisotropic and triclinic cells with `cell_dof` by @giovanni-br in [#673](https://github.com/TorchSim/torch-sim/pull/673)
+* Batched radial distribution functions, static structure factors and mean squared displacements by @janosh in [#675](https://github.com/TorchSim/torch-sim/pull/675)
+* Read and write `FixAtoms` and `FixCom` from and to ASE, and `selective_dynamics` from and to pymatgen. `run_neb` takes constrained endpoints. (@janosh in [#677](https://github.com/TorchSim/torch-sim/pull/677))
+* Mix cell filters, cell strains and pressures in one batch, and pass per-system optimizer and integrator settings that follow their systems through autobatching by @janosh in [#669](https://github.com/TorchSim/torch-sim/pull/669)
+* `swap_mc_step` takes one `kT` per system by @janosh in [#678](https://github.com/TorchSim/torch-sim/pull/678)
+
+### 🚀 Performance
+* Splitting states with constraints, memory estimates of non-periodic systems, exports and Vesin neighbor lists no longer slow down per system as the batch grows. Splitting 5,000 systems with `FixAtoms` takes 0.2 s instead of 3.6 s. (@janosh in [#678](https://github.com/TorchSim/torch-sim/pull/678))
+* Clones of split states no longer copy the extras and Nosé-Hoover chains of the whole batch by @janosh in [#678](https://github.com/TorchSim/torch-sim/pull/678)
+* 5.5x faster Frechet cell forces and up to 5.7x faster elastic tensors by @janosh in [#669](https://github.com/TorchSim/torch-sim/pull/669)
+* 8–33% faster linked-cell neighbor lists by @janosh in [#664](https://github.com/TorchSim/torch-sim/pull/664)
+
+### 🐛 Bug Fixes
+* Fix slicing, splitting and concatenating GPU states whose constraints were built on the CPU by @janosh in [#678](https://github.com/TorchSim/torch-sim/pull/678)
+* `detach_state_graph` also detaches extras and Nosé-Hoover chains, so finished systems no longer keep autograd graphs alive by @janosh in [#678](https://github.com/TorchSim/torch-sim/pull/678)
+* `FixAtoms` and `FixCom` on the same system both hold exactly, and swap Monte Carlo respects them by @janosh in [#677](https://github.com/TorchSim/torch-sim/pull/677)
+* `unwrap_positions` no longer moves atoms with the cell fluctuations of NPT runs by @janosh in [#675](https://github.com/TorchSim/torch-sim/pull/675)
+* Continuing an MD run with a second `integrate` call keeps the thermostat and barostat variables by @janosh in [#671](https://github.com/TorchSim/torch-sim/pull/671)
+* `swap_mc_step` updates forces and stress after accepted swaps by @janosh in [#671](https://github.com/TorchSim/torch-sim/pull/671)
+* Rejected swaps keep the previous model extras by @janosh in [#666](https://github.com/TorchSim/torch-sim/pull/666)
+* Ewald and PME are exact for slabs and wires whatever the vacuum by @janosh in [#670](https://github.com/TorchSim/torch-sim/pull/670)
+* Fix NaN forces for coincident atoms in `lennard_jones_pair`, parameter gradients in `PairPotentialModel(retain_graph=True)`, unknown species in `SoftSphereMultiModel` and `compute_forces=False` in the DSF and D3 models by @janosh in [#670](https://github.com/TorchSim/torch-sim/pull/670)
+* `optimize` never steps a system past `max_steps`, and no longer rounds it down to a multiple of `steps_between_swaps` by @janosh in [#668](https://github.com/TorchSim/torch-sim/pull/668)
+* `integrate` always records the final step and accepts `n_steps=0` by @janosh in [#668](https://github.com/TorchSim/torch-sim/pull/668)
+* `import torch_sim` no longer creates `~/.torchsim` by @janosh in [#668](https://github.com/TorchSim/torch-sim/pull/668)
+* L-BFGS and the unit cell filter match ASE, and gradient descent moves atoms with the cell by @janosh in [#667](https://github.com/TorchSim/torch-sim/pull/667)
+* Elastic tensors work when the state's dtype or device differs from the model's by @janosh in [#667](https://github.com/TorchSim/torch-sim/pull/667)
+* Fix per-system `dt` in Langevin NPT, C-rescale and Nosé-Hoover, per-system `tau` in C-rescale, and NaNs in Nosé-Hoover NPT initialized at `kT=0` by @janosh in [#666](https://github.com/TorchSim/torch-sim/pull/666)
+* Nosé-Hoover chains no longer drift from float32 Suzuki-Yoshida weights, and their states can be pickled by @janosh in [#666](https://github.com/TorchSim/torch-sim/pull/666)
+* Out-of-range system indices raise a clear `IndexError`, `pop` accepts indices in any order, and `SimState.to` moves random generators between devices by @janosh in [#664](https://github.com/TorchSim/torch-sim/pull/664)
+
+### 📦 Dependencies
+* Drop `tables` by @NeelayS in [#663](https://github.com/TorchSim/torch-sim/pull/663)
+* Require `moyopy>=0.22.3` for the `symmetry` extra by @janosh in [#664](https://github.com/TorchSim/torch-sim/pull/664)
+
+### 📖 Documentation
+* Fix tutorials and benchmark scripts that ran with wrong parameters or stopped before converging by @janosh in [#671](https://github.com/TorchSim/torch-sim/pull/671)
+
+### 🧹 House-Keeping
+* Trim about 13,000 lines across the code base by @janosh in [#664](https://github.com/TorchSim/torch-sim/pull/664), [#666](https://github.com/TorchSim/torch-sim/pull/666), [#667](https://github.com/TorchSim/torch-sim/pull/667), [#668](https://github.com/TorchSim/torch-sim/pull/668), [#670](https://github.com/TorchSim/torch-sim/pull/670), [#671](https://github.com/TorchSim/torch-sim/pull/671)
+* Run only the CI jobs a PR can affect by @janosh in [#665](https://github.com/TorchSim/torch-sim/pull/665)
+* Run core tests in parallel, and build the docs in 6 instead of 18 minutes by @janosh in [#664](https://github.com/TorchSim/torch-sim/pull/664)
+
+### 🆕 New Contributors
+* @NeelayS made their first contribution in [#663](https://github.com/TorchSim/torch-sim/pull/663)
+* @amateurcat made their first contribution in [#581](https://github.com/TorchSim/torch-sim/pull/581)
+* @giovanni-br made their first contribution in [#673](https://github.com/TorchSim/torch-sim/pull/673)
+
 ## v0.7.0
 
 This release makes periodic boundary conditions per-system, adds batched climbing-image NEB, and fixes a large set of correctness bugs across MD, optimizers, cell filters, correlations, electrostatics and neighbor lists. It contains breaking changes: `SimState.pbc` now has shape `(n_systems, 3)`, `nve_init` returns an `NVEState`, `optimize` re-initializes optimizer states whose settings changed, and several functions take keyword-only flags or raise on inputs they used to ignore. See Breaking Changes below for migration notes.
