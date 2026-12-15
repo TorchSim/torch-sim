@@ -10,6 +10,7 @@ and positions during MD simulations.
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import warnings
@@ -122,15 +123,14 @@ class Constraint(ABC):
         """
 
     @abstractmethod
-    def select_sub_constraint(self, atom_idx: torch.Tensor, sys_idx: int) -> Self | None:
-        """Select a constraint for a given atom and system index.
+    def split(self, n_atoms_per_system: torch.Tensor) -> list[Self | None]:
+        """Split into one constraint per system, with indices that start from 0.
 
         Args:
-            atom_idx: Atom indices for a single system
-            sys_idx: System index for a single system
+            n_atoms_per_system: Number of atoms of every system in the state
 
         Returns:
-            Constraint for the given atom and system index
+            One constraint per system, None for systems it does not act on
         """
 
     @abstractmethod
@@ -214,6 +214,27 @@ def _as_index_tensor(
     return idx.long()
 
 
+def _split_indices(idx: torch.Tensor, sizes: torch.Tensor) -> list[torch.Tensor]:
+    """Split indices by the consecutive blocks they fall in, counted from each block.
+
+    Sorts once, so the cost doesn't grow with the number of indices times blocks.
+
+    Args:
+        idx: Indices in any order, shape (n_indices,)
+        sizes: Number of elements of every block
+
+    Returns:
+        The indices within each block, in the order they have in ``idx``
+    """
+    offsets = _cumsum_with_zero(sizes)
+    block_idx = torch.bucketize(idx, offsets[1:], right=True)
+    order = torch.argsort(block_idx, stable=True)
+    counts = torch.bincount(block_idx, minlength=len(sizes)).tolist()
+    # clone, else every block keeps the indices of all blocks alive and copies them
+    blocks = (idx - offsets[block_idx])[order].split(counts)
+    return [block.clone() for block in blocks]
+
+
 def _merge_inputs[T: Constraint](cls: type[T], constraints: list[Constraint]) -> list[T]:
     """The constraints of type cls, raising if there are none."""
     matching = [constraint for constraint in constraints if isinstance(constraint, cls)]
@@ -250,6 +271,12 @@ class AtomConstraint(Constraint):
         """
         self.atom_idx = _as_index_tensor(atom_idx, atom_mask, "atom")
 
+    def _with_idx(self, atom_idx: torch.Tensor) -> Self:
+        """Copy with other indices, skipping the checks of __init__ that sync a GPU."""
+        new = copy.copy(self)
+        new.atom_idx = atom_idx
+        return new
+
     def get_indices(self) -> torch.Tensor:
         """Get the constrained atom indices.
 
@@ -271,27 +298,20 @@ class AtomConstraint(Constraint):
             system_mask: Boolean mask for systems to keep
         """
         indices = _mask_constraint_indices(self.atom_idx, atom_mask)
-        return type(self)(indices) if len(indices) else None
+        return self._with_idx(indices) if len(indices) else None
 
     @override
-    def select_sub_constraint(
-        self,
-        atom_idx: torch.Tensor,
-        sys_idx: int,
-    ) -> Self | None:
-        """Select a constraint for a given atom and system index.
-
-        Args:
-            atom_idx: Atom indices for a single system
-            sys_idx: System index for a single system
-        """
-        new_atom_idx = self.atom_idx[torch.isin(self.atom_idx, atom_idx)] - atom_idx.min()
-        return type(self)(new_atom_idx) if len(new_atom_idx) else None
+    def split(self, n_atoms_per_system: torch.Tensor) -> list[Self | None]:
+        """Split into one constraint per system, None where it holds no atoms."""
+        return [
+            self._with_idx(atom_idx) if len(atom_idx) else None
+            for atom_idx in _split_indices(self.atom_idx, n_atoms_per_system)
+        ]
 
     @override
     def reindex(self, atom_offset: int, system_offset: int) -> Self:
         """Return copy with atom indices shifted by atom_offset."""
-        return type(self)(self.atom_idx + atom_offset)
+        return self._with_idx(self.atom_idx + atom_offset)
 
     @classmethod
     def merge(cls, constraints: list[Constraint]) -> Self:
@@ -305,7 +325,7 @@ class AtomConstraint(Constraint):
         dtype: torch.dtype | None = None,
     ) -> Self:
         """Return a copy with atom indices moved to *device*."""
-        return type(self)(self.atom_idx.to(device=device))
+        return self._with_idx(self.atom_idx.to(device=device))
 
 
 class SystemConstraint(Constraint):
@@ -334,6 +354,12 @@ class SystemConstraint(Constraint):
         if len(self.system_idx) != len(torch.unique(self.system_idx)):
             raise ValueError("Duplicate system indices found in SystemConstraint.")
 
+    def _with_idx(self, system_idx: torch.Tensor) -> Self:
+        """Copy with other indices, skipping the checks of __init__ that sync a GPU."""
+        new = copy.copy(self)
+        new.system_idx = system_idx
+        return new
+
     @override
     def select_constraint(
         self,
@@ -347,28 +373,23 @@ class SystemConstraint(Constraint):
             system_mask: Boolean mask for systems to keep
         """
         system_idx = _mask_constraint_indices(self.system_idx, system_mask)
-        return type(self)(system_idx) if len(system_idx) else None
+        return self._with_idx(system_idx) if len(system_idx) else None
 
     @override
-    def select_sub_constraint(
-        self,
-        atom_idx: torch.Tensor,
-        sys_idx: int,
-    ) -> Self | None:
-        """Select a constraint for a given atom and system index.
-
-        Args:
-            atom_idx: Atom indices for a single system
-            sys_idx: System index for a single system
-        """
-        if sys_idx not in self.system_idx:
-            return None
-        return type(self)(self.system_idx.new_zeros(1))
+    def split(self, n_atoms_per_system: torch.Tensor) -> list[Self | None]:
+        """Split into one constraint per system, None where it doesn't act."""
+        constrained = set(self.system_idx.tolist())
+        return [
+            self._with_idx(self.system_idx.new_zeros(1))
+            if sys_idx in constrained
+            else None
+            for sys_idx in range(len(n_atoms_per_system))
+        ]
 
     @override
     def reindex(self, atom_offset: int, system_offset: int) -> Self:
         """Return copy with system indices shifted by system_offset."""
-        return type(self)(self.system_idx + system_offset)
+        return self._with_idx(self.system_idx + system_offset)
 
     @classmethod
     def merge(cls, constraints: list[Constraint]) -> Self:
@@ -382,7 +403,7 @@ class SystemConstraint(Constraint):
         dtype: torch.dtype | None = None,
     ) -> Self:
         """Return a copy with system indices moved to *device*."""
-        return type(self)(self.system_idx.to(device=device))
+        return self._with_idx(self.system_idx.to(device=device))
 
 
 def merge_constraints(
@@ -612,12 +633,18 @@ def _dof_per_system(
 def check_no_index_out_of_bounds(
     indices: torch.Tensor, max_state_indices: int, constraint_name: str
 ) -> None:
-    """Check that constraint indices are within bounds of the state."""
-    if (len(indices) > 0) and (indices.max() >= max_state_indices):
+    """Check that constraint indices are within bounds of the state.
+
+    Negative indices are out of bounds too: they would change meaning once the state
+    is split or concatenated.
+    """
+    if len(indices) == 0:
+        return
+    lowest, highest = torch.stack(indices.aminmax()).tolist()
+    if lowest < 0 or highest >= max_state_indices:
         raise ValueError(
-            f"Constraint {constraint_name} has indices up to "
-            f"{indices.max()}, but state only has {max_state_indices} "
-            "atoms"
+            f"Constraint {constraint_name} has indices from {lowest} to {highest}, "
+            f"but the state only has indices from 0 to {max_state_indices - 1}"
         )
 
 
@@ -885,20 +912,9 @@ class FixSymmetry(SystemConstraint):
         system_idx: torch.Tensor,
     ) -> Self:
         """New constraint with these operations and the same adjust settings."""
-        return type(self)(
-            rotations,
-            symm_maps,
-            system_idx,
-            adjust_positions=self.do_adjust_positions,
-            adjust_cell=self.do_adjust_cell,
-        )
-
-    @override
-    def reindex(self, atom_offset: int, system_offset: int) -> Self:
-        """Return copy with system indices shifted by system_offset."""
-        return self._replace(
-            list(self.rotations), list(self.symm_maps), self.system_idx + system_offset
-        )
+        new = self._with_idx(system_idx)
+        new.rotations, new.symm_maps = rotations, symm_maps
+        return new
 
     def to(
         self,
@@ -906,11 +922,10 @@ class FixSymmetry(SystemConstraint):
         dtype: torch.dtype | None = None,
     ) -> Self:
         """Return a copy with tensors moved to *device*/*dtype*."""
-        return self._replace(
-            [r.to(device=device, dtype=dtype) for r in self.rotations],
-            [s.to(device=device) for s in self.symm_maps],
-            self.system_idx.to(device=device),
-        )
+        moved = super().to(device)
+        moved.rotations = [r.to(device=device, dtype=dtype) for r in self.rotations]
+        moved.symm_maps = [s.to(device=device) for s in self.symm_maps]
+        return moved
 
     @classmethod
     def merge(cls, constraints: list[Constraint]) -> Self:
@@ -950,20 +965,16 @@ class FixSymmetry(SystemConstraint):
         )
 
     @override
-    def select_sub_constraint(
-        self,
-        atom_idx: torch.Tensor,
-        sys_idx: int,
-    ) -> Self | None:
-        """Select constraint for a single system."""
-        if sys_idx not in self.system_idx:
-            return None
-        local = int((self.system_idx == sys_idx).nonzero(as_tuple=True)[0].item())
-        return self._replace(
-            [self.rotations[local]],
-            [self.symm_maps[local]],
-            torch.tensor([0], device=self.system_idx.device),
-        )
+    def split(self, n_atoms_per_system: torch.Tensor) -> list[Self | None]:
+        """Split into one constraint per system, None where it doesn't act."""
+        split: list[Self | None] = [None] * len(n_atoms_per_system)
+        for sys_idx, rotations, symm_map in zip(
+            self.system_idx.tolist(), self.rotations, self.symm_maps, strict=True
+        ):
+            split[sys_idx] = self._replace(
+                [rotations], [symm_map], self.system_idx.new_zeros(1)
+            )
+        return split
 
     def __repr__(self) -> str:
         """String representation."""

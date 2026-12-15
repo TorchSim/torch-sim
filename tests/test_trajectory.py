@@ -788,6 +788,18 @@ def test_property_model_consistency(
         record(si_sim_state, 0)
 
 
+def test_in_memory_samples_hold_only_systems_that_are_due(
+    ar_double_sim_state: SimState,
+) -> None:
+    """Systems at other steps, as after a batch swap, leave no values in the samples."""
+    with in_memory(every(2, qty.volume)).open() as record:
+        record(ar_double_sim_state, [1, 2])
+        assert list(record.samples) == [1]
+        ((sample,),) = [values for _steps, values in record.samples[1].values()]
+    assert torch.equal(sample, ar_double_sim_state.volume[1:].cpu())
+    assert sample.untyped_storage().nbytes() == sample.numel() * sample.element_size()
+
+
 def test_recording_mixed_pbc_batch(
     ar_supercell_sim_state: SimState, benzene_sim_state: SimState, tmp_path: Path
 ) -> None:

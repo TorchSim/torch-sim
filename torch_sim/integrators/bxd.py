@@ -40,14 +40,13 @@ from torch_sim.integrators.md import (
     MDState,
     PerSystemInverseTimeArg,
     TimeArg,
-    _detach_md_state,
     _init_md_state,
     _update_from_model,
 )
 from torch_sim.integrators.nvt import _ou_step, nvt_langevin_step
 from torch_sim.math import batched_vdot
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import SimState
+from torch_sim.state import SimState, detach_state_graph
 
 
 _BXD_FIELDS = (
@@ -201,7 +200,7 @@ def bxd_langevin_init(
         }
         boxed = _init_md_state(BoxedMDState, state, model, kT, **fields)
         boxed.trial_energy.copy_(boxed.energy.detach())
-    _detach_md_state(boxed)
+    detach_state_graph(boxed)
     _check_trial(boxed, boxed.energy)
     return boxed
 
@@ -240,7 +239,7 @@ def bxd_langevin_step(
 
     nvt_langevin_step(state, model, dt=dt, kT=kT, gamma=gamma)
     # The window maximum would otherwise retain an entire graph per step.
-    _detach_md_state(state)
+    detach_state_graph(state)
     reject, any_reject = _check_trial(state, prev_energy)
     state.trial_energy = state.energy.clone()
     state.rejected = reject

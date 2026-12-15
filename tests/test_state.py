@@ -8,7 +8,7 @@ import torch
 from ase.build import graphene
 
 import torch_sim as ts
-from tests.conftest import DEVICE, make_left_handed
+from tests.conftest import DEVICE, DTYPE, make_left_handed
 from torch_sim.integrators import MDState
 from torch_sim.integrators.md import NoseHooverChain
 from torch_sim.integrators.npt import (
@@ -17,6 +17,7 @@ from torch_sim.integrators.npt import (
 )
 from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
 from torch_sim.models.interface import ModelInterface
+from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.monte_carlo import SwapMCState
 from torch_sim.optimizers.state import BFGSState, FireState, LBFGSState, OptimState
 from torch_sim.state import (
@@ -24,6 +25,7 @@ from torch_sim.state import (
     SimState,
     _normalize_system_indices,
     _slice_system_range,
+    _split_constraints,
     coerce_prng,
     get_attrs_for_scope,
 )
@@ -222,7 +224,7 @@ def test_slice_system_range_matches_indexing(
     )
     fire.constraints = [FixAtoms(atom_idx=torch.tensor([0, 9, 17, 33], device=device))]
     offsets = [0, *torch.cumsum(fire.n_atoms_per_system, 0).tolist()]
-    sliced = _slice_system_range(fire, start, stop, offsets)
+    sliced = _slice_system_range(fire, start, stop, offsets, _split_constraints(fire))
     expected = fire[list(range(start, stop))]
     for name, val in vars(expected).items():
         if isinstance(val, torch.Tensor):
@@ -863,6 +865,61 @@ def test_rng_int_seed(si_sim_state: SimState) -> None:
     assert not torch.equal(r1, r3)
     # the int is replaced by a Generator, so the next draw differs
     assert not torch.equal(torch.randn(5, generator=states[0].rng), r1)
+
+
+def test_clone_of_split_state_holds_only_its_own_memory(
+    ar_double_sim_state: SimState, lj_model: LennardJonesModel
+) -> None:
+    """Clones of split states don't copy the other systems along, nor fail on graphs."""
+    state = ts.nvt_nose_hoover_init(
+        ar_double_sim_state,
+        lj_model,
+        dt=torch.tensor(0.001, dtype=DTYPE),
+        kT=torch.tensor(0.01, dtype=DTYPE),
+    )
+    weight = torch.ones((), dtype=DTYPE, device=DEVICE, requires_grad=True)
+    state.atom_extras["tag"] = weight * state.positions
+    state.system_extras["charge"] = weight * state.energy
+
+    part = state.split()[1]
+    for copied in (part.clone(), type(part).from_state(part)):
+        tensors = {
+            "tag": (copied.atom_extras["tag"], part.atom_extras["tag"]),
+            "charge": (copied.system_extras["charge"], part.system_extras["charge"]),
+            "chain": (copied.chain.momenta, part.chain.momenta),
+        }
+        for name, (tensor, original) in tensors.items():
+            assert torch.equal(tensor, original), name
+            n_bytes = tensor.numel() * tensor.element_size()
+            assert tensor.untyped_storage().nbytes() == n_bytes, name
+
+
+@pytest.mark.parametrize("device", ["cuda", "mps"])
+def test_index_with_tensor_on_another_device(
+    ar_double_sim_state: SimState, device: str
+) -> None:
+    """A state on the CPU can be indexed with a GPU tensor and the other way round."""
+    if not getattr(torch, device).is_available():
+        pytest.skip(f"{device} not available")
+    cpu = torch.device("cpu")
+    on_cpu = ar_double_sim_state.to(cpu, torch.float32)
+    on_gpu = on_cpu.to(torch.device(device))
+    expected = on_cpu[1].positions
+    for state, index_device in ((on_cpu, device), (on_gpu, "cpu")):
+        for index in (torch.tensor([1]), torch.tensor([False, True])):
+            assert torch.equal(state[index.to(index_device)].positions.cpu(), expected)
+
+
+def test_extras_must_be_on_the_state_device(si_sim_state: SimState) -> None:
+    """Extras on another device are rejected instead of failing or crashing later."""
+    for scope, size in (
+        ("_system_extras", si_sim_state.n_systems),
+        ("_atom_extras", si_sim_state.n_atoms),
+    ):
+        attrs = si_sim_state.attributes
+        attrs[scope] = {"tag": torch.zeros(size, device="meta")}
+        with pytest.raises(ValueError, match="extra 'tag' is on meta, but the state"):
+            SimState(**attrs)
 
 
 def test_rng_clone_independent(si_sim_state: SimState) -> None:

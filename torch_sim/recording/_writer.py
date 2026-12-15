@@ -322,9 +322,13 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
                 parts = split(value, qty.scope)
                 for idx in sampled:
                     values[idx][qty.name] = parts[idx]
-                if self._keep:  # copy, as the next step may overwrite the state in place
-                    parts = split(value.detach().to("cpu", copy=True), qty.scope)
-                    samples = {indices[idx]: (steps[idx], parts[idx]) for idx in sampled}
+                if self._keep:
+                    parts = split(value.detach().cpu(), qty.scope)
+                    # clone, as the next step may overwrite the state in place, and each
+                    # part, as a view would keep the values of systems that aren't due
+                    samples = {
+                        indices[idx]: (steps[idx], parts[idx].clone()) for idx in sampled
+                    }
                     self._append(qty.name, samples)
 
         # Validate the entire batch before writing any arrays.
