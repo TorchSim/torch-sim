@@ -325,24 +325,25 @@ def test_swap_mc_respects_constraints(
     assert (com_drift.abs().max() < 1e-13) == fix_com
 
 
-@pytest.mark.parametrize("kT", [1e-9, 1e9])
+@pytest.mark.parametrize("kT", [1e-9, float("inf")])
 def test_swap_mc_omits_unknown_outputs_of_rejected_systems(
     batched_diverse_state: ts.SimState, kT: float
 ) -> None:
     """Outputs without a previous value are only stored if every swap is accepted."""
     state, model = batched_diverse_state, _SpeciesFieldModel()
-    # energies far below any reachable one reject every cold swap but no hot one
+    # energies far below any reachable one reject every cold swap, while
+    # infinite kT accepts every swap with probability 1
     energy = torch.full((2,), -1e3, dtype=torch.float64, device=DEVICE)
     mc_state = SwapMCState.from_state(state, energy=energy)
     mc_state = swap_mc_step(mc_state, model, kT=kT)
-    assert ("energies" in mc_state.atom_extras) == (kT == 1e9)
+    assert ("energies" in mc_state.atom_extras) == (kT == float("inf"))
 
 
 def test_swap_mc_init_keeps_extras(batched_diverse_state: ts.SimState) -> None:
     """Models still see inputs such as the charge, and permutations start afresh."""
     state, model = batched_diverse_state, _SpeciesFieldModel()
     state._system_extras["charge"] = torch.tensor([1.0, -2.0], device=DEVICE)
-    mc_state = swap_mc_step(swap_mc_init(state, model), model, kT=1e9)
+    mc_state = swap_mc_step(swap_mc_init(state, model), model, kT=float("inf"))
     assert mc_state.last_permutation.tolist() != list(range(state.n_atoms))
     mc_state = swap_mc_init(mc_state, model)
     assert mc_state.charge.tolist() == [1, -2]
