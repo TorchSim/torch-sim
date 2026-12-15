@@ -8,7 +8,7 @@ import typing
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 import torch
@@ -21,9 +21,17 @@ from torch_sim.autobatching import (
     _sorted_by_index,
 )
 from torch_sim.integrators import INTEGRATOR_REGISTRY, Integrator
-from torch_sim.integrators.bxd import _check_bxd, bxd_langevin_step
+from torch_sim.integrators.bxd import BoxedMDState, _check_bxd, bxd_langevin_step
 from torch_sim.integrators.md import MDState, _check_stress, _update_from_model
-from torch_sim.integrators.npt import _check_system_shape
+from torch_sim.integrators.npt import (
+    NPTCRescaleState,
+    NPTLangevinAnisotropicState,
+    NPTLangevinIsotropicState,
+    NPTNoseHooverIsotropicState,
+    _check_system_shape,
+)
+from torch_sim.integrators.nve import NVEState
+from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import (
@@ -40,7 +48,7 @@ from torch_sim.optimizers import (
     Optimizer,
     OptimState,
 )
-from torch_sim.optimizers.cell_filters import cell_filter_settings
+from torch_sim.optimizers.cell_filters import CellFilterArg, cell_filter_settings
 from torch_sim.recording import Recording, every, in_memory
 from torch_sim.recording import quantities as qty
 from torch_sim.recording._writer import _Recorder, _splitter
@@ -398,6 +406,147 @@ def _progress_bar(
     return tqdm(total=total, **{"desc": desc, "disable": None, **pbar_kwargs})
 
 
+# One overload per state class, so that recordings, stop_when and the result are typed
+# by the integrator's own state. nvt_langevin and integrators chosen at runtime get
+# MDState.
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.nve],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NVEState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NVEState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NVEState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.nvt_vrescale],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NVTVRescaleState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NVTVRescaleState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NVTVRescaleState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.nvt_nose_hoover],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NVTNoseHooverState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NVTNoseHooverState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NVTNoseHooverState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.bxd_langevin],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[BoxedMDState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[BoxedMDState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> BoxedMDState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.npt_langevin_anisotropic],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NPTLangevinAnisotropicState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NPTLangevinAnisotropicState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NPTLangevinAnisotropicState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.npt_langevin_isotropic],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NPTLangevinIsotropicState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NPTLangevinIsotropicState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NPTLangevinIsotropicState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.npt_nose_hoover_isotropic],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NPTNoseHooverIsotropicState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NPTNoseHooverIsotropicState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NPTNoseHooverIsotropicState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[
+        Integrator.npt_crescale_isotropic, Integrator.npt_crescale_triclinic
+    ],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NPTCRescaleState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NPTCRescaleState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NPTCRescaleState: ...
+
+
 @typing.overload
 def integrate(
     system: StateLike,
@@ -556,6 +705,8 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             if trajectory
             else None
         )
+        if record:
+            record.check_resumable()
         initial_step = _determine_initial_step_for_integrate(record)
         _check_stateful_resume(trajectory, initial_step)
 
@@ -847,6 +998,173 @@ def generate_energy_convergence_fn[T: MDState | OptimState](
     return convergence_fn
 
 
+# As for integrate, plus the cell optimizer states when a cell_filter is given
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.gradient_descent],
+    cell_filter: CellFilterArg,
+    convergence_fn: Callable[[CellGradientDescentState, torch.Tensor], torch.Tensor]
+    | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[CellGradientDescentState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> CellGradientDescentState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.gradient_descent],
+    convergence_fn: Callable[[GradientDescentState, torch.Tensor], torch.Tensor]
+    | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[GradientDescentState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> GradientDescentState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.fire],
+    cell_filter: CellFilterArg,
+    convergence_fn: Callable[[CellFireState, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[CellFireState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> CellFireState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.fire],
+    convergence_fn: Callable[[FireState, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[FireState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> FireState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.lbfgs],
+    cell_filter: CellFilterArg,
+    convergence_fn: Callable[[CellLBFGSState, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[CellLBFGSState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> CellLBFGSState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.lbfgs],
+    convergence_fn: Callable[[LBFGSState, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[LBFGSState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> LBFGSState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.bfgs],
+    cell_filter: CellFilterArg,
+    convergence_fn: Callable[[CellBFGSState, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[CellBFGSState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> CellBFGSState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.bfgs],
+    convergence_fn: Callable[[BFGSState, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[BFGSState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> BFGSState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Optimizer,
+    convergence_fn: Callable[[OptimState, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[OptimState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> OptimState: ...
+
+
+@typing.overload
+def optimize[T: OptimState](
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: tuple[Callable[..., T], Callable[..., T]],
+    convergence_fn: Callable[[T, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[T] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> T: ...
+
+
 def optimize[T: OptimState](  # noqa: C901, PLR0915
     system: StateLike,
     model: ModelInterface,
@@ -855,7 +1173,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     convergence_fn: Callable[[T, torch.Tensor], torch.Tensor] | None = None,
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
-    trajectory: Recording[OptimState] | None = None,
+    trajectory: Recording[T] | None = None,
     autobatcher: InFlightAutoBatcher | bool = False,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
@@ -952,8 +1270,8 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             resume = _resumes_optimizer_state(initial_state, optimizer, optimizer_kwargs)
         else:
             resume = isinstance(initial_state, OptimState) and not optimizer_kwargs
-        if resume and isinstance(initial_state, OptimState):
-            state = initial_state
+        if resume:
+            state = typing.cast("T", initial_state)  # this optimizer's own state
         else:
             logger.info(
                 "optimize: initializing optimizer state via chunked apply "
@@ -980,6 +1298,8 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             stack.enter_context(trajectory.open(state.n_systems)) if trajectory else None
         )
 
+        if record:
+            record.check_resumable()
         # Per-system next step, continuing the steps already on file when resuming
         step = torch.ones(state.n_systems, dtype=torch.long, device=state.device)
         if resumed_steps := _resumed_steps(record):

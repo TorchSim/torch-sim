@@ -26,7 +26,7 @@ type _Values = dict[str, torch.Tensor]
 _FRAME_NAMES = ("positions", "cell", "masses", "atomic_numbers", "pbc")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Recording(Generic[State_contra]):  # noqa: UP046
     """Instructions to record a run. Files open only in a runner or `plan.open()`.
 
@@ -127,13 +127,13 @@ def to_file[S: SimState](
     if not paths:
         raise ValueError("Expected at least one filename")
     return Recording(
-        tuple(os.fspath(path) for path in paths),
-        (first, *others),
-        mode,
-        compress_data,
-        coerce_to_float32,
-        coerce_to_int32,
-        metadata,
+        filenames=tuple(os.fspath(path) for path in paths),
+        schedules=(first, *others),
+        mode=mode,
+        compress_data=compress_data,
+        coerce_to_float32=coerce_to_float32,
+        coerce_to_int32=coerce_to_int32,
+        metadata=metadata,
     )
 
 
@@ -143,7 +143,7 @@ def in_memory[S: SimState](first: Schedule[S], /, *others: Schedule[S]) -> Recor
     ``static`` and custom loops return the values. ``integrate`` and ``optimize``
     discard them, so there an in-memory plan only drives stateful quantities.
     """
-    return Recording((), (first, *others))
+    return Recording(filenames=(), schedules=(first, *others))
 
 
 class _Recorder(Generic[State_contra]):  # noqa: UP046
@@ -155,9 +155,13 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
         self.files: list[TorchSimTrajectory] = []
         self._indices: dict[int, int] = {}  # original system index -> open file
         self._last_written: list[int | None] = []
+        self._interrupted: dict[str, int] = {}  # file -> last frame, before other samples
         for name in plan.filenames:  # create, or truncate in mode "w"
             with self._trajectory(name, plan.mode) as trajectory:
-                self._last_written.append(trajectory.last_written_step)
+                last, frame = trajectory.last_written_step, trajectory.last_step
+                if frame is not None and last not in {frame, trajectory.completed_step}:
+                    self._interrupted[name] = frame
+                self._last_written.append(last)
 
     def _trajectory(self, name: str, mode: Literal["w", "a"]) -> TorchSimTrajectory:
         plan = self._plan
@@ -173,6 +177,25 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
     def steps_at_open(self) -> list[int | None]:
         """Last step each file held when the plan was opened."""
         return list(self._last_written)
+
+    def check_resumable(self) -> None:
+        """Reject files of interrupted runs that hold samples past their last frame.
+
+        A run can only continue from that frame, but would number its steps from the
+        last sample.
+        """
+        for name, frame in self._interrupted.items():
+            fix = (
+                f"Truncate the file with TorchSimTrajectory({name!r}, mode='a')"
+                f".truncate_to_step({frame}) and resume from that frame."
+                if frame
+                else "Start over with mode='w'."
+            )
+            raise ValueError(
+                f"{name} holds samples after its last frame at step {frame}, so its run "
+                f"was interrupted and new steps would be misnumbered. {fix} Custom loops "
+                "mark a finished run by recording its last step with final=True."
+            )
 
     def select(self, indices: Sequence[int]) -> None:
         """Open the files of a batch's systems in append mode, closing the others."""

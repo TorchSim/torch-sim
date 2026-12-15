@@ -179,7 +179,7 @@ print("Restarted and continuous trajectories match exactly.")
 2. **Restore with `torch.load(..., weights_only=False)`**: The state comes back as the
    class it was saved as, with its RNG state, without any extra steps.
 
-3. **Use append mode** with `to_file(filename, snapshots, mode="a")` to continue an existing trajectory file.
+3. **Use append mode** with `to_file(filename, snapshots, mode="a")` to continue an existing trajectory file. If the run was killed, samples may extend past the last saved frame. Resuming then raises an error until you truncate the file to that frame.
 
 4. **Pickle caveats**: The pickled state requires `weights_only=False` and may not
    load across PyTorch or TorchSim versions. For portable

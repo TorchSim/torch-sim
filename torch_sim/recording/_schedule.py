@@ -16,7 +16,7 @@ from torch_sim.state import SimState
 State_contra = TypeVar("State_contra", bound=SimState, contravariant=True)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class Quantity(Generic[State_contra]):  # noqa: UP046
     """A named batched tensor, with an explicit row per atom or system.
 
@@ -94,7 +94,9 @@ def per_system[S: SimState](
 
     Set ``stateful=True`` for a calculator that accumulates across calls.
     """
-    return Quantity(_name(function, name), "system", function, stateful)
+    return Quantity(
+        name=_name(function, name), scope="system", source=function, stateful=stateful
+    )
 
 
 def per_atom[S: SimState](
@@ -107,7 +109,9 @@ def per_atom[S: SimState](
 
     Set ``stateful=True`` for a calculator that accumulates across calls.
     """
-    return Quantity(_name(function, name), "atom", function, stateful)
+    return Quantity(
+        name=_name(function, name), scope="atom", source=function, stateful=stateful
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,7 +121,7 @@ class _FrameOptions:
     variable_atomic_numbers: bool
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Schedule(Generic[State_contra]):  # noqa: UP046
     """Quantities that share a step predicate, or a schedule of structure frames.
 
@@ -151,29 +155,49 @@ def every[S: SimState](
     include_final: bool = True,
 ) -> Schedule[S]:
     """Sample every N steps from zero. Set include_final=False for uniform sampling."""
-    return Schedule(_periodic(steps), (first, *others), include_final)
+    return Schedule(
+        due=_periodic(steps), quantities=(first, *others), include_final=include_final
+    )
 
 
 def when[S: SimState](
-    predicate: Callable[[int], bool], first: Quantity[S], /, *others: Quantity[S]
+    predicate: Callable[[int], bool],
+    first: Quantity[S],
+    /,
+    *others: Quantity[S],
+    include_final: bool = False,
 ) -> Schedule[S]:
-    """Sample only steps selected by a predicate, evaluated per system."""
+    """Sample steps selected by a predicate, evaluated per system.
+
+    Set include_final=True to also sample the last step of a run.
+    """
     if not callable(predicate):
         raise TypeError("Expected a callable step predicate")
-    return Schedule(predicate, (first, *others))
+    return Schedule(
+        due=predicate, quantities=(first, *others), include_final=include_final
+    )
 
 
 def at[S: SimState](
-    steps: Iterable[int], first: Quantity[S], /, *others: Quantity[S]
+    steps: Iterable[int],
+    first: Quantity[S],
+    /,
+    *others: Quantity[S],
+    include_final: bool = False,
 ) -> Schedule[S]:
-    """Sample exactly the specified absolute steps."""
+    """Sample the specified absolute steps.
+
+    Set include_final=True to also sample the last step of a run.
+    """
     selected = tuple(steps)
     if not selected or any(
         not isinstance(step, int) or isinstance(step, bool) or step < 0
         for step in selected
     ):
         raise ValueError("Expected non-negative integer steps")
-    return when(frozenset(selected).__contains__, first, *others)
+    return when(
+        frozenset(selected).__contains__, first, *others, include_final=include_final
+    )
 
 
 @overload
@@ -184,6 +208,7 @@ def frames(
     variable_cell: bool = True,
     variable_masses: bool = False,
     variable_atomic_numbers: bool = False,
+    include_final: bool = True,
 ) -> Schedule[SimState]: ...
 
 
@@ -195,6 +220,7 @@ def frames(
     variable_cell: bool = True,
     variable_masses: bool = False,
     variable_atomic_numbers: bool = False,
+    include_final: bool = True,
 ) -> Schedule[MDState]: ...
 
 
@@ -205,14 +231,19 @@ def frames(
     variable_cell: bool = True,
     variable_masses: bool = False,
     variable_atomic_numbers: bool = False,
+    include_final: bool = True,
 ) -> Schedule[MDState]:
-    """Save reconstructable structures periodically and on the final step."""
+    """Save reconstructable structures periodically and on the final step.
+
+    Set include_final=False for uniformly spaced frames, at the cost of a file that
+    may not hold the structure a later run continues from.
+    """
     from torch_sim.recording import quantities
 
     options = _FrameOptions(variable_cell, variable_masses, variable_atomic_numbers)
     return Schedule(
-        _periodic(every),
-        (quantities.velocities,) if velocities else (),
-        include_final=True,
+        due=_periodic(every),
+        quantities=(quantities.velocities,) if velocities else (),
+        include_final=include_final,
         frame_options=options,
     )

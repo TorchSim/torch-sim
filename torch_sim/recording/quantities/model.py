@@ -6,12 +6,12 @@ from torch_sim.state import SimState as _SimState
 
 def per_atom(key: str, *, name: str | None = None) -> _Quantity[_SimState]:
     """Select a model-specific atomic prediction, optionally renaming its dataset."""
-    return _Quantity(key if name is None else name, "atom", key)
+    return _Quantity(name=key if name is None else name, scope="atom", source=key)
 
 
 def per_system(key: str, *, name: str | None = None) -> _Quantity[_SimState]:
     """Select a model-specific system prediction, optionally renaming its dataset."""
-    return _Quantity(key if name is None else name, "system", key)
+    return _Quantity(name=key if name is None else name, scope="system", source=key)
 
 
 stress = per_system("stress")
