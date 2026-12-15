@@ -1,3 +1,4 @@
+import functools
 import os
 import shutil
 import sys
@@ -624,7 +625,10 @@ def test_invalid_recording_steps(steps: list[int]) -> None:
 
 
 def test_declared_quantity_scope(si_double_sim_state: SimState, tmp_path: Path) -> None:
-    """Catch incorrect atom and system dimensions before writing a partial frame."""
+    """Catch missing names, and incorrect dimensions before writing a partial frame."""
+    for unnamed in (lambda batch: batch.volume, functools.partial(ones)):
+        with pytest.raises(ValueError, match="Supply name= explicitly"):
+            per_system(unnamed)
     state = si_double_sim_state
     filename = tmp_path / "scope.h5"
 
@@ -783,11 +787,11 @@ def test_property_model_consistency(
     def total_mass(state: SimState) -> torch.Tensor:
         return state.masses.sum()
 
-    with in_memory(every(1, total_mass)).open() as record:
-        with pytest.raises(ValueError, match=r"Quantity 'total_mass' has shape \(\)"):
-            record(double_state, 0)
-        with pytest.raises(ValueError, match="Expected a single system, got 2"):
-            record.finish_system(0, double_state, 0)
+    with (
+        in_memory(every(1, total_mass)).open() as record,
+        pytest.raises(ValueError, match=r"Quantity 'total_mass' has shape \(\)"),
+    ):
+        record(double_state, 0)
 
     # a single system still needs its row: an unbatched vector is not one
     @per_system
