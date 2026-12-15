@@ -1,6 +1,7 @@
 import itertools
 import operator
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -449,10 +450,10 @@ def test_determine_max_batch_size_without_oom(
 
 
 def test_detach_state_graph_drops_grad_but_keeps_values(
-    si_sim_state: ts.SimState,
+    si_sim_state: ts.SimState, lj_model: LennardJonesModel
 ) -> None:
-    """detach_state_graph detaches grad tensors and extras in place (UMA leak), keeping
-    values."""
+    """detach_state_graph detaches grad tensors, extras and thermostat chains in place
+    (UMA leak), keeping values."""
     # models can return extra outputs that carry a graph as well
     weight = torch.ones((), dtype=DTYPE, device=DEVICE, requires_grad=True)
     si_sim_state.store_model_extras(
@@ -481,6 +482,13 @@ def test_detach_state_graph_drops_grad_but_keeps_values(
     ):
         assert not extra.requires_grad
         assert (extra == 1).all()
+
+    # a chain picks up the graph of forces that carry one, and grows it every step
+    nvt = ts.nvt_nose_hoover_init(si_sim_state, lj_model, kT=0.01, dt=0.001)
+    nvt.chain = replace(nvt.chain, momenta=weight.expand_as(nvt.chain.momenta))
+    chain = detach_state_graph(nvt).chain
+    assert not chain.momenta.requires_grad
+    assert (chain.momenta == 1).all()
 
 
 @pytest.mark.parametrize(

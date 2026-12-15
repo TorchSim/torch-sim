@@ -1159,6 +1159,8 @@ def detach_state_graph[T: SimState](state: T) -> T:
         for name, value in tensors.items():
             if isinstance(value, torch.Tensor) and value.requires_grad:
                 tensors[name] = value.detach()
+            elif is_dataclass(value):  # e.g. a NoseHooverChain
+                tensors[name] = _map_tensor_fields(value, torch.detach)
     return state
 
 
