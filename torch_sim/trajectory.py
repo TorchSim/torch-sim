@@ -635,68 +635,6 @@ class TorchSimTrajectory:  # noqa: PLR0904
             ),
         )
 
-    def get_states(
-        self,
-        start: int | None = None,
-        stop: int | None = None,
-        step: int = 1,
-        *,
-        device: torch.device | None = None,
-        dtype: torch.dtype | None = None,
-    ) -> SimState:
-        """Get frames ``[start:stop:step]`` as one batched state, one system per frame.
-
-        Batching the frames lets analysis functions such as
-        :func:`~torch_sim.properties.structure.radial_distribution_function` process
-        many frames in one call. Cells, masses and atomic numbers stored once are
-        shared by all frames, those stored per frame are read per frame.
-
-        Args:
-            start (int, optional): First frame. Defaults to the first frame.
-            stop (int, optional): Frame to stop before. Defaults to the end.
-            step (int): Stride between frames. Defaults to 1.
-            device (torch.device, optional): Device of the state. Defaults to CUDA if
-                available, else CPU.
-            dtype (torch.dtype, optional): Float dtype. Defaults to float64.
-
-        Returns:
-            SimState: Selected frames as systems, in order of increasing step.
-
-        Raises:
-            ValueError: If the trajectory holds no positions, the slice no frames or
-                step is not positive
-        """
-        if step < 1:
-            raise ValueError(f"step must be >= 1, got {step}")
-        device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        dtype = dtype or torch.float64
-        if "positions" not in self.array_registry:
-            raise ValueError(
-                f"No positions in trajectory, have {list(self.array_registry)}"
-            )
-        frames = range(len(self))[start:stop:step]
-        if not frames:
-            raise ValueError(f"No frames in [{start}:{stop}:{step}] of {len(self)}")
-
-        def read(name: str, dtype: torch.dtype) -> torch.Tensor:
-            # arrays stored for a single frame are shared by every frame
-            if len(self._dataset(f"/data/{name}")) == 1:
-                array = self.get_array(name)[[0] * len(frames)]
-            else:
-                array = self.get_array(name, frames.start, frames.stop, frames.step)
-            return torch.tensor(array, device=device, dtype=dtype)
-
-        positions = read("positions", dtype)
-        n_frames, n_atoms = positions.shape[:2]
-        return SimState(
-            positions=positions.reshape(-1, 3),
-            masses=read("masses", dtype).reshape(-1),
-            cell=read("cell", dtype),
-            pbc=torch.tensor(self.get_array("pbc"), device=device, dtype=torch.bool),
-            atomic_numbers=read("atomic_numbers", torch.int).reshape(-1),
-            system_idx=torch.arange(n_frames, device=device).repeat_interleave(n_atoms),
-        )
-
     @property
     def metadata(self) -> dict[str, Any]:
         """Metadata for the trajectory."""

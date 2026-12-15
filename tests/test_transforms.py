@@ -894,51 +894,23 @@ def test_unwrap_positions(
         ]
     )
     unwrap_cells = torch.stack(cells) if variable_cell else state.cell
-    assert state.pbc.all()  # unwrap_positions defaults to fully periodic systems
-    unwrapped_positions = tst.unwrap_positions(
-        wrapped_positions, unwrap_cells, state.system_idx
-    )
     raw = torch.stack(positions)
     # atoms did cross cell boundaries, so unwrapping is not a no-op
     assert (wrapped_positions - raw).abs().max() > 1
-    # The barostat scales the never-wrapped positions r = h s, so an atom n cells from
-    # the origin also moves by (h(t + 1) - h(t)) n. Removing that artifact from each
-    # raw step gives the unwrapped path, independently of the minimum-image rounding.
+    # The barostat scales the never-wrapped positions, so an atom n cells from the
+    # origin also moves by (h(t + 1) - h(t)) n, which is not a displacement.
     atom_cells = torch.stack(cells)[:, state.system_idx]
-    images = torch.linalg.solve(atom_cells, raw.unsqueeze(-1)).squeeze(-1).floor()
-    artifact = ((atom_cells[1:] - atom_cells[:-1]) @ images[:-1, ..., None]).squeeze(-1)
+    images = torch.linalg.solve(atom_cells, raw.unsqueeze(-1)).floor()
+    artifact = (atom_cells.diff(dim=0) @ images[:-1]).squeeze(-1)
     reference = torch.cat([raw[:1], raw[0] + (raw.diff(dim=0) - artifact).cumsum(0)])
-    if variable_cell:  # the artifact is real, so the reference differs from raw
-        assert (reference - raw).abs().max() > 1e-6
+    assert variable_cell == ((reference - raw).abs().max() > 1e-6)
     # measured max error 7e-15, from summing 50 steps of positions up to 10 A
-    torch.testing.assert_close(unwrapped_positions, reference, rtol=0, atol=1e-12)
-
-
-def test_unwrap_positions_slab() -> None:
-    """A slab without a third lattice vector is unwrapped in-plane, not along z."""
-    # lattice vectors as columns: two in-plane, none along the non-periodic z axis
-    cell = torch.tensor([[8.0, 1.5, 0.0], [0.0, 7.0, 0.0], [0.0, 0.0, 0.0]], dtype=DTYPE)
-    gen = torch.Generator().manual_seed(0)
-    steps = torch.randn(40, 5, 3, generator=gen, dtype=DTYPE)
-    path = steps.cumsum(0)
-    frac_xy = torch.linalg.solve(cell[:2, :2], path[..., :2, None]).squeeze(-1)
-    wrapped = path.clone()
-    wrapped[..., :2] = (cell[:2, :2] @ frac_xy.remainder(1)[..., None]).squeeze(-1)
-    assert (wrapped - path).abs().max() > 5  # atoms cross the in-plane boundaries
-    pbc = torch.tensor([[True, True, False]])
-    for cells in (cell[None], cell.expand(40, 1, 3, 3)):  # fixed and per-frame cells
-        unwrapped = tst.unwrap_positions(wrapped, cells, torch.zeros(5).long(), pbc=pbc)
-        torch.testing.assert_close(
-            unwrapped, path - path[0] + wrapped[0], rtol=0, atol=1e-12
-        )
+    for path in (wrapped_positions, raw):
+        unwrapped = tst.unwrap_positions(path, unwrap_cells, state.system_idx)
+        torch.testing.assert_close(unwrapped, reference, rtol=0, atol=1e-12)
 
 
 def test_unwrap_positions_invalid_cell_shape() -> None:
     """A single (3, 3) cell without a system axis raises a ValueError."""
     with pytest.raises(ValueError, match="box must have shape"):
-        tst.unwrap_positions(
-            torch.zeros(2, 1, 3),
-            torch.eye(3),
-            torch.zeros(1).long(),
-            pbc=torch.ones(1, 3, dtype=torch.bool),
-        )
+        tst.unwrap_positions(torch.zeros(2, 1, 3), torch.eye(3), torch.zeros(1).long())

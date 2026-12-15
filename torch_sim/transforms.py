@@ -1102,25 +1102,18 @@ def unwrap_positions(
     *,
     pbc: torch.Tensor | bool = True,
 ) -> torch.Tensor:
-    """Unwrap a trajectory by summing minimum-image steps between frames.
+    """Unwrap a trajectory by summing the minimum-image steps between its frames.
 
-    Each frame is wrapped into its cell along periodic axes, and each step between
-    frames is shifted by the lattice vector of the later frame's cell that makes it
-    shortest. The result starts at the first frame's positions and is unbiased for
-    variable cells: unlike multiplying unwrapped fractional coordinates by the current
-    cell, it does not move atoms that diffused far from the origin by cell
-    fluctuations (von Bülow, Bullerjahn and Hummer, J. Chem. Phys. 153, 021101
-    (2020)). For a fixed cell both agree. Steps between frames must stay below half
-    the cell's perpendicular width along every periodic axis.
+    Steps use the later frame's cell. Scaling unwrapped fractional coordinates by a
+    variable cell instead would move atoms far from the origin with every cell
+    fluctuation (von Bülow et al., J. Chem. Phys. 153, 021101, 2020).
 
     Args:
-        positions: Wrapped or unwrapped Cartesian positions of all systems
-            [T, n_atoms, 3]
+        positions: Cartesian positions of all systems [T, n_atoms, 3]
         cells: Constant [n_systems, 3, 3] or per-frame [T, n_systems, 3, 3] cells
             with lattice vectors as columns, as in ``SimState.cell``
         system_idx: System index of each atom [n_atoms]
-        pbc: Periodic axes of each system [n_systems, 3], or whether all axes are
-            periodic; steps along other axes are summed unchanged
+        pbc: Periodic axes [n_systems, 3], or whether all axes are periodic
 
     Returns:
         torch.Tensor: Unwrapped Cartesian positions [T, n_atoms, 3]
@@ -1128,27 +1121,21 @@ def unwrap_positions(
     if cells.ndim not in {3, 4}:
         raise ValueError("box must have shape (n_systems,3,3) or (T,n_systems,3,3)")
     n_systems = cells.shape[-3]
-    if isinstance(pbc, bool):
-        pbc = torch.full((n_systems, 3), pbc, device=cells.device)
-    check_pbc_shape(pbc, n_systems)
-    # complete_cell fills zero vectors of non-periodic axes so the cells invert
+    pbc = torch.as_tensor(pbc, device=cells.device).expand(n_systems, 3)
     rows = cells.mT.reshape(-1, 3, 3)
     rows = complete_cell(rows, pbc.repeat(len(rows) // n_systems, 1))
-    cells = rows.mT.reshape(cells.shape)
-    atom_cells = cells[..., system_idx, :, :]  # ([T,] n_atoms, 3, 3)
-    atom_inverses = torch.linalg.inv(cells)[..., system_idx, :, :]
-    periodic = pbc[system_idx]
+    cells = rows.mT.reshape(-1, n_systems, 3, 3)  # one entry along time if constant
+    inverses = torch.linalg.inv(cells)[:, system_idx]
+    cells, periodic = cells[:, system_idx], pbc[system_idx]
 
     def matvec(matrices: torch.Tensor, vectors: torch.Tensor) -> torch.Tensor:
         return (matrices @ vectors.unsqueeze(-1)).squeeze(-1)
 
-    frac = matvec(atom_inverses, positions)
-    wrapped = matvec(atom_cells, torch.where(periodic, frac - frac.floor(), frac))
-    steps = wrapped.diff(dim=0)
-    if cells.ndim == 4:  # shift each step by the lattice of its later frame
-        atom_cells, atom_inverses = atom_cells[1:], atom_inverses[1:]
-    images = torch.where(periodic, matvec(atom_inverses, steps).round(), 0)
-    steps = steps - matvec(atom_cells, images)
+    frac = matvec(inverses, positions)
+    steps = matvec(cells, frac - frac.floor() * periodic).diff(dim=0)
+    later = slice(1 - len(positions), None)  # also keeps the one entry of constant cells
+    images = matvec(inverses[later], steps).round() * periodic
+    steps = steps - matvec(cells[later], images)
     return torch.cat([positions[:1], positions[0] + steps.cumsum(dim=0)])
 
 

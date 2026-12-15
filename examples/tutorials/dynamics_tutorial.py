@@ -361,101 +361,63 @@ plt.show()
 """
 ## Structure and Diffusion of Liquid Argon
 
-`torch_sim.properties.structure` and `torch_sim.properties.diffusion` analyze every
-system of a batch separately, either on the fly as recording quantities or afterwards
-from a saved trajectory. Here we melt Argon at liquid density and 150 K with Langevin
-dynamics and sample, every 10 steps:
-
-- `RadialDistribution`: the radial distribution function g(r), total and per species
-  pair, averaged over the sampled frames
-- `StaticStructureFactor`: S(q) from a direct sum over the wave vectors of the periodic
-  cell, averaged over shells of |q|
-- `MeanSquaredDisplacement`: the MSD over all time origins, from which
-  `diffusion_coefficient` fits the Einstein relation MSD = 6 D t
-
-Each calculator returns the current frame's g(r), S(q) or MSD, which the recording
-writes to the trajectory file. A first run without recording melts the crystal, so the
-averages exclude the melting. The calculators accumulate across calls, so they are
-`stateful=True` quantities: the recording never samples them off their interval, which
-keeps the MSD samples equally spaced.
+Melt argon at liquid density and 150 K, then save a frame every 10 steps of an NVE run, as a thermostat's friction would slow diffusion. `include_final=False` keeps the frames equally spaced, which the mean squared displacement (MSD) needs.
 """
 
 # %%
-from torch_sim.properties.diffusion import (
-    MeanSquaredDisplacement,
-    diffusion_coefficient,
-    msd_from_trajectory,
-)
+from torch_sim.properties.diffusion import msd_from_trajectory
 from torch_sim.properties.structure import (
-    RadialDistribution,
-    StaticStructureFactor,
-    rdf_from_trajectory,
+    radial_distribution_function,
+    static_structure_factor,
 )
 
 
-liquid = bulk("Ar", crystalstructure="fcc", a=5.8, cubic=True).repeat((3, 3, 3))
-liquid_state = ts.io.atoms_to_state(liquid, device=device, dtype=vacf_dtype)
-
-report_every = 10  # steps between samples
-liquid_timestep = 0.004  # ps
-liquid_state = ts.integrate(
-    system=liquid_state,
-    model=vacf_lj_model,
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=50 if SMOKE_TEST else 2_500,
-    temperature=150.0,
-    timestep=liquid_timestep,
+liquid = ts.io.atoms_to_state(
+    bulk("Ar", "fcc", a=5.8, cubic=True).repeat(3), device=device, dtype=vacf_dtype
 )
-
-max_lag = 4 if SMOKE_TEST else 100  # in samples
-rdf_calc = RadialDistribution(r_max=8.0, n_bins=80)
-sq_calc = StaticStructureFactor(q_max=4.0, n_bins=40)
-msd_calc = MeanSquaredDisplacement(max_lag=max_lag)
-liquid_samples = every(
-    report_every,
-    per_system(rdf_calc, name="rdf", stateful=True),
-    per_system(sq_calc, name="sq", stateful=True),
-    per_system(msd_calc, name="msd", stateful=True),
-)
-liquid_state = ts.integrate(
-    system=liquid_state,
-    model=vacf_lj_model,
-    integrator=ts.Integrator.nvt_langevin,
-    n_steps=100 if SMOKE_TEST else 5_000,
-    temperature=150.0,
-    timestep=liquid_timestep,
-    trajectory=to_file("liquid_ar.h5", frames(every=report_every), liquid_samples),
-)
+save_frames = to_file("liquid_ar.h5", frames(every=10, include_final=False))
+for integrator, n_steps, trajectory in (
+    (ts.Integrator.nvt_langevin, 2_500, None),
+    (ts.Integrator.nve, 5_000, save_frames),
+):
+    liquid = ts.integrate(
+        liquid,
+        vacf_lj_model,
+        integrator=integrator,
+        n_steps=100 if SMOKE_TEST else n_steps,
+        temperature=150,
+        timestep=0.004,  # ps
+        trajectory=trajectory,
+    )
 
 # %% [markdown]
 """
-The fit of the MSD starts after the ballistic regime at short lags. `lag_time` is the
-time between samples in ps, the reporting interval times the timestep passed to
-`ts.integrate`. The same analysis runs on the saved frames with `rdf_from_trajectory`,
-`structure_factor_from_trajectory` and `msd_from_trajectory`, batching frames on the
-GPU, and gives the same results up to the float32 precision of the file.
+The radial distribution function g(r) and static structure factor S(q) treat each frame as one system of a batch, so averaging over systems averages over time. The diffusion coefficient is a sixth of the MSD's slope after the ballistic regime.
 """
 
 # %%
-rdf, sq, msd = rdf_calc.result, sq_calc.result, msd_calc.result
-lag_time = report_every * liquid_timestep  # ps
-diffusion = diffusion_coefficient(msd.msd, lag_time, fit_start=max_lag // 2)
-print(f"Frames sampled: {rdf_calc.n_frames}")
-print(f"First peak of g(r) at {rdf.r[rdf.g[0].argmax()].item():.2f} Å")
-print(f"Diffusion coefficient: {diffusion.item() * 1e-4:.2e} cm²/s")
-
 with ts.TorchSimTrajectory("liquid_ar.h5") as traj:
-    saved_rdf = rdf_from_trajectory(traj, r_max=8.0, n_bins=80)
-    saved_msd = msd_from_trajectory(traj, max_lag=max_lag)
-print(f"Max |g(r) from file - on the fly|: {(saved_rdf.g - rdf.g).abs().max():.1e}")
-print(f"Steps between saved frames: {saved_msd.sample_interval}")
+    n_frames = len(traj)
+    max_lag = min(100, n_frames - 1)
+    msd = msd_from_trajectory(traj, max_lag=max_lag).mean(dim=0)  # over atoms
+    states = [traj.get_state(idx, device=device) for idx in range(n_frames)]
+batch = ts.concatenate_states(states)
+rdf = radial_distribution_function(batch, r_max=8, n_bins=80)
+sq = static_structure_factor(batch, q_max=4, n_bins=40)
+
+times = 10 * 0.004 * np.arange(max_lag + 1)  # ps
+fit = slice(max_lag // 2, None)
+diffusion = np.polyfit(times[fit], msd[fit], 1)[0] / 6
+print(f"First peak of g(r) at {rdf.r[rdf.g.mean(dim=0).argmax()]:.2f} Å")
+print(f"Diffusion coefficient: {diffusion * 1e-4:.2e} cm²/s")
 
 fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-axes[0].plot(rdf.r.cpu(), rdf.g[0].cpu())
-axes[0].set(xlabel="r (Å)", ylabel="g(r)")
-axes[1].plot(sq.q.cpu(), sq.s[0].cpu(), "o-")
-axes[1].set(xlabel="q (1/Å)", ylabel="S(q)")
-axes[2].plot(lag_time * np.arange(max_lag + 1), msd.msd[0].cpu())
-axes[2].set(xlabel="t (ps)", ylabel="MSD (Å²)")
+for ax, x, y, labels in (
+    (axes[0], rdf.r.cpu(), rdf.g.mean(dim=0).cpu(), ("r (Å)", "g(r)")),
+    (axes[1], sq.q.cpu(), sq.s.mean(dim=0).cpu(), ("q (1/Å)", "S(q)")),
+    (axes[2], times, msd, ("t (ps)", "MSD (Å²)")),
+):
+    ax.plot(x, y)
+    ax.set(xlabel=labels[0], ylabel=labels[1])
 plt.tight_layout()
 plt.show()

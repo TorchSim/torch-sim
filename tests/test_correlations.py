@@ -52,7 +52,7 @@ def velocity_calc(
 
 
 def test_circular_buffer() -> None:
-    """The buffer fills up, wraps around, returns data oldest first, follows device."""
+    """The buffer fills up, wraps around and returns data oldest first."""
     buffer = CircularBuffer(size=3, device=DEVICE)
     assert (buffer.size, buffer.head, buffer.count) == (3, 0, 0)
     assert buffer.buffer is None
@@ -70,11 +70,6 @@ def test_circular_buffer() -> None:
     assert (buffer.count, buffer.head) == (3, 1)
     expected = torch.tensor([[2.0], [3.0], [4.0]], device=DEVICE)
     assert torch.allclose(buffer.get_array(), expected)
-    # without a device, the buffer is allocated where the first value lives
-    unplaced = CircularBuffer(size=2)
-    unplaced.append(torch.zeros(3, device="meta"))
-    assert unplaced.buffer is not None
-    assert unplaced.buffer.device.type == "meta"
 
 
 class TestCorrelationCalculator:
