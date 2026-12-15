@@ -49,7 +49,7 @@ from torch_sim.optimizers import (
     OptimState,
 )
 from torch_sim.optimizers.cell_filters import CellFilterArg, cell_filter_settings
-from torch_sim.recording import Recording, every, in_memory
+from torch_sim.recording import Recording, every
 from torch_sim.recording import quantities as qty
 from torch_sim.recording._writer import _Recorder, _splitter
 from torch_sim.state import (
@@ -630,7 +630,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             A single column shares the schedule across all systems.
         timestep: Integration time step in ps, shared or one per system
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
-            or ``in_memory``. Supply one filename per input system.
+            (one filename per input system) or ``in_memory`` (read its ``results``).
         autobatcher (BinningAutoBatcher | bool): Optional autobatcher to use
         pbar (bool | dict[str, Any], optional): Show a progress bar. If a dict is given,
             it's passed to `tqdm` as kwargs.
@@ -1189,7 +1189,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             boolean tensor of length n_systems. Defaults to an energy convergence
             with ``energy_tol=1e-3``.
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
-            or ``in_memory``. Supply one filename per input system.
+            (one filename per input system) or ``in_memory`` (read its ``results``).
         autobatcher (InFlightAutoBatcher | bool): Optional autobatcher to use. If
             False, the system will assume
             infinite memory and will not batch, but will still remove converged
@@ -1457,7 +1457,7 @@ def static(
         system (StateLike): Input system to calculate properties for
         model (ModelInterface): Neural network model module
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
-            or ``in_memory``. Supply one filename per input system.
+            (one filename per input system) or ``in_memory`` (read its ``results``).
         autobatcher (BinningAutoBatcher | bool): Optional autobatcher to use for
             batching calculations
         pbar (bool | dict[str, Any], optional): Show a progress bar.
@@ -1487,7 +1487,8 @@ def static(
                 predictions.append(qty.model.forces)
             if model.compute_stress:
                 predictions.append(qty.model.stress)
-            trajectory = in_memory(every(1, qty.potential_energy, *predictions))
+            schedule = every(1, qty.potential_energy, *predictions)
+            trajectory = Recording(filenames=(), schedules=(schedule,))
         record = stack.enter_context(trajectory.open(state.n_systems))
 
         all_props: list[dict[str, torch.Tensor]] = []

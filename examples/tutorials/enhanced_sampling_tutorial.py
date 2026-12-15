@@ -73,17 +73,15 @@ Run the same starting batch with the same seed in each experiment. An in-memory 
 
 
 # %%
+def distance(state: ts.SimState) -> torch.Tensor:
+    """Separation of each pair."""
+    return (state.positions[1::2] - state.positions[::2]).norm(dim=1)
+
+
 def sample(
     state: ts.SimState, model: ModelInterface, steps: int, *, boxed: bool = False
 ) -> tuple[torch.Tensor, ts.SimState]:
     """Record the distance of each pair throughout a 300 K run with 1 fs steps."""
-    frames = []
-
-    def distance(current: ts.SimState) -> torch.Tensor:
-        length = (current.positions[1::2] - current.positions[::2]).norm(dim=1)
-        frames.append(length)
-        return length
-
     recording = in_memory(every(1, per_system(distance)))
     settings: dict[str, Any] = {"window_steps": 10} if boxed else {}
     final = ts.integrate(
@@ -96,7 +94,7 @@ def sample(
         trajectory=recording,
         **settings,
     )
-    return torch.stack(frames), final
+    return torch.cat([pair["distance"].values for pair in recording.results], 1), final
 
 
 ordinary, _ = sample(initial, potential, N_STEPS)
@@ -126,16 +124,8 @@ To demultiplex trajectories by walker, record `state.replica_walker` at the same
 
 # %%
 ladder, ladder_temps = replica_ladder(initial, [300, 520, 900, 1560])
-frames, walkers = [], []
-
-
-def record(state: ts.SimState) -> torch.Tensor:
-    """Record the separations and walkers of all replicas."""
-    frames.append((state.positions[1::2] - state.positions[::2]).norm(dim=1))
-    walkers.append(state.replica_walker)
-    return frames[-1]
-
-
+walker = per_system(lambda state: state.replica_walker, name="walker")
+recording = in_memory(every(1, per_system(distance), walker))
 tempered_state = ts.integrate(
     ladder,
     potential,
@@ -143,14 +133,18 @@ tempered_state = ts.integrate(
     temperature=ladder_temps,
     timestep=0.001,
     n_steps=N_STEPS,
-    trajectory=in_memory(every(1, per_system(record))),
+    trajectory=recording,
 )
-replica_distances = torch.stack(frames)  # (n_frames, 4 * N_SYSTEMS)
+# (n_frames, 4 * N_SYSTEMS), one column per replica
+replica_distances, walkers = (
+    torch.cat([replica[name].values for replica in recording.results], dim=1)
+    for name in ("distance", "walker")
+)
 tempered = replica_distances[:, ::4]  # the 300 K replica of each ladder
 acceptance = exchange_acceptance(tempered_state).view(N_SYSTEMS, 4)[:, :3]
 print("Swap acceptance of neighboring temperatures", acceptance.mean(dim=0).tolist())
 # the separation of the configuration that started at 300 K in the first ladder
-walker_distances = demux_walkers(replica_distances[:, :4], torch.stack(walkers)[:, :4])
+walker_distances = demux_walkers(replica_distances[:, :4], walkers[:, :4])
 print("Furthest separation of the first walker", walker_distances[:, 0].max().item())
 
 # %% [markdown]

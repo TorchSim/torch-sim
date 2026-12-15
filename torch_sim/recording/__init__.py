@@ -24,6 +24,8 @@ from torch_sim.recording._schedule import frames as frames
 from torch_sim.recording._schedule import per_atom as per_atom
 from torch_sim.recording._schedule import per_system as per_system
 from torch_sim.recording._schedule import when as when
+from torch_sim.recording._writer import InMemoryRecording as InMemoryRecording
 from torch_sim.recording._writer import Recording as Recording
+from torch_sim.recording._writer import Series as Series
 from torch_sim.recording._writer import in_memory as in_memory
 from torch_sim.recording._writer import to_file as to_file

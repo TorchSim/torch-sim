@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, assert_type
 import numpy as np
 import pytest
 import torch
+from ase import Atoms
 from ase.build.bulk import bulk
 
 import torch_sim as ts
@@ -1840,6 +1841,101 @@ def test_static_requires_step_zero(
         ts.static(ar_supercell_sim_state, lj_model, trajectory=plan)
 
 
+@pytest.mark.filterwarnings("ignore:.*without converging")
+@pytest.mark.parametrize("runner", ["integrate", "optimize", "static"])
+def test_in_memory_results_match_files(
+    ar_atoms: Atoms,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
+    runner: str,
+) -> None:
+    """Autobatched runs keep the samples they would write, per system in input order."""
+    cells = [ar_atoms, ar_atoms.repeat((2, 1, 1)), ar_atoms.copy()]
+    for seed, atoms in enumerate(cells):
+        atoms.rattle(0.05 * (seed + 1), seed=seed)
+    schedules = (
+        every(2, qty.potential_energy, qty.model.forces),
+        at([1], qty.volume, include_final=True),
+    )
+    if runner == "static":
+        schedules = schedules[:1]
+    files = [tmp_path / f"{idx}.h5" for idx in range(len(cells))]
+    log = in_memory(*schedules)
+    for plan in (to_file(files, *schedules, coerce_to_float32=False), log):
+        state = ts.initialize_state(cells, DEVICE, DTYPE)
+        state.rng = 0
+        sizes: dict[str, Any] = {
+            "model": lj_model,
+            "max_memory_scaler": len(cells[1]),
+            "memory_scales_with": "n_atoms",
+        }
+        if runner == "optimize":
+            ts.optimize(
+                state,
+                lj_model,
+                optimizer=ts.Optimizer.fire,
+                max_steps=7,
+                trajectory=plan,
+                autobatcher=InFlightAutoBatcher(**sizes),
+            )
+        elif runner == "integrate":
+            ts.integrate(
+                state,
+                lj_model,
+                integrator=ts.Integrator.nve,
+                n_steps=5,
+                temperature=50,
+                timestep=0.002,
+                trajectory=plan,
+                autobatcher=BinningAutoBatcher(**sizes),
+            )
+        else:
+            batcher = BinningAutoBatcher(**sizes)
+            ts.static(state, lj_model, trajectory=plan, autobatcher=batcher)
+    assert len(log.results) == len(files)
+    for file, result in zip(files, log.results, strict=True):
+        with TorchSimTrajectory(file) as traj:
+            assert result.keys() == traj.array_registry.keys()
+            for name, (steps, values) in result.items():
+                np.testing.assert_array_equal(steps, traj.get_steps(name))
+                np.testing.assert_array_equal(values, traj.get_array(name))
+
+
+def test_in_memory_keeps_copies(ar_double_sim_state: SimState) -> None:
+    """Samples survive in-place updates and errors, and the next run replaces them."""
+
+    @per_system
+    def counter(state: SimState) -> torch.Tensor:
+        return state.system_extras["counter"]
+
+    state = ar_double_sim_state
+    state.system_extras["counter"] = torch.zeros(2, device=DEVICE, dtype=DTYPE)
+    log = in_memory(every(1, counter), at([4], qty.volume))
+
+    def interrupted_run() -> None:
+        with log.open() as record:
+            for step in range(3):
+                record(state, step)
+                state.system_extras["counter"] += 1
+            raise RuntimeError("stop")
+
+    with pytest.raises(RuntimeError, match="stop"):
+        interrupted_run()
+    assert len(log.results) == 2
+    for result in log.results:
+        assert result["counter"].steps.tolist() == [0, 1, 2]
+        assert result["counter"].values.tolist() == [[0], [1], [2]]
+    with log.open(2) as record:
+        record(state, [4, 5])
+        with pytest.raises(ValueError, match="Expected a batch of 2 systems, got 1"):
+            record(state[0], 6)
+        state.system_extras["counter"] = torch.zeros(2, 3, device=DEVICE, dtype=DTYPE)
+        with pytest.raises(ValueError, match="'counter' changed shape"):
+            record(state, 6)
+    assert [result["counter"].steps.tolist() for result in log.results] == [[4], [5]]
+    assert ["volume" in result for result in log.results] == [True, False]
+
+
 @pytest.mark.parametrize("stress_interval", [2, 4])
 def test_runners_in_memory(
     ar_supercell_sim_state: SimState, lj_model: LennardJonesModel, stress_interval: int
@@ -1867,6 +1963,7 @@ def test_runners_in_memory(
         trajectory=plan,
     )
     assert isinstance(md_state, MDState)
+    assert plan.results[0]["potential_energy"].steps.tolist() == [0, 1, 2, 3]
     # Explicit model outputs take precedence over cached predictions at due steps.
     stress = torch.ones_like(md_state.cell)
     with plan.open() as record:

@@ -18,6 +18,7 @@ from torch_sim.integrators import MDState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.recording import (
+    InMemoryRecording,
     Recording,
     at,
     every,
@@ -645,7 +646,7 @@ def test_built_in_quantities(si_double_sim_state: SimState) -> None:
     assert qty.model.stress(state, model_outputs={"stress": stress}) is stress
     assert "in K" in (qty.temperature.__doc__ or "")
     thermal = every(5, qty.volume, qty.kinetic_energy, qty.temperature)
-    assert_type(in_memory(thermal), Recording[MDState])
+    assert_type(in_memory(thermal), InMemoryRecording[MDState])
     momenta = torch.zeros_like(state.positions)
     momenta[:, 0] = 2
     md = MDState.from_state(
