@@ -23,7 +23,7 @@ import torch
 
 import torch_sim as ts
 from torch_sim._duecredit import dcite
-from torch_sim.constraints import Constraint, FixAtoms, FixCom
+from torch_sim.constraints import Constraint, FixAtoms, FixCom, _movable_atoms
 
 
 if TYPE_CHECKING:
@@ -66,29 +66,15 @@ def _extras_of_system(
     return system_extras, atom_extras
 
 
-def _fixed_masks(
-    state: ts.SimState, *supported: type[Constraint]
-) -> tuple[np.ndarray, np.ndarray]:
-    """Masks of the atoms held by FixAtoms and the systems held by FixCom.
-
-    Warns about the constraints that are not of a ``supported`` type.
-    """
-    fixed_atoms = np.zeros(state.n_atoms, dtype=bool)
-    fixed_com = np.zeros(state.n_systems, dtype=bool)
-    left_out = set()
-    for constraint in state.constraints:
-        if type(constraint) not in supported:
-            left_out.add(type(constraint).__name__)
-        elif isinstance(constraint, FixAtoms):
-            fixed_atoms[_numpy(constraint.atom_idx)] = True
-        elif isinstance(constraint, FixCom):
-            fixed_com[_numpy(constraint.system_idx)] = True
-    if left_out:
+def _warn_left_out(state: ts.SimState, *supported: type[Constraint]) -> None:
+    """Warn about constraints that are not of a type the export supports."""
+    types = {type(constraint) for constraint in state.constraints} - set(supported)
+    if types:
+        names = sorted(kind.__name__ for kind in types)
         warnings.warn(
-            f"Left out constraints that cannot be converted: {sorted(left_out)}",
+            f"Left out constraints that cannot be converted: {names}",
             skip_file_prefixes=(os.path.dirname(ts.__file__),),
         )
-    return fixed_atoms, fixed_com
 
 
 def _gather_extras(
@@ -193,8 +179,9 @@ def state_to_atoms(
     Notes:
         - Output positions and cell will be in Å
         - Output masses will be in amu
-        - ``FixAtoms`` and ``FixCom`` constraints are converted, others left out with a
-          warning
+        - ``FixAtoms`` and ``FixCom`` constraints are converted, the latter to a
+          ``FixSubsetCom`` of the movable atoms if there are fixed ones. Others are left
+          out with a warning
     """
     try:
         from ase import Atoms
@@ -206,7 +193,14 @@ def state_to_atoms(
     positions, masses = _numpy(state.positions), _numpy(state.masses)
     cell, pbc = _numpy(state.cell), _numpy(state.pbc)
     atomic_numbers = _numpy(state.atomic_numbers)
-    fixed_atoms, fixed_com = _fixed_masks(state, FixAtoms, FixCom)
+    _warn_left_out(state, FixAtoms, FixCom)
+    fixed_atoms = ~_numpy(_movable_atoms(state))
+    fixed_com = {
+        sys_idx
+        for constraint in state.constraints
+        if type(constraint) is FixCom
+        for sys_idx in constraint.system_idx.tolist()
+    }
 
     atoms_list = []
     for sys_idx, mask in _systems(state):
@@ -222,10 +216,16 @@ def state_to_atoms(
         )
         atoms.info.update(system_extras)
         atoms.arrays.update(atom_extras)
-        if fixed_atoms[mask].any():
-            atoms.constraints.append(ase_constraints.FixAtoms(mask=fixed_atoms[mask]))
-        if fixed_com[sys_idx]:
+        fixed = fixed_atoms[mask]
+        if sys_idx in fixed_com and not fixed.any():
             atoms.constraints.append(ase_constraints.FixCom())
+        elif sys_idx in fixed_com and not fixed.all():
+            # The center of mass is fixed if that of the movable atoms is. FixAtoms comes
+            # after it, since ASE shifts the positions of all atoms here
+            movable_idx = np.flatnonzero(~fixed)
+            atoms.constraints.append(ase_constraints.FixSubsetCom(movable_idx))
+        if fixed.any():
+            atoms.constraints.append(ase_constraints.FixAtoms(mask=fixed))
         atoms_list.append(atoms)
     return atoms_list
 
@@ -272,7 +272,8 @@ def state_to_structures(
 
     positions, cell, pbc = _numpy(state.positions), _numpy(state.cell), _numpy(state.pbc)
     atomic_numbers = _numpy(state.atomic_numbers)
-    fixed_atoms, _ = _fixed_masks(state, FixAtoms)
+    _warn_left_out(state, FixAtoms)
+    fixed_atoms = ~_numpy(_movable_atoms(state))
 
     structures: list[Structure] = []
     for sys_idx, mask in _systems(state):
@@ -320,6 +321,7 @@ def state_to_phonopy(state: ts.SimState) -> list[PhonopyAtoms]:
     Notes:
         - Output positions and cell will be in Å
         - Output masses will be in amu
+        - Constraints are left out with a warning
     """
     try:
         from ase.data import chemical_symbols
@@ -329,6 +331,7 @@ def state_to_phonopy(state: ts.SimState) -> list[PhonopyAtoms]:
 
     positions, masses = _numpy(state.positions), _numpy(state.masses)
     cell, atomic_numbers = _numpy(state.cell), _numpy(state.atomic_numbers)
+    _warn_left_out(state)
 
     # pbc is not passed since phonopy always assumes it
     # https://github.com/phonopy/phonopy/blob/develop/phonopy/structure/atoms.py#L140
@@ -375,9 +378,9 @@ def atoms_to_state(
 
     Raises:
         ImportError: If ASE is not installed.
-        ValueError: If a constraint has no TorchSim equivalent. ``FixAtoms``, ``FixCom``
-            and atoms fixed along all axes by ``FixCartesian`` or ``FixScaled`` do, but
-            not fixed atoms together with a ``FixCom`` in the same system.
+        ValueError: If a constraint has no TorchSim equivalent. ``FixAtoms``,
+            ``FixCom``, ``FixSubsetCom`` with all atoms that are not fixed, and atoms
+            fixed along all axes by ``FixCartesian`` or ``FixScaled`` do.
 
     Notes:
         - Input positions and cell should be in Å
@@ -393,7 +396,10 @@ def atoms_to_state(
     fixed_axes = [np.zeros((len(at), 3), dtype=bool) for at in atoms_list]
     fixed_com = [False] * len(atoms_list)
     for sys_idx, at in enumerate(atoms_list):
-        for constraint in at.constraints:
+        # FixSubsetCom last, when all fixed atoms are known
+        for constraint in sorted(
+            at.constraints, key=lambda con: type(con) is ase_constraints.FixSubsetCom
+        ):
             kind = type(constraint)  # not isinstance: FixSubsetCom subclasses FixCom
             if kind is ase_constraints.FixAtoms:
                 fixed_axes[sys_idx][constraint.index] = True
@@ -402,7 +408,12 @@ def atoms_to_state(
                 kind is ase_constraints.FixScaled and constraint.mask.all()
             ):
                 fixed_axes[sys_idx][constraint.index] |= constraint.mask
-            elif kind is ase_constraints.FixCom:
+            elif kind is ase_constraints.FixCom or (
+                kind is ase_constraints.FixSubsetCom
+                # whether it includes fixed atoms makes no difference
+                and set(np.flatnonzero(~fixed_axes[sys_idx].all(axis=1)))
+                <= set(np.arange(len(at))[constraint.index])
+            ):
                 fixed_com[sys_idx] = True
             else:
                 raise ValueError(
@@ -410,11 +421,6 @@ def atoms_to_state(
                     "Remove it with atoms.set_constraint() and set state.constraints to "
                     "an equivalent from torch_sim.constraints, if there is one."
                 )
-        # Enforcing one moves what the other holds, so their order would matter
-        if fixed_com[sys_idx] and fixed_axes[sys_idx].any():
-            raise ValueError(
-                f"System {sys_idx} has both fixed atoms and a fixed center of mass."
-            )
     return _batched_state(
         positions=[at.positions for at in atoms_list],
         masses=[at.get_masses() for at in atoms_list],

@@ -485,6 +485,15 @@ class FixAtoms(AtomConstraint):
         return f"FixAtoms(indices={indices_str})"
 
 
+def _movable_atoms(state: SimState) -> torch.Tensor:
+    """Mask of the atoms that FixAtoms does not hold, shape (n_atoms,)."""
+    movable = torch.ones(state.n_atoms, dtype=torch.bool, device=state.device)
+    for constraint in state.constraints:
+        if isinstance(constraint, FixAtoms):
+            movable[constraint.atom_idx] = False
+    return movable
+
+
 class FixCom(SystemConstraint):
     """Constraint that fixes the center of mass of all atoms per system.
 
@@ -494,11 +503,14 @@ class FixCom(SystemConstraint):
     - Adjusting forces to remove net force
     - Removing 3 degrees of freedom (center of mass translation)
 
-    The constraint is applied to all atoms in the system. Like ASE's ``FixCom`` it
-    keeps no reference position: every constrained position update leaves the center
-    of mass where the state's current positions have it. A cell change that scales
-    the atoms, as cell filters and the C-rescale barostats make, therefore carries
-    the center of mass along at constant fractional coordinates.
+    Only atoms that ``FixAtoms`` does not hold are adjusted. Fixed atoms don't move, so
+    the center of mass of the system is fixed if that of its other atoms is, and both
+    constraints hold in any order. Custom atom constraints are not taken into account.
+
+    Like ASE's ``FixCom`` it keeps no reference position: every constrained position
+    update leaves the center of mass where the state's current positions have it. A cell
+    change that scales the atoms, as cell filters and the C-rescale barostats make,
+    therefore carries the center of mass along at constant fractional coordinates.
     """
 
     def get_removed_dof(self, state: SimState) -> torch.Tensor:
@@ -509,11 +521,17 @@ class FixCom(SystemConstraint):
         affected_systems[self.system_idx] = 1
         return 3 * affected_systems
 
-    def _constrained_rows(self, per_system: torch.Tensor) -> torch.Tensor:
-        """Keep the rows of the constrained systems, zero the others."""
-        rows = torch.zeros_like(per_system)
-        rows[self.system_idx] = per_system[self.system_idx]
-        return rows
+    def _ratio_of_sums(
+        self, state: SimState, numerator: torch.Tensor, denominator: torch.Tensor
+    ) -> torch.Tensor:
+        """Per-atom ratio of the sums over each atom's system, 0 if unconstrained."""
+        by_system = (state.system_idx, state.n_systems)
+        total = _sum_per_system(denominator, *by_system)
+        # Without movable atoms both sums are 0 and there is nothing to adjust
+        ratio = _sum_per_system(numerator, *by_system) / total.masked_fill(total == 0, 1)
+        constrained = torch.zeros_like(ratio)
+        constrained[self.system_idx] = ratio[self.system_idx]
+        return constrained[state.system_idx]
 
     def adjust_positions(self, state: SimState, new_positions: torch.Tensor) -> None:
         """Shift the new positions to the center of mass of the state's positions.
@@ -522,13 +540,11 @@ class FixCom(SystemConstraint):
             state: Current simulation state
             new_positions: Proposed positions to be adjusted in-place
         """
-        masses = state.masses.unsqueeze(-1)
-        by_system = (state.system_idx, state.n_systems)
-        mass_moment = _sum_per_system(
-            masses * (state.positions - new_positions), *by_system
-        )
-        com_shift = mass_moment / _sum_per_system(masses, *by_system)
-        new_positions += self._constrained_rows(com_shift)[state.system_idx]
+        movable = _movable_atoms(state).unsqueeze(-1)
+        masses = state.masses.unsqueeze(-1) * movable
+        mass_moments = masses * (state.positions - new_positions)
+        com_shift = self._ratio_of_sums(state, mass_moments, masses)
+        new_positions += com_shift * movable
 
     def adjust_momenta(self, state: SimState, momenta: torch.Tensor) -> None:
         """Remove center of mass velocity from momenta.
@@ -537,11 +553,9 @@ class FixCom(SystemConstraint):
             state: Current simulation state
             momenta: Momenta to be adjusted in-place
         """
-        masses = state.masses.unsqueeze(-1)
-        by_system = (state.system_idx, state.n_systems)
-        total_momentum = _sum_per_system(momenta, *by_system)
-        velocity_com = total_momentum / _sum_per_system(masses, *by_system)
-        momenta -= self._constrained_rows(velocity_com)[state.system_idx] * masses
+        movable = _movable_atoms(state).unsqueeze(-1)
+        masses = state.masses.unsqueeze(-1) * movable
+        momenta -= self._ratio_of_sums(state, momenta * movable, masses) * masses
 
     def adjust_forces(self, state: SimState, forces: torch.Tensor) -> None:
         """Remove net force to prevent center of mass acceleration.
@@ -553,11 +567,8 @@ class FixCom(SystemConstraint):
             state: Current simulation state
             forces: Forces to be adjusted in-place
         """
-        masses = state.masses.unsqueeze(-1)
-        by_system = (state.system_idx, state.n_systems)
-        weighted_force = _sum_per_system(forces * masses, *by_system)
-        lmd = weighted_force / _sum_per_system(masses**2, *by_system)
-        forces -= self._constrained_rows(lmd)[state.system_idx] * masses
+        masses = state.masses.unsqueeze(-1) * _movable_atoms(state).unsqueeze(-1)
+        forces -= self._ratio_of_sums(state, forces * masses, masses**2) * masses
 
     def __repr__(self) -> str:
         """String representation of the constraint."""
@@ -615,15 +626,14 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
 
     This function checks for:
     1. Overlapping atom indices across multiple constraints
-    2. AtomConstraints spanning multiple systems (requires state)
-    3. FixCom sharing a system with atom constraints (warning only)
+    2. Constraint indices that are out of bounds
 
     Args:
         constraints: List of constraints to validate
         state: SimState to check against
 
     Raises:
-        ValueError: If constraints are invalid or span multiple systems
+        ValueError: If constraint indices are out of bounds
 
     Warns:
         UserWarning: If constraints may lead to unexpected behavior
@@ -632,7 +642,6 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
         return
 
     indexed_constraints = []
-    com_constraints = []
 
     for constraint in constraints:
         if isinstance(constraint, AtomConstraint):
@@ -647,9 +656,6 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
                 constraint.system_idx, state.n_systems, type(constraint).__name__
             )
 
-        if isinstance(constraint, FixCom):
-            com_constraints.append(constraint)
-
     # Check for overlapping atom indices
     if len(indexed_constraints) > 1:
         all_indices = torch.cat([c.atom_idx for c in indexed_constraints])
@@ -661,21 +667,6 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
             )
             warnings.warn(msg, UserWarning, stacklevel=3)
             logger.warning(msg)
-
-    # Warn about COM constraint sharing a system with atom constraints
-    if com_constraints and indexed_constraints:
-        # constraints built from lists keep CPU indices on GPU states
-        com_systems = torch.cat([c.system_idx for c in com_constraints]).to(state.device)
-        atom_idx = torch.cat([c.atom_idx for c in indexed_constraints]).to(state.device)
-        if not torch.isin(com_systems, state.system_idx[atom_idx]).any():
-            return
-        msg = (
-            "Using FixCom together with other constraints may lead to "
-            "unexpected behavior. The center of mass constraint is applied "
-            "to all atoms, including those that may be constrained by other means."
-        )
-        warnings.warn(msg, UserWarning, stacklevel=3)
-        logger.warning(msg)
 
 
 class FixSymmetry(SystemConstraint):

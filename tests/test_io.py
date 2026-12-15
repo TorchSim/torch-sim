@@ -302,24 +302,57 @@ def test_ase_constraints_round_trip() -> None:
         ),
         argon(1, constraints.FixCom()),
         argon(2, constraints.FixAtoms(mask=[True, True] + [False] * 6)),
+        # ASE applies these in order, so that each undoes the other, TorchSim holds both
+        argon(1, constraints.FixCom(), constraints.FixAtoms([2])),
+        argon(1, constraints.FixSubsetCom([0, 1, -1]), constraints.FixAtoms([2])),
+        argon(1, constraints.FixSubsetCom([0, 1, 2]), constraints.FixAtoms([0, 1, 2, 3])),
     ]
     assert ts.io.atoms_to_state(atoms_list[0], DEVICE, DTYPE).constraints == []
     state = ts.io.atoms_to_state(atoms_list, DEVICE, DTYPE)
     for _ in range(2):  # the second state comes from the exported atoms
         fix_atoms, fix_com = state.constraints
         assert isinstance(fix_atoms, FixAtoms)
-        assert fix_atoms.atom_idx.tolist() == [8, 11, 13, 14, 19, 24, 25]
+        fixed = [8, 11, 13, 14, 19, 24, 25, 34, 38, 40, 41, 42, 43]
+        assert fix_atoms.atom_idx.tolist() == fixed
         assert isinstance(fix_com, FixCom)
-        assert fix_com.system_idx.tolist() == [2]
-        assert state.get_number_of_degrees_of_freedom().tolist() == [24, 21, 9, 18]
+        assert set(fix_com.system_idx.tolist()) - {6} == {2, 4, 5}  # 6 cannot move at all
+        assert state[:6].get_number_of_degrees_of_freedom().tolist() == [
+            24,
+            21,
+            9,
+            18,
+            6,
+            6,
+        ]
         exported = state.to_atoms()
         assert [[con.todict() for con in atoms.constraints] for atoms in exported] == [
             [],
             [constraints.FixAtoms([0, 3, 5, 6, 11]).todict()],
             [constraints.FixCom().todict()],
             [constraints.FixAtoms([0, 1]).todict()],
+            *[
+                [
+                    constraints.FixSubsetCom([0, 1, 3]).todict(),
+                    constraints.FixAtoms([2]).todict(),
+                ]
+            ]
+            * 2,
+            [constraints.FixAtoms([0, 1, 2, 3]).todict()],
         ]
         state = ts.io.atoms_to_state(exported, DEVICE, DTYPE)
+
+
+def test_exported_constraints_hold_together_in_ase() -> None:
+    """ASE keeps both the fixed atoms and the center of mass of an exported state."""
+    state = ts.io.atoms_to_state(argon(1), DEVICE, DTYPE)
+    state.constraints = [FixAtoms(atom_idx=[2]), FixCom([0])]
+    (atoms,) = state.to_atoms()
+    start, center_of_mass = atoms.positions.copy(), atoms.get_center_of_mass()
+    atoms.set_positions(start + np.random.default_rng(0).normal(size=start.shape))
+    assert (atoms.positions != start).any(axis=1).tolist() == [True, True, False, True]
+    np.testing.assert_allclose(
+        atoms.get_center_of_mass(), center_of_mass, rtol=0, atol=1e-14
+    )
 
 
 def test_selective_dynamics_round_trip(si_structure: Structure) -> None:
@@ -349,8 +382,10 @@ def test_selective_dynamics_round_trip(si_structure: Structure) -> None:
             "1 has .* only some axes",
         ),
         ([constraints.FixScaled([0], (True, False, False))], "FixScaled constraint"),
-        ([constraints.FixAtoms([0]), constraints.FixCom()], "1 has both fixed atoms"),
-        ([constraints.FixCom(), constraints.FixAtoms([0])], "1 has both fixed atoms"),
+        (
+            [constraints.FixSubsetCom([1, 2]), constraints.FixAtoms([0])],
+            "FixSubsetCom constraint of system 1",
+        ),
     ],
 )
 def test_atoms_to_state_rejects_constraints(ase_constraints: list, match: str) -> None:
@@ -385,6 +420,8 @@ def test_export_warns_about_constraints_it_leaves_out() -> None:
     assert first.site_properties == {}
     fixed = [not any(flags) for flags in second.site_properties["selective_dynamics"]]
     assert fixed == [False, True, False, False]
+    with pytest.warns(UserWarning, match="'FixAtoms', 'FixCom', 'FixSymmetry'"):
+        state.to_phonopy()
 
 
 def test_fixed_ase_atoms_stay_fixed_in_md(lj_model: LennardJonesModel) -> None:
