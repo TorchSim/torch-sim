@@ -551,6 +551,10 @@ def _run(  # noqa: C901, PLR0915
         if type(n_steps) is not int or n_steps < 1:
             raise ValueError("n_steps must be a positive integer")
         previous = deepcopy(system) if isinstance(system, LoxodynamicsResult) else None
+        if previous and trajectory and trajectory.stateful:
+            raise ValueError(
+                "Stateful quantities can't resume: they would sample the checkpoint twice"
+            )
         step = previous.step if previous else 0
         target = step + n_steps
         stride, capacity = protocol.sample_stride, protocol.global_buffer_capacity
