@@ -6,7 +6,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, assert_type
 
 import numpy as np
 import pytest
@@ -23,8 +23,10 @@ from torch_sim.integrators.md import (
     PerSystemPressureVectorArg,
     TimeArg,
 )
+from torch_sim.integrators.npt import NPTLangevinIsotropicState
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.pair_potential import PairPotentialModel
+from torch_sim.optimizers import CellFireState, FireState
 from torch_sim.properties.correlations import VelocityAutoCorrelation
 from torch_sim.recording import (
     Recording,
@@ -38,6 +40,7 @@ from torch_sim.recording import (
 from torch_sim.recording import quantities as qty
 from torch_sim.runners import _prepare_batch_kwargs, _unit_kwargs
 from torch_sim.state import SimState
+from torch_sim.steered_md import run_steered_md
 from torch_sim.trajectory import TorchSimTrajectory
 from torch_sim.typing import PerSystemArg, ScopeAnnotation, scope_from_annotation
 
@@ -97,13 +100,12 @@ def test_integrate_converts_init_kwarg(
 ) -> None:
     """integrate converts Nose-Hoover `tau` like `timestep`, also for tuples (#579)."""
     tau = 0.1  # ps, same convention as `timestep`
-    integrator = ts.Integrator.nvt_nose_hoover
+    key = ts.Integrator.nvt_nose_hoover
+    integrator = ts.integrators.INTEGRATOR_REGISTRY[key] if as_tuple else key
     final = ts.integrate(
         system=ar_supercell_sim_state,
         model=lj_model,
-        integrator=ts.integrators.INTEGRATOR_REGISTRY[integrator]
-        if as_tuple
-        else integrator,
+        integrator=integrator,
         n_steps=1,
         temperature=100.0,
         timestep=0.002,
@@ -1691,6 +1693,142 @@ def test_integrate_rejects_inconsistent_files(
     files[1].unlink()
     with pytest.raises(ValueError, match="Some trajectory files are empty"):
         md(ar_double_sim_state, n_steps=1, trajectory=resume)
+
+
+@pytest.mark.parametrize("runner", ["integrate", "optimize", "steered_md"])
+def test_resume_rejects_interrupted_run(
+    ar_supercell_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
+    runner: str,
+) -> None:
+    """Samples past the last frame would misnumber a run continued from that frame."""
+    path = tmp_path / "interrupted.h5"
+    schedules = frames(every=2), every(1, qty.volume)
+    resume = to_file(path, *schedules, mode="a")
+
+    def run(state: SimState) -> None:
+        if runner == "integrate":
+            ts.integrate(
+                state,
+                lj_model,
+                integrator=ts.Integrator.nve,
+                n_steps=2,
+                temperature=10,
+                timestep=0.001,
+                trajectory=resume,
+            )
+        elif runner == "optimize":
+            fire = ts.Optimizer.fire
+            ts.optimize(state, lj_model, optimizer=fire, trajectory=resume, max_steps=4)
+        else:
+            lambdas = torch.linspace(0, 1, 3)
+            run_steered_md(
+                state,
+                lj_model,
+                lj_model,
+                lambdas=lambdas,
+                temperature=10,
+                trajectory=resume,
+            )
+
+    for n_steps, match in ((2, "Start over"), (4, r"truncate_to_step\(2\)")):
+        with to_file(path, *schedules).open() as record:  # dies without final=True
+            for step in range(n_steps):
+                record(ar_supercell_sim_state, step)
+        with pytest.raises(ValueError, match=match):
+            run(ar_supercell_sim_state)
+    with TorchSimTrajectory(path, mode="a") as traj:
+        assert traj.get_steps("volume").tolist() == [0, 1, 2, 3]  # left untouched
+        traj.truncate_to_step(2)
+        last_frame = traj.get_state(-1)
+    run(last_frame)
+    with TorchSimTrajectory(path) as traj:
+        assert traj.get_steps("positions")[:2].tolist() == [0, 2]
+        assert traj.get_steps("volume")[:4].tolist() == [0, 1, 2, 3]
+
+
+def test_resume_accepts_finished_run_without_final_frame(
+    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
+) -> None:
+    """frames(include_final=False) keeps a uniform grid across finished runs."""
+    path = tmp_path / "uniform.h5"
+    state: SimState = ar_supercell_sim_state
+    for mode in ("w", "a"):
+        state = ts.integrate(
+            state,
+            lj_model,
+            integrator=ts.Integrator.nve,
+            n_steps=3,
+            temperature=10,
+            timestep=0.001,
+            trajectory=to_file(path, frames(every=2, include_final=False), mode=mode),
+        )
+    with TorchSimTrajectory(path) as traj:
+        assert traj.get_steps("positions").tolist() == [0, 2, 4, 6]
+
+
+def test_runners_are_typed_by_state(
+    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
+) -> None:
+    """Recordings, callbacks and results use the integrator's or optimizer's own state."""
+
+    @per_system
+    def cell_mass(state: NPTLangevinIsotropicState) -> torch.Tensor:
+        return state.cell_masses
+
+    @per_system
+    def fire_dt(state: FireState) -> torch.Tensor:
+        return state.dt
+
+    @per_system
+    def cell_force(state: CellFireState) -> torch.Tensor:
+        return state.cell_forces
+
+    md = functools.partial(dict, n_steps=1, temperature=10, timestep=0.001)
+    npt = ts.integrate(
+        ar_supercell_sim_state,
+        lj_model,
+        integrator=ts.Integrator.npt_langevin_isotropic,
+        trajectory=to_file(tmp_path / "npt.h5", every(1, cell_mass, qty.temperature)),
+        external_pressure=0.0,
+        **md(),
+    )
+    assert_type(npt, NPTLangevinIsotropicState)
+    assert isinstance(npt, NPTLangevinIsotropicState)
+    fire = ts.optimize(
+        ar_supercell_sim_state,
+        lj_model,
+        optimizer=ts.Optimizer.fire,
+        trajectory=to_file(tmp_path / "fire.h5", every(1, fire_dt, qty.max_force)),
+        max_steps=1,
+    )
+    assert_type(fire, FireState)
+    cell_fire = ts.optimize(
+        ar_supercell_sim_state,
+        lj_model,
+        optimizer=ts.Optimizer.fire,
+        cell_filter=ts.CellFilter.frechet,
+        trajectory=to_file(tmp_path / "cell.h5", every(1, cell_force, fire_dt)),
+        max_steps=1,
+    )
+    assert_type(cell_fire, CellFireState)
+    assert isinstance(cell_fire, CellFireState)
+    for file, names in {
+        "npt": {"cell_mass", "temperature"},
+        "fire": {"fire_dt", "max_force"},
+        "cell": {"cell_force", "fire_dt"},
+    }.items():
+        with TorchSimTrajectory(tmp_path / f"{file}.h5") as traj:
+            assert set(traj.array_registry) == names
+    with pytest.raises(AttributeError, match="cell_masses"):
+        ts.integrate(  # ty: ignore[no-matching-overload]
+            ar_supercell_sim_state,
+            lj_model,
+            integrator=ts.Integrator.nve,
+            trajectory=in_memory(every(1, cell_mass)),
+            **md(),
+        )
 
 
 def test_static_requires_step_zero(

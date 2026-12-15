@@ -1147,7 +1147,12 @@ def test_resume_continues_on_absolute_grid(
 
 @pytest.mark.parametrize(
     ("samples", "expected"),
-    [(at([10], qty.volume), [10]), (every(10, qty.volume, include_final=False), [0, 10])],
+    [
+        (at([10], qty.volume), [10]),
+        (at([10], qty.volume, include_final=True), [7, 10, 11]),
+        (when(lambda step: step == 10, qty.volume, include_final=True), [7, 10, 11]),
+        (every(10, qty.volume, include_final=False), [0, 10]),
+    ],
 )
 def test_sparse_resume(
     si_sim_state: SimState,

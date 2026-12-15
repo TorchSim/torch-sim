@@ -204,6 +204,8 @@ def run_steered_md(
     # validate before opening, so invalid input leaves existing files untouched
     dt, thermal = _langevin_units(initial, temperature, timestep)
     with trajectory.open(initial.n_systems) if trajectory else nullcontext() as record:
+        if record is not None:
+            record.check_resumable()
         first_step = _determine_initial_step_for_integrate(record)
         _check_stateful_resume(trajectory, first_step)
         friction = None if gamma is None else dt.new_tensor(gamma / MetalUnits.time)

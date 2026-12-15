@@ -152,7 +152,7 @@ with ts.TorchSimTrajectory("md.h5") as traj:
 
 # %% [markdown]
 """
-`every` uses absolute step numbers starting at zero. The runners also save the final sample even when it falls between intervals; pass `include_final=False` to `every` for a strict grid. Quantities marked `stateful=True`, such as a correlation function, always stay on their grid. Use `at([0, 10, 25], qty.volume)` to select exact steps or `when(predicate, qty.volume)` for a custom rule.
+`every` uses absolute step numbers starting at zero. The runners also save the final sample even when it falls between intervals; pass `include_final=False` to `every` or `frames` for a strict grid. Quantities marked `stateful=True`, such as a correlation function, always stay on their grid. Use `at([0, 10, 25], qty.volume)` to select exact steps or `when(predicate, qty.volume)` for a custom rule; both skip the final sample unless you pass `include_final=True`.
 
 To continue from a saved simulation state, pass `mode="a"` to `to_file`. The [restart tutorial](./reproducible_restart_tutorial.ipynb) shows how to preserve the random number generator as well.
 
