@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import os
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Generic, Literal
+from typing import TYPE_CHECKING, Generic, Literal, NamedTuple
 
 import torch
 
@@ -106,6 +106,48 @@ class Recording(Generic[State_contra]):  # noqa: UP046
                 trajectory.truncate_to_step(step)
 
 
+class Series(NamedTuple):
+    """Samples of one quantity for one system, on the CPU."""
+
+    steps: torch.Tensor  # (n_samples,)
+    values: torch.Tensor  # (n_samples, ...), as TorchSimTrajectory.get_array returns
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class InMemoryRecording(Recording[State_contra]):
+    """A recording that keeps its samples instead of writing files.
+
+    Attributes:
+        results: One dictionary of quantity names to :class:`Series` per system, in
+            input order. Filled when a run ends, also by an error, and replaced by the
+            next run.
+    """
+
+    results: list[dict[str, Series]] = field(
+        default_factory=list, init=False, repr=False, compare=False
+    )
+
+    @contextmanager
+    def open(
+        self, n_systems: int | None = None
+    ) -> Generator[_Recorder[State_contra], None, None]:
+        """Yield a callable accepting a batch and a shared or per-system step."""
+        self.results.clear()
+        with ExitStack() as stack:
+            record = _Recorder(self, stack, keep=True)
+            try:
+                yield record
+            finally:
+                samples = record.samples
+                for idx in range(n_systems or max(samples, default=-1) + 1):
+                    self.results.append(
+                        {
+                            name: Series(torch.tensor(steps), torch.stack(values))
+                            for name, (steps, values) in samples.get(idx, {}).items()
+                        }
+                    )
+
+
 def to_file[S: SimState](
     filenames: _Path | Sequence[_Path],
     first: Schedule[S],
@@ -137,23 +179,33 @@ def to_file[S: SimState](
     )
 
 
-def in_memory[S: SimState](first: Schedule[S], /, *others: Schedule[S]) -> Recording[S]:
-    """Compute per-system results without writing files.
+def in_memory[S: SimState](
+    first: Schedule[S], /, *others: Schedule[S]
+) -> InMemoryRecording[S]:
+    """Keep samples in CPU memory instead of writing files.
 
-    ``static`` and custom loops return the values. ``integrate`` and ``optimize``
-    discard them, so there an in-memory plan only drives stateful quantities.
+    Read them from ``results`` after the run, one dictionary per system::
+
+        log = in_memory(every(10, qty.temperature))
+        ts.integrate(..., trajectory=log)
+        steps, temperatures = log.results[0]["temperature"]
     """
-    return Recording(filenames=(), schedules=(first, *others))
+    return InMemoryRecording(filenames=(), schedules=(first, *others))
 
 
 class _Recorder(Generic[State_contra]):  # noqa: UP046
-    """Files of the systems in the current batch, opened lazily."""
+    """Files or kept samples of the systems in the current batch."""
 
-    def __init__(self, plan: Recording[State_contra], stack: ExitStack) -> None:
+    def __init__(
+        self, plan: Recording[State_contra], stack: ExitStack, *, keep: bool = False
+    ) -> None:
         self._plan = plan
         self._stack = stack
+        self._keep = keep
+        # original system index -> quantity name -> steps and values
+        self.samples: dict[int, dict[str, tuple[list[int], list[torch.Tensor]]]] = {}
         self.files: list[TorchSimTrajectory] = []
-        self._indices: dict[int, int] = {}  # original system index -> open file
+        self._indices: dict[int, int] = {}  # original system index -> batch position
         self._last_written: list[int | None] = []
         self._interrupted: dict[str, int] = {}  # file -> last frame, before other samples
         for name in plan.filenames:  # create, or truncate in mode "w"
@@ -198,16 +250,17 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
             )
 
     def select(self, indices: Sequence[int]) -> None:
-        """Open the files of a batch's systems in append mode, closing the others."""
-        if self._plan.filenames and list(self._indices) != list(indices):
+        """Switch to a batch's systems, opening only their files, in append mode."""
+        if list(self._indices) != list(indices):
             self._stack.close()
             self._indices = {idx: pos for pos, idx in enumerate(indices)}
-            self.files = [
-                self._stack.enter_context(
-                    self._trajectory(self._plan.filenames[idx], "a")
-                )
-                for idx in indices
-            ]
+            if self._plan.filenames:
+                self.files = [
+                    self._stack.enter_context(
+                        self._trajectory(self._plan.filenames[idx], "a")
+                    )
+                    for idx in indices
+                ]
 
     def finish_system(self, index: int, state: State_contra, step: int) -> None:
         """Flush off-grid quantities for a system retiring from an optimizer batch."""
@@ -216,7 +269,7 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
         files = [self.files[self._indices[index]]] if self._plan.filenames else []
         if files and files[0].completed_step == step:
             return  # resumed at the step limit, without taking a step
-        self._record(state, [step], files, None, final=True, retiring=True)
+        self._record(state, [step], [index], files, None, final=True, retiring=True)
 
     def __call__(
         self,
@@ -226,23 +279,27 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
         model_outputs: Mapping[str, torch.Tensor] | None = None,
         final: bool = False,
     ) -> list[_Values]:
-        """Return each system's due quantities, writing them when files are configured."""
+        """Return each system's due quantities, after writing or keeping them."""
         if not self._indices:
             self.select(range(state.n_systems))
-        if self.files and state.n_systems != len(self.files):
-            raise ValueError(f"Expected {state.n_systems} files, got {len(self.files)}")
+        if state.n_systems != len(self._indices):
+            raise ValueError(
+                f"Expected a batch of {len(self._indices)} systems, got {state.n_systems}"
+            )
         steps = [step] * state.n_systems if isinstance(step, int) else step
         if len(steps) != state.n_systems:
             raise ValueError(
                 f"Number of steps ({len(steps)}) doesn't match "
                 f"number of systems ({state.n_systems})"
             )
-        return self._record(state, steps, self.files, model_outputs, final=final)
+        indices = list(self._indices)
+        return self._record(state, steps, indices, self.files, model_outputs, final=final)
 
     def _record(
         self,
         state: State_contra,
         steps: Sequence[int],
+        indices: Sequence[int],
         files: list[TorchSimTrajectory],
         model_outputs: Mapping[str, torch.Tensor] | None,
         *,
@@ -262,18 +319,36 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
                 frame = schedule.frame_options, due
             for qty in schedule.quantities:
                 # stateful quantities need equal spacing, so never sample off the grid
-                if not (on_grid if qty.stateful else due):
+                sampled = on_grid if qty.stateful else due
+                if not sampled:
                     continue
                 if isinstance(qty.source, str) and model_outputs is None:
                     model_outputs = state.model_outputs
-                parts = split(qty(state, model_outputs=model_outputs), qty.scope)
-                for idx in on_grid if qty.stateful else due:
+                value = qty(state, model_outputs=model_outputs)
+                parts = split(value, qty.scope)
+                for idx in sampled:
                     values[idx][qty.name] = parts[idx]
+                if self._keep:  # copy, as the next step may overwrite the state in place
+                    parts = split(value.detach().to("cpu", copy=True), qty.scope)
+                    samples = {indices[idx]: (steps[idx], parts[idx]) for idx in sampled}
+                    self._append(qty.name, samples)
 
         # Validate the entire batch before writing any arrays.
         if files:
             _write(state, files, steps, values, frame, final=final)
         return values
+
+    def _append(self, name: str, samples: dict[int, tuple[int, torch.Tensor]]) -> None:
+        """Keep one sample of a quantity for each given original system index."""
+        for index, (step, value) in samples.items():
+            steps, values = self.samples.setdefault(index, {}).setdefault(name, ([], []))
+            if values and values[0].shape != value.shape:
+                raise ValueError(
+                    f"Quantity {name!r} changed shape from {tuple(values[0].shape)} to "
+                    f"{tuple(value.shape)}"
+                )
+            steps.append(step)
+            values.append(value)
 
 
 def _write(

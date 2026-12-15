@@ -182,9 +182,30 @@ print(volume_per_atom(final))
 
 # %% [markdown]
 """
+## Results in memory
+
+`in_memory` takes the same schedules except `frames` and keeps the samples on the CPU instead of writing files. After the run, `results` holds one dictionary per system, in input order also with an autobatcher. Each entry has the sampled `steps` and their `values`. Running the same plan again replaces them.
+"""
+
+# %%
+log = in_memory(every(5, qty.temperature))
+final = ts.integrate(
+    final,
+    lj_model,
+    integrator=ts.Integrator.nve,
+    n_steps=10,
+    temperature=300,
+    timestep=0.001,
+    trajectory=log,
+)
+steps, temperatures = log.results[0]["temperature"]
+print(steps.tolist(), temperatures.flatten().tolist())
+
+# %% [markdown]
+"""
 ## Custom loops
 
-Use `plan.open()` to manage files in your own loop. The callable returns one dictionary per system, containing only the quantities sampled on this step. With `in_memory`, no files are opened.
+Use `plan.open()` to record in your own loop. The callable returns one dictionary per system, containing only the quantities sampled on this step.
 """
 
 # %%

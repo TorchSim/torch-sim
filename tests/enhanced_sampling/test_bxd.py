@@ -222,18 +222,15 @@ def test_bxd_keeps_moving_at_a_floor() -> None:
     """The thermostat prevents long rejection streaks at a stiff floor."""
     state = ts.io.atoms_to_state([molecule("CH3CH2OH")] * 3, DEVICE, DTYPE)
     model = HarmonicModel(state.positions, k=2.0)
-    frames: list[torch.Tensor] = []
 
     def positions(current: MDState) -> torch.Tensor:
-        frame = current.positions.reshape(current.n_systems, -1)
-        frames.append(frame)
-        return frame
+        return current.positions.reshape(current.n_systems, -1)
 
     state.rng = 0
-    recording = in_memory(every(1, per_system(positions, name="xyz")))
+    recording = in_memory(every(1, per_system(positions)))
     final = _bxd(state, model, n_steps=1500, window_steps=10, trajectory=recording)
-    assert len(frames) == 1501
-    path = torch.stack(frames)
+    path = torch.cat([system["positions"].values for system in recording.results], dim=1)
+    assert len(path) == 1501
     repeated = (path[1:] == path[:-1]).all(dim=-1)
     for column in repeated.T.tolist():
         assert max(sum(group) for _, group in groupby(column)) < 100
