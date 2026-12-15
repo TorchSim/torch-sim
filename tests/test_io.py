@@ -316,27 +316,19 @@ def test_ase_constraints_round_trip() -> None:
         assert fix_atoms.atom_idx.tolist() == fixed
         assert isinstance(fix_com, FixCom)
         assert set(fix_com.system_idx.tolist()) - {6} == {2, 4, 5}  # 6 cannot move at all
-        assert state[:6].get_number_of_degrees_of_freedom().tolist() == [
-            24,
-            21,
-            9,
-            18,
-            6,
-            6,
-        ]
+        dof = state[:6].get_number_of_degrees_of_freedom()
+        assert dof.tolist() == [24, 21, 9, 18, 6, 6]
         exported = state.to_atoms()
         assert [[con.todict() for con in atoms.constraints] for atoms in exported] == [
             [],
             [constraints.FixAtoms([0, 3, 5, 6, 11]).todict()],
             [constraints.FixCom().todict()],
             [constraints.FixAtoms([0, 1]).todict()],
-            *[
-                [
-                    constraints.FixSubsetCom([0, 1, 3]).todict(),
-                    constraints.FixAtoms([2]).todict(),
-                ]
-            ]
-            * 2,
+            both := [
+                constraints.FixSubsetCom([0, 1, 3]).todict(),
+                constraints.FixAtoms([2]).todict(),
+            ],
+            both,
             [constraints.FixAtoms([0, 1, 2, 3]).todict()],
         ]
         state = ts.io.atoms_to_state(exported, DEVICE, DTYPE)
@@ -395,10 +387,14 @@ def test_atoms_to_state_rejects_constraints(ase_constraints: list, match: str) -
 
 
 def test_structures_to_state_rejects_partly_fixed_sites(si_structure: Structure) -> None:
-    """Sites fixed along only some axes raise."""
+    """Sites fixed along only some axes and flags that are not booleans raise."""
     flags = [[True, False, True], [False] * 3] + [[True] * 3] * 6
     si_structure.add_site_property("selective_dynamics", flags)
     with pytest.raises(ValueError, match="System 0 has atoms fixed along only some axes"):
+        ts.io.structures_to_state(si_structure, DEVICE, DTYPE)
+    # any text is truthy, so "F" must not count as movable
+    si_structure.add_site_property("selective_dynamics", [["F"] * 3] * 8)
+    with pytest.raises(TypeError, match="logical_not"):
         ts.io.structures_to_state(si_structure, DEVICE, DTYPE)
 
 
@@ -407,7 +403,7 @@ def test_export_warns_about_constraints_it_leaves_out() -> None:
     state = ts.io.atoms_to_state([argon(1), argon(1)], DEVICE, DTYPE)
     state.constraints = [
         FixSymmetry.from_state(state),
-        FixAtoms(atom_idx=[5]),
+        type("CustomFixAtoms", (FixAtoms,), {})(atom_idx=[5]),
         FixCom([0]),
     ]
     with pytest.warns(UserWarning, match=r"converted: \['FixSymmetry'\]") as record:
@@ -420,7 +416,7 @@ def test_export_warns_about_constraints_it_leaves_out() -> None:
     assert first.site_properties == {}
     fixed = [not any(flags) for flags in second.site_properties["selective_dynamics"]]
     assert fixed == [False, True, False, False]
-    with pytest.warns(UserWarning, match="'FixAtoms', 'FixCom', 'FixSymmetry'"):
+    with pytest.warns(UserWarning, match="'CustomFixAtoms', 'FixCom', 'FixSymmetry'"):
         state.to_phonopy()
 
 

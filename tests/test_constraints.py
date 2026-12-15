@@ -462,6 +462,11 @@ def test_fix_com_adjusts_only_movable_atoms(
         constraint.adjust_momenta(state, momenta)
         constraint.adjust_forces(state, forces)
 
+    # splitting keeps constraints on the device of the state
+    for system in state.to(state.device).split():
+        fix_com = next(con for con in system.constraints if isinstance(con, FixCom))
+        assert fix_com.system_idx.device == state.device
+
     for adjusted, weights in (
         (positions - state.positions, masses),
         (momenta, 1),
@@ -630,7 +635,7 @@ def test_count_degrees_of_freedom_helper_clamps_but_state_method_raises(
     assert count_degrees_of_freedom(cu_sim_state, constraint_list).tolist() == [0]
 
     cu_sim_state.constraints = constraint_list
-    with pytest.raises(ValueError, match="Degrees of freedom cannot be zero or negative"):
+    with pytest.raises(ValueError, match=r"cannot be zero or negative.*systems \[0\]"):
         cu_sim_state.get_number_of_degrees_of_freedom()
 
 

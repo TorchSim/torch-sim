@@ -68,11 +68,14 @@ def _extras_of_system(
 
 def _warn_left_out(state: ts.SimState, *supported: type[Constraint]) -> None:
     """Warn about constraints that are not of a type the export supports."""
-    types = {type(constraint) for constraint in state.constraints} - set(supported)
-    if types:
-        names = sorted(kind.__name__ for kind in types)
+    left_out = {
+        type(constraint).__name__
+        for constraint in state.constraints
+        if not isinstance(constraint, supported)
+    }
+    if left_out:
         warnings.warn(
-            f"Left out constraints that cannot be converted: {names}",
+            f"Left out constraints that cannot be converted: {sorted(left_out)}",
             skip_file_prefixes=(os.path.dirname(ts.__file__),),
         )
 
@@ -198,7 +201,7 @@ def state_to_atoms(
     fixed_com = {
         sys_idx
         for constraint in state.constraints
-        if type(constraint) is FixCom
+        if isinstance(constraint, FixCom)
         for sys_idx in constraint.system_idx.tolist()
     }
 
@@ -507,14 +510,13 @@ def structures_to_state(
         atom_extras_map=atom_extras_map,
         # selective_dynamics flags the axes a site can move along, all of them if None
         fixed_axes=[
-            ~np.array(
+            np.logical_not(  # raises for flags given as text such as "F"
                 [
                     [True] * 3
                     if (axes := site.properties.get("selective_dynamics")) is None
                     else axes
                     for site in struct
-                ],
-                dtype=bool,
+                ]
             )
             for struct in struct_list
         ],

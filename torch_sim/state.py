@@ -726,7 +726,11 @@ class SimState:
         # Every system has at least one atom, so only constraints can remove all of
         # its degrees of freedom. Skipping the check otherwise avoids a host sync.
         if self.constraints and (dof_per_system <= 0).any():
-            raise ValueError("Degrees of freedom cannot be zero or negative")
+            stuck = (dof_per_system <= 0).nonzero().flatten().tolist()
+            raise ValueError(
+                "Degrees of freedom cannot be zero or negative, but constraints remove "
+                f"all of them in systems {stuck}"
+            )
         return dof_per_system
 
     @staticmethod

@@ -5,9 +5,7 @@ particularly focused on swap Monte Carlo for atomic systems. It includes
 implementations of the Metropolis criterion, swap generation, and utility
 functions for handling permutations in batched systems.
 
-The `swap_mc_init` and `swap_mc_step` functions can be used
-with `integrate` but if a trajectory is being reported, the
-`TorchSimTrajectory.write_state` method must be called with `variable_masses=True`.
+The `swap_mc_init` and `swap_mc_step` functions can be used with `integrate`.
 
 Example::
 
@@ -180,9 +178,6 @@ def swap_mc_init(
     Creates an initial state for swap Monte Carlo simulations by computing initial
     energy and setting up the permutation tracking. The simulation uses the Metropolis
     criterion to accept or reject proposed swaps based on energy differences.
-
-    Make sure that if the trajectory is being reported, the
-    `TorchSimTrajectory.write_state` method is called with `variable_masses=True`.
 
     Args:
         model: Energy model that takes a SimState and returns a dict containing
