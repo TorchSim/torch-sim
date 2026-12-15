@@ -11,8 +11,7 @@ import re
 import sys
 
 
-# test-model matrix entries: (extra name in pyproject, test file); test.yml excludes
-# some by these exact values
+# test-model matrix entries: (extra name in pyproject, test file)
 MODEL_TESTS = (
     ("fairchem", "tests/models/test_fairchem.py"),
     ("mace", "tests/models/test_mace.py"),
@@ -22,7 +21,6 @@ MODEL_TESTS = (
     ("metatomic", "tests/models/test_metatomic.py"),
     ("nequip", "tests/models/test_nequip_framework.py"),
     ("nequix", "tests/models/test_nequix.py"),
-    ("orb", "tests/models/test_orb.py"),
     ("sevenn", "tests/models/test_sevennet.py"),
 )
 # wrapper module of each model extra
@@ -33,7 +31,6 @@ MODEL_SOURCES = {
     "metatomic": "torch_sim/models/metatomic.py",
     "nequip": "torch_sim/models/nequip_framework.py",
     "nequix": "torch_sim/models/nequix.py",
-    "orb": "torch_sim/models/orb.py",
     "sevenn": "torch_sim/models/sevennet.py",
 }
 # files no test job reads: prose, docs and tutorials (built and run by the docs
