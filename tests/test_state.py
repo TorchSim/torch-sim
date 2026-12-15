@@ -10,11 +10,8 @@ from ase.build import graphene
 import torch_sim as ts
 from tests.conftest import DEVICE, make_left_handed
 from torch_sim.integrators import MDState
-from torch_sim.integrators.md import NoseHooverChain
-from torch_sim.integrators.npt import (
-    NPTLangevinAnisotropicState,
-    NPTNoseHooverIsotropicState,
-)
+from torch_sim.integrators.md import NoseHooverChain, nose_hoover_chain_init
+from torch_sim.integrators.npt import NPTLangevinAnisotropicState, NPTNoseHooverState
 from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.monte_carlo import SwapMCState
@@ -974,15 +971,13 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
             "cell_masses": torch.ones(1),
         },
         NVTNoseHooverState: md | {"chain": _make_nhc()},
-        NPTNoseHooverIsotropicState: md
+        NPTNoseHooverState: md
         | {
             "stress": torch.zeros(1, 3, 3),
-            "reference_cell": torch.eye(3).unsqueeze(0),
-            "cell_position": torch.zeros(1),
-            "cell_momentum": torch.zeros(1),
+            "cell_momentum": torch.zeros(1, 1),
             "cell_mass": torch.ones(1),
             "thermostat": _make_nhc(),
-            "barostat": _make_nhc(),
+            "barostat": nose_hoover_chain_init(*[torch.ones(1, 1)] * 3, chain_length=3),
         },
         OptimState: optim,
         FireState: optim
@@ -1028,7 +1023,7 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
         (NVTVRescaleState, True),
         (NPTLangevinAnisotropicState, True),
         (NVTNoseHooverState, True),
-        (NPTNoseHooverIsotropicState, True),
+        (NPTNoseHooverState, True),
         (OptimState, [True, True, False]),
         (FireState, True),
         (BFGSState, True),

@@ -402,6 +402,8 @@ class NoseHooverChain:
         tau: Thermostat relaxation time. Longer values give better stability
             but worse temperature control. Shape: [n_systems]
         degrees_of_freedom: Number of degrees of freedom per system. Shape: [n_systems]
+
+    With several chains per system, all shapes start with [n_systems, n_chains].
     """
 
     positions: torch.Tensor
@@ -412,14 +414,14 @@ class NoseHooverChain:
 
 
 def _chain_energy(
-    chain: NoseHooverChain, kT: torch.Tensor, dof: torch.Tensor
+    chain: NoseHooverChain, kT: torch.Tensor, dof: torch.Tensor | int
 ) -> torch.Tensor:
     """Energy of a Nose-Hoover chain, whose first link couples to ``dof`` DOF."""
-    energy = torch.square(chain.momenta[:, 0]) / (2 * chain.masses[:, 0])
-    energy += dof * kT * chain.positions[:, 0]
-    for idx in range(1, chain.positions.shape[1]):
-        kinetic = torch.square(chain.momenta[:, idx]) / (2 * chain.masses[:, idx])
-        energy += kinetic + kT * chain.positions[:, idx]
+    energy = torch.square(chain.momenta[..., 0]) / (2 * chain.masses[..., 0])
+    energy += dof * kT * chain.positions[..., 0]
+    for idx in range(1, chain.positions.shape[-1]):
+        kinetic = torch.square(chain.momenta[..., idx]) / (2 * chain.masses[..., idx])
+        energy += kinetic + kT * chain.positions[..., idx]
     return energy
 
 
@@ -472,8 +474,8 @@ def nose_hoover_chain_update_masses(
     Q_1 is also scaled by the degrees of freedom of the coupled system.
     """
     kT = torch.as_tensor(kT, device=chain.tau.device, dtype=chain.tau.dtype)
-    Q = (kT * torch.square(chain.tau)).unsqueeze(-1).repeat(1, chain.positions.shape[1])
-    Q[:, 0] *= chain.degrees_of_freedom
+    Q = (kT * torch.square(chain.tau)).unsqueeze(-1).expand_as(chain.positions).clone()
+    Q[..., 0] *= chain.degrees_of_freedom
     return replace(chain, masses=Q)
 
 
@@ -486,16 +488,17 @@ def nose_hoover_chain_init(
     """Initialize a chain at rest for per-system DOF, kT and tau.
 
     Args:
-        degrees_of_freedom: DOF of the coupled system [n_systems]
-        kT: Target temperature, scalar or [n_systems]
-        tau: Temperature equilibration timescale, scalar or [n_systems]. Larger
+        degrees_of_freedom: DOF each chain couples to, [n_systems] or
+            [n_systems, n_chains]
+        kT: Target temperature, broadcast to ``degrees_of_freedom``
+        tau: Temperature equilibration timescale, broadcast like ``kT``. Larger
             values give better stability but slower equilibration
         chain_length: Number of thermostats in the chain
     """
     dtype = kT.dtype
-    n_systems = degrees_of_freedom.shape[0]
-    xi = torch.zeros((n_systems, chain_length), device=kT.device, dtype=dtype)
-    tau = torch.as_tensor(tau, device=xi.device, dtype=dtype).expand(n_systems).clone()
+    shape = degrees_of_freedom.shape  # [n_systems], or [n_systems, n_chains]
+    xi = torch.zeros((*shape, chain_length), device=kT.device, dtype=dtype)
+    tau = torch.as_tensor(tau, device=xi.device, dtype=dtype).expand(shape).clone()
     dof = degrees_of_freedom.to(dtype)
     chain = NoseHooverChain(xi, torch.zeros_like(xi), torch.ones_like(xi), tau, dof)
     return nose_hoover_chain_update_masses(chain, kT)
@@ -516,13 +519,11 @@ def _continue_chain(chain: NoseHooverChain, previous: NoseHooverChain) -> NoseHo
 
 def _nose_hoover_chain_substep(
     delta: torch.Tensor,
-    P: torch.Tensor,
     KE: torch.Tensor,
     chain: NoseHooverChain,
     kT: torch.Tensor,
-    system_idx: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, NoseHooverChain]:
-    """Update the chain over per-system ``delta``, rescaling ``P`` and its energy KE."""
+    """Update the chain over ``delta``: the factor on its momenta, their KE, the chain."""
     xi, Q, DOF = chain.positions, chain.masses, chain.degrees_of_freedom
     p_xi = chain.momenta.clone()
 
@@ -530,28 +531,26 @@ def _nose_hoover_chain_substep(
     delta_4 = delta_2 / 2.0
     delta_8 = delta_4 / 2.0
 
-    M = xi.shape[1] - 1
+    M = xi.shape[-1] - 1
 
     # Update chain momenta backwards
     if M > 0:
-        G = torch.square(p_xi[:, M - 1]) / Q[:, M - 1] - kT
-        p_xi[:, M] += delta_4 * G
+        G = torch.square(p_xi[..., M - 1]) / Q[..., M - 1] - kT
+        p_xi[..., M] += delta_4 * G
 
     for m in range(M - 1, 0, -1):
-        G = torch.square(p_xi[:, m - 1]) / Q[:, m - 1] - kT
-        scale = torch.exp(-delta_8 * p_xi[:, m + 1] / Q[:, m + 1])
-        p_xi[:, m] = scale * (scale * p_xi[:, m] + delta_4 * G)
+        G = torch.square(p_xi[..., m - 1]) / Q[..., m - 1] - kT
+        scale = torch.exp(-delta_8 * p_xi[..., m + 1] / Q[..., m + 1])
+        p_xi[..., m] = scale * (scale * p_xi[..., m] + delta_4 * G)
 
     # Update system coupling
     G = 2.0 * KE - DOF * kT
-    scale = torch.exp(-delta_8 * p_xi[:, 1] / Q[:, 1]) if M > 0 else 1.0
-    p_xi[:, 0] = scale * (scale * p_xi[:, 0] + delta_4 * G)
+    scale = torch.exp(-delta_8 * p_xi[..., 1] / Q[..., 1]) if M > 0 else 1.0
+    p_xi[..., 0] = scale * (scale * p_xi[..., 0] + delta_4 * G)
 
     # Rescale system momenta
-    scale = torch.exp(-delta_2 * p_xi[:, 0] / Q[:, 0])
-    KE = KE * torch.square(scale)
-
-    P = P * scale[system_idx].unsqueeze(-1)
+    momenta_scale = torch.exp(-delta_2 * p_xi[..., 0] / Q[..., 0])
+    KE = KE * torch.square(momenta_scale)
 
     # Update positions
     xi = xi + delta_2.unsqueeze(-1) * p_xi / Q
@@ -559,29 +558,27 @@ def _nose_hoover_chain_substep(
     # Update chain momenta forwards
     G = 2.0 * KE - DOF * kT
     for m in range(M):
-        scale = torch.exp(-delta_8 * p_xi[:, m + 1] / Q[:, m + 1])
-        p_xi[:, m] = scale * (scale * p_xi[:, m] + delta_4 * G)
-        G = torch.square(p_xi[:, m]) / Q[:, m] - kT
-    p_xi[:, M] += delta_4 * G
+        scale = torch.exp(-delta_8 * p_xi[..., m + 1] / Q[..., m + 1])
+        p_xi[..., m] = scale * (scale * p_xi[..., m] + delta_4 * G)
+        G = torch.square(p_xi[..., m]) / Q[..., m] - kT
+    p_xi[..., M] += delta_4 * G
 
-    return P, KE, replace(chain, positions=xi, momenta=p_xi)
+    return momenta_scale, KE, replace(chain, positions=xi, momenta=p_xi)
 
 
 @dcite("10.1063/1.463940")
 @dcite("10.2183/pjab.69.161")
 @dcite("10.1016/0375-9601(90)90092-3")
 def nose_hoover_chain_half_step(
-    P: torch.Tensor,
     kinetic_energy: torch.Tensor,
     chain: NoseHooverChain,
     kT: torch.Tensor,
     dt: torch.Tensor,
-    system_idx: torch.Tensor,
     *,
     chain_steps: int,
     sy_steps: int,
 ) -> tuple[torch.Tensor, NoseHooverChain]:
-    """Evolve a Nose-Hoover chain over dt/2 and rescale the momenta ``P`` it couples to.
+    """Evolve a Nose-Hoover chain over dt/2 and get the factor to scale its momenta by.
 
     Implements the direct translation method of Martyna et al. with a multi-timestep
     Suzuki-Yoshida (SY) splitting: the chain evolution is split into ``chain_steps``
@@ -589,14 +586,18 @@ def nose_hoover_chain_half_step(
     weights wi.
 
     Args:
-        P: Momenta coupled to the chain, rows indexed by ``system_idx``
-        kinetic_energy: Current kinetic energy of ``P`` per system [n_systems]
-        chain: Chain state with [n_systems, chain_length] variables
-        kT: Target temperature, scalar or [n_systems]
-        dt: Timestep of the enclosing integration step, scalar or [n_systems]
-        system_idx: System index of each row of ``P``
+        kinetic_energy: Current kinetic energy of the momenta coupled to each chain
+            [n_systems], or [n_systems, n_chains] for several chains per system
+        chain: Chain state with [n_systems, chain_length] variables, or
+            [n_systems, n_chains, chain_length]
+        kT: Target temperature, broadcast to the shape of ``kinetic_energy``
+        dt: Timestep of the enclosing integration step, broadcast like ``kT``
         chain_steps: Number of outer substeps for chain integration
         sy_steps: Number of Suzuki-Yoshida steps (1, 3, 5, or 7)
+
+    Returns:
+        The factor to multiply the momenta of each chain by, shaped like
+        ``kinetic_energy``, and the updated chain
 
     Raises:
         ValueError: If ``chain_steps < 1`` or ``sy_steps`` is not 1, 3, 5 or 7
@@ -610,12 +611,12 @@ def nose_hoover_chain_half_step(
             f"Need chain_steps >= 1 and sy_steps in {set(SUZUKI_YOSHIDA_WEIGHTS)}, got "
             f"{chain_steps=}, {sy_steps=}"
         )
-    n_systems = chain.positions.shape[0]
-    delta = torch.as_tensor(dt, device=P.device, dtype=P.dtype).expand(n_systems)
-    delta = delta / chain_steps
+    delta = dt.expand(chain.positions.shape[:-1]) / chain_steps
     weights = SUZUKI_YOSHIDA_WEIGHTS[sy_steps]
+    momenta_scale = torch.ones_like(chain.tau)
     for step in range(chain_steps * sy_steps):
-        P, kinetic_energy, chain = _nose_hoover_chain_substep(
-            delta * weights[step % sy_steps], P, kinetic_energy, chain, kT, system_idx
+        scale, kinetic_energy, chain = _nose_hoover_chain_substep(
+            delta * weights[step % sy_steps], kinetic_energy, chain, kT
         )
-    return P, chain
+        momenta_scale = momenta_scale * scale
+    return momenta_scale, chain

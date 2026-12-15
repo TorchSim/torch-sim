@@ -27,7 +27,7 @@ from torch_sim.integrators.npt import (
     NPTCRescaleState,
     NPTLangevinAnisotropicState,
     NPTLangevinIsotropicState,
-    NPTNoseHooverIsotropicState,
+    NPTNoseHooverState,
     _check_system_shape,
 )
 from torch_sim.integrators.nve import NVEState
@@ -506,16 +506,16 @@ def integrate(
     system: StateLike,
     model: ModelInterface,
     *,
-    integrator: Literal[Integrator.npt_nose_hoover_isotropic],
+    integrator: Literal[Integrator.npt_nose_hoover],
     n_steps: int,
     temperature: float | list | torch.Tensor,
     timestep: float | torch.Tensor,
-    trajectory: Recording[NPTNoseHooverIsotropicState] | None = None,
+    trajectory: Recording[NPTNoseHooverState] | None = None,
     autobatcher: BinningAutoBatcher | bool = False,
     pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[NPTNoseHooverIsotropicState], bool] | None = None,
+    stop_when: Callable[[NPTNoseHooverState], bool] | None = None,
     **integrator_kwargs: Any,
-) -> NPTNoseHooverIsotropicState: ...
+) -> NPTNoseHooverState: ...
 
 
 @typing.overload

@@ -326,16 +326,10 @@ def nvt_nose_hoover_step(
     steps = {"chain_steps": chain_steps, "sy_steps": sy_steps}
 
     def chain_half_step(chain: NoseHooverChain) -> NoseHooverChain:
-        momenta, chain = nose_hoover_chain_half_step(
-            state.momenta,
-            _kinetic_energy(state),
-            chain,
-            kT,
-            dt,
-            state.system_idx,
-            **steps,
+        scale, chain = nose_hoover_chain_half_step(
+            _kinetic_energy(state), chain, kT, dt, **steps
         )
-        state.set_constrained_momenta(momenta)
+        state.set_constrained_momenta(state.momenta * scale[state.system_idx, None])
         return chain
 
     chain = chain_half_step(nose_hoover_chain_update_masses(state.chain, kT))

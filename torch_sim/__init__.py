@@ -44,7 +44,7 @@ from torch_sim.integrators.md import MDState
 from torch_sim.integrators.npt import (
     NPTLangevinAnisotropicState,
     NPTLangevinIsotropicState,
-    NPTNoseHooverIsotropicState,
+    NPTNoseHooverState,
     npt_crescale_init,
     npt_crescale_isotropic_step,
     npt_crescale_triclinic_step,
@@ -52,9 +52,9 @@ from torch_sim.integrators.npt import (
     npt_langevin_anisotropic_step,
     npt_langevin_isotropic_init,
     npt_langevin_isotropic_step,
-    npt_nose_hoover_isotropic_init,
-    npt_nose_hoover_isotropic_invariant,
-    npt_nose_hoover_isotropic_step,
+    npt_nose_hoover_init,
+    npt_nose_hoover_invariant,
+    npt_nose_hoover_step,
 )
 from torch_sim.monte_carlo import SwapMCState, swap_mc_init, swap_mc_step
 from torch_sim.optimizers import (

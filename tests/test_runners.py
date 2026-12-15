@@ -307,7 +307,7 @@ def test_integrate_many_nvt(
 DETERMINISTIC_INTEGRATORS = (
     ts.Integrator.nve,
     ts.Integrator.nvt_nose_hoover,
-    ts.Integrator.npt_nose_hoover_isotropic,
+    ts.Integrator.npt_nose_hoover,
 )
 
 
@@ -606,7 +606,7 @@ def test_integrate_checks_required_kwargs_before_writing(
 
 @pytest.mark.parametrize("max_memory_scaler", [25, 9])
 @pytest.mark.parametrize(
-    "integrator", [ts.Integrator.nvt_nose_hoover, ts.Integrator.npt_nose_hoover_isotropic]
+    "integrator", [ts.Integrator.nvt_nose_hoover, ts.Integrator.npt_nose_hoover]
 )
 def test_integrate_atom_inputs_follow_reordered_systems(
     max_memory_scaler: int, integrator: ts.Integrator
@@ -634,7 +634,7 @@ def test_integrate_atom_inputs_follow_reordered_systems(
         "timestep": [0.001, 0.004],  # a list of per-system timesteps
         "momenta": momenta,
     }
-    if integrator == ts.Integrator.npt_nose_hoover_isotropic:
+    if integrator == ts.Integrator.npt_nose_hoover:
         kwargs["external_pressure"] = 0.0
     expected = ts.integrate(state, model, **kwargs)
     batcher = BinningAutoBatcher(
@@ -747,14 +747,14 @@ def test_integrate_routes_kwargs_to_init_and_step(
     final = ts.integrate(
         ar_supercell_sim_state,
         lj_model,
-        integrator=ts.Integrator.npt_nose_hoover_isotropic,
+        integrator=ts.Integrator.npt_nose_hoover,
         n_steps=1,
         temperature=100.0,
         timestep=0.002,
         chain_length=4,
         external_pressure=0.0,
     )
-    assert isinstance(final, ts.NPTNoseHooverIsotropicState)
+    assert isinstance(final, ts.NPTNoseHooverState)
     assert final.barostat.positions.shape[-1] == 4
 
 

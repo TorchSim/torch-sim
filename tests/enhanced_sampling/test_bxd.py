@@ -175,7 +175,7 @@ def test_bxd_requires_static_bias(
     boxed.cell = torch.eye(3, device=DEVICE, dtype=DTYPE)[None] * 15
     boxed.pbc[:] = True
     pressure: dict[str, Any] = SETTINGS | {"external_pressure": 0.0, "n_steps": 0}
-    npt = ts.Integrator.npt_nose_hoover_isotropic
+    npt = ts.Integrator.npt_nose_hoover
     lj = LennardJonesModel(device=DEVICE, dtype=DTYPE, compute_stress=True, cutoff=5)
     released = ts.integrate(boxed, lj, integrator=npt, **pressure)
     assert set(released.system_extras) == {"tag"}

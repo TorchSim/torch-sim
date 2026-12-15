@@ -206,9 +206,10 @@ print(f"Final temperature: {final_temp.item():.4f} K")
 ## MACE NPT Nosé-Hoover
 
 Constant-pressure dynamics lets the cell fluctuate, so the model must also compute
-stress. The isotropic Nosé-Hoover barostat scales the cell uniformly to reach the target
-pressure. We first equilibrate for a while, then keep stepping the same state and
-monitor temperature, pressure and cell lengths during the production run.
+stress. By default the Nosé-Hoover barostat scales the cell uniformly to reach the target
+pressure, while `cell_dof="triclinic"` lets its lengths and angles change independently.
+We first equilibrate for a while, then keep stepping the same state and monitor
+temperature, pressure and cell lengths during the production run.
 """
 
 # %%
@@ -229,20 +230,18 @@ dt = torch.tensor(0.001 * Units.time, device=device, dtype=dtype)  # 1 fs
 kT = torch.tensor(300 * Units.temperature, device=device, dtype=dtype)  # 300 K
 target_pressure = torch.tensor(0.0 * Units.pressure, device=device, dtype=dtype)
 
-state = ts.npt_nose_hoover_isotropic_init(
-    state=state, model=mace_model_stress, kT=kT, dt=dt
-)
+state = ts.npt_nose_hoover_init(state=state, model=mace_model_stress, kT=kT, dt=dt)
 
 for step in range(N_steps_npt):
     if step % 100 == 0:
         temp = state.calc_temperature()
-        invariant = ts.npt_nose_hoover_isotropic_invariant(
+        invariant = ts.npt_nose_hoover_invariant(
             state, kT=kT, external_pressure=target_pressure
         ).item()
         print(
             f"Step {step}: Temperature: {temp.item():.4f} K, Invariant: {invariant:.4f}"
         )
-    state = ts.npt_nose_hoover_isotropic_step(
+    state = ts.npt_nose_hoover_step(
         state, mace_model_stress, dt=dt, kT=kT, external_pressure=target_pressure
     )
 
@@ -251,19 +250,19 @@ for step in range(N_steps_npt):
 for step in range(N_steps_npt):
     if step % 100 == 0:
         temp = state.calc_temperature()
-        invariant = ts.npt_nose_hoover_isotropic_invariant(
+        invariant = ts.npt_nose_hoover_invariant(
             state, kT=kT, external_pressure=target_pressure
         ).item()
         pressure = to_gpa * ts.get_pressure(
             state.stress, kinetic_energy(state), state.volume
         )
-        xx, yy, zz = torch.diag(state.current_cell[0])
+        xx, yy, zz = torch.diag(state.cell[0])
         print(
             f"Step {step}: Temperature: {temp.item():.4f} K, Invariant: {invariant:.4f}, "
             f"Pressure: {pressure.item():.3f} GPa, "
             f"Cell: [{xx.item():.4f}, {yy.item():.4f}, {zz.item():.4f}]"
         )
-    state = ts.npt_nose_hoover_isotropic_step(
+    state = ts.npt_nose_hoover_step(
         state, mace_model_stress, dt=dt, kT=kT, external_pressure=target_pressure
     )
 

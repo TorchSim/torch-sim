@@ -344,7 +344,7 @@ def test_system_constraint_validation_with_unbatched_cell(
         ("nve", FixAtoms(atom_idx=[0, 1]), 100),
         ("nvt_nose_hoover", FixCom([0]), 200),
         ("npt_langevin_anisotropic", FixAtoms(atom_idx=[0, 3]), 200),
-        ("npt_nose_hoover_isotropic", FixCom([0]), 200),
+        ("npt_nose_hoover", FixCom([0]), 200),
     ],
 )
 def test_integrators_with_constraints(
@@ -504,7 +504,7 @@ def test_momentum_conserving_thermostats_remove_com_dof_once(
     state.constraints = make_constraints(n_atoms)  # system 0 stays unconstrained
     nvt_nh = ts.nvt_nose_hoover_init(state, lj_model, kT=KT, dt=DT)
     nvt_nh_again = ts.nvt_nose_hoover_init(nvt_nh, lj_model, kT=KT, dt=DT)
-    npt_nh = ts.npt_nose_hoover_isotropic_init(nvt_nh, lj_model, kT=KT, dt=DT)
+    npt_nh = ts.npt_nose_hoover_init(nvt_nh, lj_model, kT=KT, dt=DT)
     vrescale = ts.nvt_vrescale_init(state, lj_model, kT=KT)
     crescale = ts.npt_crescale_init(state, lj_model, kT=KT, dt=DT)
     nve = ts.nve_init(state, lj_model, kT=KT)
@@ -552,7 +552,7 @@ def test_single_atom_system_keeps_com_dof(lj_model: LennardJonesModel) -> None:
         ts.nvt_vrescale_init,
         ts.npt_langevin_isotropic_init,
         ts.npt_langevin_anisotropic_init,
-        ts.npt_nose_hoover_isotropic_init,
+        ts.npt_nose_hoover_init,
         ts.npt_crescale_init,
     ],
 )
