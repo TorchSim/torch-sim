@@ -32,7 +32,11 @@ class Quantity(Generic[State_contra]):  # noqa: UP046
     stateful: bool = False
 
     def __post_init__(self) -> None:
-        if "/" in self.name or self.name in {"", ".", "..", "<lambda>"}:
+        if (
+            not isinstance(self.name, str)
+            or "/" in self.name
+            or self.name in {"", ".", "..", "<lambda>"}
+        ):
             raise ValueError(
                 f"Invalid dataset name {self.name!r}. Supply name= explicitly."
             )
@@ -69,6 +73,19 @@ class Quantity(Generic[State_contra]):  # noqa: UP046
         return value
 
 
+def _from_function[S: SimState](
+    function: Callable[[S], torch.Tensor],
+    scope: Literal["atom", "system"],
+    name: str | None,
+    *,
+    stateful: bool,
+) -> Quantity[S]:
+    if not callable(function):  # a string source would select a model prediction
+        raise TypeError(f"Expected a callable quantity, got {function!r}")
+    name = getattr(function, "__name__", "") if name is None else name
+    return Quantity(name=name, scope=scope, source=function, stateful=stateful)
+
+
 def per_system[S: SimState](
     function: Callable[[S], torch.Tensor],
     *,
@@ -79,8 +96,7 @@ def per_system[S: SimState](
 
     Set ``stateful=True`` for a calculator that accumulates across calls.
     """
-    name = getattr(function, "__name__", "") if name is None else name
-    return Quantity(name=name, scope="system", source=function, stateful=stateful)
+    return _from_function(function, "system", name, stateful=stateful)
 
 
 def per_atom[S: SimState](
@@ -93,8 +109,7 @@ def per_atom[S: SimState](
 
     Set ``stateful=True`` for a calculator that accumulates across calls.
     """
-    name = getattr(function, "__name__", "") if name is None else name
-    return Quantity(name=name, scope="atom", source=function, stateful=stateful)
+    return _from_function(function, "atom", name, stateful=stateful)
 
 
 @dataclass(frozen=True, slots=True)

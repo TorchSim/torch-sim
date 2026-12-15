@@ -35,7 +35,7 @@ from torch_sim.enhanced_sampling.skewencoder import (
 from torch_sim.integrators.md import MDState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
-from torch_sim.recording import every, frames, per_system, to_file
+from torch_sim.recording import every, frames, in_memory, per_system, to_file
 from torch_sim.trajectory import TorchSimTrajectory
 from torch_sim.typing import SystemExtras
 
@@ -309,7 +309,14 @@ def test_unbiased_checkpoint(water_state: ts.SimState) -> None:
     result = _run(water_state, model, n_steps=5)
     checkpoint = result.state_dict()
     loaded = LoxodynamicsResult.from_state_dict(checkpoint)
-    resumed = loaded.resume(model, PairDistanceDescriptor(PAIRS), n_steps=1)
+    descriptor = PairDistanceDescriptor(PAIRS)
+    # the checkpoint is recorded again, which would enter running sums twice
+    stateful = per_system(lambda state: state.energy, name="sum", stateful=True)
+    with pytest.raises(ValueError, match="Stateful quantities can't resume"):
+        loaded.resume(
+            model, descriptor, n_steps=1, trajectory=in_memory(every(5, stateful))
+        )
+    resumed = loaded.resume(model, descriptor, n_steps=1)
     _assert_same_run(resumed, _run(water_state, model, n_steps=6))
     features = result.global_descriptors[0]
     with pytest.raises(ValueError, match="Descriptor shape changed"):

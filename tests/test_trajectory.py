@@ -625,10 +625,15 @@ def test_invalid_recording_steps(steps: list[int]) -> None:
 
 
 def test_declared_quantity_scope(si_double_sim_state: SimState, tmp_path: Path) -> None:
-    """Catch missing names, and incorrect dimensions before writing a partial frame."""
+    """Catch invalid definitions, and wrong dimensions before writing a partial frame."""
     for unnamed in (lambda batch: batch.volume, functools.partial(ones)):
         with pytest.raises(ValueError, match="Supply name= explicitly"):
             per_system(unnamed)
+    with pytest.raises(ValueError, match=r"Invalid dataset name \('ones',\)"):
+        per_system(ones, name=("ones",))  # ty: ignore[invalid-argument-type]
+    for decorator in (per_atom, per_system):
+        with pytest.raises(TypeError, match="Expected a callable quantity, got 'energy'"):
+            decorator("energy", name="energy")  # ty: ignore[invalid-argument-type]
     state = si_double_sim_state
     filename = tmp_path / "scope.h5"
 
