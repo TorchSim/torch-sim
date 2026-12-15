@@ -40,7 +40,7 @@ import warnings
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Any
 
 import numpy as np
 import pytest
@@ -269,18 +269,15 @@ def _npt_integrator(
             ),
             partial(ts.npt_langevin_isotropic_step, **step_kwargs),
         )
-    nose_hoover_cell_dof: dict[str, Literal["isotropic", "triclinic"]] = {
-        "npt_nose_hoover_isotropic": "isotropic",
-        "npt_nose_hoover_triclinic": "triclinic",
-    }
-    if integrator_name in nose_hoover_cell_dof:
+    if integrator_name.startswith("npt_nose_hoover"):
+        cell_dof: Any = integrator_name.removeprefix("npt_nose_hoover_")
         return (
             partial(
                 ts.npt_nose_hoover_init,
                 model=model,
                 kT=kT,
                 dt=dt,
-                cell_dof=nose_hoover_cell_dof[integrator_name],
+                cell_dof=cell_dof,
                 t_tau=10 * dt,
                 b_tau=100 * dt,
             ),

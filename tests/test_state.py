@@ -10,7 +10,7 @@ from ase.build import graphene
 import torch_sim as ts
 from tests.conftest import DEVICE, make_left_handed
 from torch_sim.integrators import MDState
-from torch_sim.integrators.md import NoseHooverChain
+from torch_sim.integrators.md import NoseHooverChain, nose_hoover_chain_init
 from torch_sim.integrators.npt import NPTLangevinAnisotropicState, NPTNoseHooverState
 from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
 from torch_sim.models.interface import ModelInterface
@@ -975,17 +975,9 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
         | {
             "stress": torch.zeros(1, 3, 3),
             "cell_momentum": torch.zeros(1, 1),
-            "cell_basis": torch.eye(3).reshape(1, 1, 3, 3) / 3**0.5,
             "cell_mass": torch.ones(1),
             "thermostat": _make_nhc(),
-            # one chain per cell DOF
-            "barostat": NoseHooverChain(
-                positions=torch.zeros(1, 1, 3),
-                momenta=torch.zeros(1, 1, 3),
-                masses=torch.ones(1, 1, 3),
-                tau=torch.ones(1, 1),
-                degrees_of_freedom=torch.ones(1, 1),
-            ),
+            "barostat": nose_hoover_chain_init(*[torch.ones(1, 1)] * 3, chain_length=3),
         },
         OptimState: optim,
         FireState: optim

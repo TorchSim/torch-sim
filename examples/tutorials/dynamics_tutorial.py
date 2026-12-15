@@ -207,8 +207,7 @@ print(f"Final temperature: {final_temp.item():.4f} K")
 
 Constant-pressure dynamics lets the cell fluctuate, so the model must also compute
 stress. By default the Nosé-Hoover barostat scales the cell uniformly to reach the target
-pressure. Passing `cell_dof="triclinic"` to the init function lets its lengths and angles
-change independently.
+pressure, while `cell_dof="triclinic"` lets its lengths and angles change independently.
 We first equilibrate for a while, then keep stepping the same state and monitor
 temperature, pressure and cell lengths during the production run.
 """

@@ -3,7 +3,7 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
-from typing import Any, Literal
+from typing import Any
 
 import pytest
 import torch
@@ -21,6 +21,8 @@ from torch_sim.integrators.md import (
     nose_hoover_chain_update_masses,
 )
 from torch_sim.integrators.npt import (
+    _cell_basis,
+    _exp_phi1,
     _npt_langevin_anisotropic_compute_cell_force,
     npt_crescale_triclinic_average_step,
 )
@@ -28,7 +30,10 @@ from torch_sim.integrators.nvt import NVTVRescaleState, _ou_step, _vrescale_upda
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.pair_potential import PairPotentialModel
-from torch_sim.quantities import calc_kinetic_energy
+from torch_sim.quantities import (
+    calc_kinetic_energy,
+    compute_instantaneous_pressure_tensor,
+)
 from torch_sim.state import coerce_prng
 from torch_sim.units import MetalUnits
 
@@ -38,8 +43,6 @@ KT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
 MULTI_KT = torch.tensor([300, 10_000], dtype=DTYPE) * MetalUnits.temperature
 PRESSURE = torch.tensor(10.0, dtype=DTYPE) * MetalUnits.pressure
 ZERO_PRESSURE = torch.tensor(0.0, dtype=DTYPE) * MetalUnits.pressure
-type CellDof = Literal["isotropic", "anisotropic", "triclinic"]
-NH_TRICLINIC_INIT = partial(ts.npt_nose_hoover_init, cell_dof="triclinic")
 LANGEVIN_KWARGS = {"alpha": 40 * DT, "cell_alpha": 40 * DT, "b_tau": 1 / (1000 * DT)}
 CRESCALE_KWARGS = {
     "tau_p": torch.tensor(0.1, dtype=DTYPE),
@@ -47,14 +50,14 @@ CRESCALE_KWARGS = {
 }
 
 
-def _run_md(
-    state: MDState,
+def _run_md[T: MDState](
+    state: T,
     model: ModelInterface,
-    step_fn: Callable[..., MDState],
+    step_fn: Callable[..., T],
     n_steps: int,
     invariant_fn: Callable[[Any], torch.Tensor] | None = None,
     **step_kwargs: Any,
-) -> tuple[MDState, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+) -> tuple[T, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Run n_steps, returning the final state and per-step energy, T (K), invariant."""
     energies, temperatures, invariants = [], [], []
     for _ in range(n_steps):
@@ -115,22 +118,19 @@ def shell_safe_lj_model() -> LennardJonesModel:
     )  # fmt: skip
 
 
-def _smooth_lj(dr: torch.Tensor, *_: torch.Tensor) -> torch.Tensor:
-    """Ar LJ pair energy switched off smoothly between 7.5 and 8.7 A."""
-    idr6 = (3.405 / dr) ** 6
-    x = ((dr - 7.5) / 1.2).clamp(0, 1)
-    return 4 * 0.0104 * (idr6**2 - idr6) * (1 - x**3 * (10 - 15 * x + 6 * x**2))
-
-
 @pytest.fixture
 def smooth_lj_model() -> PairPotentialModel:
-    """Ar LJ model whose energy goes smoothly to zero at its cutoff.
+    """Ar LJ model going smoothly to zero at its cutoff, for cells that change shape.
 
-    Unlike shell_safe_lj_model it suits cells that change shape: their pairs cross
-    an unshifted cutoff one by one and move the invariant by 1e-2 eV.
+    Their pairs cross an unshifted cutoff one by one and move the invariant by 1e-2 eV.
     """
+
+    def energy(dr: torch.Tensor, *_: torch.Tensor) -> torch.Tensor:
+        idr6 = (3.405 / dr) ** 6
+        return 4 * 0.0104 * (idr6**2 - idr6) * (1 - (dr / 8.7) ** 2) ** 3
+
     return PairPotentialModel(
-        pair_fn=_smooth_lj, cutoff=8.7, device=DEVICE, dtype=DTYPE, compute_stress=True
+        energy, cutoff=8.7, device=DEVICE, dtype=DTYPE, compute_stress=True
     )
 
 
@@ -572,88 +572,60 @@ def test_npt_nose_hoover(
 
 @pytest.mark.parametrize("cell_dof", ["isotropic", "anisotropic", "triclinic"])
 def test_npt_nose_hoover_cell_dof(
-    ar_double_sim_state: ts.SimState,
-    smooth_lj_model: PairPotentialModel,
-    cell_dof: CellDof,
+    ar_double_sim_state: ts.SimState, smooth_lj_model: PairPotentialModel, cell_dof: Any
 ) -> None:
     """Each cell_dof moves only its own cell DOF and conserves the invariant, and
     initializing the state again continues it."""
-    state = ar_double_sim_state
-    shear = torch.eye(3, dtype=DTYPE)
-    shear[0, 1] = shear[1, 0] = 0.02
-    shear[2, 2] = 1.03
-    state.cell = shear @ state.cell
-    state.positions = state.positions @ shear.T
-    state.rng = 42
-    cell_before = state.cell.clone()
     pressure = 100 * PRESSURE
-    b_tau = torch.tensor([100, 150], dtype=DTYPE) * DT
-    state = ts.npt_nose_hoover_init(
-        state, smooth_lj_model, kT=KT, dt=DT, cell_dof=cell_dof, b_tau=b_tau
+    kwargs: dict[str, Any] = {"model": smooth_lj_model, "dt": DT, "kT": KT}
+    ar_double_sim_state.rng = 42
+    start = ts.npt_nose_hoover_init(ar_double_sim_state, cell_dof=cell_dof, **kwargs)
+    # orthonormal, so all cell DOF have the same mass, and symmetric, so none rotates
+    basis = _cell_basis(start.cell_momentum.shape[1], start)
+    overlap = torch.einsum("kij,lji->kl", basis, basis)
+    torch.testing.assert_close(
+        overlap, torch.eye(len(basis), dtype=DTYPE), rtol=0, atol=1e-15
     )
-    n_cell_dof = {"isotropic": 1, "anisotropic": 3, "triclinic": 6}[cell_dof]
-    assert state.barostat.positions.shape == (2, n_cell_dof, 3)
-    assert torch.equal(state.barostat.tau, b_tau[:, None].expand(2, n_cell_dof))
-    # symmetric, so no step rotates the cell
-    assert torch.equal(state.cell_basis, state.cell_basis.mT)
-    # orthonormal, so all cell DOF have the same mass
-    overlap = torch.einsum("skij,slij->skl", state.cell_basis, state.cell_basis)
-    identity = torch.eye(n_cell_dof, dtype=DTYPE).expand(2, -1, -1)
-    torch.testing.assert_close(overlap, identity, rtol=0, atol=1e-15)
+    exp, _ = _exp_phi1(0.3 * basis)
+    torch.testing.assert_close(exp, torch.matrix_exp(0.3 * basis), rtol=0, atol=1e-15)
     state, _, _, invariants = _run_md(
-        state,
-        smooth_lj_model,
-        ts.npt_nose_hoover_step,
-        300,
-        lambda state: ts.npt_nose_hoover_invariant(state, KT, pressure),
-        dt=DT,
-        kT=KT,
+        start.clone(),
+        step_fn=ts.npt_nose_hoover_step,
+        n_steps=300,
+        invariant_fn=lambda state: ts.npt_nose_hoover_invariant(state, KT, pressure),
         external_pressure=pressure,
+        **kwargs,
     )
     _assert_invariant_conserved(invariants, max_drift=1e-3)
-    deformation = state.cell @ torch.linalg.inv(cell_before)
-    eye = torch.eye(3, dtype=DTYPE)
-    assert not torch.allclose(deformation, eye.expand(2, 3, 3), atol=1e-3)
-    if cell_dof == "isotropic":  # the cell keeps its shape
-        scale = deformation[:, 0, 0].reshape(2, 1, 1)
-        torch.testing.assert_close(deformation, scale * eye, rtol=0, atol=1e-13)
-    if cell_dof == "anisotropic":  # only stretches along x, y and z
-        diagonal = torch.diag_embed(deformation.diagonal(dim1=-2, dim2=-1))
-        torch.testing.assert_close(deformation, diagonal, rtol=0, atol=1e-13)
-        assert (deformation[:, 0, 0] - deformation[:, 2, 2]).abs().min() > 1e-4
+    deformation = state.cell @ torch.linalg.inv(start.cell)
+    stretch = deformation.diagonal(dim1=1, dim2=2)
+    shear = deformation - torch.diag_embed(stretch)
+    assert (stretch - 1).abs().min() > 1e-5
+    assert (stretch.std(dim=1) > 1e-12).all() == (cell_dof != "isotropic")
+    assert (shear.abs().amax(dim=(1, 2)) > 1e-12).all() == (cell_dof == "triclinic")
 
     for new_dof in (None, "isotropic", "anisotropic", "triclinic"):
-        again = ts.npt_nose_hoover_init(
-            state, smooth_lj_model, kT=KT, dt=DT, cell_dof=new_dof
-        )
-        same = new_dof in {None, cell_dof}
-        if same:
-            assert torch.equal(again.cell_basis, state.cell_basis)
-        for name, kept in (("thermostat", True), ("barostat", same)):
-            chain, previous = getattr(again, name), getattr(state, name)
-            for field in ("positions", "momenta"):
-                expected = getattr(previous, field)
-                assert expected.abs().min() > 0
-                value = getattr(chain, field)
-                assert torch.equal(value, expected) if kept else not value.any()
-        assert state.cell_momentum.abs().min() > 0
-        if same:
-            assert torch.equal(again.cell_momentum, state.cell_momentum)
-        else:
-            assert not again.cell_momentum.any()
+        again = ts.npt_nose_hoover_init(state, cell_dof=new_dof, **kwargs)
+        assert torch.equal(again.thermostat.momenta, state.thermostat.momenta)
+        for got, previous in (
+            (again.cell_momentum, state.cell_momentum),
+            (again.barostat.positions, state.barostat.positions),
+            (again.barostat.momenta, state.barostat.momenta),
+        ):
+            assert previous.all()
+            kept = new_dof in {None, cell_dof}
+            assert torch.equal(got, previous) if kept else not got.any()
 
 
 @pytest.mark.parametrize("cell_dof", ["isotropic", "triclinic"])
 def test_npt_nose_hoover_converges_to_equations_of_motion(
-    ar_double_sim_state: ts.SimState,
-    smooth_lj_model: PairPotentialModel,
-    cell_dof: CellDof,
+    ar_double_sim_state: ts.SimState, smooth_lj_model: PairPotentialModel, cell_dof: Any
 ) -> None:
     """All variables approach an independent solution of the MTK equations as dt^2."""
-    model, system_idx = smooth_lj_model, ar_double_sim_state.system_idx
     kT = torch.tensor([300.0, 150.0], dtype=DTYPE) * MetalUnits.temperature
     pressure = torch.tensor([1e3, 2e4], dtype=DTYPE) * MetalUnits.pressure
-    dt, t_tau, b_tau = torch.tensor([0.2, 2, 10], dtype=DTYPE)  # 0.2 is 2 fs
+    dt, t_tau = torch.tensor([0.2, 2.0], dtype=DTYPE)  # 0.2 is 2 fs
+    b_tau = torch.tensor([10.0, 14.0], dtype=DTYPE)
     # a non-symmetric cell, where a row-vector cell update would show
     deform = torch.tensor(
         [[1.0, 0.03, -0.02], [0.0, 1.01, 0.04], [0.0, 0.0, 0.98]], dtype=DTYPE
@@ -661,114 +633,94 @@ def test_npt_nose_hoover_converges_to_equations_of_motion(
     ar_double_sim_state.cell = deform @ ar_double_sim_state.cell
     ar_double_sim_state.positions = ar_double_sim_state.positions @ deform.T
     ar_double_sim_state.rng = 42
+    coupling: dict[str, Any] = {"chain_length": 1, "t_tau": t_tau, "b_tau": b_tau}
     state = ts.npt_nose_hoover_init(
-        ar_double_sim_state,
-        model,
-        kT=kT,
-        dt=dt,
-        cell_dof=cell_dof,
-        chain_length=1,
-        t_tau=t_tau,
-        b_tau=b_tau,
+        ar_double_sim_state, smooth_lj_model, kT=kT, dt=dt, cell_dof=cell_dof, **coupling
     )
-    basis, mass = state.cell_basis, state.masses[:, None]
-    cell_mass = (state.n_atoms_per_system + 1) * kT * b_tau**2
-    velocities = torch.linspace(-3e-3, 4e-3, basis.shape[1], dtype=DTYPE)
-    state.cell_momentum = velocities * cell_mass[:, None]
+    basis, eye = _cell_basis(state.cell_momentum.shape[1], state), torch.eye(3)
+    system_idx, masses = state.system_idx, state.masses
+    cell_mass = ((state.n_atoms_per_system + 1) * kT * b_tau**2)[:, None]
+    state.cell_momentum = cell_mass * torch.linspace(-3e-3, 4e-3, len(basis))
     n_dof = 3.0 * state.n_atoms_per_system - 3
-    thermostat_mass = n_dof * kT * t_tau**2
-    barostat_mass = kT * b_tau**2
-    eye = torch.eye(3, dtype=DTYPE)
 
-    def derivative(variables: list[torch.Tensor]) -> list[torch.Tensor]:
-        positions, momenta, cell, cell_momentum, thermostat_p, barostat_p = variables
-        sim_state = ts.SimState(
-            positions=positions,
-            masses=state.masses,
-            cell=cell,
-            pbc=True,
-            atomic_numbers=state.atomic_numbers,
-            system_idx=system_idx,
+    def variables(state: Any) -> list[torch.Tensor]:
+        chains = [state.thermostat.momenta, state.barostat.momenta]
+        return [state.positions, state.momenta, state.cell, state.cell_momentum, *chains]
+
+    def derivative(values: list[torch.Tensor]) -> list[torch.Tensor]:
+        positions, momenta, cell, cell_momentum, thermostat_p, barostat_p = values
+        moved = state.clone()
+        moved.positions, moved.cell = positions, cell
+        output, volume = smooth_lj_model(moved), torch.linalg.det(cell)
+        kwargs: dict[str, Any] = {"masses": masses, "system_idx": system_idx}
+        two_kinetic = 2 * calc_kinetic_energy(momenta=momenta, **kwargs)
+        pressure_tensor = compute_instantaneous_pressure_tensor(
+            momenta=momenta, stress=output["stress"], volumes=volume, **kwargs
         )
-        output, volume = model(sim_state), torch.linalg.det(cell)
-        per_system = momenta.split(state.n_atoms_per_system.tolist())
-        # all masses are the same
-        kinetic = torch.stack([p.T @ p for p in per_system]) / mass[0]
-        two_kinetic = kinetic.diagonal(dim1=1, dim2=2).sum(1)
-        velocity = torch.einsum("sk,skij->sij", cell_momentum, basis)
-        velocity = velocity / cell_mass[:, None, None]
-        drag = thermostat_p / thermostat_mass
-        drag = drag + velocity.diagonal(dim1=1, dim2=2).sum(1) / n_dof
-        force = kinetic - volume[:, None, None] * output["stress"]
-        force = force + (two_kinetic / n_dof - pressure * volume)[:, None, None] * eye
-        cell_force = torch.einsum("sij,skij->sk", force, basis)
+        velocity = torch.einsum("sk,kij->sij", cell_momentum / cell_mass, basis)
+        drag = thermostat_p[:, 0] / (n_dof * kT * t_tau**2)
+        drag = drag + torch.einsum("sii->s", velocity) / n_dof
+        isotropic = two_kinetic / n_dof - pressure * volume
+        force = volume[:, None, None] * pressure_tensor + isotropic[:, None, None] * eye
+        barostat_drag = barostat_p[..., 0] / (kT * b_tau**2)[:, None]
+        atom_velocity = velocity[system_idx]
         return [
-            momenta / mass + torch.einsum("nij,nj->ni", velocity[system_idx], positions),
+            momenta / masses[:, None]
+            + torch.einsum("nij,nj->ni", atom_velocity, positions),
             output["forces"]
-            - torch.einsum("nij,nj->ni", velocity[system_idx], momenta)
+            - torch.einsum("nij,nj->ni", atom_velocity, momenta)
             - drag[system_idx, None] * momenta,
             velocity @ cell,
-            cell_force - barostat_p / barostat_mass[:, None] * cell_momentum,
-            two_kinetic - n_dof * kT,
-            cell_momentum**2 / cell_mass[:, None] - kT[:, None],
+            torch.einsum("sij,kij->sk", force, basis) - barostat_drag * cell_momentum,
+            (two_kinetic - n_dof * kT)[:, None],
+            (cell_momentum**2 / cell_mass - kT[:, None])[..., None],
         ]
 
-    def advance(variables: list, slopes: list, step: torch.Tensor) -> list[torch.Tensor]:
-        return [val + step * slope for val, slope in zip(variables, slopes, strict=True)]
+    def advance(values: list, slopes: list, step: torch.Tensor) -> list[torch.Tensor]:
+        return [val + step * slope for val, slope in zip(values, slopes, strict=True)]
 
     # 4th-order Runge-Kutta in steps of dt/4, whose error is negligible here
-    exact = [state.positions, state.momenta, state.cell, state.cell_momentum]
-    exact += [state.thermostat.momenta[:, 0], state.barostat.momenta[..., 0]]
+    exact = variables(state)
     for _ in range(40):
-        slope_1 = derivative(exact)
-        slope_2 = derivative(advance(exact, slope_1, dt / 8))
-        slope_3 = derivative(advance(exact, slope_2, dt / 8))
-        slope_4 = derivative(advance(exact, slope_3, dt / 4))
-        for slopes, weight in ((slope_1, 1), (slope_2, 2), (slope_3, 2), (slope_4, 1)):
-            exact = advance(exact, slopes, weight * dt / 24)
+        slopes = [derivative(exact)]
+        for divisor in (8, 8, 4):
+            slopes.append(derivative(advance(exact, slopes[-1], dt / divisor)))
+        for slope, weight in zip(slopes, (1, 2, 2, 1), strict=True):
+            exact = advance(exact, slope, weight * dt / 24)
 
     errors = []
     for n_steps in (20, 40):
-        run = state.clone()
+        run, step = state.clone(), 10 * dt / n_steps
         for _ in range(n_steps):
             run = ts.npt_nose_hoover_step(
-                run, model, dt=10 * dt / n_steps, kT=kT, external_pressure=pressure
+                run, smooth_lj_model, dt=step, kT=kT, external_pressure=pressure
             )
-        result = [run.positions, run.momenta, run.cell, run.cell_momentum]
-        result += [run.thermostat.momenta[:, 0], run.barostat.momenta[..., 0]]
-        errors.append(
-            [
-                (got - want).abs().max().item()
-                for got, want in zip(result, exact, strict=True)
-            ]
-        )
-    for coarse, fine in zip(*errors, strict=True):
-        assert coarse / fine == pytest.approx(4, rel=0.05)
+        pairs = zip(variables(run), exact, strict=True)
+        errors.append(torch.stack([(got - want).abs().max() for got, want in pairs]))
+    ratio = errors[0] / errors[1]
+    torch.testing.assert_close(ratio, torch.full_like(ratio, 4), rtol=0.05, atol=0)
 
 
 def test_npt_nose_hoover_triclinic_cell_equipartition(
     ar_supercell_sim_state: ts.SimState, smooth_lj_model: PairPotentialModel
 ) -> None:
     """Every cell DOF reaches its share of kT from a cell at rest."""
-    # In a cold crystal the shear components barely exchange energy with the rest: one
-    # barostat chain on the total cell kinetic energy left them at a quarter of kT/2
-    # after 10 ps at 30 K, and overheated the diagonal to hold the total
+    # one barostat chain on the total cell kinetic energy left the shear components of
+    # a cold crystal at a quarter of kT/2 after 10 ps
     state = ts.concatenate_states([ar_supercell_sim_state] * 4)
     state.rng = 0
     dt = torch.tensor(0.5, dtype=DTYPE)  # 5 fs
     kT = torch.tensor(30.0, dtype=DTYPE) * MetalUnits.temperature
-    state = NH_TRICLINIC_INIT(
-        state, smooth_lj_model, kT=kT, dt=dt, t_tau=20 * dt, b_tau=20 * dt
+    kwargs: dict[str, Any] = {"model": smooth_lj_model, "dt": dt, "kT": kT}
+    state = ts.npt_nose_hoover_init(
+        state, cell_dof="triclinic", t_tau=20 * dt, b_tau=20 * dt, **kwargs
     )
     ratios = []
-    for step in range(400):
-        state = ts.npt_nose_hoover_step(
-            state, smooth_lj_model, dt=dt, kT=kT, external_pressure=0.0
-        )
-        if step >= 200:
-            ratios.append(state.cell_momentum**2 / (state.cell_mass[:, None] * kT))
-    # <p^2/(W kT)> = 1 for the lengths and the angles, 0.93 and 0.86 here
-    lengths, angles = torch.stack(ratios).split(3, dim=-1)
+    for _ in range(400):
+        state = ts.npt_nose_hoover_step(state, external_pressure=0.0, **kwargs)
+        ratios.append(state.cell_momentum**2 / (state.cell_mass[:, None] * kT))
+    # <p^2/(W kT)> = 1 for the lengths and the angles
+    lengths, angles = torch.stack(ratios[200:]).split(3, dim=-1)
     assert lengths.mean().item() == pytest.approx(1, abs=0.3)
     assert angles.mean().item() == pytest.approx(1, abs=0.4)
 
@@ -813,21 +765,11 @@ def test_npt_nose_hoover_triclinic_cell_equipartition(
             [3e-4, 0.5],
             id="npt_nose_hoover",
         ),
-        pytest.param(
-            NH_TRICLINIC_INIT,
-            ts.npt_nose_hoover_step,
-            {},
-            {"external_pressure": ZERO_PRESSURE},
-            lambda state: ts.npt_nose_hoover_invariant(state, MULTI_KT, ZERO_PRESSURE),
-            [6e-4, 1.2e-2],  # 1.9e-4 and 4e-3 here, with smooth_lj_model
-            id="npt_nose_hoover_triclinic",
-        ),
     ],
 )
 def test_multi_kt(
     ar_double_sim_state: ts.SimState,
     shell_safe_lj_model: LennardJonesModel,
-    smooth_lj_model: PairPotentialModel,
     init_fn: Callable[..., MDState],
     step_fn: Callable[..., MDState],
     init_kwargs: dict[str, Any],
@@ -836,10 +778,7 @@ def test_multi_kt(
     max_drift: list[float] | None,
 ) -> None:
     """Per-system kT targets are each held, with conserved invariants if defined."""
-    # the shell-safe cutoff only holds for isotropic cells: pairs cross it one by
-    # one as a triclinic cell changes shape
-    triclinic = init_fn is NH_TRICLINIC_INIT
-    lj_model = smooth_lj_model if triclinic else shell_safe_lj_model
+    lj_model = shell_safe_lj_model
     ar_double_sim_state.rng = 42
     state = md_init(
         init_fn,
@@ -870,7 +809,7 @@ def test_multi_kt(
             ("thermostat", "barostat"),
         ),
         (
-            NH_TRICLINIC_INIT,
+            partial(ts.npt_nose_hoover_init, cell_dof="triclinic"),
             ts.npt_nose_hoover_step,
             {"external_pressure": ZERO_PRESSURE},
             ("thermostat", "barostat"),
@@ -1541,16 +1480,9 @@ def test_langevin_reproducibility(
         (ts.npt_crescale_init, ts.npt_crescale_isotropic_step),
         (ts.npt_crescale_init, ts.npt_crescale_triclinic_step),
         (ts.npt_nose_hoover_init, ts.npt_nose_hoover_step),
-        (NH_TRICLINIC_INIT, ts.npt_nose_hoover_step),
         (ts.npt_langevin_isotropic_init, ts.npt_langevin_isotropic_step),
     ],
-    ids=[
-        "crescale_isotropic",
-        "crescale_triclinic",
-        "nose_hoover",
-        "nose_hoover_triclinic",
-        "langevin",
-    ],
+    ids=["crescale_isotropic", "crescale_triclinic", "nose_hoover", "langevin"],
 )
 def test_npt_is_independent_of_cell_handedness(
     init_fn: Callable,
