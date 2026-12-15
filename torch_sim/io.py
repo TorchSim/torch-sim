@@ -14,6 +14,8 @@ The module handles:
 
 from __future__ import annotations
 
+import os
+import warnings
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -21,6 +23,7 @@ import torch
 
 import torch_sim as ts
 from torch_sim._duecredit import dcite
+from torch_sim.constraints import Constraint, FixAtoms, FixCom
 
 
 if TYPE_CHECKING:
@@ -63,6 +66,31 @@ def _extras_of_system(
     return system_extras, atom_extras
 
 
+def _fixed_masks(
+    state: ts.SimState, *supported: type[Constraint]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Masks of the atoms held by FixAtoms and the systems held by FixCom.
+
+    Warns about the constraints that are not of a ``supported`` type.
+    """
+    fixed_atoms = np.zeros(state.n_atoms, dtype=bool)
+    fixed_com = np.zeros(state.n_systems, dtype=bool)
+    left_out = set()
+    for constraint in state.constraints:
+        if type(constraint) not in supported:
+            left_out.add(type(constraint).__name__)
+        elif isinstance(constraint, FixAtoms):
+            fixed_atoms[_numpy(constraint.atom_idx)] = True
+        elif isinstance(constraint, FixCom):
+            fixed_com[_numpy(constraint.system_idx)] = True
+    if left_out:
+        warnings.warn(
+            f"Left out constraints that cannot be converted: {sorted(left_out)}",
+            skip_file_prefixes=(os.path.dirname(ts.__file__),),
+        )
+    return fixed_atoms, fixed_com
+
+
 def _gather_extras(
     sources: Sequence[Mapping[str, Any]],
     extras_map: dict[str, str] | None,
@@ -92,8 +120,26 @@ def _batched_state(
     atom_props: Sequence[Mapping[str, Any]] = (),
     system_extras_map: dict[str, str] | None = None,
     atom_extras_map: dict[str, str] | None = None,
+    fixed_axes: Sequence[np.ndarray] = (),
+    fixed_com: Sequence[bool] = (),
 ) -> ts.SimState:
-    """Batch per-system arrays (cells as column vectors) into one SimState."""
+    """Batch per-system arrays (cells as column vectors) into one SimState.
+
+    ``fixed_axes`` masks the axes, shape (n_atoms, 3), along which each system's atoms
+    cannot move, ``fixed_com`` the systems whose center of mass cannot move.
+    """
+    for sys_idx, axes in enumerate(fixed_axes):
+        if (axes.any(axis=1) != axes.all(axis=1)).any():
+            raise ValueError(
+                f"System {sys_idx} has atoms fixed along only some axes, which TorchSim "
+                "constraints cannot do. Remove the constraints or selective_dynamics."
+            )
+    constraints: list[Constraint] = []
+    if any(axes.any() for axes in fixed_axes):
+        atom_mask = np.concatenate(fixed_axes).all(axis=1)
+        constraints.append(FixAtoms(atom_mask=torch.tensor(atom_mask, device=device)))
+    if any(fixed_com):
+        constraints.append(FixCom(system_mask=torch.tensor(fixed_com, device=device)))
     atoms_per_system = torch.tensor([len(pos) for pos in positions], device=device)
     return ts.SimState(
         positions=torch.tensor(np.concatenate(positions), dtype=dtype, device=device),
@@ -112,6 +158,7 @@ def _batched_state(
         _atom_extras=_gather_extras(
             atom_props, atom_extras_map, np.concatenate, device, dtype
         ),
+        _constraints=constraints,
     )
 
 
@@ -146,9 +193,12 @@ def state_to_atoms(
     Notes:
         - Output positions and cell will be in Å
         - Output masses will be in amu
+        - ``FixAtoms`` and ``FixCom`` constraints are converted, others left out with a
+          warning
     """
     try:
         from ase import Atoms
+        from ase import constraints as ase_constraints
         from ase.data import chemical_symbols
     except ImportError:
         raise ImportError("ASE is required for state_to_atoms conversion") from None
@@ -156,6 +206,7 @@ def state_to_atoms(
     positions, masses = _numpy(state.positions), _numpy(state.masses)
     cell, pbc = _numpy(state.cell), _numpy(state.pbc)
     atomic_numbers = _numpy(state.atomic_numbers)
+    fixed_atoms, fixed_com = _fixed_masks(state, FixAtoms, FixCom)
 
     atoms_list = []
     for sys_idx, mask in _systems(state):
@@ -171,6 +222,10 @@ def state_to_atoms(
         )
         atoms.info.update(system_extras)
         atoms.arrays.update(atom_extras)
+        if fixed_atoms[mask].any():
+            atoms.constraints.append(ase_constraints.FixAtoms(mask=fixed_atoms[mask]))
+        if fixed_com[sys_idx]:
+            atoms.constraints.append(ase_constraints.FixCom())
         atoms_list.append(atoms)
     return atoms_list
 
@@ -205,7 +260,8 @@ def state_to_structures(
 
     Notes:
         - Output positions and cell will be in Å
-        - Assumes periodic boundary conditions
+        - ``FixAtoms`` constraints become ``selective_dynamics`` site properties, others
+          are left out with a warning
     """
     try:
         from pymatgen.core import Element, Lattice, Structure
@@ -216,6 +272,7 @@ def state_to_structures(
 
     positions, cell, pbc = _numpy(state.positions), _numpy(state.cell), _numpy(state.pbc)
     atomic_numbers = _numpy(state.atomic_numbers)
+    fixed_atoms, _ = _fixed_masks(state, FixAtoms)
 
     structures: list[Structure] = []
     for sys_idx, mask in _systems(state):
@@ -231,6 +288,9 @@ def state_to_structures(
         struct.properties.update(system_extras)
         for key, val in atom_extras.items():
             struct.add_site_property(key, val)
+        if fixed_atoms[mask].any():
+            movable = [[not fixed] * 3 for fixed in fixed_atoms[mask]]
+            struct.add_site_property("selective_dynamics", movable)
         structures.append(struct)
     return structures
 
@@ -315,6 +375,9 @@ def atoms_to_state(
 
     Raises:
         ImportError: If ASE is not installed.
+        ValueError: If a constraint has no TorchSim equivalent. ``FixAtoms``, ``FixCom``
+            and atoms fixed along all axes by ``FixCartesian`` or ``FixScaled`` do, but
+            not fixed atoms together with a ``FixCom`` in the same system.
 
     Notes:
         - Input positions and cell should be in Å
@@ -322,10 +385,36 @@ def atoms_to_state(
     """
     try:
         from ase import Atoms
+        from ase import constraints as ase_constraints
     except ImportError:
         raise ImportError("ASE is required for atoms_to_state conversion") from None
 
     atoms_list = [atoms] if isinstance(atoms, Atoms) else atoms
+    fixed_axes = [np.zeros((len(at), 3), dtype=bool) for at in atoms_list]
+    fixed_com = [False] * len(atoms_list)
+    for sys_idx, at in enumerate(atoms_list):
+        for constraint in at.constraints:
+            kind = type(constraint)  # not isinstance: FixSubsetCom subclasses FixCom
+            if kind is ase_constraints.FixAtoms:
+                fixed_axes[sys_idx][constraint.index] = True
+            elif kind is ase_constraints.FixCartesian or (
+                # a partial FixScaled mask is along cell axes, not Cartesian ones
+                kind is ase_constraints.FixScaled and constraint.mask.all()
+            ):
+                fixed_axes[sys_idx][constraint.index] |= constraint.mask
+            elif kind is ase_constraints.FixCom:
+                fixed_com[sys_idx] = True
+            else:
+                raise ValueError(
+                    f"Cannot convert the {kind.__name__} constraint of system {sys_idx}. "
+                    "Remove it with atoms.set_constraint() and set state.constraints to "
+                    "an equivalent from torch_sim.constraints, if there is one."
+                )
+        # Enforcing one moves what the other holds, so their order would matter
+        if fixed_com[sys_idx] and fixed_axes[sys_idx].any():
+            raise ValueError(
+                f"System {sys_idx} has both fixed atoms and a fixed center of mass."
+            )
     return _batched_state(
         positions=[at.positions for at in atoms_list],
         masses=[at.get_masses() for at in atoms_list],
@@ -338,6 +427,8 @@ def atoms_to_state(
         atom_props=[at.arrays for at in atoms_list],
         system_extras_map=system_extras_map,
         atom_extras_map=atom_extras_map,
+        fixed_axes=fixed_axes,
+        fixed_com=fixed_com,
     )
 
 
@@ -374,6 +465,8 @@ def structures_to_state(
 
     Raises:
         ImportError: If Pymatgen is not installed
+        ValueError: If a structure is disordered or its ``selective_dynamics`` fix a site
+            along only some axes. Sites fixed along all axes become ``FixAtoms``.
 
     Notes:
         - Input positions and cell should be in Å
@@ -406,6 +499,19 @@ def structures_to_state(
         atom_props=[struct.site_properties for struct in struct_list],
         system_extras_map=system_extras_map,
         atom_extras_map=atom_extras_map,
+        # selective_dynamics flags the axes a site can move along, all of them if None
+        fixed_axes=[
+            ~np.array(
+                [
+                    [True] * 3
+                    if (axes := site.properties.get("selective_dynamics")) is None
+                    else axes
+                    for site in struct
+                ],
+                dtype=bool,
+            )
+            for struct in struct_list
+        ],
     )
 
 

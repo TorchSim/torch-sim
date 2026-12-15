@@ -361,7 +361,9 @@ class SystemConstraint(Constraint):
             atom_idx: Atom indices for a single system
             sys_idx: System index for a single system
         """
-        return type(self)(torch.tensor([0])) if sys_idx in self.system_idx else None
+        if sys_idx not in self.system_idx:
+            return None
+        return type(self)(self.system_idx.new_zeros(1))
 
     @override
     def reindex(self, atom_offset: int, system_offset: int) -> Self:
