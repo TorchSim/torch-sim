@@ -139,7 +139,7 @@ def swaps_to_permutation(swaps: torch.Tensor, n_atoms: int) -> torch.Tensor:
 def metropolis_criterion(
     energy_new: torch.Tensor,
     energy_old: torch.Tensor,
-    kT: float,
+    kT: float | torch.Tensor,
     rng: torch.Generator | None = None,
 ) -> torch.Tensor:
     """Apply the Metropolis acceptance criterion for Monte Carlo moves.
@@ -150,7 +150,8 @@ def metropolis_criterion(
     Args:
         energy_new (torch.Tensor): New energy after proposed move of shape [batch_size]
         energy_old (torch.Tensor): Old energy before proposed move of shape [batch_size]
-        kT (float): Temperature of the system in energy units
+        kT (float | torch.Tensor): Temperature in energy units, shared or one per
+            system
         rng (torch.Generator | None, optional): Random number generator for
             reproducibility. Defaults to None.
 
@@ -162,6 +163,7 @@ def metropolis_criterion(
         The acceptance probability follows min(1, exp(-ΔE/kT)) according to the
         standard Metropolis algorithm.
     """
+    kT = torch.as_tensor(kT, device=energy_new.device, dtype=energy_new.dtype)
     p_acceptance = torch.clamp(torch.exp(-(energy_new - energy_old) / kT), max=1.0)
     random_values = torch.rand(
         p_acceptance.shape, generator=rng, device=p_acceptance.device
@@ -208,7 +210,7 @@ def swap_mc_step[T: SwapMCState](
     state: T,
     model: ModelInterface,
     *,
-    kT: float,
+    kT: float | torch.Tensor,
     rng: torch.Generator | None = None,
 ) -> T:
     """Perform a single swap Monte Carlo step.
@@ -222,7 +224,7 @@ def swap_mc_step[T: SwapMCState](
         model: Energy model that takes a SimState and returns a dict containing
             'energy' as a key
         state: The current Monte Carlo state
-        kT: Temperature parameter in energy units
+        kT: Temperature in energy units, shared or one per system
         rng: Optional torch.Generator to drive all randomness for this step.
             Prefer passing a persistent generator across steps for reproducibility.
 

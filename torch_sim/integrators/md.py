@@ -9,7 +9,7 @@ from torch_sim._duecredit import dcite
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.quantities import calc_kinetic_energy, calc_kT
-from torch_sim.state import DEFERRED, SimState, detach_state_graph
+from torch_sim.state import DEFERRED, SimState
 from torch_sim.typing import PER_SYSTEM, ScopeAnnotation, SystemExtras
 from torch_sim.units import MetalUnits, UnitAnnotation
 
@@ -234,15 +234,6 @@ def _per_atom(values: torch.Tensor, state: SimState) -> torch.Tensor:
     if values.ndim == 0 or values.shape == (1,):
         return values.reshape(())
     return values[state.system_idx]
-
-
-def _detach_md_state(state: MDState) -> None:
-    """Detach model outputs, including extras collected by reporters and checkpoints."""
-    detach_state_graph(state)
-    for extras in (state.atom_extras, state.system_extras):
-        for key, value in extras.items():
-            if value.requires_grad:
-                extras[key] = value.detach()
 
 
 def _store_initial_extras(state: MDState, output: dict[str, torch.Tensor]) -> None:

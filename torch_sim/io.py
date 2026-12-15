@@ -39,16 +39,15 @@ def _numpy(tensor: torch.Tensor) -> np.ndarray:
 
 
 def _systems(state: ts.SimState) -> Iterator[tuple[int, np.ndarray]]:
-    """Yield the index and atom mask of each system in a state."""
-    system_idx = _numpy(state.system_idx)
-    for sys_idx in np.unique(system_idx):
-        yield sys_idx, system_idx == sys_idx
+    """Yield the index and atom indices of each system in a state."""
+    last_atoms = np.cumsum(_numpy(state.n_atoms_per_system))
+    yield from enumerate(np.split(np.arange(state.n_atoms), last_atoms[:-1]))
 
 
 def _extras_of_system(
     state: ts.SimState,
     sys_idx: int,
-    mask: np.ndarray,
+    atom_idx: np.ndarray,
     system_extras_map: dict[str, str] | None,
     atom_extras_map: dict[str, str] | None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
@@ -59,7 +58,7 @@ def _extras_of_system(
         if ts_key in state.system_extras
     }
     atom_extras = {
-        key: _numpy(state.atom_extras[ts_key][mask])
+        key: _numpy(state.atom_extras[ts_key][atom_idx])
         for ts_key, key in (atom_extras_map or {}).items()
         if ts_key in state.atom_extras
     }
@@ -206,20 +205,20 @@ def state_to_atoms(
     }
 
     atoms_list = []
-    for sys_idx, mask in _systems(state):
+    for sys_idx, atom_idx in _systems(state):
         atoms = Atoms(
-            symbols=[chemical_symbols[z] for z in atomic_numbers[mask]],
-            positions=positions[mask],
-            masses=masses[mask],
+            symbols=[chemical_symbols[z] for z in atomic_numbers[atom_idx]],
+            positions=positions[atom_idx],
+            masses=masses[atom_idx],
             cell=cell[sys_idx].T,  # ASE cells hold row vectors
             pbc=tuple(pbc[sys_idx].tolist()),
         )
         system_extras, atom_extras = _extras_of_system(
-            state, sys_idx, mask, system_extras_map, atom_extras_map
+            state, sys_idx, atom_idx, system_extras_map, atom_extras_map
         )
         atoms.info.update(system_extras)
         atoms.arrays.update(atom_extras)
-        fixed = fixed_atoms[mask]
+        fixed = fixed_atoms[atom_idx]
         if sys_idx in fixed_com and not fixed.any():
             atoms.constraints.append(ase_constraints.FixCom())
         elif sys_idx in fixed_com and not fixed.all():
@@ -279,21 +278,21 @@ def state_to_structures(
     fixed_atoms = ~_numpy(_movable_atoms(state))
 
     structures: list[Structure] = []
-    for sys_idx, mask in _systems(state):
+    for sys_idx, atom_idx in _systems(state):
         struct = Structure(  # lattice rows are vectors
             lattice=Lattice(cell[sys_idx].T, pbc=tuple(pbc[sys_idx].tolist())),
-            species=[Element.from_Z(z) for z in atomic_numbers[mask]],
-            coords=positions[mask],
+            species=[Element.from_Z(z) for z in atomic_numbers[atom_idx]],
+            coords=positions[atom_idx],
             coords_are_cartesian=True,
         )
         system_extras, atom_extras = _extras_of_system(
-            state, sys_idx, mask, system_extras_map, atom_extras_map
+            state, sys_idx, atom_idx, system_extras_map, atom_extras_map
         )
         struct.properties.update(system_extras)
         for key, val in atom_extras.items():
             struct.add_site_property(key, val)
-        if fixed_atoms[mask].any():
-            movable = [[not fixed] * 3 for fixed in fixed_atoms[mask]]
+        if fixed_atoms[atom_idx].any():
+            movable = [[not fixed] * 3 for fixed in fixed_atoms[atom_idx]]
             struct.add_site_property("selective_dynamics", movable)
         structures.append(struct)
     return structures
@@ -340,12 +339,12 @@ def state_to_phonopy(state: ts.SimState) -> list[PhonopyAtoms]:
     # https://github.com/phonopy/phonopy/blob/develop/phonopy/structure/atoms.py#L140
     return [
         PhonopyAtoms(
-            symbols=[chemical_symbols[z] for z in atomic_numbers[mask]],
-            positions=positions[mask],
+            symbols=[chemical_symbols[z] for z in atomic_numbers[atom_idx]],
+            positions=positions[atom_idx],
             cell=cell[sys_idx].T,  # phonopy cells hold row vectors
-            masses=masses[mask],
+            masses=masses[atom_idx],
         )
-        for sys_idx, mask in _systems(state)
+        for sys_idx, atom_idx in _systems(state)
     ]
 
 

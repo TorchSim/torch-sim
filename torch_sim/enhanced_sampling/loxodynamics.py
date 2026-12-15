@@ -27,10 +27,11 @@ from torch_sim.enhanced_sampling.skewencoder import (
     SkewencoderConfig,
     SkewencoderTrainingReport,
 )
-from torch_sim.integrators.md import MDState, _detach_md_state
+from torch_sim.integrators.md import MDState
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.runners import _determine_initial_step_for_integrate, _unit_kwargs
+from torch_sim.state import detach_state_graph
 from torch_sim.typing import SystemExtras
 from torch_sim.units import UnitSystem
 
@@ -576,7 +577,7 @@ def _run(  # noqa: C901, PLR0915
         wall = None
         if previous is None:
             state = nvt_langevin_init(initial, model, kT=thermal)
-            _detach_md_state(state)
+            detach_state_graph(state)
             for key in (
                 SystemExtras.LOXODYNAMICS_WALL_ENERGY,
                 SystemExtras.LOXODYNAMICS_CV,
@@ -632,7 +633,7 @@ def _run(  # noqa: C901, PLR0915
                 state = nvt_langevin_step(
                     state, biased_model, dt=dt, kT=thermal, gamma=friction
                 )
-                _detach_md_state(state)
+                detach_state_graph(state)
                 if (next_step - start) % stride == 0:
                     index = (next_step - start) // stride - 1
                     value = descriptor(state.positions).detach()

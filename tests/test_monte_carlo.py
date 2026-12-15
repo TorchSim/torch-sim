@@ -178,6 +178,18 @@ def test_metropolis_criterion_statistics() -> None:
     assert accepted[0].float().mean().item() == pytest.approx(math.exp(-0.5), abs=0.012)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda", "mps"])
+def test_metropolis_criterion_takes_one_temperature_per_system(device: str) -> None:
+    """Each system uses its own kT, given on the CPU whatever the energies' device."""
+    if device != "cpu" and not getattr(torch, device).is_available():
+        pytest.skip(f"{device} not available")
+    energy_old = torch.zeros(200, device=device)
+    kT = torch.tensor([1e-3, 1e9]).repeat(100)
+    accepted = metropolis_criterion(energy_old + 1, energy_old, kT)
+    # exp(-1000) is zero in float32, exp(-1e-9) rounds to one
+    assert accepted.tolist() == [False, True] * 100
+
+
 class _SpeciesFieldModel(ModelInterface):
     """Energy sum_i Z_i * x_i^2 per system, so swaps change the energy by a known amount.
 
