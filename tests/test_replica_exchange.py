@@ -1,6 +1,5 @@
 """Tests for parallel tempering (replica exchange MD)."""
 
-import functools
 import inspect
 import math
 from collections.abc import Callable
@@ -26,6 +25,8 @@ from torch_sim.models.einstein import EinsteinModel
 from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.pair_potential import PairForcesModel
+from torch_sim.recording import InMemoryRecording, every, in_memory, per_atom, per_system
+from torch_sim.recording import quantities as qty
 from torch_sim.typing import SystemExtras
 from torch_sim.units import MetalUnits
 
@@ -36,6 +37,12 @@ NVT_INTEGRATORS = (
     ts.Integrator.nvt_vrescale,
     ts.Integrator.nvt_nose_hoover,
 )
+
+
+def _columns(recording: InMemoryRecording, name: str) -> torch.Tensor:
+    """Samples of a per-system scalar, shape (n_samples, n_systems)."""
+    series = [system[name].values for system in recording.results]
+    return torch.cat(series, dim=1).to(DEVICE)
 
 
 @pytest.fixture
@@ -179,9 +186,9 @@ def test_swap_moves_whole_configurations(
     )
     # every attribute of the state is classified, so a new one has to be placed here
     # or in replica_fields (mirroring _REPLICA_FIELDS) before swaps carry it along
-    index_fields = {"system_idx", "group_idx", "_rng"}  # not swapped
+    index_fields = {"system_idx", "group_idx", "_rng", "_model_output_keys"}  # global
     shared = {"atomic_numbers", "masses", "pbc"}  # equal along a ladder
-    configuration = {"positions", "momenta", "forces", "cell", "energy"}
+    configuration = {"positions", "momenta", "forces", "cell", "energy", "_model_stress"}
     configuration |= {"stress"} if hasattr(state, "stress") else set()
     scoped = type(state)._get_scoped_attributes()
     assert scoped == index_fields | shared | configuration | replica_fields
@@ -214,6 +221,7 @@ def test_swap_moves_whole_configurations(
     assert torch.equal(state.positions, before.positions[atom])
     assert torch.equal(state.partial_charges, before.partial_charges[atom])
     moved = ["cell", "energy", "replica_walker"] + ["stress"] * hasattr(state, "stress")
+    moved += ["_model_stress"] * (state._model_stress is not None)
     for name in moved:
         assert torch.equal(getattr(state, name), getattr(before, name)[partner]), name
     # the stored energy, forces and stress are those of the new configurations
@@ -295,23 +303,17 @@ def test_einstein_ladders_sample_canonical_distributions() -> None:
     pt = parallel_tempering(ts.Integrator.nvt_langevin, exchange_interval=10)
     run: dict[str, Any] = {"integrator": pt, "temperature": temps, "timestep": 0.01}
     state = ts.integrate(ladder, model, n_steps=500, **run)
-    energies, kinetic_temps = [], []
-    reporter = ts.TrajectoryReporter(
-        None,
-        prop_calculators={
-            10: {
-                "U": lambda s: energies.append(s.energy) or s.energy,
-                "T": lambda s: kinetic_temps.append(s.calc_temperature()) or s.energy,
-            }
-        },
-    )
+    recording = in_memory(every(10, qty.potential_energy, qty.temperature))
     attempts0, accepts0 = state.replica_exchange_attempts, state.replica_exchange_accepts
-    state = ts.integrate(state, model, n_steps=3000, trajectory_reporter=reporter, **run)
+    state = ts.integrate(state, model, n_steps=3000, trajectory=recording, **run)
 
     kT = (temps * MetalUnits.temperature).view(n_ladders, -1)
-    mean_energy = torch.stack(energies).view(len(energies), n_ladders, -1).mean((0, 1))
+    energies, kinetic_temps = (
+        _columns(recording, name) for name in ("potential_energy", "temperature")
+    )
+    mean_energy = energies.view(len(energies), n_ladders, -1).mean((0, 1))
     expected_energy = 1.5 * n_atoms * kT[0]
-    mean_temp = torch.stack(kinetic_temps).view(len(energies), n_ladders, -1).mean((0, 1))
+    mean_temp = kinetic_temps.view(len(energies), n_ladders, -1).mean((0, 1))
     assert (mean_energy / expected_energy - 1).abs().max() < 0.03
     assert (mean_temp / torch.tensor(temperatures, dtype=DTYPE) - 1).abs().max() < 0.03
 
@@ -350,18 +352,14 @@ def test_nose_hoover_replicas_match_plain_runs() -> None:
     }
     means, states = [], []
     for integ in (parallel_tempering(integrator, exchange_interval=5), integrator):
-        frames: list[torch.Tensor] = []
         state = ts.integrate(ladder, lj, integrator=integ, n_steps=300, **run)
-        reporter = ts.TrajectoryReporter(
-            None,
-            prop_calculators={
-                5: {"x": functools.partial(_record, frames, lattice_energy)}
-            },
-        )
+        recording = in_memory(every(5, qty.potential_energy, qty.temperature))
         state = ts.integrate(
-            state, lj, integrator=integ, n_steps=1500, trajectory_reporter=reporter, **run
+            state, lj, integrator=integ, n_steps=1500, trajectory=recording, **run
         )
-        means.append(torch.stack(frames).view(len(frames), 2, 16, 3).mean((0, 2)))
+        excess = _columns(recording, "potential_energy") - lattice_energy
+        samples = torch.stack([excess, _columns(recording, "temperature")], dim=1)
+        means.append(samples.view(len(samples), 2, 16, 3).mean((0, 2)))
         states.append(state)
     (pt_excess, pt_temp), (excess, _) = means
     rate = exchange_acceptance(states[0])
@@ -370,17 +368,6 @@ def test_nose_hoover_replicas_match_plain_runs() -> None:
     torch.testing.assert_close(
         pt_temp, torch.tensor(temperatures, dtype=DTYPE), rtol=0.03, atol=0
     )
-
-
-def _record(
-    frames: list[torch.Tensor],
-    lattice_energy: torch.Tensor,
-    state: MDState,
-    _model: object,
-) -> torch.Tensor:
-    """Store the thermal potential energy and kinetic temperature of each system."""
-    frames.append(torch.stack([state.energy - lattice_energy, state.calc_temperature()]))
-    return state.energy
 
 
 class IdealGas(ModelInterface):
@@ -436,12 +423,10 @@ def test_crescale_ladders_sample_ideal_gas_volumes(
     state = ts.integrate(
         ladder, model, n_steps=500, tau_p=0.1, isothermal_compressibility=8e-3, **run
     )
-    volumes: list[torch.Tensor] = []
-    reporter = ts.TrajectoryReporter(
-        None, prop_calculators={5: {"V": lambda s: volumes.append(s.volume) or s.volume}}
-    )
-    state = ts.integrate(state, model, n_steps=3000, trajectory_reporter=reporter, **run)
-    mean_volume = torch.stack(volumes).view(len(volumes), n_ladders, 3).mean((0, 1))
+    recording = in_memory(every(5, qty.volume))
+    state = ts.integrate(state, model, n_steps=3000, trajectory=recording, **run)
+    volumes = _columns(recording, "volume")
+    mean_volume = volumes.view(len(volumes), n_ladders, 3).mean((0, 1))
     kT = torch.tensor(temperatures, dtype=DTYPE) * MetalUnits.temperature
     expected = n_atoms * kT / (torch.tensor(pressures, dtype=DTYPE) * MetalUnits.pressure)
     rate = exchange_acceptance(state)
@@ -453,16 +438,9 @@ def test_demuxed_walkers_move_continuously(lj: LennardJonesModel) -> None:
     """Demuxed walker trajectories move smoothly while replicas jump at swaps."""
     ladder, temps = _rattled_ladders([10.0, 12.0, 14.4])
     ladder = ladder[:3]  # the 4-atom ladder
-    positions, walkers = [], []
-    reporter = ts.TrajectoryReporter(
-        None,
-        prop_calculators={
-            1: {
-                "x": lambda s: positions.append(s.positions.view(3, -1, 3)) or s.energy,
-                "w": lambda s: walkers.append(s.replica_walker) or s.energy,
-            }
-        },
-    )
+    positions = per_atom(lambda state: state.positions, name="positions")
+    walker = per_system(lambda state: state.replica_walker, name="walker")
+    recording = in_memory(every(1, positions, walker))
     state = ts.integrate(
         ladder,
         lj,
@@ -470,7 +448,7 @@ def test_demuxed_walkers_move_continuously(lj: LennardJonesModel) -> None:
         temperature=temps[:3],
         timestep=0.002,
         n_steps=60,
-        trajectory_reporter=reporter,
+        trajectory=recording,
     )
     assert exchange_acceptance(state)[:2].min() > 0
     length = ladder.cell[0, 0, 0]
@@ -479,8 +457,8 @@ def test_demuxed_walkers_move_continuously(lj: LennardJonesModel) -> None:
         step = frames.diff(dim=0)
         return (step - length * torch.round(step / length)).norm(dim=-1).amax()
 
-    per_replica = torch.stack(positions)
-    per_walker = demux_walkers(per_replica, torch.stack(walkers))
+    per_replica = torch.stack([r["positions"].values for r in recording.results], dim=1)
+    per_walker = demux_walkers(per_replica, _columns(recording, "walker").cpu())
     assert max_jump(per_walker) < 0.05
     assert max_jump(per_replica) > 0.1
     # walker ids count within a ladder, so frames of two ladders can't be demuxed

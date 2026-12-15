@@ -14,7 +14,7 @@ from tests.enhanced_sampling.conftest import (
     OTHER_DEVICE,
     PAIRS,
     HarmonicModel,
-    RecordingReporter,
+    StateLog,
     needs_other_device,
 )
 from tests.models.conftest import finite_difference_forces
@@ -35,7 +35,8 @@ from torch_sim.enhanced_sampling.skewencoder import (
 from torch_sim.integrators.md import MDState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
-from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
+from torch_sim.recording import every, frames, in_memory, per_system, to_file
+from torch_sim.trajectory import TorchSimTrajectory
 from torch_sim.typing import SystemExtras
 
 
@@ -198,7 +199,7 @@ def training_sets(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
 def test_run_loxodynamics(  # noqa: PLR0915
     monkeypatch: pytest.MonkeyPatch,
     water_state: ts.SimState,
-    reporter: RecordingReporter,
+    state_log: StateLog,
     sample_stride: int,
     capacity: int,
     n_local: int,
@@ -235,10 +236,9 @@ def test_run_loxodynamics(  # noqa: PLR0915
         wall_offset=offset,
         sample_stride=sample_stride,
         global_buffer_capacity=capacity,
-        trajectory_reporter=reporter,
+        trajectory=state_log.recording,
     )
-    assert reporter.steps == list(range(201))
-    assert all(reported is model for reported in reporter.models)
+    assert state_log.steps == list(range(201))
     assert model.n_calls == 401  # init, 200 dynamics steps and 200 checks
     assert len(stale) == 400
     assert max(stale) < 1e-12
@@ -250,7 +250,7 @@ def test_run_loxodynamics(  # noqa: PLR0915
     n_samples = min(4 * n_local, capacity)
     assert result.global_descriptors.shape == (n_samples, 3)
     descriptors = descriptor(
-        torch.stack([frame.positions for frame in reporter.states[1:]])
+        torch.stack([frame.positions for frame in state_log.states[1:]])
     )
     assert descriptors.max() < 2.5  # water stays bound
     sampled = descriptors.reshape(4, 50, 3)[:, sample_stride - 1 :: sample_stride]
@@ -262,8 +262,8 @@ def test_run_loxodynamics(  # noqa: PLR0915
     assert last.local_mean == pytest.approx(latent.mean().item(), rel=1e-12)
     assert last.local_std == pytest.approx(latent.std(unbiased=False).item(), rel=1e-12)
     assert last.local_skewness == pytest.approx(skewness(latent).item(), rel=1e-12)
-    cv = torch.cat([frame.loxodynamics_cv for frame in reporter.states])
-    energies = torch.cat([frame.loxodynamics_wall_energy for frame in reporter.states])
+    cv = torch.cat([frame.loxodynamics_cv for frame in state_log.states])
+    energies = torch.cat([frame.loxodynamics_wall_energy for frame in state_log.states])
     assert cv[:51].isnan().all()
     assert energies[:51].isnan().all()
     for idx, report in enumerate(result.iterations):
@@ -297,6 +297,8 @@ def _assert_same_run(actual: LoxodynamicsResult, expected: LoxodynamicsResult) -
     left, right = actual.state_dict(), expected.state_dict()
     for key in ("config", "_protocol", "iterations"):
         assert left.pop(key) == right.pop(key)
+    key = "_model_output_keys"
+    assert left["final_state"].pop(key) == right["final_state"].pop(key)
     torch.testing.assert_close(left, right, rtol=0, atol=0)
 
 
@@ -307,7 +309,14 @@ def test_unbiased_checkpoint(water_state: ts.SimState) -> None:
     result = _run(water_state, model, n_steps=5)
     checkpoint = result.state_dict()
     loaded = LoxodynamicsResult.from_state_dict(checkpoint)
-    resumed = loaded.resume(model, PairDistanceDescriptor(PAIRS), n_steps=1)
+    descriptor = PairDistanceDescriptor(PAIRS)
+    # the checkpoint is recorded again, which would enter running sums twice
+    stateful = per_system(lambda state: state.energy, name="sum", stateful=True)
+    with pytest.raises(ValueError, match="Stateful quantities can't resume"):
+        loaded.resume(
+            model, descriptor, n_steps=1, trajectory=in_memory(every(5, stateful))
+        )
+    resumed = loaded.resume(model, descriptor, n_steps=1)
     _assert_same_run(resumed, _run(water_state, model, n_steps=6))
     features = result.global_descriptors[0]
     with pytest.raises(ValueError, match="Descriptor shape changed"):
@@ -322,7 +331,7 @@ def test_unbiased_checkpoint(water_state: ts.SimState) -> None:
 
 
 def test_loxodynamics_checkpoint(
-    water_state: ts.SimState, tmp_path: Path, reporter: RecordingReporter
+    water_state: ts.SimState, tmp_path: Path, state_log: StateLog
 ) -> None:
     """Split at and between boundaries, then replay each wall after retraining."""
     water_state.rng = 123
@@ -341,7 +350,7 @@ def test_loxodynamics_checkpoint(
         "save_walls": True,
         "descriptor": descriptor,
     }
-    expected = _run(water_state, model, trajectory_reporter=reporter, **settings)
+    expected = _run(water_state, model, trajectory=state_log.recording, **settings)
     snapshots: list[LoxodynamicsResult] = []
 
     def stop_after_first_wall(segment: LoxodynamicsResult) -> bool:
@@ -349,23 +358,23 @@ def test_loxodynamics_checkpoint(
         return segment.step == 20
 
     filename = tmp_path / "restart.h5"
-    append = {"filenames": filename, "state_frequency": 6}
+    append = to_file(filename, frames(every=6), mode="a")
     first = _run(
         water_state,
         model,
         on_segment=stop_after_first_wall,
-        trajectory_reporter=append,
+        trajectory=to_file(filename, frames(every=6)),
         **settings,
     )
     assert first.step == 20
     assert [(snap.step, len(snap.iterations)) for snap in snapshots] == [(9, 0), (20, 1)]
-    assert torch.equal(snapshots[0].final_state.positions, reporter.states[9].positions)
+    assert torch.equal(snapshots[0].final_state.positions, state_log.states[9].positions)
     snapshots[1].final_state.positions.zero_()
-    assert torch.equal(first.final_state.positions, reporter.states[20].positions)
+    assert torch.equal(first.final_state.positions, state_log.states[20].positions)
     with TorchSimTrajectory(filename, mode="r") as trajectory:
         assert trajectory.get_steps("positions").tolist() == [0, 6, 12, 18, 20]
 
-    partial = first.resume(model, descriptor, n_steps=5, trajectory_reporter=append)
+    partial = first.resume(model, descriptor, n_steps=5, trajectory=append)
     checkpoint = partial.state_dict()
     with pytest.raises(ValueError, match="Inconsistent checkpoint"):
         LoxodynamicsResult.from_state_dict(checkpoint | {"step": 30})
@@ -380,14 +389,14 @@ def test_loxodynamics_checkpoint(
         descriptor,
         n_steps=9,
         on_segment=snapshots.append,
-        trajectory_reporter=append,
+        trajectory=append,
     )
     with TorchSimTrajectory(filename, mode="r") as trajectory:
         np.testing.assert_array_equal(
             trajectory.get_steps("positions"), [0, 6, 12, 18, 20, 24, 25, 30, 34]
         )
     with pytest.raises(ValueError, match="beyond the checkpoint"):
-        loaded.resume(model, descriptor, n_steps=1, trajectory_reporter=append)
+        loaded.resume(model, descriptor, n_steps=1, trajectory=append)
     with pytest.raises(ValueError, match="device and dtype"):
         loaded.resume(
             HarmonicModel(water_state.positions, dtype=torch.float32),
@@ -395,44 +404,35 @@ def test_loxodynamics_checkpoint(
             n_steps=1,
         )
     assert [snap.step for snap in snapshots] == [9, 20, 31]
-    assert torch.equal(loaded.final_state.positions, reporter.states[25].positions)
+    assert torch.equal(loaded.final_state.positions, state_log.states[25].positions)
     assert (actual.step, actual.final_state.charge.item()) == (34, 1)
     assert model.n_calls == 2 * 35  # base model called once per step including step zero
     _assert_same_run(actual, expected)
     with pytest.raises(ValueError, match="Expected 3 features"):
         actual.wall(0, PairDistanceDescriptor(PAIRS[:1]))(actual.final_state)
     with pytest.raises(ValueError, match="Nonempty trajectory"):
-        _run(
-            water_state,
-            model,
-            **settings,
-            trajectory_reporter=append | {"trajectory_kwargs": {"mode": "a"}},
-        )
+        _run(water_state, model, **settings, trajectory=append)
     for index, step in enumerate((16, 28, 34)):
-        state = reporter.states[step]
+        state = state_log.states[step]
         replay = actual.wall(index, descriptor)(state)
         assert torch.equal(replay["loxodynamics_cv"], state.loxodynamics_cv)
         assert torch.equal(replay["energy"], state.loxodynamics_wall_energy)
     assert torch.equal(torch.get_rng_state(), rng)
 
 
-@pytest.mark.parametrize("as_dict", [False, True], ids=["reporter", "dict"])
 @pytest.mark.parametrize("single_atom", [False, True])
 def test_run_loxodynamics_reports_like_integrate(
-    water_state: ts.SimState, tmp_path: Path, *, as_dict: bool, single_atom: bool
+    water_state: ts.SimState, tmp_path: Path, *, single_atom: bool
 ) -> None:
     """Frames land on the cadence plus the last step; extras are readable at step 0."""
     filename = tmp_path / "lox.h5"
-    reporter_kwargs: dict[str, Any] = {
-        "filenames": filename,
-        "state_frequency": 10,
-        # wall extras exist from step 0 on, NaN before the first wall
-        "prop_calculators": {
-            1: {"cv": lambda state: state.system_extras["loxodynamics_cv"]}
-        },
-    }
-    trajectory_reporter = (
-        reporter_kwargs if as_dict else TrajectoryReporter(**reporter_kwargs)
+    # wall extras exist from step 0 on, NaN before the first wall
+    recording = to_file(
+        filename,
+        frames(every=10),
+        every(
+            1, per_system(lambda state: state.system_extras["loxodynamics_cv"], name="cv")
+        ),
     )
     state = (
         ts.io.atoms_to_state([molecule("H")], DEVICE, DTYPE)
@@ -465,10 +465,8 @@ def test_run_loxodynamics_reports_like_integrate(
         n_steps=25,
         initial_unbiased_steps=initial,
         segment_steps=2 if single_atom else 10,
-        trajectory_reporter=trajectory_reporter,
+        trajectory=recording,
     )
-    if isinstance(trajectory_reporter, TrajectoryReporter):
-        assert not trajectory_reporter.trajectories[0].is_open
     with TorchSimTrajectory(filename, mode="r") as traj:
         assert traj.get_steps("positions").tolist() == [0, 10, 20, 25]
         assert traj.get_steps("cv").tolist() == list(range(26))
@@ -484,6 +482,8 @@ def test_run_loxodynamics_reports_like_integrate(
         assert final.system_extras[key].isfinite().all()
     assert not final.positions.requires_grad
     assert not final.energy.requires_grad
+    # h5py refuses to truncate a file that is still open
+    TorchSimTrajectory(filename, mode="w").close()
 
 
 @pytest.mark.parametrize(
@@ -535,18 +535,16 @@ def test_run_loxodynamics_rejects_bad_input(
         if atomic
         else HarmonicModel(state.positions)
     )
-    reporter = (
-        TrajectoryReporter(filenames=tmp_path / "failed.h5", state_frequency=1)
-        if "kappa" in options
-        else None
-    )
+    filename = tmp_path / "failed.h5"
+    recording = to_file(filename, frames(every=1)) if "kappa" in options else None
     options.setdefault("kappa", 1.0)
     with pytest.raises(ValueError, match=match):
-        _run(state, model, trajectory_reporter=reporter, **options)
+        _run(state, model, trajectory=recording, **options)
     if match in {"input_dim", "non-empty vector", "device and dtype"}:
         assert model.n_calls == 0  # Avoid seeding a bias on invalid input.
-    if reporter is not None:
-        assert not reporter.trajectories[0].is_open
+    if recording is not None:
+        # h5py refuses to truncate a file that is still open
+        TorchSimTrajectory(filename, mode="w").close()
 
 
 def test_run_loxodynamics_float32_is_reproducible(

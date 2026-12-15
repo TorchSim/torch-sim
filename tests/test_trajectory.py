@@ -1,9 +1,10 @@
+import functools
 import os
 import shutil
 import sys
 from collections.abc import Callable, Generator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, assert_type
 
 import h5py
 import numpy as np
@@ -17,8 +18,21 @@ from torch_sim.autobatching import InFlightAutoBatcher
 from torch_sim.integrators import MDState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.recording import (
+    InMemoryRecording,
+    Recording,
+    at,
+    every,
+    frames,
+    in_memory,
+    per_atom,
+    per_system,
+    to_file,
+    when,
+)
+from torch_sim.recording import quantities as qty
 from torch_sim.state import SimState
-from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
+from torch_sim.trajectory import TorchSimTrajectory
 
 
 @pytest.fixture
@@ -484,41 +498,24 @@ def test_write_ase_trajectory(
     ase_traj.close()
 
 
-def center_of_mass(state: SimState) -> torch.Tensor:
-    """Per-system center of mass with shape (n_systems, 3)."""
-    zeros = torch.zeros(state.n_systems, 3, dtype=state.dtype, device=state.device)
-    weighted = zeros.index_add(
-        0, state.system_idx, state.positions * state.masses[:, None]
-    )
-    total_mass = zeros[:, 0].index_add(0, state.system_idx, state.masses)
-    return weighted / total_mass[:, None]
-
-
-@pytest.fixture
-def prop_calculators() -> dict[int, dict[str, Callable]]:
-    """Create per-system property calculators for testing."""
-    return {
-        1: {  # Report every step
-            "ones": lambda state: torch.ones(state.n_systems),
-            "center_of_mass": center_of_mass,
-        }
-    }
+@per_system
+def ones(state: SimState) -> torch.Tensor:
+    """Return one value per system."""
+    return torch.ones(state.n_systems)
 
 
 @pytest.mark.parametrize("with_props", [False, True])
-def test_single_system_reporter(
-    si_sim_state: SimState, tmp_path: Path, prop_calculators: dict, *, with_props: bool
+def test_single_system_recording(
+    si_sim_state: SimState, tmp_path: Path, *, with_props: bool
 ) -> None:
-    """A single-system reporter writes state arrays and any requested properties."""
+    """Write frames and optional quantities without opening a file during setup."""
     filename = tmp_path / "single_system.hdf5"
-    reporter = TrajectoryReporter(
-        filename,
-        state_frequency=1,
-        prop_calculators=prop_calculators if with_props else None,
-    )
-    for step in range(5):
-        reporter.report(si_sim_state, step)
-    reporter.close()
+    extra = [every(1, ones, qty.center_of_mass)] if with_props else []
+    plan = to_file(filename, frames(every=1), *extra)
+    assert not filename.is_file()
+    with plan.open() as record:
+        for step in range(5):
+            record(si_sim_state, step)
 
     with TorchSimTrajectory(filename, mode="r") as trajectory:
         assert len(trajectory) == 5  # 5 frames
@@ -530,68 +527,193 @@ def test_single_system_reporter(
             assert trajectory.get_array("ones").shape[0] == 5
 
 
-def test_multi_batch_reporter_filenames_none(
-    si_double_sim_state: SimState, prop_calculators: dict
+@pytest.mark.parametrize("write_files", [False, True])
+def test_per_system_schedules(
+    si_double_sim_state: SimState,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    write_files: bool,
 ) -> None:
-    """In-memory reports select properties by each system's step or force."""
-    enabled = prop_calculators[1]
-    reporter = TrajectoryReporter(
-        None,
-        prop_calculators={2: enabled, 0: {"disabled": enabled["ones"]}},
+    """Steps, predicates and explicit final sampling are independent per system."""
+
+    def unexpected_split(_state: SimState) -> None:
+        raise AssertionError("Property-only recording must not split full states")
+
+    monkeypatch.setattr(SimState, "split", unexpected_split)
+    schedules = (
+        every(2, ones, qty.center_of_mass),
+        at([2, 4], qty.volume),
+        when(lambda step: step == 3, qty.model.per_system("energy")),
     )
+    paths = [tmp_path / "first.h5", tmp_path / "second.h5"]
+    plan = to_file(paths, *schedules) if write_files else in_memory(*schedules)
+    assert_type(plan, Recording[SimState])
+    enabled = {"ones", "center_of_mass"}
+    with plan.open() as record:
+        first, second = record(si_double_sim_state, 0)
+        assert first.keys() == second.keys() == enabled
+        first, second = record(si_double_sim_state, [2, 5])
+        assert first.keys() == enabled | {"volume"}
+        assert second == {}
+        first, second = record(
+            si_double_sim_state,
+            [3, 5],
+            final=True,
+            model_outputs={"energy": torch.tensor([2.0, 3.0])},
+        )
+        assert first.keys() == enabled | {"energy"}
+        assert first["energy"].item() == 2
+        assert second.keys() == enabled
 
-    first, second = reporter.report(si_double_sim_state, 0)
-    assert first.keys() == second.keys() == enabled.keys()
 
-    first, second = reporter.report(si_double_sim_state, [2, 3])
-    assert first.keys() == enabled.keys()
-    assert second == {}
-
-    first, second = reporter.report(si_double_sim_state, [3, 5], force=True)
-    assert first.keys() == second.keys() == enabled.keys()
-
-
-def test_multi_batch_reporter(
-    si_double_sim_state: SimState, tmp_path: Path, prop_calculators: dict
+def test_recorder_opens_only_batch_files(
+    si_double_sim_state: SimState, tmp_path: Path
 ) -> None:
-    """Test TrajectoryReporter with multiple batches."""
-    # Stateful calculators like VelocityAutoCorrelation must see the whole batch
-    # once per report, not one call per file with the systems interleaved
+    """Opening a plan creates every file but keeps only the batch's files open."""
+    paths = [tmp_path / f"system_{idx}.h5" for idx in range(3)]
+    paths[1].write_bytes(b"stale")  # truncated in mode "w"
+    with to_file(paths, frames(every=1)).open(3) as record:
+        assert all(path.is_file() for path in paths)
+        assert record.files == []
+        record.select([2, 0])
+        assert [file.filename for file in record.files] == [str(paths[2]), str(paths[0])]
+        record(si_double_sim_state, 0)
+        record.select([1])
+        assert [file.filename for file in record.files] == [str(paths[1])]
+    for idx, path in enumerate(paths):
+        with TorchSimTrajectory(path) as traj:
+            assert ("positions" in traj.array_registry) == (idx != 1)
+
+
+@pytest.mark.parametrize("interval", [0, -1, True, 2.5])
+def test_invalid_recording_interval(interval: int) -> None:
+    """Reject invalid step intervals when building either kind of schedule."""
+    with pytest.raises(ValueError, match="positive integer"):
+        every(interval, ones)
+    with pytest.raises(ValueError, match="positive integer"):
+        frames(every=interval)
+
+
+@pytest.mark.parametrize("steps", [[], [-1], [1, True], [0, 1.5]])
+def test_invalid_recording_steps(steps: list[int]) -> None:
+    """An explicit step selection requires non-negative integers."""
+    with pytest.raises(ValueError, match="non-negative integer"):
+        at(steps, ones)
+
+
+def test_declared_quantity_scope(si_double_sim_state: SimState, tmp_path: Path) -> None:
+    """Catch invalid definitions, and wrong dimensions before writing a partial frame."""
+    for unnamed in (lambda batch: batch.volume, functools.partial(ones)):
+        with pytest.raises(ValueError, match="Supply name= explicitly"):
+            per_system(unnamed)
+    with pytest.raises(ValueError, match=r"Invalid dataset name \('ones',\)"):
+        per_system(ones, name=("ones",))  # ty: ignore[invalid-argument-type]
+    for decorator in (per_atom, per_system):
+        with pytest.raises(TypeError, match="Expected a callable quantity, got 'energy'"):
+            decorator("energy", name="energy")  # ty: ignore[invalid-argument-type]
+    state = si_double_sim_state
+    filename = tmp_path / "scope.h5"
+
+    @per_atom
+    def wrong_atoms(batch: SimState) -> torch.Tensor:
+        return batch.volume
+
+    @per_system
+    def wrong_systems(batch: SimState) -> torch.Tensor:
+        return batch.positions
+
+    for field in (wrong_atoms, wrong_systems):
+        plan = to_file(
+            [filename, tmp_path / "other.h5"], frames(every=1), every(1, field)
+        )
+        with (
+            plan.open() as record,
+            pytest.raises(ValueError, match="Expected one row per"),
+        ):
+            record(state, 0)
+        assert plan.last_written_steps == [None, None]
+
+
+def test_built_in_quantities(si_double_sim_state: SimState) -> None:
+    """Built-ins keep systems separate and accept state or prediction data directly."""
+    state = si_double_sim_state
+    state.positions[state.system_idx == 1] += 2
+    expected = []
+    for system in state.split():
+        mass = system.masses
+        expected.append((system.positions * mass[:, None]).sum(0) / mass.sum())
+    # One weighted reduction per system, bounded by one epsilon per addition.
+    torch.testing.assert_close(
+        qty.center_of_mass(state),
+        torch.stack(expected),
+        atol=0,
+        rtol=state.n_atoms * torch.finfo(state.dtype).eps,
+    )
+    assert torch.equal(qty.volume(state), state.volume)
+    stress = torch.ones_like(state.cell)
+    assert qty.model.stress(state, model_outputs={"stress": stress}) is stress
+    assert "in K" in (qty.temperature.__doc__ or "")
+    thermal = every(5, qty.volume, qty.kinetic_energy, qty.temperature)
+    assert_type(in_memory(thermal), InMemoryRecording[MDState])
+    momenta = torch.zeros_like(state.positions)
+    momenta[:, 0] = 2
+    md = MDState.from_state(
+        state,
+        momenta=momenta,
+        forces=momenta.clone(),
+        energy=state.positions.new_tensor([1, 2]),
+    )
+    assert torch.equal(qty.max_force(md), md.energy.new_tensor([2, 2]))
+    assert torch.equal(qty.potential_energy(md), md.energy)
+    assert torch.equal(qty.temperature(md), md.calc_temperature())
+    expected_ke = torch.stack([(2 / part.masses).sum() for part in md.split()])
+    torch.testing.assert_close(
+        qty.kinetic_energy(md),
+        expected_ke,
+        atol=0,
+        rtol=state.n_atoms * torch.finfo(state.dtype).eps,
+    )
+    single = state[0]
+    with pytest.raises(ValueError, match="Expected one row per system"):
+        qty.model.per_system("forces")(single, model_outputs={"forces": single.positions})
+
+
+def test_multi_batch_recording(si_double_sim_state: SimState, tmp_path: Path) -> None:
+    """Each quantity sees the full batch once, regardless of the number of files."""
     calls: list[int] = []
 
     def system_ids(state: SimState) -> torch.Tensor:
         calls.append(state.n_systems)
         return torch.arange(state.n_systems, dtype=state.dtype)
 
-    reporter = TrajectoryReporter(
+    plan = to_file(
         [tmp_path / "batch0.hdf5", tmp_path / "batch1.hdf5"],
-        state_frequency=1,
-        prop_calculators={1: {**prop_calculators[1], "system_id": system_ids}},
+        frames(every=1),
+        every(1, ones, qty.center_of_mass, per_system(system_ids, name="system_id")),
     )
-
-    for step in range(5):
-        reporter.report(si_double_sim_state, step)
-
-    reporter.close()
+    with plan.open() as record:
+        for step in range(5):
+            record(si_double_sim_state, step)
     assert calls == [2] * 5
-    # systems can't share a file, whether named at init or when reopening, as a str
-    # or a Path, with ".." segments or as a relative and an absolute path
+    # Different spellings of a single file cannot be used for separate systems.
     batch0 = tmp_path / "batch0.hdf5"
     spellings = (
         str(batch0),
         tmp_path / "sub" / ".." / batch0.name,
         os.path.relpath(batch0),
     )
-    for open_duplicates in (TrajectoryReporter, reporter.reopen_trajectories):
-        for spelling in spellings:
-            with pytest.raises(ValueError, match="All filenames must be unique"):
-                open_duplicates([batch0, spelling])
-    with TorchSimTrajectory(batch0) as traj:  # rejected before any file was opened
+    for duplicate in spellings:
+        with pytest.raises(ValueError, match="All filenames must be unique"):
+            to_file([batch0, duplicate], frames(every=1))
+    with TorchSimTrajectory(batch0) as traj:
         assert len(traj) == 5
-    # one step per system, also when no files are written
-    in_memory = TrajectoryReporter(None, prop_calculators=prop_calculators)
-    with pytest.raises(ValueError, match=r"Number of steps \(1\) doesn't match"):
-        in_memory.report(si_double_sim_state, [0])
+
+    with (
+        in_memory(every(1, ones)).open() as record,
+        pytest.raises(ValueError, match=r"Number of steps \(1\) doesn't match"),
+    ):
+        record(si_double_sim_state, [0])
 
     atoms_per_system = si_double_sim_state.n_atoms // 2
     for sys_idx in range(2):
@@ -608,26 +730,25 @@ def test_property_model_consistency(
     si_sim_state: SimState,
     ar_supercell_sim_state: SimState,
     tmp_path: Path,
-    prop_calculators: dict,
 ) -> None:
     """Per-system properties match between single and multi-system reporting."""
     # two different systems, so a property leaking between files is caught
     double_state = ts.concatenate_states([si_sim_state, ar_supercell_sim_state])
-    per_atom = {"doubled_positions": lambda state: 2 * state.positions}
-    prop_calculators = {1: {**prop_calculators[1], **per_atom}}
+
+    @per_atom
+    def doubled_positions(state: SimState) -> torch.Tensor:
+        return 2 * state.positions
+
+    fields = every(1, ones, qty.center_of_mass, doubled_positions)
     for system_idx in range(2):
-        with TrajectoryReporter(
-            tmp_path / f"single_{system_idx}.hdf5",
-            state_frequency=1,
-            prop_calculators=prop_calculators,
-        ) as reporter:
-            reporter.report(double_state[system_idx], 0)
-    with TrajectoryReporter(
-        [tmp_path / "multi_0.hdf5", tmp_path / "multi_1.hdf5"],
-        state_frequency=1,
-        prop_calculators=prop_calculators,
-    ) as multi_reporter:
-        multi_reporter.report(double_state, 0)
+        with to_file(
+            tmp_path / f"single_{system_idx}.hdf5", frames(every=1), fields
+        ).open() as record:
+            record(double_state[system_idx], 0)
+    with to_file(
+        [tmp_path / "multi_0.hdf5", tmp_path / "multi_1.hdf5"], frames(every=1), fields
+    ).open() as record:
+        record(double_state, 0)
 
     coms = []
     for system_idx in range(2):
@@ -645,37 +766,36 @@ def test_property_model_consistency(
     assert not np.allclose(*coms)  # the two systems differ
 
     # a single value for the whole batch can't be split across the files
-    batch_reporter = TrajectoryReporter(
-        [tmp_path / "batch_0.hdf5", tmp_path / "batch_1.hdf5"],
-        prop_calculators={1: {"total_mass": lambda state: state.masses.sum()}},
-    )
-    with pytest.raises(ValueError, match=r"Property 'total_mass' has shape \(1,\)"):
-        batch_reporter.report(double_state, 0)
-    with pytest.raises(ValueError, match="takes a single system, got 2"):
-        batch_reporter.report_final_frame(0, double_state, 0)
-    batch_reporter.close()
+    @per_system
+    def total_mass(state: SimState) -> torch.Tensor:
+        return state.masses.sum()
 
-    # any shape is kept whole for a single system, even if it matches neither count
-    assert si_sim_state.n_atoms != 3
-    with TrajectoryReporter(
-        tmp_path / "single_vector.hdf5",
-        prop_calculators={1: {"pos_sum": lambda state: state.positions.sum(dim=0)}},
-    ) as vector_reporter:
-        vector_reporter.report(si_sim_state, 0)
-        stored = vector_reporter.trajectories[0].get_array("pos_sum")
-    expected = si_sim_state.positions.sum(dim=0).cpu().numpy()
-    np.testing.assert_allclose(stored, expected[None], rtol=1e-6, atol=0)
+    with (
+        in_memory(every(1, total_mass)).open() as record,
+        pytest.raises(ValueError, match=r"Quantity 'total_mass' has shape \(\)"),
+    ):
+        record(double_state, 0)
+
+    # a single system still needs its row: an unbatched vector is not one
+    @per_system
+    def pos_sum(state: SimState) -> torch.Tensor:
+        return state.positions.sum(dim=0)
+
+    with (
+        in_memory(every(1, pos_sum)).open() as record,
+        pytest.raises(ValueError, match=r"Quantity 'pos_sum' has shape \(3,\)"),
+    ):
+        record(si_sim_state, 0)
 
 
-def test_reporter_mixed_pbc_batch(
+def test_recording_mixed_pbc_batch(
     ar_supercell_sim_state: SimState, benzene_sim_state: SimState, tmp_path: Path
 ) -> None:
     """Each per-system trajectory file stores that system's (3,) pbc row."""
     state = ts.concatenate_states([ar_supercell_sim_state, benzene_sim_state])
     filenames = [tmp_path / "periodic.hdf5", tmp_path / "molecule.hdf5"]
-    reporter = TrajectoryReporter(filenames, state_frequency=1)
-    reporter.report(state, 0)
-    reporter.close()
+    with to_file(filenames, frames(every=1)).open() as record:
+        record(state, 0)
 
     expected_rows = ([True] * 3, [False] * 3)
     for filename, expected in zip(filenames, expected_rows, strict=True):
@@ -687,20 +807,18 @@ def test_reporter_mixed_pbc_batch(
         assert round_trip.pbc.tolist() == [expected]
 
 
-def test_reporter_with_model(
+def test_recording_with_model(
     si_double_sim_state: SimState, tmp_path: Path, lj_model: LennardJonesModel
 ) -> None:
-    """Property calculators taking a model get it from report()."""
+    """Explicit model calls in a custom quantity operate on the full batch."""
 
-    def energy_calculator(state: SimState, model: ModelInterface) -> torch.Tensor:
-        return model(state)["energy"]
+    @per_system
+    def energy(state: SimState) -> torch.Tensor:
+        return lj_model(state)["energy"]
 
     filenames = [tmp_path / "model_0.hdf5", tmp_path / "model_1.hdf5"]
-    reporter = TrajectoryReporter(
-        filenames, state_frequency=1, prop_calculators={1: {"energy": energy_calculator}}
-    )
-    props = reporter.report(si_double_sim_state, 0, lj_model)
-    reporter.close()
+    with to_file(filenames, every(1, energy)).open() as record:
+        props = record(si_double_sim_state, 0)
 
     assert len(props) == 2  # One dict per system
     for sys_idx, (system_props, filename) in enumerate(
@@ -753,9 +871,9 @@ def test_ase_conversion_importerror(
 
 
 def _integrate(
-    system: SimState, model: ModelInterface, reporter: TrajectoryReporter, n_steps: int
+    system: SimState, model: ModelInterface, plan: Recording[MDState], n_steps: int
 ) -> SimState:
-    """Run 300 K NVT Langevin MD reporting to the given reporter."""
+    """Run 300 K NVT Langevin MD reporting to the given plan."""
     return ts.integrate(
         system=system,
         model=model,
@@ -763,7 +881,7 @@ def _integrate(
         n_steps=n_steps,
         temperature=300.0,
         integrator=ts.Integrator.nvt_langevin,
-        trajectory_reporter=reporter,
+        trajectory=plan,
     )
 
 
@@ -775,18 +893,19 @@ def _run_integrate(
     n_steps: int,
     state_freq: int = 1,
     prop_freq: int = 1,
-    mode: str = "w",
+    mode: Literal["w", "a"] = "w",
     energy_fn: Callable[[SimState], torch.Tensor] | None = None,
 ) -> SimState:
     """Run ts.integrate with independent state and property cadences."""
-    energy_fn = energy_fn or (lambda state: state.energy)
-    reporter = ts.TrajectoryReporter(
-        traj_files,
-        state_frequency=state_freq,
-        prop_calculators={prop_freq: {"potential_energy": energy_fn}},
-        trajectory_kwargs={"mode": mode},
+    energy = (
+        qty.potential_energy
+        if energy_fn is None
+        else per_system(energy_fn, name="potential_energy")
     )
-    return _integrate(system, model, reporter, n_steps)
+    plan = to_file(
+        traj_files, frames(every=state_freq), every(prop_freq, energy), mode=mode
+    )
+    return _integrate(system, model, plan, n_steps)
 
 
 def _per_array_steps(traj_file: str | Path) -> dict[str, np.ndarray]:
@@ -836,9 +955,7 @@ def test_optimize_append_to_trajectory(
             model=lj_model,
             max_steps=max_steps,
             optimizer=ts.Optimizer.fire,
-            trajectory_reporter=ts.TrajectoryReporter(
-                traj_files, state_frequency=1, trajectory_kwargs={"mode": mode}
-            ),
+            trajectory=to_file(traj_files, frames(every=1), mode=mode),
             steps_between_swaps=100,
         )
         # max_steps counts from the start of the first run
@@ -858,31 +975,31 @@ def test_integrate_append_to_trajectory(
     assert_positions_steps(traj_files, range(6))
     _run_integrate(state, lj_model, traj_files, n_steps=7, mode="a")
     assert_positions_steps(traj_files, range(13))  # 5 + 7 steps
-    # a "w" reporter starts over, and continues once the caller reopened its files
-    reporter = ts.TrajectoryReporter(traj_files, state_frequency=1)
-    state = _integrate(si_double_sim_state, lj_model, reporter, 3)
-    reporter.reopen_trajectories(traj_files)
-    _integrate(state, lj_model, reporter, 4)
+    # Opening for writing starts over, appending continues across independent plans.
+    state = _integrate(
+        si_double_sim_state, lj_model, to_file(traj_files, frames(every=1)), 3
+    )
+    _integrate(state, lj_model, to_file(traj_files, frames(every=1), mode="a"), 4)
     assert_positions_steps(traj_files, range(8))  # 3 + 4 steps
 
 
 @pytest.fixture
-def integrated_reporter(
+def integrated_plan(
     si_double_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
-) -> TrajectoryReporter:
-    """Reporter after 5 MD steps of two systems, recording per-atom velocities."""
-    reporter = ts.TrajectoryReporter(
-        [str(tmp_path / f"integrated_{idx}.h5") for idx in range(2)],
-        state_frequency=1,
-        prop_calculators={1: {"velocities": lambda state: state.velocities}},
+) -> Recording[MDState]:
+    """Files after five MD steps with per-atom velocities."""
+    plan = to_file(
+        [tmp_path / f"integrated_{idx}.h5" for idx in range(2)],
+        frames(every=1),
+        every(1, qty.velocities),
     )
-    _integrate(si_double_sim_state, lj_model, reporter, n_steps=5)
-    return reporter
+    _integrate(si_double_sim_state, lj_model, plan, n_steps=5)
+    return plan
 
 
-def test_truncate_trajectory(integrated_reporter: TrajectoryReporter) -> None:
+def test_truncate_trajectory(integrated_plan: Recording[MDState]) -> None:
     """TorchSimTrajectory.truncate_to_step trims every array and validates the step."""
-    filename = integrated_reporter.trajectories[1].filename
+    filename = integrated_plan.filenames[1]
     with TorchSimTrajectory(filename, mode="a") as traj:
         traj.truncate_to_step(3)
         global_lengths = {"atomic_numbers": 1, "masses": 1, "pbc": 3}  # step 0 only
@@ -902,28 +1019,31 @@ def test_truncate_trajectory(integrated_reporter: TrajectoryReporter) -> None:
             traj.truncate_to_step(0)
 
 
-def test_truncate_trajectory_reporter(integrated_reporter: TrajectoryReporter) -> None:
-    """TrajectoryReporter.truncate_to_step truncates all files to a common step,
-    reopening the closed files to read and truncate them.
-    """
-    reporter = integrated_reporter
-    assert not any(traj.is_open for traj in reporter.trajectories)
-    assert reporter.last_written_steps == [5, 5]
-    reporter.truncate_to_step(step=5)
-    assert reporter.last_written_steps == [5, 5]
+def test_truncate_recording(integrated_plan: Recording[MDState]) -> None:
+    """Truncate all files after a run and validate the common step."""
+    plan = integrated_plan
+    for filename in plan.filenames:
+        with TorchSimTrajectory(filename, mode="a") as file:
+            assert file.last_step == 5
+    assert plan.last_written_steps == [5, 5]
+    plan.truncate_to_step(step=5)
+    assert plan.last_written_steps == [5, 5]
     with pytest.raises(
         ValueError,
         match=r"Step 7 is greater than the minimum last step across trajectories \(5\)\.",
     ):
-        reporter.truncate_to_step(7)
+        plan.truncate_to_step(7)
     with pytest.raises(ValueError, match=r"Step must be greater than 0\. Got step=-2"):
-        reporter.truncate_to_step(-2)
-    reporter.truncate_to_step(3)
-    assert reporter.last_written_steps == reporter.last_steps == [3, 3]
+        plan.truncate_to_step(-2)
+    plan.truncate_to_step(3)
+    assert plan.last_written_steps == [3, 3]
+    for filename in plan.filenames:  # frames are truncated too
+        with TorchSimTrajectory(filename) as traj:
+            assert traj.last_step == 3
 
 
 def test_integrate_uneven_trajectory_append(
-    integrated_reporter: TrajectoryReporter,
+    integrated_plan: Recording[MDState],
     si_double_sim_state: SimState,
     lj_model: LennardJonesModel,
 ) -> None:
@@ -932,20 +1052,17 @@ def test_integrate_uneven_trajectory_append(
     It advances a single step counter for the whole batch, so the caller must
     truncate the files to a common step explicitly.
     """
-    traj_files = [traj.filename for traj in integrated_reporter.trajectories]
+    traj_files = integrated_plan.filenames
     with TorchSimTrajectory(traj_files[1], mode="a") as traj:
         traj.truncate_to_step(3)
 
-    reporter = ts.TrajectoryReporter(
-        traj_files, state_frequency=1, trajectory_kwargs={"mode": "a"}
-    )
+    plan = to_file(traj_files, frames(every=1), mode="a")
     with pytest.raises(
         ValueError,
         match=r"last steps: \{[35], [35]\}\. Cannot resume integration from "
         r"inconsistent states\. You can truncate",
     ):
-        _integrate(si_double_sim_state, lj_model, reporter, n_steps=4)
-    reporter.close()
+        _integrate(si_double_sim_state, lj_model, plan, n_steps=4)
 
 
 # ----------------------------------------------------------------------------------
@@ -1038,6 +1155,39 @@ def test_resume_continues_on_absolute_grid(
         assert 33 in energy_steps.tolist()
 
 
+@pytest.mark.parametrize(
+    ("samples", "expected"),
+    [
+        (at([10], qty.volume), [10]),
+        (at([10], qty.volume, include_final=True), [7, 10, 11]),
+        (when(lambda step: step == 10, qty.volume, include_final=True), [7, 10, 11]),
+        (every(10, qty.volume, include_final=False), [0, 10]),
+    ],
+)
+def test_sparse_resume(
+    si_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
+    samples: ts.recording.Schedule[SimState],
+    expected: list[int],
+) -> None:
+    """An off-grid endpoint advances the restart counter even without any frames."""
+    si_sim_state.rng = 42
+    path = tmp_path / "sparse.h5"
+    state = _integrate(si_sim_state, lj_model, to_file(path, samples), 7)
+    plan = to_file(path, samples, mode="a")
+    assert plan.last_written_steps == [7]
+    _integrate(state, lj_model, plan, 4)
+    with TorchSimTrajectory(path) as file:
+        assert file.get_steps("volume").tolist() == expected
+        assert file.last_written_step == 11
+    plan.truncate_to_step(7)
+    assert plan.last_written_steps == [7]
+    _integrate(state, lj_model, plan, 4)
+    with TorchSimTrajectory(path) as file:
+        assert file.get_steps("volume").tolist() == expected
+
+
 def test_truncate_aligns_all_arrays(test_file: Path, random_state: MDState) -> None:
     """last_step tracks positions, last_written_step all arrays; truncation trims every
     array, not just those on the positions grid, and is a no-op for a step no array
@@ -1097,27 +1247,22 @@ def test_autobatcher_swap_does_not_warn(
     traj_files = [
         str(tmp_path / f"swap_{idx}.h5") for idx in range(multi_state.n_systems)
     ]
-    reporter = ts.TrajectoryReporter(
-        traj_files,
-        state_frequency=10,
-        prop_calculators={1: {"potential_energy": lambda state: state.energy}},
-    )
+    plan = to_file(traj_files, frames(every=10), every(1, qty.potential_energy))
     autobatcher = InFlightAutoBatcher(
         model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=70
     )
 
     opened: set[str] = set()
     reopened_mid_run: list[str] = []
-    original_reopen = reporter.reopen_trajectories
+    original_enter = TorchSimTrajectory.__enter__
 
-    def spy(filenames: list[str]) -> None:
-        for name in map(str, filenames):
-            if name in opened:
-                reopened_mid_run.append(name)
-            opened.add(name)
-        original_reopen(filenames)
+    def spy(file: TorchSimTrajectory) -> TorchSimTrajectory:
+        if file.filename in opened:
+            reopened_mid_run.append(file.filename)
+        opened.add(file.filename)
+        return original_enter(file)
 
-    monkeypatch.setattr(reporter, "reopen_trajectories", spy)
+    monkeypatch.setattr(TorchSimTrajectory, "__enter__", spy)
 
     recwarn.clear()
     with caplog.at_level("WARNING", logger="torch_sim.trajectory"):
@@ -1126,7 +1271,7 @@ def test_autobatcher_swap_does_not_warn(
             model=lj_model,
             optimizer=ts.Optimizer.fire,
             convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
-            trajectory_reporter=reporter,
+            trajectory=plan,
             autobatcher=autobatcher,
             max_steps=200,
             steps_between_swaps=5,
@@ -1238,13 +1383,13 @@ def test_optimize_records_converged_state(
     state = si_double_sim_state
     state.positions += torch.randn_like(state.positions) * 0.05
 
-    reporter = ts.TrajectoryReporter(traj_files, state_frequency=10)
+    plan = to_file(traj_files, frames(every=10))
     final_states = ts.optimize(
         system=state,
         model=lj_model,
         optimizer=ts.Optimizer.fire,
         convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
-        trajectory_reporter=reporter,
+        trajectory=plan,
         max_steps=100,
         steps_between_swaps=5,
     )
@@ -1276,7 +1421,7 @@ def test_optimize_final_frame_for_early_converging_systems(
     traj_files = [
         str(tmp_path / f"early_conv_{idx}.h5") for idx in range(multi_state.n_systems)
     ]
-    reporter = ts.TrajectoryReporter(traj_files, state_frequency=10)
+    plan = to_file(traj_files, frames(every=10))
     autobatcher = InFlightAutoBatcher(
         model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=260
     )
@@ -1286,7 +1431,7 @@ def test_optimize_final_frame_for_early_converging_systems(
         model=lj_model,
         optimizer=ts.Optimizer.fire,
         convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
-        trajectory_reporter=reporter,
+        trajectory=plan,
         autobatcher=autobatcher,
         max_steps=50,
         steps_between_swaps=5,

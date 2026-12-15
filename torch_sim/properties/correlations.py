@@ -19,7 +19,6 @@ References:
 """
 
 from collections.abc import Callable, Mapping
-from typing import Any
 
 import torch
 
@@ -302,12 +301,11 @@ class _WindowedAutoCorrelation:
         """Reduce a raw window autocorrelation to shape (n_systems, window_size)."""
         raise NotImplementedError
 
-    def __call__(self, state: MDState, _: Any = None) -> torch.Tensor:
+    def __call__(self, state: MDState) -> torch.Tensor:
         """Sample a state and fold every complete window into the average.
 
         Args:
             state: Current simulation state, possibly with several systems
-            _: Unused model argument (required property calculator interface)
 
         Returns:
             Number of completed correlation windows, repeated for each system
@@ -358,8 +356,9 @@ class VelocityAutoCorrelation(_WindowedAutoCorrelation):
     ``(n_systems, window_size)``, or ``(window_size,)`` if the state holds a
     single system.
 
-    Using ``VelocityAutoCorrelation`` with
-    :class:`~ts.trajectory.TrajectoryReporter`::
+    Sample ``VelocityAutoCorrelation`` on a uniform grid::
+
+        from torch_sim.recording import every, per_system, to_file
 
         # Create VACF calculator
         vacf_calc = VelocityAutoCorrelation(
@@ -368,12 +367,8 @@ class VelocityAutoCorrelation(_WindowedAutoCorrelation):
             use_running_average=True,
         )
 
-        # Set up trajectory reporter
-        reporter = TrajectoryReporter(
-            "simulation_vacf.h5",
-            state_frequency=100,
-            prop_calculators={10: {"vacf": vacf_calc}},
-        )
+        samples = every(10, per_system(vacf_calc, name="vacf", stateful=True))
+        trajectory = to_file("simulation_vacf.h5", samples)
     """
 
     def __init__(
@@ -445,8 +440,9 @@ class HeatFluxAutoCorrelation(_WindowedAutoCorrelation):
     potential plus kinetic energy, in eV Å per internal time unit and not divided by
     the volume, so the unnormalized HFACF is in (eV Å / time)^2.
 
-    Using ``HeatFluxAutoCorrelation`` with
-    :class:`~ts.trajectory.TrajectoryReporter`::
+    Sample ``HeatFluxAutoCorrelation`` on a uniform grid::
+
+        from torch_sim.recording import every, per_system, to_file
 
         # Create HFACF calculator
         hfacf_calc = HeatFluxAutoCorrelation(
@@ -456,12 +452,8 @@ class HeatFluxAutoCorrelation(_WindowedAutoCorrelation):
             model=model,
         )
 
-        # Set up trajectory reporter
-        reporter = TrajectoryReporter(
-            "simulation_hfacf.h5",
-            state_frequency=100,
-            prop_calculators={10: {"hfacf": hfacf_calc}},
-        )
+        samples = every(10, per_system(hfacf_calc, name="hfacf", stateful=True))
+        trajectory = to_file("simulation_hfacf.h5", samples)
     """
 
     def __init__(

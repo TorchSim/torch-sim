@@ -4,11 +4,11 @@ from typing import Any
 
 import pytest
 import torch
-from ase.build import molecule
+from ase.build import bulk, molecule
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
-from tests.enhanced_sampling.conftest import HarmonicModel, RecordingReporter
+from tests.enhanced_sampling.conftest import HarmonicModel, StateLog
 from torch_sim.constraints import Constraint, FixAtoms, FixCom
 from torch_sim.enhanced_sampling import LogFermiWallModel, RMSDBiasModel
 from torch_sim.integrators import bxd
@@ -22,7 +22,8 @@ from torch_sim.integrators.md import MDState
 from torch_sim.integrators.nvt import nvt_langevin_init
 from torch_sim.models.interface import ModelInterface, SerialSumModel, SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
-from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
+from torch_sim.recording import every, frames, in_memory, per_system, to_file
+from torch_sim.trajectory import TorchSimTrajectory
 
 
 SETTINGS = {"timestep": 0.001, "temperature": 300}
@@ -93,7 +94,7 @@ def test_bxd_rejects_bad_input(
 def test_bxd_ratchets_the_floor(
     harmonic_model: HarmonicModel,
     ethanol_state: ts.SimState,
-    reporter: RecordingReporter,
+    state_log: StateLog,
     window_steps: int,
 ) -> None:
     """Real dynamics place rising floors that the energy never drops below."""
@@ -104,20 +105,20 @@ def test_bxd_ratchets_the_floor(
         n_steps=300,
         window_steps=window_steps,
         temperature=500,
-        trajectory_reporter=reporter,
+        trajectory=state_log.recording,
     )
-    assert reporter.steps == list(range(301))
+    assert state_log.steps == list(range(301))
     # an undone step reports the restored positions, which thus repeat
     n_repeats = sum(
         torch.equal(prev.positions, cur.positions)
-        for prev, cur in pairwise(reporter.states)
+        for prev, cur in pairwise(state_log.states)
     )
     assert final.n_rejected.item() == n_repeats >= 1
-    floors = torch.cat([state.energy_floor for state in reporter.states]).unique()
+    floors = torch.cat([state.energy_floor for state in state_log.states]).unique()
     floors = floors[torch.isfinite(floors)]  # sorted, the -inf before the first dropped
     assert final.n_floors.item() == len(floors) >= 5
     assert final.energy_floor.item() == floors[-1].item()
-    energies = torch.cat([state.energy for state in reporter.states])
+    energies = torch.cat([state.energy for state in state_log.states])
     for floor in floors:
         # each floor is a visited energy (a window maximum), placed by the next
         # step that beats it and never undercut afterwards
@@ -191,7 +192,7 @@ def test_bxd_stop_and_release(
         harmonic_model,
         n_steps=10,
         stop_when=lambda state: bool((state.n_floors >= 1).any()),
-        trajectory_reporter=TrajectoryReporter([filename], state_frequency=10),
+        trajectory=to_file(filename, frames(every=10)),
     )
     assert boxed.n_floors.item() == 1
     with TorchSimTrajectory(filename, mode="r") as trajectory:
@@ -221,20 +222,15 @@ def test_bxd_keeps_moving_at_a_floor() -> None:
     """The thermostat prevents long rejection streaks at a stiff floor."""
     state = ts.io.atoms_to_state([molecule("CH3CH2OH")] * 3, DEVICE, DTYPE)
     model = HarmonicModel(state.positions, k=2.0)
-    frames: list[torch.Tensor] = []
 
     def positions(current: MDState) -> torch.Tensor:
-        frame = current.positions.reshape(current.n_systems, -1)
-        frames.append(frame)
-        return frame
+        return current.positions.reshape(current.n_systems, -1)
 
     state.rng = 0
-    reporter = TrajectoryReporter(None, prop_calculators={1: {"xyz": positions}})
-    final = _bxd(
-        state, model, n_steps=1500, window_steps=10, trajectory_reporter=reporter
-    )
-    assert len(frames) == 1501
-    path = torch.stack(frames)
+    recording = in_memory(every(1, per_system(positions)))
+    final = _bxd(state, model, n_steps=1500, window_steps=10, trajectory=recording)
+    path = torch.cat([system["positions"].values for system in recording.results], dim=1)
+    assert path.shape == (1501, 3, 27)  # steps, systems, coordinates
     repeated = (path[1:] == path[:-1]).all(dim=-1)
     for column in repeated.T.tolist():
         assert max(sum(group) for _, group in groupby(column)) < 100
@@ -333,6 +329,27 @@ def test_bxd_places_floors_and_rolls_back(  # noqa: PLR0915
     state.forces[0, 0] = torch.nan
     with pytest.raises(ValueError, match="non-finite forces"):
         bxd_langevin_step(state, harmonic_model, dt=0.1, kT=0.03, window_steps=2)
+
+
+def test_bxd_rejection_restores_model_outputs() -> None:
+    """Rejected trials restore the predictions recordings read, stress included."""
+    model = LennardJonesModel(
+        sigma=3.405, epsilon=0.0104, dtype=DTYPE, compute_stress=True, cutoff=8.5
+    )
+    atoms = bulk("Ar", "fcc", a=5.26, cubic=True).repeat(2)
+    atoms.rattle(0.3, seed=1)
+    state = ts.initialize_state([atoms, atoms.copy()], DEVICE, DTYPE)
+    kT = torch.tensor(1e-6, dtype=DTYPE)
+    state = bxd_langevin_init(state, model, kT=kT)
+    state.energy_floor = state.energy.clone()  # the downhill trial falls below it
+    dt = torch.tensor(0.002 * ts.units.MetalUnits.time, dtype=DTYPE)
+    state = bxd_langevin_step(state, model, dt=dt, kT=kT, window_steps=1)
+    assert state.rejected.all()
+    fresh = model(state)
+    for key in ("energy", "forces", "stress"):
+        torch.testing.assert_close(
+            state.model_outputs[key], fresh[key], rtol=1e-12, atol=1e-14
+        )
 
 
 def test_bxd_batched_matches_single_systems() -> None:

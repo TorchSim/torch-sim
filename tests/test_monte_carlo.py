@@ -179,14 +179,19 @@ class _SpeciesFieldModel(ModelInterface):
 
 
 @dataclass(kw_only=True)
-class _SwapMDState(SwapMCState, MDState):
+class _SwapNVTState(SwapMCState, MDState):
+    """Hybrid state with stress only available through model predictions."""
+
+
+@dataclass(kw_only=True)
+class _SwapMDState(_SwapNVTState):
     """Swap MC state that also stores forces and stress, as hybrid MD/MC runs do."""
 
     stress: torch.Tensor
     _system_attributes: ClassVar[set[str]] = {"stress"}
 
 
-@pytest.mark.parametrize("with_forces", [False, True])
+@pytest.mark.parametrize("hybrid", [None, _SwapNVTState, _SwapMDState])
 @pytest.mark.parametrize(
     ("kT", "accept_all", "reject_any"), [(1e-9, False, True), (1e9, True, False)]
 )
@@ -196,21 +201,22 @@ def test_monte_carlo_integration(
     kT: float,
     accept_all: bool,
     reject_any: bool,
-    with_forces: bool,
+    hybrid: type[_SwapNVTState] | None,
 ) -> None:
     """Swap MC permutes positions within systems and tracks the outputs it accepts."""
     model = _SpeciesFieldModel()
     rng = torch.Generator(device=DEVICE).manual_seed(42)
     mc_state = swap_mc_init(state=batched_diverse_state, model=model)
     assert isinstance(mc_state, SwapMCState)
-    if with_forces:
+    if hybrid:
         initial = model(mc_state)
-        mc_state = _SwapMDState.from_state(
+        mc_state = hybrid.from_state(
             mc_state,
             momenta=torch.zeros_like(mc_state.positions),
             forces=initial["forces"],
-            stress=initial["stress"],
+            **({"stress": initial["stress"]} if hybrid is _SwapMDState else {}),
         )
+        mc_state.store_model_extras(initial)
     n_atoms, system_idx = mc_state.n_atoms, mc_state.system_idx
     identity = torch.arange(n_atoms, device=DEVICE)
     assert torch.equal(mc_state.last_permutation, identity)
@@ -229,16 +235,19 @@ def test_monte_carlo_integration(
         # on the same positions, so they agree to a few ulp of values up to ~100
         assert torch.equal(mc_state.positions, old_positions[permutation])
         fresh = model(mc_state)
-        keys = (
-            ("energy", "energies", "forces", "stress")
-            if with_forces
-            else ("energy", "energies")
-        )
+        keys = ["energy", "energies"]
+        if hybrid:
+            keys.append("forces")
+            torch.testing.assert_close(
+                mc_state.model_outputs["stress"], fresh["stress"], rtol=1e-12, atol=1e-12
+            )
+        if hybrid is _SwapMDState:
+            keys.append("stress")
         for key in keys:
             torch.testing.assert_close(
                 getattr(mc_state, key), fresh[key], rtol=1e-12, atol=1e-12, msg=key
             )
-        assert hasattr(mc_state, "forces") == with_forces
+        assert hasattr(mc_state, "forces") == bool(hybrid)
         accepted = ts.math._sum_per_system(
             (permutation != identity).long(), system_idx, mc_state.n_systems
         )

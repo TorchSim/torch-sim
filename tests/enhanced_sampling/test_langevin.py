@@ -6,7 +6,7 @@ from ase.build import molecule
 
 import torch_sim as ts
 from tests.conftest import DEVICE
-from tests.enhanced_sampling.conftest import PAIRS, HarmonicModel, RecordingReporter
+from tests.enhanced_sampling.conftest import PAIRS, HarmonicModel, StateLog
 from torch_sim.enhanced_sampling import PairDistanceDescriptor, run_loxodynamics
 from torch_sim.enhanced_sampling.skewencoder import SkewencoderConfig
 from torch_sim.integrators.nvt import nvt_langevin_init
@@ -20,7 +20,7 @@ from torch_sim.integrators.nvt import nvt_langevin_init
 )
 def test_unbiased_steps_match_integrate(
     water_state: ts.SimState,
-    reporter: RecordingReporter,
+    state_log: StateLog,
     runner: str,
     stride: int,
     dtype: torch.dtype,
@@ -42,7 +42,7 @@ def test_unbiased_steps_match_integrate(
     # an ASE input carries no generator: both runs draw their seed from torch's
     system = molecule("H2O") if start == "ase_atoms" else water_state
     torch.manual_seed(0)
-    run: dict[str, Any] = {**settings, "trajectory_reporter": reporter, "n_steps": 12}
+    run: dict[str, Any] = {**settings, "trajectory": state_log.recording, "n_steps": 12}
     if runner == "bxd_langevin":
         # with window_steps > n_steps no window ever closes, so no floor is placed
         returned = ts.integrate(
@@ -72,9 +72,9 @@ def test_unbiased_steps_match_integrate(
         system, model, integrator=ts.Integrator.nvt_langevin, n_steps=12, **settings
     )
     assert torch.equal(returned.rng.get_state(), expected.rng.get_state())
-    energy = reporter.states[0].energy.item()
+    energy = state_log.states[0].energy.item()
     assert energy == pytest.approx(0.36, rel=10 * torch.finfo(dtype).eps)
-    assert reporter.steps == list(range(13))
+    assert state_log.steps == list(range(13))
     for attr in ("positions", "momenta", "forces", "energy"):
-        for final in (returned, reporter.states[-1]):
+        for final in (returned, state_log.states[-1]):
             assert torch.equal(getattr(final, attr), getattr(expected, attr)), attr

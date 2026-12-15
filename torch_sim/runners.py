@@ -8,7 +8,7 @@ import typing
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 import torch
@@ -21,9 +21,17 @@ from torch_sim.autobatching import (
     _sorted_by_index,
 )
 from torch_sim.integrators import INTEGRATOR_REGISTRY, Integrator
-from torch_sim.integrators.bxd import _check_bxd, bxd_langevin_step
+from torch_sim.integrators.bxd import BoxedMDState, _check_bxd, bxd_langevin_step
 from torch_sim.integrators.md import MDState, _check_stress, _update_from_model
-from torch_sim.integrators.npt import _check_system_shape
+from torch_sim.integrators.npt import (
+    NPTCRescaleState,
+    NPTLangevinAnisotropicState,
+    NPTLangevinIsotropicState,
+    NPTNoseHooverIsotropicState,
+    _check_system_shape,
+)
+from torch_sim.integrators.nve import NVEState
+from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import (
@@ -40,59 +48,21 @@ from torch_sim.optimizers import (
     Optimizer,
     OptimState,
 )
-from torch_sim.optimizers.cell_filters import cell_filter_settings
+from torch_sim.optimizers.cell_filters import CellFilterArg, cell_filter_settings
+from torch_sim.recording import Recording, every
+from torch_sim.recording import quantities as qty
+from torch_sim.recording._writer import _Recorder, _splitter
 from torch_sim.state import (
     _CANONICAL_MODEL_KEYS,
     SimState,
     _atom_indices,
     detach_state_graph,
 )
-from torch_sim.trajectory import TrajectoryReporter
 from torch_sim.typing import ScopeAnnotation, StateLike, scope_from_annotation
 from torch_sim.units import UnitSystem, unit_factor_from_annotation
 
 
 logger = logging.getLogger(__name__)
-
-
-def _configure_reporter(
-    trajectory_reporter: dict[str, Any],
-    *,
-    properties: list[str] | None = None,
-    prop_frequency: int = 10,
-    state_frequency: int = 100,
-) -> TrajectoryReporter:
-    """Open the reporter a runner's ``trajectory_reporter`` dict describes."""
-    possible_properties = {
-        "potential_energy": lambda state: state.energy,
-        "forces": lambda state: state.forces,
-        "stress": lambda state: state.stress,
-        "kinetic_energy": lambda state: ts.calc_kinetic_energy(
-            velocities=state.velocities,
-            masses=state.masses,
-            system_idx=state.system_idx,
-            n_systems=state.n_systems,
-        ),
-        "temperature": lambda state: state.calc_temperature(),
-        "max_force": ts.system_wise_max_force,
-    }
-
-    prop_calculators = {
-        prop: calculator
-        for prop, calculator in possible_properties.items()
-        if prop in (properties or ())
-    }
-
-    # a shallow copy, so the caller's dict keeps its keys and stateful calculators
-    # (e.g. VelocityAutoCorrelation) stay the caller's objects
-    trajectory_reporter = dict(trajectory_reporter)
-    return TrajectoryReporter(
-        prop_calculators=trajectory_reporter.pop(
-            "prop_calculators", {prop_frequency: prop_calculators}
-        ),
-        state_frequency=trajectory_reporter.pop("state_frequency", state_frequency),
-        **trajectory_reporter,
-    )
 
 
 def _require_reorderable_model(model: ModelInterface) -> None:
@@ -264,7 +234,7 @@ def _check_required_kwargs(func: Callable[..., Any], kwargs: dict[str, Any]) -> 
     """Raise if ``func`` requires a kwarg that neither integrate nor the caller passes.
 
     Runs before any model call or trajectory write, so a call missing e.g.
-    ``external_pressure`` fails before it touches the reporter's files.
+    ``external_pressure`` fails before it touches the trajectory files.
     """
     params = inspect.signature(func).parameters.values()
     missing = sorted(
@@ -319,32 +289,31 @@ def _annotations(func: Callable[..., Any]) -> dict[str, object]:
     return hints
 
 
-def _resumed_steps(trajectory_reporter: TrajectoryReporter | None) -> list[int]:
-    """Last step each file of a reporter holds (0 if empty), [] without files.
-
-    Read from the files rather than the reporter's mode: a reporter the caller
-    reopened or already wrote to holds steps too, and new ones must follow them.
-    """
-    if trajectory_reporter is None:
-        return []
-    return [step or 0 for step in trajectory_reporter.last_written_steps]
-
-
-def _determine_initial_step_for_integrate(
-    trajectory_reporter: TrajectoryReporter | None,
+def _determine_initial_step_for_integrate[State: SimState](
+    record: _Recorder[State] | None,
 ) -> int:
     """First step of an integration: 1, or one past the steps already on file."""
-    last_steps = _resumed_steps(trajectory_reporter)
-    if len(set(last_steps)) > 1:
+    last_steps = set(record.steps_at_open) if record else set()
+    if None in last_steps and len(last_steps) > 1:
         raise ValueError(
-            f"Trajectory files have different last steps: {set(last_steps)}. "
+            "Some trajectory files are empty and others are not, so the systems "
+            "can't resume from one step"
+        )
+    if len(last_steps) > 1:
+        raise ValueError(
+            f"Trajectory files have different last steps: {last_steps}. "
             "Cannot resume integration from inconsistent states. "
             "You can truncate the trajectories to the same step using:\n\n"
-            "    reporter.truncate_to_step(min(reporter.last_written_steps))\n\n"
+            "    trajectory.truncate_to_step(min(trajectory.last_written_steps))\n\n"
             "before calling integrate again."
         )
-    last_step = last_steps[0] if last_steps else 0
-    if last_step > 0:
+    last_step = next(iter(last_steps), None) or 0
+    if record and last_step:
+        if record.plan.stateful:
+            raise ValueError(
+                "Stateful quantities can't resume: their sums from the earlier run "
+                "are not on file"
+            )
         logger.info(
             "Detected existing trajectory with last step %s. Resuming integration "
             "from step %s.",
@@ -406,55 +375,12 @@ def _normalize_temperature_tensor(
     )
 
 
-def _write_initial_state(
-    trajectory_reporter: TrajectoryReporter | None,
-    state: SimState,
-    model: ModelInterface,
+def _write_initial_state[State: SimState](
+    record: _Recorder[State] | None, state: State
 ) -> None:
-    """Write the initial state as step 0 if every trajectory file is empty."""
-    if trajectory_reporter and all(
-        traj.last_written_step is None for traj in trajectory_reporter.trajectories
-    ):
-        trajectory_reporter.report(state, 0, model=model, force=True)
-
-
-def _write_final_states_for_converged(
-    trajectory_reporter: TrajectoryReporter,
-    converged_states: list[SimState],
-    og_indices: list[int],
-    og_filenames: list[str] | None,
-    model: ModelInterface,
-    step: torch.Tensor,
-) -> None:
-    """Write the final frame of each newly converged system.
-
-    ``optimize`` pops converged systems out of the batch mid-run and immediately
-    repoints the reporter at the remaining systems, so a single final write before
-    ``finish()`` would miss every system that converged earlier. This must therefore
-    be called while the reporter still holds open handles to the batch the systems
-    converged out of.
-
-    Args:
-        trajectory_reporter (TrajectoryReporter): Reporter of the optimization
-        converged_states (list[SimState]): Newly converged single-system states
-        og_indices (list[int]): Original index of each converged state
-        og_filenames (list[str] | None): Full list of trajectory filenames, indexed
-            by original system index, or None if the reporter writes no files
-        model (ModelInterface): Model used for optimization
-        step (torch.Tensor): Per-system step counter, indexed by original index.
-            Holds the *next* step, so the final written step is ``step - 1``.
-    """
-    if og_filenames is None:
-        return
-    open_filenames = trajectory_reporter.filenames or []
-    position = {str(name): idx for idx, name in enumerate(open_filenames)}
-    for og_idx, converged_state in zip(og_indices, converged_states, strict=True):
-        idx = position.get(str(og_filenames[og_idx]))
-        if idx is None:  # file not currently open, cannot write without reopening
-            continue
-        trajectory_reporter.report_final_frame(
-            idx, converged_state, int(step[og_idx]) - 1, model=model
-        )
+    """Start at step zero only for an empty batch of files."""
+    if record and all(step is None for step in record.steps_at_open):
+        record(state, 0)
 
 
 def _progress_bar(
@@ -470,6 +396,181 @@ def _progress_bar(
     return tqdm(total=total, **{"desc": desc, "disable": None, **pbar_kwargs})
 
 
+# One overload per state class, so that recordings, stop_when and the result are typed
+# by the integrator's own state. nvt_langevin and integrators chosen at runtime get
+# MDState.
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.nve],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NVEState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NVEState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NVEState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.nvt_vrescale],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NVTVRescaleState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NVTVRescaleState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NVTVRescaleState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.nvt_nose_hoover],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NVTNoseHooverState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NVTNoseHooverState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NVTNoseHooverState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.bxd_langevin],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[BoxedMDState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[BoxedMDState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> BoxedMDState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.npt_langevin_anisotropic],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NPTLangevinAnisotropicState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NPTLangevinAnisotropicState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NPTLangevinAnisotropicState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.npt_langevin_isotropic],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NPTLangevinIsotropicState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NPTLangevinIsotropicState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NPTLangevinIsotropicState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.npt_nose_hoover_isotropic],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NPTNoseHooverIsotropicState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NPTNoseHooverIsotropicState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NPTNoseHooverIsotropicState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[
+        Integrator.npt_crescale_isotropic, Integrator.npt_crescale_triclinic
+    ],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NPTCRescaleState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NPTCRescaleState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NPTCRescaleState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Integrator,
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[MDState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[MDState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> MDState: ...
+
+
+@typing.overload
+def integrate[T: SimState](
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: tuple[Callable[..., T], Callable[..., T]],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[T] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[T], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> T: ...
+
+
 def integrate[T: SimState](  # noqa: C901, PLR0915
     system: StateLike,
     model: ModelInterface,
@@ -478,7 +579,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
     n_steps: int,
     temperature: float | list | torch.Tensor,
     timestep: float | torch.Tensor,
-    trajectory_reporter: TrajectoryReporter | dict | None = None,
+    trajectory: Recording[T] | None = None,
     autobatcher: BinningAutoBatcher | bool = False,
     pbar: bool | dict[str, Any] = False,
     stop_when: Callable[[T], bool] | None = None,
@@ -518,9 +619,8 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             2D array of shape (n_steps, n_systems): used for each step and system.
             A single column shares the schedule across all systems.
         timestep: Integration time step in ps, shared or one per system
-        trajectory_reporter (TrajectoryReporter | dict | None): Optional reporter for
-            tracking trajectory. If a dict, will be passed to the TrajectoryReporter
-            constructor.
+        trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
+            (one filename per input system) or ``in_memory`` (read its ``results``).
         autobatcher (BinningAutoBatcher | bool): Optional autobatcher to use
         pbar (bool | dict[str, Any], optional): Show a progress bar. If a dict is given,
             it's passed to `tqdm` as kwargs.
@@ -535,10 +635,12 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
     """
     # close the trajectory files however the run ends, so a failed run can be retried
     with contextlib.ExitStack() as stack:
-        if isinstance(trajectory_reporter, TrajectoryReporter):
-            stack.enter_context(trajectory_reporter)
         if stop_when is not None and autobatcher:
             raise ValueError("stop_when requires autobatcher=False")
+        if trajectory and trajectory.stateful and autobatcher:
+            raise ValueError(
+                "Stateful quantities must see one fixed batch, use autobatcher=False"
+            )
         if n_steps < 0:
             raise ValueError(f"n_steps must be non-negative, got {n_steps}")
         unit_system = UnitSystem.metal
@@ -588,19 +690,16 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             initial_state, model, autobatcher=autobatcher
         )
 
-        # a reporter dict opens its files only now: in the default "w" mode that wipes
-        # them, which a call rejected above must not do
-        if isinstance(trajectory_reporter, dict):
-            trajectory_reporter = stack.enter_context(
-                _configure_reporter(
-                    trajectory_reporter,
-                    properties=["kinetic_energy", "potential_energy", "temperature"],
-                )
-            )
-        initial_step = _determine_initial_step_for_integrate(trajectory_reporter)
+        record = (
+            stack.enter_context(trajectory.open(initial_state.n_systems))
+            if trajectory
+            else None
+        )
+        if record:
+            record.check_resumable()
+        initial_step = _determine_initial_step_for_integrate(record)
 
         final_states: list[T] = []
-        og_filenames = trajectory_reporter.filenames if trajectory_reporter else None
 
         pbar_kwargs = pbar if isinstance(pbar, dict) else {}
         tqdm_pbar = (
@@ -625,17 +724,9 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             )
             batch_step_kwargs = step_for_batch(system_indices)
 
-            # point the reporter at the files of the batch's systems
-            if (
-                autobatcher
-                and trajectory_reporter is not None
-                and og_filenames is not None
-            ):
-                trajectory_reporter.reopen_trajectories(
-                    filenames=[og_filenames[i] for i in system_indices]
-                )
-
-            _write_initial_state(trajectory_reporter, state, model)
+            if record and autobatcher:
+                record.select(system_indices)
+            _write_initial_state(record, state)
             inner_pbar_kwargs = {
                 "disable": pbar is False,
                 "desc": f"Batch systems {system_indices}"
@@ -656,15 +747,12 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
                     **batch_step_kwargs,
                 )
 
-                if trajectory_reporter:
-                    trajectory_reporter.report(state, step, model=model)
-                if stop_when is not None and stop_when(state):
+                stop = stop_when is not None and stop_when(state)
+                if record:
+                    last = step == initial_step + n_steps - 1
+                    record(state, step, final=stop or last)
+                if stop:
                     break
-
-            # record the final state and properties in the files even off their cadence
-            # grids (arrays that already hold the step are skipped)
-            if budget and trajectory_reporter and trajectory_reporter.filenames:
-                trajectory_reporter.report(state, step, model=model, force=True)
 
             final_states.append(state)
             if tqdm_pbar:
@@ -899,6 +987,173 @@ def generate_energy_convergence_fn[T: MDState | OptimState](
     return convergence_fn
 
 
+# As for integrate, plus the cell optimizer states when a cell_filter is given
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.gradient_descent],
+    cell_filter: CellFilterArg,
+    convergence_fn: Callable[[CellGradientDescentState, torch.Tensor], torch.Tensor]
+    | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[CellGradientDescentState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> CellGradientDescentState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.gradient_descent],
+    convergence_fn: Callable[[GradientDescentState, torch.Tensor], torch.Tensor]
+    | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[GradientDescentState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> GradientDescentState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.fire],
+    cell_filter: CellFilterArg,
+    convergence_fn: Callable[[CellFireState, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[CellFireState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> CellFireState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.fire],
+    convergence_fn: Callable[[FireState, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[FireState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> FireState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.lbfgs],
+    cell_filter: CellFilterArg,
+    convergence_fn: Callable[[CellLBFGSState, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[CellLBFGSState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> CellLBFGSState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.lbfgs],
+    convergence_fn: Callable[[LBFGSState, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[LBFGSState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> LBFGSState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.bfgs],
+    cell_filter: CellFilterArg,
+    convergence_fn: Callable[[CellBFGSState, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[CellBFGSState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> CellBFGSState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Literal[Optimizer.bfgs],
+    convergence_fn: Callable[[BFGSState, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[BFGSState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> BFGSState: ...
+
+
+@typing.overload
+def optimize(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: Optimizer,
+    convergence_fn: Callable[[OptimState, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[OptimState] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> OptimState: ...
+
+
+@typing.overload
+def optimize[T: OptimState](
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    optimizer: tuple[Callable[..., T], Callable[..., T]],
+    convergence_fn: Callable[[T, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[T] | None = None,
+    autobatcher: InFlightAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> T: ...
+
+
 def optimize[T: OptimState](  # noqa: C901, PLR0915
     system: StateLike,
     model: ModelInterface,
@@ -907,7 +1162,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     convergence_fn: Callable[[T, torch.Tensor], torch.Tensor] | None = None,
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
-    trajectory_reporter: TrajectoryReporter | dict | None = None,
+    trajectory: Recording[T] | None = None,
     autobatcher: InFlightAutoBatcher | bool = False,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
@@ -922,9 +1177,8 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         convergence_fn (Callable | None): Condition for convergence, should return a
             boolean tensor of length n_systems. Defaults to an energy convergence
             with ``energy_tol=1e-3``.
-        trajectory_reporter (TrajectoryReporter | dict | None): Optional reporter for
-            tracking optimization trajectory. If a dict, will be passed to the
-            TrajectoryReporter constructor.
+        trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
+            (one filename per input system) or ``in_memory`` (read its ``results``).
         autobatcher (InFlightAutoBatcher | bool): Optional autobatcher to use. If
             False, the system will assume
             infinite memory and will not batch, but will still remove converged
@@ -963,11 +1217,14 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
 
     # close the trajectory files however the run ends, so a failed run can be retried
     with contextlib.ExitStack() as stack:
-        if isinstance(trajectory_reporter, TrajectoryReporter):
-            stack.enter_context(trajectory_reporter)
         if steps_between_swaps < 1:  # a swap without steps would never retire a system
             raise ValueError(
                 f"steps_between_swaps must be positive, got {steps_between_swaps}"
+            )
+        if trajectory and trajectory.stateful:
+            raise ValueError(
+                "optimize retires converged systems from the batch, so it can't drive "
+                "stateful quantities"
             )
         initial_state = ts.initialize_state(system, model.device, model.dtype)
         logger.info(
@@ -1003,7 +1260,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         else:
             resume = isinstance(initial_state, OptimState) and not optimizer_kwargs
         if resume:
-            state = initial_state
+            state = typing.cast("T", initial_state)  # this optimizer's own state
         else:
             logger.info(
                 "optimize: initializing optimizer state via chunked apply "
@@ -1026,24 +1283,24 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             )
         autobatcher.load_states(state)
 
-        # a reporter dict opens its files only now: in the default "w" mode that wipes
-        # them, which a call rejected above must not do
-        if isinstance(trajectory_reporter, dict):
-            trajectory_reporter = stack.enter_context(
-                _configure_reporter(trajectory_reporter, properties=["potential_energy"])
-            )
+        record = (
+            stack.enter_context(trajectory.open(state.n_systems)) if trajectory else None
+        )
 
         # Per-system next step, continuing the steps already on file when resuming
         step = torch.ones(state.n_systems, dtype=torch.long, device=state.device)
-        if resumed_steps := _resumed_steps(trajectory_reporter):
-            step += torch.tensor(resumed_steps, dtype=torch.long, device=state.device)
-
-        _write_initial_state(trajectory_reporter, state, model)
+        if record:
+            record.check_resumable()
+            if record.steps_at_open:
+                step += step.new_tensor([last or 0 for last in record.steps_at_open])
+            # one system at a time, so only its file is open
+            for idx, single in enumerate(state.split()):
+                record.select([idx])
+                _write_initial_state(record, single)
 
         last_energy = None
         all_converged_states: list[T] = []
         convergence_tensor = None
-        og_filenames = trajectory_reporter.filenames if trajectory_reporter else None
 
         tqdm_pbar = _progress_bar(pbar, total=initial_state.n_systems, desc="Optimize")
 
@@ -1054,32 +1311,24 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             )
             if tqdm_pbar:
                 tqdm_pbar.update(sum(group.n_systems for group in newly_converged))
-            if trajectory_reporter is not None and newly_converged:
-                # og indices of the systems that just converged, in the same order
-                newly_converged_og_idx = autobatcher.system_indices(
+            if record and newly_converged:
+                # Finish retiring systems before switching to the new batch's files.
+                indices = autobatcher.system_indices(
                     autobatcher.completed_idx_og_order[-len(newly_converged) :]
                 )
-                # must happen before reopen_trajectories, while the reporter still holds
-                # open handles to the batch these systems converged out of
-                _write_final_states_for_converged(
-                    trajectory_reporter,
-                    [system for group in newly_converged for system in group.split()],
-                    newly_converged_og_idx,
-                    og_filenames,
-                    model,
-                    step,
+                finished = (
+                    system for group in newly_converged for system in group.split()
                 )
+                for idx, single in zip(indices, finished, strict=True):
+                    record.finish_system(idx, single, int(step[idx]) - 1)
             all_converged_states.extend(newly_converged)
             if next_state is None:  # all states have converged
                 break
             state = next_state
             active_og_sys_idx = autobatcher.system_indices(autobatcher.current_idx)
 
-            # point the reporter at the files of the systems now in the batch
-            if trajectory_reporter is not None and og_filenames is not None:
-                active_filenames = [og_filenames[i] for i in active_og_sys_idx]
-                if trajectory_reporter.filenames != active_filenames:
-                    trajectory_reporter.reopen_trajectories(filenames=active_filenames)
+            if record:
+                record.select(active_og_sys_idx)
 
             stepped = False
             for _step in range(steps_between_swaps):
@@ -1093,10 +1342,8 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                 state = step_fn(state=state, model=model)
                 stepped = True
 
-                if trajectory_reporter:
-                    trajectory_reporter.report(
-                        state, step[active_og_sys_idx].tolist(), model=model
-                    )
+                if record:
+                    record(state, step[active_og_sys_idx].tolist())
                 step[active_og_sys_idx] += 1
 
             # a group steps as one, so it is out of steps once any of its systems is
@@ -1141,44 +1388,61 @@ def _add_extra_model_outputs(
     state: SimState,
 ) -> None:
     """Add per-atom and per-system extra model outputs to each system's props."""
-    extra_keys = {key for key in model_outputs if key not in _CANONICAL_MODEL_KEYS}
-    for sys_idx, sys_props in enumerate(props):
-        for key in extra_keys:
-            val = model_outputs[key]
-            if not isinstance(val, torch.Tensor) or val.ndim == 0:
-                continue
-            if val.shape[0] == state.n_atoms:
-                sys_props[key] = val[state.system_idx == sys_idx]
-            elif val.shape[0] == state.n_systems:
-                sys_props[key] = val[sys_idx : sys_idx + 1]
+    split = _splitter(state)
+    for key, value in model_outputs.items():
+        if key in _CANONICAL_MODEL_KEYS or key in props[0]:
+            continue  # already split when explicitly requested
+        if not isinstance(value, torch.Tensor) or value.shape[:1] not in {
+            (state.n_atoms,),
+            (state.n_systems,),
+        }:
+            continue
+        parts = split(value, "system" if value.shape[0] == state.n_systems else "atom")
+        for system_props, part in zip(props, parts, strict=True):
+            system_props[key] = part
+
+
+@dataclass(kw_only=True)
+class StaticState(SimState):
+    """State with a single model evaluation for recording static properties."""
+
+    energy: torch.Tensor
+    _model_forces: torch.Tensor
+    _model_stress: torch.Tensor
+
+    _atom_attributes: ClassVar[set[str]] = {"_model_forces"}
+    _system_attributes: ClassVar[set[str]] = {"energy", "_model_stress"}
+
+    @property
+    def forces(self) -> torch.Tensor:
+        """Require a real prediction when a quantity reads forces."""
+        return qty.model.forces(self)
+
+    @property
+    def stress(self) -> torch.Tensor:
+        """Require a real prediction when a quantity reads stress."""
+        return qty.model.stress(self)
 
 
 def static(
     system: StateLike,
     model: ModelInterface,
     *,
-    trajectory_reporter: TrajectoryReporter | dict | None = None,
+    trajectory: Recording[StaticState] | None = None,
     autobatcher: BinningAutoBatcher | bool = False,
     pbar: bool | dict[str, Any] = False,
 ) -> list[dict[str, torch.Tensor]]:
     """Run single point calculations on a batch of systems.
 
-    Unlike the other runners, this function does not return a state. Instead, it
-    returns a list of dictionaries, one for each system in the input state. Each
-    dictionary contains the properties calculated for that system. It will also
-    modify the state in place with the "energy", "forces", and "stress" properties
-    if they are present in the model output.
+    Return one dictionary per system, including extra model outputs. By default
+    return potential energy and the model's enabled forces and stress. An explicit
+    recording selects the quantities to evaluate at step zero.
 
     Args:
         system (StateLike): Input system to calculate properties for
         model (ModelInterface): Neural network model module
-        trajectory_reporter (TrajectoryReporter | dict | None): Optional reporter for
-            tracking trajectory. If a dict, will be passed to the TrajectoryReporter
-            constructor and must include at least the "filenames" key. Any prop
-            calculators will be executed and the results will be returned in a list.
-            Make sure that if multiple unique states are used, that the
-            `variable_atomic_numbers` and `variable_masses` are set to `True` in the
-            `state_kwargs` argument.
+        trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
+            (one filename per input system) or ``in_memory`` (read its ``results``).
         autobatcher (BinningAutoBatcher | bool): Optional autobatcher to use for
             batching calculations
         pbar (bool | dict[str, Any], optional): Show a progress bar.
@@ -1188,51 +1452,31 @@ def static(
     Returns:
         list[dict[str, torch.Tensor]]: Maps of property names to tensors for all batches
     """
-
-    @dataclass(kw_only=True)
-    class StaticState(SimState):
-        energy: torch.Tensor
-        forces: torch.Tensor
-        stress: torch.Tensor
-
-        _atom_attributes: ClassVar[set[str]] = {"forces"}
-        _system_attributes: ClassVar[set[str]] = {"energy", "stress"}
-
     # close the trajectory files however the run ends, so a failed run can be retried
     with contextlib.ExitStack() as stack:
-        if isinstance(trajectory_reporter, TrajectoryReporter):
-            stack.enter_context(trajectory_reporter)
+        if trajectory and trajectory.stateful and autobatcher:
+            raise ValueError(
+                "Stateful quantities must see one fixed batch, use autobatcher=False"
+            )
+        if trajectory and not all(sch.due(0) for sch in trajectory.schedules):
+            raise ValueError("static records step 0 only, so every schedule must be due")
         state: SimState = ts.initialize_state(system, model.device, model.dtype)
         logger.info("static: n_systems=%d", state.n_systems)
         batch_iterator = _configure_batches_iterator(
             state, model, autobatcher=autobatcher
         )
 
-        if not isinstance(trajectory_reporter, TrajectoryReporter):
-            properties = ["potential_energy"]
+        if trajectory is None:
+            predictions = []
             if model.compute_forces:
-                properties.append("forces")
+                predictions.append(qty.model.forces)
             if model.compute_stress:
-                properties.append("stress")
-            reporter_dict = dict(trajectory_reporter or {"filenames": None})
-            reporter_dict["state_kwargs"] = {
-                "variable_atomic_numbers": True,
-                "variable_masses": True,
-                "save_forces": model.compute_forces,
-                **(reporter_dict.get("state_kwargs") or {}),
-            }
-            # a reporter dict opens its files only now: in the default "w" mode that
-            # wipes them, which a call rejected above must not do
-            trajectory_reporter = stack.enter_context(
-                _configure_reporter(reporter_dict, properties=properties)
-            )
-            # If forces are also a property, write them only from the property calculator
-            calculators = trajectory_reporter.prop_calculators.values()
-            if any("forces" in calcs for calcs in calculators):
-                trajectory_reporter.state_kwargs["save_forces"] = False
+                predictions.append(qty.model.stress)
+            schedule = every(1, qty.potential_energy, *predictions)
+            trajectory = Recording(filenames=(), schedules=(schedule,))
+        record = stack.enter_context(trajectory.open(state.n_systems))
 
         all_props: list[dict[str, torch.Tensor]] = []
-        og_filenames = trajectory_reporter.filenames
         tqdm_pbar = (
             _progress_bar(pbar, total=state.n_systems, desc="Static")
             if autobatcher
@@ -1241,30 +1485,24 @@ def static(
         original_indices: list[int] = []
         for sub_state, system_indices in batch_iterator:
             original_indices.extend(system_indices)
-            # point the reporter at the files of the batch's systems
-            if autobatcher and og_filenames is not None:
-                trajectory_reporter.reopen_trajectories(
-                    filenames=[og_filenames[idx] for idx in system_indices]
-                )
+            if autobatcher:
+                record.select(system_indices)
 
             model_outputs = model(sub_state)
             static_state = StaticState.from_state(
                 state=sub_state,
                 energy=model_outputs["energy"],
-                forces=(
-                    model_outputs["forces"]
-                    if model.compute_forces
-                    else torch.full_like(sub_state.positions, fill_value=float("nan"))
-                ),
-                stress=(
-                    model_outputs["stress"]
-                    if model.compute_stress
-                    else torch.full_like(sub_state.cell, fill_value=float("nan"))
-                ),
+                # Scoped tensors must be splittable even when this prediction is absent.
+                _model_forces=model_outputs["forces"]
+                if "forces" in model_outputs
+                else sub_state.positions[:, :0],
+                _model_stress=model_outputs["stress"]
+                if "stress" in model_outputs
+                else sub_state.cell[:, :0],
             )
             static_state.store_model_extras(model_outputs)
 
-            props = trajectory_reporter.report(static_state, 0, model=model)
+            props = record(static_state, 0, model_outputs=model_outputs)
             _add_extra_model_outputs(props, model_outputs, static_state)
             all_props.extend(props)
 

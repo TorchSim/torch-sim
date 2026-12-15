@@ -30,12 +30,7 @@ from torch_sim.enhanced_sampling.skewencoder import (
 from torch_sim.integrators.md import MDState, _detach_md_state
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.interface import ModelInterface, SumModel
-from torch_sim.runners import (
-    _configure_reporter,
-    _determine_initial_step_for_integrate,
-    _unit_kwargs,
-)
-from torch_sim.trajectory import TrajectoryReporter
+from torch_sim.runners import _determine_initial_step_for_integrate, _unit_kwargs
 from torch_sim.typing import SystemExtras
 from torch_sim.units import UnitSystem
 
@@ -43,6 +38,7 @@ from torch_sim.units import UnitSystem
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from torch_sim.recording import Recording
     from torch_sim.state import SimState
     from torch_sim.typing import StateLike
 
@@ -283,7 +279,8 @@ class LoxodynamicsResult:
             raise ValueError("Serializing a constrained trajectory is unsupported")
         attrs = state.attributes
         attrs["_rng"] = state.rng.get_state()
-        # AtomExtras and SystemExtras are enums, which weights-only loading rejects.
+        # Weights-only loading rejects sets and enums like AtomExtras and SystemExtras.
+        attrs["_model_output_keys"] = sorted(attrs["_model_output_keys"])
         for key in ("_atom_extras", "_system_extras"):
             attrs[key] = {str(name): val for name, val in attrs[key].items()}
         return deepcopy(
@@ -310,6 +307,7 @@ class LoxodynamicsResult:
         attrs["_rng"] = torch.Generator(device=attrs["positions"].device).set_state(
             attrs["_rng"]
         )
+        attrs["_model_output_keys"] = frozenset(attrs["_model_output_keys"])
         data["final_state"] = MDState(**attrs)
         data["_protocol"] = _Protocol(**data["_protocol"])
         data["iterations"] = [
@@ -339,14 +337,14 @@ class LoxodynamicsResult:
         *,
         n_steps: int,
         on_segment: Callable[[LoxodynamicsResult], bool | None] | None = None,
-        trajectory_reporter: TrajectoryReporter | dict | None = None,
+        trajectory: Recording[MDState] | None = None,
     ) -> LoxodynamicsResult:
         """Run `n_steps` additional steps without changing this checkpoint.
 
         Supply the same descriptor and base model, including any model history.
         The stored energy and forces seed the first half-kick without another
         model call. The original segment boundaries and sampling cadence apply.
-        A reporter dict defaults to append mode when resuming.
+        Pass a recording with ``mode="a"`` to append to the original files.
         """
         return _run(
             self,
@@ -355,7 +353,7 @@ class LoxodynamicsResult:
             self._protocol,
             n_steps,
             on_segment,
-            trajectory_reporter,
+            trajectory,
             config=self.skewencoder.config,
         )
 
@@ -467,7 +465,7 @@ def run_loxodynamics(
     global_buffer_capacity: int = 50_000,
     gamma: float | None = None,
     skewencoder_config: SkewencoderConfig | None = None,
-    trajectory_reporter: TrajectoryReporter | dict | None = None,
+    trajectory: Recording[MDState] | None = None,
     on_segment: Callable[[LoxodynamicsResult], bool | None] | None = None,
     save_walls: bool = False,
 ) -> LoxodynamicsResult:
@@ -497,8 +495,8 @@ def run_loxodynamics(
         global_buffer_capacity: Number of newest descriptors kept for training.
         gamma: Friction in 1/ps, default `1/(100 dt)`.
         skewencoder_config: Defaults to the reference architecture for the input size.
-        trajectory_reporter: Reporter or dict, closed on exit. Records step
-            zero, its cadence and the last step. Calculators get the base model.
+        trajectory: Recording from `ts.recording.to_file` or `in_memory`, closed
+            on exit. Records step zero, its schedules and the last step.
             State energies and forces include the wall. `loxodynamics_wall_energy`
             and `loxodynamics_cv` are NaN until the first biased step.
         on_segment: Receives an independent result at each complete segment
@@ -530,7 +528,7 @@ def run_loxodynamics(
         protocol,
         n_steps,
         on_segment,
-        trajectory_reporter,
+        trajectory,
         config=skewencoder_config,
         save_walls=save_walls,
     )
@@ -543,21 +541,20 @@ def _run(  # noqa: C901, PLR0915
     protocol: _Protocol,
     n_steps: int,
     on_segment: Callable[[LoxodynamicsResult], bool | None] | None,
-    trajectory_reporter: TrajectoryReporter | dict | None,
+    trajectory: Recording[MDState] | None,
     *,
     config: SkewencoderConfig | None,
     save_walls: bool = False,
 ) -> LoxodynamicsResult:
     """Advance a fresh trajectory or a private copy of a previous result."""
     with ExitStack() as stack:
-        reporter = (
-            stack.enter_context(trajectory_reporter)
-            if isinstance(trajectory_reporter, TrajectoryReporter)
-            else None
-        )
         if type(n_steps) is not int or n_steps < 1:
             raise ValueError("n_steps must be a positive integer")
         previous = deepcopy(system) if isinstance(system, LoxodynamicsResult) else None
+        if previous and trajectory and trajectory.stateful:
+            raise ValueError(
+                "Stateful quantities can't resume: they would sample the checkpoint twice"
+            )
         step = previous.step if previous else 0
         target = step + n_steps
         stride, capacity = protocol.sample_stride, protocol.global_buffer_capacity
@@ -605,30 +602,20 @@ def _run(  # noqa: C901, PLR0915
             raise ValueError(
                 "Disable per-atom energies and stresses for a collective wall"
             )
-        if isinstance(trajectory_reporter, dict):
-            if previous is not None:
-                trajectory_reporter = trajectory_reporter | {
-                    "trajectory_kwargs": {
-                        "mode": "a",
-                        **(trajectory_reporter.get("trajectory_kwargs") or {}),
-                    }
-                }
-            reporter = stack.enter_context(
-                _configure_reporter(
-                    trajectory_reporter,
-                    properties=["kinetic_energy", "potential_energy", "temperature"],
-                )
-            )
-        if reporter is not None:
-            first_step = _determine_initial_step_for_integrate(reporter)
+        # Open files only after validation, so invalid input leaves them untouched.
+        record = (
+            stack.enter_context(trajectory.open(state.n_systems)) if trajectory else None
+        )
+        if record is not None:
+            first_step = _determine_initial_step_for_integrate(record)
             if previous is None and any(
-                last is not None for last in reporter.last_written_steps
+                last is not None for last in record.steps_at_open
             ):
                 raise ValueError("Nonempty trajectory. Use result.resume() to append.")
             if first_step > step + 1:
                 raise ValueError("Trajectory extends beyond the checkpoint")
             if previous is None or first_step <= step:
-                reporter.report(state, step, model, force=True)
+                record(state, step, final=True)
 
         while True:
             # At a checkpoint exactly on a boundary no MD is due before fitting.
@@ -653,8 +640,8 @@ def _run(  # noqa: C901, PLR0915
                         raise ValueError("Descriptor shape changed during sampling")
                     local[index] = value
                     positions[index] = state.positions
-                if reporter is not None and next_step != stop:
-                    reporter.report(state, next_step, model)
+                if record is not None and next_step != stop:
+                    record(state, next_step)
             # Check once per segment to avoid a device synchronization on every step.
             if not (
                 state.energy.isfinite().all()
@@ -686,8 +673,8 @@ def _run(  # noqa: C901, PLR0915
                 )
                 if stop == end and on_segment is not None:
                     final = bool(on_segment(deepcopy(result))) or final
-            if reporter is not None and stop > step:
-                reporter.report(state, stop, model, force=final)
+            if record is not None and stop > step:
+                record(state, stop, final=final)
             if final:
                 return result
 

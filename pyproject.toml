@@ -321,6 +321,17 @@ pass_filenames = false
 types_or = ["python", "pyi", "toml"]
 env = { UV_FROZEN = "0", UV_NO_SYNC = "0" }
 
+# from Python 3.13 frozen dataclasses gain __replace__, which changes inferred variance
+[[tool.prek.repos.hooks]]
+id = "ty-py314"
+name = "ty (Python 3.14)"
+entry = "uv run --quiet --only-group typecheck ty check --python-version 3.14"
+language = "python"
+additional_dependencies = ["uv"]
+pass_filenames = false
+types_or = ["python", "pyi", "toml"]
+env = { UV_FROZEN = "0", UV_NO_SYNC = "0" }
+
 # star imports hide where names come from, so modules don't define what they export
 [[tool.prek.repos.hooks]]
 id = "no-dunder-all"

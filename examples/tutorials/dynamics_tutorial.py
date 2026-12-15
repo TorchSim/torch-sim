@@ -279,9 +279,7 @@ print(f"Final pressure: {final_pressure.item():.3f} GPa")
 ## Velocity Autocorrelation Function
 
 The velocity autocorrelation function (VACF) measures how long atoms remember their
-velocity; its Fourier transform is the vibrational density of states. The
-`VelocityAutoCorrelation` property calculator is passed to a `TrajectoryReporter`, which
-samples it every `correlation_dt` steps and averages over consecutive windows. We run
+velocity; its Fourier transform is the vibrational density of states. The recording schedule samples `VelocityAutoCorrelation` every `correlation_dt` steps and the calculator averages over consecutive windows. We run
 NVE dynamics of solid Argon in float64, with momenta initialized at 50 K. As in the first
 section, the atoms start on their lattice sites, so the temperature settles at roughly
 half of that (near 30 K), and the Lennard-Jones cutoff sits between two neighbor shells.
@@ -322,20 +320,19 @@ vacf_calc = VelocityAutoCorrelation(
     use_running_average=True,
     normalize=True,
 )
-reporter = ts.TrajectoryReporter(
-    "vacf_example.h5",
-    state_frequency=100,
-    prop_calculators={correlation_dt: {"vacf": vacf_calc}},
-)
+from torch_sim.recording import every, frames, per_system, to_file
 
+
+samples = every(correlation_dt, per_system(vacf_calc, name="vacf", stateful=True))
 num_steps = 100 if SMOKE_TEST else 15_000
-for step in range(num_steps):
-    state = ts.nve_step(state=state, model=vacf_lj_model, dt=dt)
-    reporter.report(state, step)
-    if step % 1000 == 0 and not SMOKE_TEST:
-        total_energy = state.energy + kinetic_energy(state)
-        print(f"Step {step}: Total energy: {total_energy.item():.4f} eV")
-reporter.close()
+with to_file("vacf_example.h5", frames(every=100), samples).open() as record:
+    for step in range(num_steps):
+        state = ts.nve_step(state=state, model=vacf_lj_model, dt=dt)
+        record(state, step)
+        if step % 1000 == 0 and not SMOKE_TEST:
+            total_energy = state.energy + kinetic_energy(state)
+            print(f"Step {step}: Total energy: {total_energy.item():.4f} eV")
+
 
 # %% [markdown]
 """

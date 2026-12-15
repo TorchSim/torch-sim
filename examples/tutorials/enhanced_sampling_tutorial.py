@@ -28,7 +28,7 @@ from torch_sim.enhanced_sampling import (
     run_loxodynamics,
 )
 from torch_sim.models.interface import ModelInterface, SumModel
-from torch_sim.trajectory import TrajectoryReporter
+from torch_sim.recording import every, in_memory, per_system
 
 
 SMOKE_TEST = os.getenv("CI") is not None
@@ -68,23 +68,21 @@ initial.rng = 581
 """
 ## Track both the saddle and the product well
 
-Run the same starting batch with the same seed in each experiment. The reporter records distances after the integrator has accepted or undone each move. Record the first frame too so that two runs can be joined at a shared configuration.
+Run the same starting batch with the same seed in each experiment. An in-memory recording samples distances after the integrator has accepted or undone each move. Record the first frame too so that two runs can be joined at a shared configuration.
 """
 
 
 # %%
+def distance(state: ts.SimState) -> torch.Tensor:
+    """Separation of each pair."""
+    return (state.positions[1::2] - state.positions[::2]).norm(dim=1)
+
+
 def sample(
     state: ts.SimState, model: ModelInterface, steps: int, *, boxed: bool = False
 ) -> tuple[torch.Tensor, ts.SimState]:
     """Record the distance of each pair throughout a 300 K run with 1 fs steps."""
-    frames = []
-
-    def distance(current: ts.SimState) -> torch.Tensor:
-        length = (current.positions[1::2] - current.positions[::2]).norm(dim=1)
-        frames.append(length)
-        return length
-
-    reporter = TrajectoryReporter(None, prop_calculators={1: {"distance": distance}})
+    recording = in_memory(every(1, per_system(distance)))
     settings: dict[str, Any] = {"window_steps": 10} if boxed else {}
     final = ts.integrate(
         state,
@@ -93,10 +91,10 @@ def sample(
         timestep=0.001,
         n_steps=steps,
         integrator=ts.Integrator.bxd_langevin if boxed else ts.Integrator.nvt_langevin,
-        trajectory_reporter=reporter,
+        trajectory=recording,
         **settings,
     )
-    return torch.stack(frames), final
+    return torch.cat([pair["distance"].values for pair in recording.results], 1), final
 
 
 ordinary, _ = sample(initial, potential, N_STEPS)
@@ -107,7 +105,7 @@ ordinary, _ = sample(initial, potential, N_STEPS)
 
 For this dimer the aligned RMSD is half the change in separation. With `alpha=16` Å⁻² a hill falls to 1/e of its height after a 0.5 Å change in separation. Deposit a 0.05 eV hill every 100 steps and keep the latest ten. Use a fresh history for a new experiment, or save `bias.state_dict()` alongside the MD state to continue.
 
-MD seeds the first reference. Standalone evaluation needs an explicit `bias.push_reference(initial)`. Extra energy and force evaluations leave the history untouched. The reporter can also record `state.rmsd_bias_energy`, `state.rmsd_bias_n_refs` and `state.rmsd_bias_deposited`.
+MD seeds the first reference. Standalone evaluation needs an explicit `bias.push_reference(initial)`. Extra energy and force evaluations leave the history untouched. A recording can also sample `state.rmsd_bias_energy`, `state.rmsd_bias_n_refs` and `state.rmsd_bias_deposited`.
 """
 
 # %%
@@ -121,21 +119,13 @@ print("Retained references per system", final.rmsd_bias_n_refs[0].item())
 
 Parallel tempering runs replicas of each dimer at a ladder of temperatures in one batch. Every 50 steps neighboring replicas try to swap configurations with the Metropolis criterion, so a configuration that crossed the barrier at 1560 K can descend to 300 K. Each replica keeps its temperature and trajectory file, while `state.replica_walker` records which starting replica's configuration it holds. Unlike the biased runs, the 300 K replicas sample the unbiased Boltzmann distribution.
 
-To demultiplex trajectories by walker, record `state.replica_walker` at the same steps as the frames and pass both to `demux_walkers`. Trajectory files don't store it, so record it with a prop calculator. In the table below, the PT row counts ladders whose 300 K replica held a stretched configuration at some frame, possibly brought down by a swap, rather than the furthest point of one continuous trajectory.
+To demultiplex trajectories by walker, record `state.replica_walker` at the same steps as the frames and pass both to `demux_walkers`. Trajectory frames don't store it, so record it with a `per_system` quantity. In the table below, the PT row counts ladders whose 300 K replica held a stretched configuration at some frame, possibly brought down by a swap, rather than the furthest point of one continuous trajectory.
 """
 
 # %%
 ladder, ladder_temps = replica_ladder(initial, [300, 520, 900, 1560])
-frames, walkers = [], []
-
-
-def record(state: ts.SimState) -> torch.Tensor:
-    """Record the separations and walkers of all replicas."""
-    frames.append((state.positions[1::2] - state.positions[::2]).norm(dim=1))
-    walkers.append(state.replica_walker)
-    return frames[-1]
-
-
+walker = per_system(lambda state: state.replica_walker, name="walker")
+recording = in_memory(every(1, per_system(distance), walker))
 tempered_state = ts.integrate(
     ladder,
     potential,
@@ -143,14 +133,18 @@ tempered_state = ts.integrate(
     temperature=ladder_temps,
     timestep=0.001,
     n_steps=N_STEPS,
-    trajectory_reporter=TrajectoryReporter(None, prop_calculators={1: {"d": record}}),
+    trajectory=recording,
 )
-replica_distances = torch.stack(frames)  # (n_frames, 4 * N_SYSTEMS)
+# (n_frames, 4 * N_SYSTEMS), one column per replica
+replica_distances, walkers = (
+    torch.cat([replica[name].values for replica in recording.results], dim=1)
+    for name in ("distance", "walker")
+)
 tempered = replica_distances[:, ::4]  # the 300 K replica of each ladder
 acceptance = exchange_acceptance(tempered_state).view(N_SYSTEMS, 4)[:, :3]
 print("Swap acceptance of neighboring temperatures", acceptance.mean(dim=0).tolist())
 # the separation of the configuration that started at 300 K in the first ladder
-walker_distances = demux_walkers(replica_distances[:, :4], torch.stack(walkers)[:, :4])
+walker_distances = demux_walkers(replica_distances[:, :4], walkers[:, :4])
 print("Furthest separation of the first walker", walker_distances[:, 0].max().item())
 
 # %% [markdown]

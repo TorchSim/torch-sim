@@ -12,9 +12,9 @@ from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.models.pair_potential import PairForcesModel
 from torch_sim.optimizers.state import OptimState
+from torch_sim.recording import Recording
 from torch_sim.runners import _determine_initial_step_for_integrate, _write_initial_state
 from torch_sim.state import SimState, detach_state_graph
-from torch_sim.trajectory import TrajectoryReporter
 from torch_sim.units import MetalUnits
 
 
@@ -179,7 +179,7 @@ def run_steered_md(
     temperature: float,
     timestep: float = 0.001,
     gamma: float | None = None,
-    trajectory_reporter: TrajectoryReporter | None = None,
+    trajectory: Recording[MDState] | None = None,
 ) -> SteeredMDResult:
     """Run a switching protocol or independent fixed-coupling Langevin windows.
 
@@ -189,18 +189,20 @@ def run_steered_md(
     positions before a full step. Constant rows sample equilibrium windows.
 
     Temperature is in K, timestep in ps and optional friction ``gamma`` in 1/ps.
-    The reporter sees ``lambda_`` and ``energy_difference`` (U_b - U_a, eV)
+    The recording sees ``lambda_`` and ``energy_difference`` (U_b - U_a, eV)
     on each state and closes on exit. The result retains the path and energy
     differences without an autograd graph.
     """
-    reporter = trajectory_reporter
-    with reporter if reporter is not None else nullcontext():
-        if gamma is not None and not 0 <= gamma < math.inf:
-            raise ValueError("gamma must be nonnegative and finite")
-        initial = _sampling_state(system, model_a)
-        path = _coupling_grid(initial, lambdas)
-        first_step = _determine_initial_step_for_integrate(reporter)
-        dt, thermal = _langevin_units(initial, temperature, timestep)
+    if gamma is not None and not 0 <= gamma < math.inf:
+        raise ValueError("gamma must be nonnegative and finite")
+    initial = _sampling_state(system, model_a)
+    path = _coupling_grid(initial, lambdas)
+    # validate before opening, so invalid input leaves existing files untouched
+    dt, thermal = _langevin_units(initial, temperature, timestep)
+    with trajectory.open(initial.n_systems) if trajectory else nullcontext() as record:
+        if record is not None:
+            record.check_resumable()
+        first_step = _determine_initial_step_for_integrate(record)
         friction = None if gamma is None else dt.new_tensor(gamma / MetalUnits.time)
         model = _MixedModel(model_a, model_b, path[:, 0])
         state = nvt_langevin_init(initial, model, kT=thermal)
@@ -208,18 +210,18 @@ def run_steered_md(
         last = path.shape[1] - 1
         for step in range(last + 1):
             differences[:, step] = model.difference
-            if reporter is not None or step == last:
+            if record is not None or step == last:
                 # The final state owns its extras independently of the full history.
                 state.system_extras["lambda_"] = model.coupling.clone()
                 state.system_extras["energy_difference"] = model.difference
-            # A reporter may evaluate another geometry and overwrite both force buffers.
+            # A quantity may evaluate another geometry and overwrite both force buffers.
             if step < last:
                 next_coupling = path[:, step + 1]
                 next_forces = model.forces_at(state, next_coupling)
             if step == 0:
-                _write_initial_state(reporter, state, model)
-            elif reporter is not None:
-                reporter.report(state, first_step + step - 1, model, force=step == last)
+                _write_initial_state(record, state)
+            elif record is not None:
+                record(state, first_step + step - 1, final=step == last)
             if step < last:
                 model.coupling, state.forces = next_coupling, next_forces
                 state = nvt_langevin_step(state, model, dt=dt, kT=thermal, gamma=friction)
