@@ -5,12 +5,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import ase
 import numpy as np
 import pytest
 import torch
 from ase import Atoms
 from ase.build import bulk
 from ase.geometry.rdf import get_rdf
+from packaging.version import Version
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
@@ -63,6 +65,9 @@ def test_rdf_matches_ase() -> None:
     for idx_a, z_a in enumerate(rdf.species.tolist()):
         for idx_b, z_b in enumerate(rdf.species.tolist()):
             ref = get_rdf(atoms, r_max, n_bins, elements=(z_a, z_b), no_dists=True)
+            if Version(ase.__version__) < Version("3.27"):
+                # it divided by the number of all atoms rather than of species b
+                ref = ref * len(atoms) / np.count_nonzero(atoms.numbers == z_b)
             np.testing.assert_allclose(
                 rdf.partial[0, idx_a, idx_b], ref, rtol=0, atol=1e-12
             )
