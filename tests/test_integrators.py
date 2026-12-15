@@ -582,7 +582,8 @@ def test_npt_nose_hoover_cell_dof(
     start = ts.npt_nose_hoover_init(ar_double_sim_state, cell_dof=cell_dof, **kwargs)
     # orthonormal, so all cell DOF have the same mass, and symmetric, so none rotates
     basis = _cell_basis(start.cell_momentum.shape[1], start)
-    overlap = torch.einsum("kij,lji->kl", basis, basis)
+    assert torch.equal(basis, basis.mT)
+    overlap = torch.einsum("kij,lij->kl", basis, basis)
     torch.testing.assert_close(
         overlap, torch.eye(len(basis), dtype=DTYPE), rtol=0, atol=1e-15
     )
@@ -601,8 +602,9 @@ def test_npt_nose_hoover_cell_dof(
     stretch = deformation.diagonal(dim1=1, dim2=2)
     shear = deformation - torch.diag_embed(stretch)
     assert (stretch - 1).abs().min() > 1e-5
-    assert (stretch.std(dim=1) > 1e-12).all() == (cell_dof != "isotropic")
-    assert (shear.abs().amax(dim=(1, 2)) > 1e-12).all() == (cell_dof == "triclinic")
+    # compared per system, so that one wrong system fails
+    assert ((stretch.std(dim=1) > 1e-12) == (cell_dof != "isotropic")).all()
+    assert ((shear.abs().amax(dim=(1, 2)) > 1e-12) == (cell_dof == "triclinic")).all()
 
     for new_dof in (None, "isotropic", "anisotropic", "triclinic"):
         again = ts.npt_nose_hoover_init(state, cell_dof=new_dof, **kwargs)
