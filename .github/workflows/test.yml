@@ -88,6 +88,11 @@ jobs:
           - { python: '3.14', resolution: highest }
         # entries listed in select_jobs.py, narrowed to the models a PR touches
         model: ${{ fromJSON(needs.changes.outputs.models) }}
+        exclude:
+          # orb-models pins dm-tree 0.1.8, which has no 3.14 wheel and doesn't build with
+          # CMake 4: https://github.com/orbital-materials/orb-models/issues/168
+          - version: { python: '3.14', resolution: highest }
+            model: { name: orb, test_path: 'tests/models/test_orb.py' }
     runs-on: ubuntu-latest
 
     steps:
