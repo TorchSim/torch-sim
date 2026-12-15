@@ -5,9 +5,7 @@ particularly focused on swap Monte Carlo for atomic systems. It includes
 implementations of the Metropolis criterion, swap generation, and utility
 functions for handling permutations in batched systems.
 
-The `swap_mc_init` and `swap_mc_step` functions can be used
-with `integrate` but if a trajectory is being reported, the
-`TorchSimTrajectory.write_state` method must be called with `variable_masses=True`.
+The `swap_mc_init` and `swap_mc_step` functions can be used with `integrate`.
 
 Example::
 
@@ -25,6 +23,7 @@ from typing import ClassVar
 
 import torch
 
+from torch_sim.constraints import FixAtoms, FixCom, _movable_atoms
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState
 
@@ -41,7 +40,8 @@ class SwapMCState(SimState):
         energy (torch.Tensor): Energy of the system with shape [batch_size]
         last_permutation (torch.Tensor): Last permutation applied to the system,
             with shape [n_atoms], tracking the moves made for analysis or reversal.
-            Defaults to the identity permutation.
+            Defaults to the identity permutation. Does not include the shift that
+            ``FixCom`` adds to a swap.
     """
 
     energy: torch.Tensor
@@ -67,7 +67,7 @@ def generate_swaps(state: SimState, rng: torch.Generator | None = None) -> torch
 
     Generates proposed swaps between atoms of different types within the same system.
     The function ensures that swaps only occur between atoms with different atomic
-    numbers.
+    numbers, neither of them held by ``FixAtoms``.
 
     Args:
         state (SimState): The simulation state
@@ -77,21 +77,38 @@ def generate_swaps(state: SimState, rng: torch.Generator | None = None) -> torch
     Returns:
         torch.Tensor: A tensor of proposed swaps with shape [n_systems, 2],
             where each row contains indices of atoms to be swapped
+
+    Raises:
+        ValueError: If the state has constraints other than ``FixAtoms`` and ``FixCom``,
+            or a system has no two movable atoms of different types
     """
+    for constraint in state.constraints:
+        if type(constraint) not in {FixAtoms, FixCom}:
+            raise ValueError(f"Swap moves cannot satisfy {constraint}")
+    movable = _movable_atoms(state)
+
     system_lengths = state.system_idx.bincount()
     system_starts = system_lengths.cumsum(dim=0) - system_lengths
-    # Pad the ragged systems to [n_systems, max_length], masking the padding
+    # Pad the ragged systems to [n_systems, max_length], masking padding and fixed atoms
     local_idx = torch.arange(int(system_lengths.max()), device=state.device)
-    in_system = local_idx < system_lengths.unsqueeze(1)
     global_idx = (system_starts.unsqueeze(1) + local_idx).clamp(max=state.n_atoms - 1)
-    padded_types = state.atomic_numbers[global_idx]
+    candidates = (local_idx < system_lengths.unsqueeze(1)) & movable[global_idx]
+    # Zero the types of atoms that cannot be swapped, so that the highest is a candidate's
+    padded_types = state.atomic_numbers[global_idx] * candidates
+    highest_type = padded_types.amax(dim=1, keepdim=True)
+    unswappable = ~(candidates & (padded_types != highest_type)).any(dim=1)
+    if unswappable.any():
+        raise ValueError(
+            "No two movable atoms of different types to swap in systems "
+            f"{unswappable.nonzero().flatten().tolist()}"
+        )
 
     first_index = torch.multinomial(
-        in_system.float(), 1, replacement=False, generator=rng
+        candidates.float(), 1, replacement=False, generator=rng
     )
     first_type = padded_types.gather(1, first_index)
     # The second atom must be in the same system with a different type
-    weights = (in_system & (padded_types != first_type)).float()
+    weights = (candidates & (padded_types != first_type)).float()
     second_index = torch.multinomial(weights, 1, replacement=False, generator=rng)
     zeroed_swaps = torch.concatenate([first_index, second_index], dim=1)
     return zeroed_swaps + system_starts.unsqueeze(1)
@@ -162,9 +179,6 @@ def swap_mc_init(
     energy and setting up the permutation tracking. The simulation uses the Metropolis
     criterion to accept or reject proposed swaps based on energy differences.
 
-    Make sure that if the trajectory is being reported, the
-    `TorchSimTrajectory.write_state` method is called with `variable_masses=True`.
-
     Args:
         model: Energy model that takes a SimState and returns a dict containing
             'energy' as a key
@@ -181,15 +195,10 @@ def swap_mc_init(
             mc_state = swap_mc_step(mc_state, energy_model, kT=0.1)
     """
     model_output = model(state)
-    mc_state = SwapMCState(
-        positions=state.positions,
-        masses=state.masses,
-        cell=state.cell,
-        pbc=state.pbc,
-        atomic_numbers=state.atomic_numbers,
-        system_idx=state.system_idx,
+    mc_state = SwapMCState.from_state(
+        state,
         energy=model_output["energy"],
-        _constraints=state.constraints,
+        last_permutation=torch.arange(state.n_atoms, device=state.device),
     )
     mc_state.store_model_extras(model_output)
     return mc_state
@@ -222,33 +231,34 @@ def swap_mc_step[T: SwapMCState](
 
     Notes:
         The function handles batched systems and ensures that swaps only occur
-        within the same system.
-    """
-    swaps = generate_swaps(state, rng=rng)
-    permutation = swaps_to_permutation(swaps, state.n_atoms)
-    if not torch.all(state.system_idx == state.system_idx[permutation]):
-        raise ValueError("Swaps must be between atoms in the same system")
+        within the same system. Atoms held by ``FixAtoms`` are never swapped. Swapping
+        atoms of different mass moves the center of mass, so under ``FixCom`` all movable
+        atoms are shifted to move it back. Next to fixed atoms this shift costs energy and
+        lowers the acceptance. ``FixAtoms`` alone already keeps a system from drifting.
 
-    energies_old = state.energy.clone()
-    state.positions = state.positions[permutation].clone()
+    Raises:
+        ValueError: If :func:`generate_swaps` cannot propose a swap for every system
+    """
+    permutation = swaps_to_permutation(generate_swaps(state, rng=rng), state.n_atoms)
+
+    positions_old, energies_old = state.positions, state.energy.clone()
+    state.set_constrained_positions(positions_old[permutation])
     model_output = model(state)
     energies_new = model_output["energy"]
 
     accepted = metropolis_criterion(energies_new, energies_old, kT, rng=rng)
-    rejected_swaps = swaps[~accepted]
-    reverse_rejected_swaps = swaps_to_permutation(rejected_swaps, state.n_atoms)
-    state.positions = state.positions[reverse_rejected_swaps]
+    # accepted systems take the swapped positions and the model's outputs for them,
+    # rejected ones keep their previous configuration
 
-    state.last_permutation = permutation[reverse_rejected_swaps].clone()
-
-    # accepted systems take the model's outputs, rejected ones keep those of their
-    # unchanged configuration
     def keep_accepted(
         new: torch.Tensor, old: torch.Tensor, mask: torch.Tensor
     ) -> torch.Tensor:
         return torch.where(mask.view(-1, *[1] * (new.ndim - 1)), new, old)
 
     atom_accepted = accepted[state.system_idx]
+    state.positions = keep_accepted(state.positions, positions_old, atom_accepted)
+    unswapped = torch.arange(state.n_atoms, device=state.device)
+    state.last_permutation = keep_accepted(permutation, unswapped, atom_accepted)
     state.energy = keep_accepted(energies_new, energies_old, accepted)
     # Mask before caching. Hybrid NVT states retain stress for reporting even
     # though they have no public stress field.
@@ -260,7 +270,7 @@ def swap_mc_step[T: SwapMCState](
         stored = key in {"forces", "stress"} and key in state.__dataclass_fields__
         old = getattr(state, key) if stored else previous.get(key)
         if old is None or old.shape != new.shape:
-            if rejected_swaps.numel():
+            if not accepted.all():
                 continue  # no prediction for the rejected systems
             retained[key] = new
         else:

@@ -6,11 +6,14 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
-from ase import Atoms
+from ase import Atoms, constraints
+from ase.build import bulk
 from pymatgen.core import Lattice, Structure
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
+from torch_sim.constraints import FixAtoms, FixCom, FixSymmetry
+from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.state import SimState
 
 
@@ -274,6 +277,163 @@ def test_state_round_trip(
     torch.testing.assert_close(
         round_trip_state.masses, sim_state.masses, rtol=rtol, atol=0
     )
+
+
+def argon(n_cells: int, *ase_constraints: Any) -> Atoms:
+    """Argon crystal of ``4 * n_cells`` atoms with ASE constraints."""
+    atoms = bulk("Ar", "fcc", a=5.4, cubic=True).repeat((n_cells, 1, 1))
+    atoms.set_constraint(list(ase_constraints))
+    return atoms
+
+
+def test_ase_constraints_round_trip() -> None:
+    """FixAtoms and FixCom act on the same atoms and systems after either conversion."""
+    atoms_list = [
+        argon(2),
+        # overlapping and negative indices, and other ways to fix (or not fix) an atom
+        argon(
+            3,
+            constraints.FixAtoms([0, -1]),
+            constraints.FixAtoms([-1, 3]),
+            constraints.FixCartesian([5], (True, False, False)),
+            constraints.FixCartesian([5], (False, True, True)),
+            constraints.FixScaled([6]),
+            constraints.FixCartesian([7], (False, False, False)),
+        ),
+        argon(1, constraints.FixCom()),
+        argon(2, constraints.FixAtoms(mask=[True, True] + [False] * 6)),
+        # ASE applies these in order, so that each undoes the other, TorchSim holds both
+        argon(1, constraints.FixCom(), constraints.FixAtoms([2])),
+        argon(1, constraints.FixSubsetCom([0, 1, -1]), constraints.FixAtoms([2])),
+        argon(1, constraints.FixSubsetCom([0, 1, 2]), constraints.FixAtoms([0, 1, 2, 3])),
+    ]
+    assert ts.io.atoms_to_state(atoms_list[0], DEVICE, DTYPE).constraints == []
+    state = ts.io.atoms_to_state(atoms_list, DEVICE, DTYPE)
+    for _ in range(2):  # the second state comes from the exported atoms
+        fix_atoms, fix_com = state.constraints
+        assert isinstance(fix_atoms, FixAtoms)
+        fixed = [8, 11, 13, 14, 19, 24, 25, 34, 38, 40, 41, 42, 43]
+        assert fix_atoms.atom_idx.tolist() == fixed
+        assert isinstance(fix_com, FixCom)
+        assert set(fix_com.system_idx.tolist()) - {6} == {2, 4, 5}  # 6 cannot move at all
+        dof = state[:6].get_number_of_degrees_of_freedom()
+        assert dof.tolist() == [24, 21, 9, 18, 6, 6]
+        exported = state.to_atoms()
+        assert [[con.todict() for con in atoms.constraints] for atoms in exported] == [
+            [],
+            [constraints.FixAtoms([0, 3, 5, 6, 11]).todict()],
+            [constraints.FixCom().todict()],
+            [constraints.FixAtoms([0, 1]).todict()],
+            both := [
+                constraints.FixSubsetCom([0, 1, 3]).todict(),
+                constraints.FixAtoms([2]).todict(),
+            ],
+            both,
+            [constraints.FixAtoms([0, 1, 2, 3]).todict()],
+        ]
+        state = ts.io.atoms_to_state(exported, DEVICE, DTYPE)
+
+
+def test_exported_constraints_hold_together_in_ase() -> None:
+    """ASE keeps both the fixed atoms and the center of mass of an exported state."""
+    state = ts.io.atoms_to_state(argon(1), DEVICE, DTYPE)
+    state.constraints = [FixAtoms(atom_idx=[2]), FixCom([0])]
+    (atoms,) = state.to_atoms()
+    start, center_of_mass = atoms.positions.copy(), atoms.get_center_of_mass()
+    atoms.set_positions(start + np.random.default_rng(0).normal(size=start.shape))
+    assert (atoms.positions != start).any(axis=1).tolist() == [True, True, False, True]
+    np.testing.assert_allclose(
+        atoms.get_center_of_mass(), center_of_mass, rtol=0, atol=1e-14
+    )
+
+
+def test_selective_dynamics_round_trip(si_structure: Structure) -> None:
+    """Sites that selective_dynamics fixes along all axes become FixAtoms and back."""
+    partly_fixed = si_structure.copy()
+    flags = np.array([[True] * 3] * 7 + [[False] * 3])
+    partly_fixed.add_site_property("selective_dynamics", list(flags))
+    partly_fixed.append("Si", [0.1, 0.2, 0.3])  # a site without flags can move
+    partly_fixed = partly_fixed.copy()  # which copies set to None
+    state = ts.io.structures_to_state([si_structure, partly_fixed], DEVICE, DTYPE)
+    (constraint,) = state.constraints
+    assert isinstance(constraint, FixAtoms)
+    assert constraint.atom_idx.tolist() == [15]
+    assert [struct.site_properties for struct in state.to_structures()] == [
+        {},
+        {"selective_dynamics": [*flags.tolist(), [True] * 3]},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("ase_constraints", "match"),
+    [
+        ([constraints.FixBondLength(0, 1)], "FixBondLengths constraint of system 1"),
+        ([constraints.FixSubsetCom([0, 1])], "FixSubsetCom constraint of system 1"),
+        (
+            [constraints.FixCartesian([0], (True, False, False))],
+            "1 has .* only some axes",
+        ),
+        ([constraints.FixScaled([0], (True, False, False))], "FixScaled constraint"),
+        (
+            [constraints.FixSubsetCom([1, 2]), constraints.FixAtoms([0])],
+            "FixSubsetCom constraint of system 1",
+        ),
+    ],
+)
+def test_atoms_to_state_rejects_constraints(ase_constraints: list, match: str) -> None:
+    """ASE constraints without a TorchSim equivalent raise instead of being dropped."""
+    with pytest.raises(ValueError, match=match):
+        ts.io.atoms_to_state([argon(1), argon(1, *ase_constraints)], DEVICE, DTYPE)
+
+
+def test_structures_to_state_rejects_partly_fixed_sites(si_structure: Structure) -> None:
+    """Sites fixed along only some axes and flags that are not booleans raise."""
+    flags = [[True, False, True], [False] * 3] + [[True] * 3] * 6
+    si_structure.add_site_property("selective_dynamics", flags)
+    with pytest.raises(ValueError, match="System 0 has atoms fixed along only some axes"):
+        ts.io.structures_to_state(si_structure, DEVICE, DTYPE)
+    # any text is truthy, so "F" must not count as movable
+    si_structure.add_site_property("selective_dynamics", [["F"] * 3] * 8)
+    with pytest.raises(TypeError, match="logical_not"):
+        ts.io.structures_to_state(si_structure, DEVICE, DTYPE)
+
+
+def test_export_warns_about_constraints_it_leaves_out() -> None:
+    """One warning names the constraints left out, the others are still exported."""
+    state = ts.io.atoms_to_state([argon(1), argon(1)], DEVICE, DTYPE)
+    state.constraints = [
+        FixSymmetry.from_state(state),
+        type("CustomFixAtoms", (FixAtoms,), {})(atom_idx=[5]),
+        FixCom([0]),
+    ]
+    with pytest.warns(UserWarning, match=r"converted: \['FixSymmetry'\]") as record:
+        first, second = state.to_atoms()
+    assert [warning.filename for warning in record] == [__file__]
+    assert [type(con) for con in first.constraints] == [constraints.FixCom]
+    assert [con.index.tolist() for con in second.constraints] == [[1]]
+    with pytest.warns(UserWarning, match=r"converted: \['FixCom', 'FixSymmetry'\]"):
+        first, second = state.to_structures()
+    assert first.site_properties == {}
+    fixed = [not any(flags) for flags in second.site_properties["selective_dynamics"]]
+    assert fixed == [False, True, False, False]
+    with pytest.warns(UserWarning, match="'CustomFixAtoms', 'FixCom', 'FixSymmetry'"):
+        state.to_phonopy()
+
+
+def test_fixed_ase_atoms_stay_fixed_in_md(lj_model: LennardJonesModel) -> None:
+    """Atoms that ASE's FixAtoms holds don't move when Atoms are passed to integrate."""
+    atoms_list = [argon(1), argon(2, constraints.FixAtoms([0, 5]))]
+    final = ts.integrate(
+        atoms_list,
+        lj_model,
+        integrator=ts.Integrator.nvt_langevin,
+        n_steps=5,
+        temperature=60,
+        timestep=0.002,
+    )
+    start = np.concatenate([atoms.positions for atoms in atoms_list])
+    moved = (final.positions.cpu().numpy() != start).any(axis=1)
+    assert np.flatnonzero(~moved).tolist() == [4, 9]
 
 
 def test_structures_to_state_disordered() -> None:

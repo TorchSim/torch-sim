@@ -9,6 +9,7 @@ from pymatgen.core import Structure
 
 import torch_sim as ts
 from tests.conftest import DEVICE
+from torch_sim.constraints import Constraint, FixAtoms, FixCom, FixSymmetry
 from torch_sim.integrators import MDState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.monte_carlo import (
@@ -54,14 +55,23 @@ def ragged_state() -> ts.SimState:
 
 @pytest.mark.parametrize("state_name", ["batched_diverse_state", "ragged_state"])
 @pytest.mark.parametrize("use_generator", [True, False])
+@pytest.mark.parametrize("fixed_atoms", [[], [2, 5]])
 def test_generate_swaps(
-    state_name: str, request: pytest.FixtureRequest, *, use_generator: bool
+    state_name: str,
+    request: pytest.FixtureRequest,
+    *,
+    use_generator: bool,
+    fixed_atoms: list[int],
 ) -> None:
-    """Swaps pair different species within a system, reproducibly given a generator."""
+    """Swaps pair different movable species within a system, reproducibly if seeded."""
     state = request.getfixturevalue(state_name)
+    state.constraints = [FixAtoms(fixed_atoms)]
     rng = torch.Generator(device=DEVICE).manual_seed(42) if use_generator else None
     system_idx, atomic_numbers = state.system_idx, state.atomic_numbers
-    all_swaps = [generate_swaps(state, rng=rng) for _ in range(10)]
+    all_swaps = [generate_swaps(state, rng=rng) for _ in range(100)]
+    # 100 swaps leave out an atom of the largest system with p = 3e-13
+    movable = set(range(state.n_atoms)) - set(fixed_atoms)
+    assert set(torch.cat(all_swaps).flatten().tolist()) == movable
     for swaps in all_swaps:
         assert swaps.shape == (state.n_systems, 2)
         assert torch.all((swaps >= 0) & (swaps < state.n_atoms))
@@ -71,6 +81,28 @@ def test_generate_swaps(
     if rng is not None:
         rng.manual_seed(42)
         assert torch.equal(generate_swaps(state, rng=rng), all_swaps[0])
+
+
+@pytest.mark.parametrize(
+    ("constraint", "match"),
+    [
+        (FixAtoms([2, 3, 4, 5]), r"swap in systems \[1\]"),  # one movable atom left
+        (FixAtoms([2, 3, 6]), r"swap in systems \[1\]"),  # one movable species left
+        (FixAtoms([0, 1]), r"swap in systems \[0\]"),  # no movable atom left
+        (
+            FixSymmetry([torch.eye(3)[None]], [torch.arange(2)[None]]),
+            "cannot satisfy FixSymmetry",
+        ),
+    ],
+)
+def test_generate_swaps_impossible(
+    ragged_state: ts.SimState, constraint: Constraint, match: str
+) -> None:
+    """Constraints that rule out every swap or that swaps would break raise."""
+    ragged_state.atomic_numbers[4:6] = 5
+    ragged_state.constraints = [constraint]
+    with pytest.raises(ValueError, match=match):
+        generate_swaps(ragged_state)
 
 
 @pytest.mark.parametrize("n_swaps", [0, 1, 3])
@@ -261,6 +293,61 @@ def test_monte_carlo_integration(
     assert torch.any(n_accepted < n_steps) == reject_any
     assert torch.all(n_accepted > 0)
     assert torch.equal(mc_state.atomic_numbers, batched_diverse_state.atomic_numbers)
+
+
+@pytest.mark.parametrize("fixed", [[], [0, 1, 10]])
+@pytest.mark.parametrize("fix_com", [False, True])
+def test_swap_mc_respects_constraints(
+    batched_diverse_state: ts.SimState, *, fixed: list[int], fix_com: bool
+) -> None:
+    """Swaps move neither fixed atoms nor the center of mass that FixCom holds."""
+    state, model = batched_diverse_state, _SpeciesFieldModel()
+    state.constraints = [FixAtoms(fixed)] + [FixCom([1])] * fix_com
+    start, masses = state.positions.clone(), state.masses
+    system_1 = state.system_idx == 1
+    shiftable = fix_com & system_1
+    shiftable[fixed] = False
+    rng = torch.Generator(device=DEVICE).manual_seed(42)
+    mc_state = swap_mc_init(state=state, model=model)
+    for _step in range(20):
+        old_positions = mc_state.positions
+        mc_state = swap_mc_step(state=mc_state, model=model, kT=1e9, rng=rng)
+        # FixCom moves the movable atoms back by one common shift, others just swap
+        shift = mc_state.positions - old_positions[mc_state.last_permutation]
+        assert not shift[~shiftable].any()
+        common_shift = shift[-1].expand_as(shift[shiftable])
+        torch.testing.assert_close(shift[shiftable], common_shift, rtol=0, atol=1e-14)
+        torch.testing.assert_close(mc_state.energy, model(mc_state)["energy"])
+
+    displacements = mc_state.positions - start
+    assert not displacements[fixed].any()
+    com_drift = masses[system_1] @ displacements[system_1] / masses[system_1].sum()
+    assert (com_drift.abs().max() < 1e-13) == fix_com
+
+
+@pytest.mark.parametrize("kT", [1e-9, float("inf")])
+def test_swap_mc_omits_unknown_outputs_of_rejected_systems(
+    batched_diverse_state: ts.SimState, kT: float
+) -> None:
+    """Outputs without a previous value are only stored if every swap is accepted."""
+    state, model = batched_diverse_state, _SpeciesFieldModel()
+    # energies far below any reachable one reject every cold swap, while
+    # infinite kT accepts every swap with probability 1
+    energy = torch.full((2,), -1e3, dtype=torch.float64, device=DEVICE)
+    mc_state = SwapMCState.from_state(state, energy=energy)
+    mc_state = swap_mc_step(mc_state, model, kT=kT)
+    assert ("energies" in mc_state.atom_extras) == (kT == float("inf"))
+
+
+def test_swap_mc_init_keeps_extras(batched_diverse_state: ts.SimState) -> None:
+    """Models still see inputs such as the charge, and permutations start afresh."""
+    state, model = batched_diverse_state, _SpeciesFieldModel()
+    state._system_extras["charge"] = torch.tensor([1.0, -2.0], device=DEVICE)
+    mc_state = swap_mc_step(swap_mc_init(state, model), model, kT=float("inf"))
+    assert mc_state.last_permutation.tolist() != list(range(state.n_atoms))
+    mc_state = swap_mc_init(mc_state, model)
+    assert mc_state.charge.tolist() == [1, -2]
+    assert mc_state.last_permutation.tolist() == list(range(state.n_atoms))
 
 
 def test_swap_mc_state_attributes() -> None:

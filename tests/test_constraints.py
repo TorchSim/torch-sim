@@ -164,7 +164,6 @@ def test_constraint_nvt_langevin(
     assert (torch.mean(temperatures[len(temperatures) // 2 :]) - 300) / 300 < 0.30
 
 
-@pytest.mark.filterwarnings("ignore:Using FixCom together with other constraints")
 def test_state_manipulation_with_constraints(ar_double_sim_state: ts.SimState) -> None:
     """Test that constraints are properly propagated during state manipulation."""
     # Set up constraints on the original state
@@ -294,17 +293,6 @@ def test_constraint_validation_warnings(ar_double_sim_state: ts.SimState) -> Non
             [FixAtoms(atom_idx=[0, 1, 2]), FixAtoms(atom_idx=[2, 3, 4])],
             ar_double_sim_state,
         )
-    with pytest.warns(UserWarning, match="FixCom together with other constraints"):
-        validate_constraints(
-            [FixCom([0]), FixAtoms(atom_idx=[0, 1])], ar_double_sim_state
-        )
-    if torch.cuda.is_available() or torch.backends.mps.is_available():
-        # constraints built from lists keep CPU indices on an accelerator state
-        accel_state = ar_double_sim_state.to(
-            torch.device("cuda" if torch.cuda.is_available() else "mps"), torch.float32
-        )
-        with pytest.warns(UserWarning, match="FixCom together with other constraints"):
-            validate_constraints([FixCom([0]), FixAtoms(atom_idx=[0, 1])], accel_state)
 
 
 def test_constraint_validation_errors(
@@ -409,17 +397,20 @@ def test_integrators_with_constraints(
         assert torch.allclose(final, initial, atol=1e-5)
 
 
-@pytest.mark.filterwarnings("ignore:Using FixCom together with other constraints")
+@pytest.mark.parametrize("reverse", [False, True])
 def test_multiple_constraints_and_dof(
-    cu_sim_state: ts.SimState, lj_model: LennardJonesModel
+    cu_sim_state: ts.SimState, lj_model: LennardJonesModel, *, reverse: bool
 ) -> None:
-    """Test multiple constraints together with correct DOF calculation."""
+    """Fixed atoms and a fixed center of mass hold together in either order."""
+    # with unequal masses, forces that sum to zero still move the center of mass
+    cu_sim_state.masses = cu_sim_state.masses * torch.linspace(1, 3, cu_sim_state.n_atoms)
     # Test DOF calculation
     n = cu_sim_state.n_atoms
     assert torch.all(cu_sim_state.get_number_of_degrees_of_freedom() == 3 * n)
     cu_sim_state.constraints = [FixAtoms(atom_idx=[0])]
     assert torch.all(cu_sim_state.get_number_of_degrees_of_freedom() == 3 * n - 3)
-    cu_sim_state.constraints = [FixCom([0]), FixAtoms(atom_idx=[0])]
+    both: list[Constraint] = [FixCom([0]), FixAtoms(atom_idx=[0])]
+    cu_sim_state.constraints = both[::-1] if reverse else both
     assert torch.all(cu_sim_state.get_number_of_degrees_of_freedom() == 3 * n - 6)
 
     # Verify both constraints hold during dynamics
@@ -433,11 +424,62 @@ def test_multiple_constraints_and_dof(
     state = ts.nvt_langevin_init(cu_sim_state, lj_model, kT=KT)
     for _ in range(200):
         state = ts.nvt_langevin_step(state, lj_model, dt=DT, kT=KT)
-    assert torch.allclose(state.positions[0], initial_pos, atol=1e-6)
+    assert torch.equal(state.positions[0], initial_pos)
+    assert (state.positions[1:] - cu_sim_state.positions[1:]).abs().min() > 1e-4
     final_com = get_centers_of_mass(
         state.positions, state.masses, state.system_idx, state.n_systems
     )
-    assert torch.allclose(final_com, initial_com, atol=1e-5)
+    torch.testing.assert_close(final_com, initial_com, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("device", ["cpu", "cuda", "mps"])
+def test_fix_com_adjusts_only_movable_atoms(
+    ar_double_sim_state: ts.SimState, *, reverse: bool, device: str
+) -> None:
+    """FixCom leaves fixed atoms to FixAtoms, also in a system without movable atoms."""
+    if device != "cpu" and not getattr(torch, device).is_available():
+        pytest.skip(f"{device} not available")
+    dtype, atol = (torch.float32, 1e-3) if device == "mps" else (DTYPE, 1e-11)
+    state = ar_double_sim_state.to(torch.device(device), dtype)
+    n_first = int(state.n_atoms_per_system[0])
+    scale = torch.linspace(1, 3, state.n_atoms, dtype=dtype, device=state.device)
+    scale[-1] = 0  # massless atoms shift along
+    state.masses = state.masses * scale
+    # constraints built from lists keep CPU indices on an accelerator state
+    both: list[Constraint] = [FixCom([0, 1]), FixAtoms(atom_idx=list(range(n_first + 2)))]
+    state.constraints = both[::-1] if reverse else both
+    movable = slice(n_first + 2, None)
+    masses = state.masses[movable, None]
+    generator = torch.Generator(device=state.device).manual_seed(0)
+    update = torch.randn(
+        state.positions.shape, dtype=dtype, device=state.device, generator=generator
+    )
+
+    positions, momenta, forces = state.positions + update, update.clone(), update.clone()
+    for constraint in state.constraints:
+        constraint.adjust_positions(state, positions)
+        constraint.adjust_momenta(state, momenta)
+        constraint.adjust_forces(state, forces)
+
+    # splitting keeps constraints on the device of the state
+    for system in state.to(state.device).split():
+        fix_com = next(con for con in system.constraints if isinstance(con, FixCom))
+        assert fix_com.system_idx.device == state.device
+
+    for adjusted, weights in (
+        (positions - state.positions, masses),
+        (momenta, 1),
+        (forces, masses),
+    ):
+        assert not adjusted[: n_first + 2].any()
+        net = (adjusted[movable] * weights).sum(dim=0)
+        torch.testing.assert_close(net, torch.zeros_like(net), rtol=0, atol=atol)
+    com_shift = (positions - state.positions - update)[movable]
+    assert com_shift.abs().min() > 0
+    torch.testing.assert_close(
+        com_shift, com_shift[:1].expand_as(com_shift), rtol=0, atol=atol
+    )
 
 
 @pytest.mark.filterwarnings("ignore:Constraints are present in the system")
@@ -539,13 +581,7 @@ def test_md_init_samples_momenta_through_constraints(
         ([], 0),
         ([FixAtoms(atom_idx=[0, 1])], 6),
         ([FixCom([0])], 3),
-        pytest.param(
-            [FixCom([0]), FixAtoms(atom_idx=[0])],
-            6,
-            marks=pytest.mark.filterwarnings(
-                "ignore:Using FixCom together with other constraints"
-            ),
-        ),
+        ([FixCom([0]), FixAtoms(atom_idx=[0])], 6),
     ],
 )
 def test_count_degrees_of_freedom_single_system(
@@ -556,7 +592,6 @@ def test_count_degrees_of_freedom_single_system(
     assert dof.tolist() == [3 * cu_sim_state.n_atoms - removed_dof]
 
 
-@pytest.mark.filterwarnings("ignore:Using FixCom together with other constraints")
 @pytest.mark.parametrize(
     ("make_constraints", "removed_dof"),
     [
@@ -591,7 +626,6 @@ def test_count_degrees_of_freedom_matches_sim_state_method(
     assert torch.equal(dof_from_method, dof_from_helper)
 
 
-@pytest.mark.filterwarnings("ignore:Using FixCom together with other constraints")
 def test_count_degrees_of_freedom_helper_clamps_but_state_method_raises(
     cu_sim_state: ts.SimState,
 ) -> None:
@@ -601,7 +635,7 @@ def test_count_degrees_of_freedom_helper_clamps_but_state_method_raises(
     assert count_degrees_of_freedom(cu_sim_state, constraint_list).tolist() == [0]
 
     cu_sim_state.constraints = constraint_list
-    with pytest.raises(ValueError, match="Degrees of freedom cannot be zero or negative"):
+    with pytest.raises(ValueError, match=r"cannot be zero or negative.*systems \[0\]"):
         cu_sim_state.get_number_of_degrees_of_freedom()
 
 

@@ -85,7 +85,7 @@ with ts.TorchSimTrajectory("random_state.h5", mode="w") as traj:
             save_velocities=False,  # our basic state doesn't have velocities
             save_forces=False,  # our basic state doesn't have forces
             variable_cell=False,  # True for an NPT simulation, where the cell changes
-            variable_masses=False,  # True for a Monte Carlo simulation which swaps atoms
+            variable_masses=False,  # True if the masses change between frames
         )
     print(traj)
 
