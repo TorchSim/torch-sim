@@ -25,6 +25,7 @@ from torch_sim.autobatching import (
     _sorted_by_index,
 )
 from torch_sim.models.interface import ModelInterface
+from torch_sim.neighbors import torchsim_nl
 from torch_sim.recording._writer import _Recorder
 from torch_sim.state import SimState
 
@@ -117,6 +118,11 @@ def _check_weights(models: list[ModelInterface]) -> None:
         raise ValueError(
             f"An accelerator can run one replica only, got devices {devices}: each "
             "worker fills its device's memory with a batch"
+        )
+    if devices[0].type == "mps":
+        raise ValueError(
+            "An MPS replica can't come first: every worker reads the state held on the "
+            "first device, and PyTorch aborts when several threads use MPS"
         )
     storages: set[tuple[torch.device, int]] = set()
     for replica, device in zip(models, devices, strict=True):
@@ -211,6 +217,25 @@ def _on_device(device: torch.device) -> contextlib.AbstractContextManager:
     )
 
 
+def _warm_up(model: ModelInterface, sample: SimState) -> None:
+    """Compile and load what a worker runs, while no other thread does.
+
+    Recorded quantities such as a radial distribution function use the default neighbor
+    list even if the model doesn't, so it runs here too, with and without periodicity.
+    """
+    device = _normalized_device(model.device)
+    with _on_device(device):
+        model(state_to_device(sample, device))
+        if device.type == "mps":  # unsupported by Warp
+            return
+        positions = torch.eye(2, 3, device=device, dtype=model.dtype)
+        cell = 5 * torch.eye(3, device=device, dtype=model.dtype).unsqueeze(0)
+        system_idx = torch.zeros(2, device=device, dtype=torch.long)
+        for periodic in (True, False):
+            pbc = torch.full((1, 3), periodic, device=device)
+            torchsim_nl(positions, cell, pbc, 2, system_idx)
+
+
 def run_workers[R, Rec: _Recorder | None](
     models: Sequence[ModelInterface],
     work: Callable[[ModelInterface, Rec], R],
@@ -219,9 +244,11 @@ def run_workers[R, Rec: _Recorder | None](
 ) -> list[R]:
     """Run ``work(model, record)`` for every replica, each in its own thread.
 
-    First, each replica evaluates ``sample`` in the caller's thread, one after the
-    other: libraries that compile or load kernels on first use, such as Warp, which
-    the default neighbor list runs on, fail when several threads do so at once.
+    First, each replica evaluates ``sample`` and the default neighbor list in the
+    caller's thread, one after the other: libraries that compile or load kernels on
+    first use, such as Warp, which that neighbor list runs on, fail when several
+    threads do so at once. A recorded quantity with other Warp kernels must have run
+    once on each device before.
     Workers then compile nothing: they run code ``torch.compile`` compiled for the
     warm-up or earlier, and run code that would need a new compilation eagerly
     (``torch.compiler.set_stance("eager_on_recompile")``, which applies to the whole
@@ -251,9 +278,7 @@ def run_workers[R, Rec: _Recorder | None](
             "torch function modes (e.g. torch.set_default_device)"
         )
     for model in models:
-        device = _normalized_device(model.device)
-        with _on_device(device):
-            model(state_to_device(sample, device))
+        _warm_up(model, sample)
     stop = threading.Event()
     grad_enabled = torch.is_grad_enabled()
     inference_mode = torch.is_inference_mode_enabled()
@@ -381,9 +406,9 @@ def run_in_flight[T: SimState](
         states, n_unconverged = run(autobatcher, models[0], step, record)
         return autobatcher.restore_original_order(states), int(n_unconverged)
     batchers = {id(models[0]): autobatcher}
-    for replica in models[1:]:
-        # devices left without groups (fewer groups than devices) sit out
-        if (batcher := autobatcher._replica(replica.device)) is not None:  # noqa: SLF001
+    for idx, replica in enumerate(models[1:], start=1):
+        batcher = autobatcher._replica(replica.device, len(models) - idx)  # noqa: SLF001
+        if batcher is not None:  # devices left without groups sit out
             batchers[id(replica)] = batcher
 
     def work(

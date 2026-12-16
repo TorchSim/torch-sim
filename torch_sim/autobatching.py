@@ -937,9 +937,9 @@ class InFlightAutoBatcher[T: SimState]:
                 front and sliced lazily by optimizer group. An iterator is consumed
                 lazily, one item at a time as batch room frees up.
             n_devices (int): Number of devices that share the groups, through
-                replicas of this batcher. A batch then stops admitting groups once it
-                holds ``1 / n_devices`` of the total memory scaler, so that every
-                device gets groups. Needs a list or batched state. Defaults to 1.
+                replicas of this batcher. A batch then holds about ``1 / n_devices``
+                of the total memory scaler, so that every device gets groups. Needs a
+                list or batched state. Defaults to 1.
 
         Raises:
             ValueError: If any individual state has a memory scaling metric greater
@@ -1002,7 +1002,7 @@ class InFlightAutoBatcher[T: SimState]:
                 )
             # fail before any work is done, not when the largest group's turn comes
             self._check_fits(max(self.memory_scalers))
-        # a device's share of the groups, which a batch may overshoot by one group
+        # a device's share of the groups, which a batch matches to the nearest group
         self._share = sum(self.memory_scalers) / n_devices if n_devices > 1 else math.inf
         self.iteration_count = [0] * len(self.memory_scalers)
 
@@ -1064,9 +1064,8 @@ class InFlightAutoBatcher[T: SimState]:
             while (pending := self._peek_group()) is not None:
                 group_id, scaler, group_state = pending
                 self._check_fits(scaler)
-                if (
-                    total_scaler + scaler > self.max_memory_scaler
-                    or total_scaler >= self._share
+                if total_scaler + scaler > self.max_memory_scaler or (
+                    total_scaler and total_scaler + scaler / 2 > self._share
                 ):
                     break
                 self._pending.popleft()
@@ -1092,12 +1091,15 @@ class InFlightAutoBatcher[T: SimState]:
             new_states = [state.to(self._device) for state in new_states]
         return new_states
 
-    def _replica(self, device: torch.device) -> "InFlightAutoBatcher[T] | None":
+    def _replica(
+        self, device: torch.device, n_devices: int = 1
+    ) -> "InFlightAutoBatcher[T] | None":
         """A batcher on ``device`` that admits groups from this batcher's pending ones.
 
         Replicas share the loaded state and the queue of pending groups, so each device
         takes groups as its own converge. Group indices stay those of the loaded
-        state, while each replica tracks its own batch and completed groups.
+        state, while each replica tracks its own batch and completed groups. The
+        pending groups are still to be shared among ``n_devices``, this one included.
 
         Returns:
             InFlightAutoBatcher | None: The replica with its first batch admitted, or
@@ -1105,6 +1107,8 @@ class InFlightAutoBatcher[T: SimState]:
         """
         replica = copy.copy(self)
         replica._device = device  # noqa: SLF001
+        pending = sum(scaler for _, scaler, _ in self._pending)
+        replica._share = pending / n_devices  # noqa: SLF001
         replica.current_scalers, replica.current_idx = [], []
         replica.completed_idx_og_order = []
         replica.iteration_count = [0] * len(self.memory_scalers)

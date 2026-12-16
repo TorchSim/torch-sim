@@ -21,7 +21,7 @@ from torch_sim.enhanced_sampling import (
     replica_ladder,
 )
 from torch_sim.models.lennard_jones import LennardJonesModel
-from torch_sim.neighbors import torch_nl_linked_cell
+from torch_sim.neighbors import torch_nl_linked_cell, torchsim_nl
 from torch_sim.recording import every, frames, in_memory, per_system, to_file
 from torch_sim.recording import quantities as qty
 from torch_sim.state import SimState
@@ -270,6 +270,39 @@ def test_optimize_matches_one_device(tmp_path: Path) -> None:
     assert_same_files(filenames[1], filenames[0], atol=1e-12)
 
 
+def test_optimize_resumes_like_one_device(tmp_path: Path) -> None:
+    """A run stopped by max_steps and its continuation on the same files equal one
+    device, also in the number of unconverged systems, and every replica gets systems
+    even if one could hold them all.
+    """
+    state = ar_state([(2, 2, 1), (2, 1, 1), (2, 2, 2)] * 2)
+    replicas = make_replicas()
+    results, filenames = [], []
+    for model, name in ((replicas[0], "one"), (replicas, "many")):
+        files = [tmp_path / f"{name}_{idx}.h5" for idx in range(state.n_systems)]
+        opt_state: SimState = state.clone()
+        for mode, max_steps in (("w", 5), ("a", 10)):
+            with pytest.warns(UserWarning, match=rf"6 of 6 systems .* \({max_steps}\)"):
+                opt_state = ts.optimize(
+                    opt_state,
+                    model,
+                    optimizer=ts.Optimizer.fire,
+                    max_steps=max_steps,
+                    convergence_fn=ts.generate_force_convergence_fn(1e-12),
+                    autobatcher=InFlightAutoBatcher(
+                        replicas[0], memory_scales_with="n_atoms", max_memory_scaler=1000
+                    ),
+                    trajectory=to_file(files, frames(every=2), mode=mode),
+                )
+        results.append(opt_state)
+        filenames.append(files)
+    assert all(replica.n_calls >= 10 for replica in replicas)
+    assert_same_states(results[1], results[0], atol=1e-12)
+    assert_same_files(filenames[1], filenames[0], atol=1e-12)
+    with TorchSimTrajectory(filenames[1][0]) as traj:
+        assert traj.get_steps("positions").tolist() == [0, 2, 4, 5, 6, 8, 10]
+
+
 def run_with_timeout(run: Callable[[], object], timeout: float = 120) -> BaseException:
     """Run ``run`` in a thread, failing the test if it hangs, and return its error."""
     errors: list[BaseException] = []
@@ -371,6 +404,7 @@ replica_cases: dict[str, tuple[Any, type[Exception] | None, str]] = {
     "outputs": ([lj(), lj(compute_stress=True)], ValueError, "compute_stress"),
     "type": ([lj(), BufferLJ(torch.ones(1))], ValueError, "all be LennardJonesModel"),
     "same_gpu": ([lj_on("cuda:0"), lj_on("cuda:0")], ValueError, "one replica only"),
+    "mps_first": ([lj_on("mps"), lj()], ValueError, "MPS replica can't come first"),
     "shared_weights": (
         [BufferLJ(shared_scale), BufferLJ(shared_scale)],
         ValueError,
@@ -439,6 +473,35 @@ def test_runners_reject_unsupported_multi_device_setups(runner: str) -> None:
             run(state, replicas, autobatcher=batcher, stop_when=lambda _state: True)
     with torch.device("cpu"), pytest.raises(RuntimeError, match="torch function modes"):
         run(state, replicas, autobatcher=batcher)
+
+
+def test_warm_up_precedes_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before any worker starts, the caller's thread runs each replica and the default
+    neighbor list, for periodic and open systems. Warp fails, and stays broken, when
+    threads load a kernel at once, which happens in some fresh processes only.
+    """
+    events: list[tuple[str, object]] = []
+
+    def neighbors(*args: Any) -> Any:
+        assert threading.current_thread() is threading.main_thread()
+        events.append(("neighbors", bool(args[2].all())))
+        return torchsim_nl(*args)
+
+    class Logged(LennardJonesModel):
+        def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+            assert threading.current_thread() is threading.main_thread()
+            events.append(("model", None))
+            return super().forward(state, **kwargs)
+
+    monkeypatch.setattr(multi_device, "torchsim_nl", neighbors)
+    multi_device.run_workers(
+        [Logged(), Logged()],
+        lambda _model, _record: events.append(("work", None)),
+        ar_state([(1, 1, 1)]),
+        None,
+    )
+    warm_up = [("model", None), ("neighbors", True), ("neighbors", False)]
+    assert events == [*warm_up, *warm_up, ("work", None), ("work", None)]
 
 
 def test_workers_compile_nothing() -> None:
