@@ -1,0 +1,226 @@
+"""Tests of the H5MD export and import against the file layout, not each other."""
+
+from pathlib import Path
+from typing import Any
+
+import h5py
+import numpy as np
+import pytest
+import torch
+
+from torch_sim.integrators import MDState
+from torch_sim.trajectory import TorchSimTrajectory
+from torch_sim.units import MetalUnits
+
+
+CELL = np.array([[3.0, 0.2, 0.3], [0, 4, 0.4], [0, 0, 5]])  # vectors as columns
+EV_TO_KJ_MOL = 96.48533
+
+
+def _write_run(path: Path, *, variable: bool) -> list[MDState]:
+    """Write states at steps 0, 10 and 20 and a property at steps 0 and 15."""
+    rng = np.random.default_rng(0)
+    states = [
+        MDState(
+            positions=torch.tensor(rng.random((2, 3))),
+            momenta=torch.tensor(rng.random((2, 3))),
+            forces=torch.tensor(rng.random((2, 3))),
+            energy=torch.zeros(1, dtype=torch.float64),
+            masses=torch.tensor([1.0, 16.0], dtype=torch.float64),
+            atomic_numbers=torch.tensor([1, 8]),
+            cell=torch.tensor(CELL * (1 + 0.1 * idx * variable))[None],
+            pbc=[True, False, True],
+        )
+        for idx in range(3)
+    ]
+    with TorchSimTrajectory(path, mode="w", coerce_to_float32=False) as traj:
+        traj.write_state(
+            [*states],
+            [0, 10, 20],
+            save_velocities=True,
+            save_forces=True,
+            variable_cell=variable,
+            variable_masses=variable,
+            variable_atomic_numbers=variable,
+        )
+        traj.write_arrays({"dipole": np.arange(6.0).reshape(2, 3)}, [0, 15])
+        traj.write_global_array("labels", np.arange(4))
+    return states
+
+
+@pytest.mark.parametrize("variable", [True, False])
+def test_write_and_read_h5md(tmp_path: Path, *, variable: bool) -> None:
+    """Exports follow the H5MD layout in their units and re-import without loss."""
+    states = _write_run(tmp_path / "run.h5", variable=variable)
+    with TorchSimTrajectory(tmp_path / "run.h5") as traj:
+        traj.write_h5md(tmp_path / "run.h5md", timestep=0.002, author="Ada")
+        arrays = {key: traj.get_array(key) for key in traj.array_registry}
+        steps = {key: traj.get_steps(key) for key in traj.array_registry}
+
+    with h5py.File(tmp_path / "run.h5md") as file:
+        assert file["h5md"].attrs["version"].tolist() == [1, 1]
+        assert file["h5md/author"].attrs["name"] == b"Ada"
+        particles = file["particles/all"]
+        boundary = particles["box"].attrs["boundary"].tolist()
+        assert boundary == [b"periodic", b"none", b"periodic"]
+        ps = float(MetalUnits.time)
+        for key, unit, expected in (
+            ("position", "Angstrom", [state.positions for state in states]),
+            ("velocity", "Angstrom ps-1", [state.velocities * ps for state in states]),
+            (
+                "force",
+                "kJ mol-1 Angstrom-1",
+                [state.forces * EV_TO_KJ_MOL for state in states],
+            ),
+            ("box/edges", "Angstrom", [state.cell[0].mT for state in states]),
+        ):
+            value = particles[key]["value"]
+            assert value.attrs["unit"] == unit  # a str, as MDAnalysis needs
+            # 96.48533 has 7 digits
+            np.testing.assert_allclose(value, torch.stack(expected), rtol=1e-7)
+            assert particles[key]["step"][:].tolist() == [0, 10, 20]
+            np.testing.assert_allclose(particles[key]["time"], [0, 0.02, 0.04])
+            assert particles[key]["time"].attrs["unit"] == "ps"
+        for axis in ("step", "time"):  # the standard wants hard links
+            assert particles["box/edges"][axis] == particles["position"][axis]
+        species = particles["species/value"][2] if variable else particles["species"][:]
+        assert species.tolist() == [1, 8]
+        np.testing.assert_allclose(file["observables/dipole/time"], [0, 0.03])
+        assert file["observables/labels"][:].tolist() == [0, 1, 2, 3]
+
+    if not variable:  # exports repeat a constant cell for every frame
+        arrays["cell"], steps["cell"] = arrays["cell"].repeat(3, 0), steps["positions"]
+    with TorchSimTrajectory.from_h5md(
+        tmp_path / "run.h5md", tmp_path / "imported.h5"
+    ) as imported:
+        assert imported.array_registry.keys() == arrays.keys()
+        for key, values in arrays.items():
+            np.testing.assert_array_equal(imported.get_steps(key), steps[key])
+            # velocities and forces are divided and multiplied once
+            rtol = 4e-16 if key in {"velocities", "forces"} else 0
+            np.testing.assert_allclose(imported.get_array(key), values, rtol=rtol, atol=0)
+        # an imported trajectory exports again
+        imported.write_h5md(tmp_path / "again.h5md", timestep=0.002)
+
+
+def _external_file(path: Path) -> None:
+    """H5MD as other programs may write it: other units, fixed intervals, a cuboid."""
+    with h5py.File(path, "w") as file:
+        file.create_group("h5md").attrs["version"] = [1, 1]
+        particles = file.create_group("particles/water")
+        box = particles.create_group("box")
+        box.attrs.update(dimension=3, boundary=["periodic", "periodic", "none"])
+        box["edges"] = [1.0, 1.25, 2.0]
+        box["edges"].attrs["unit"] = np.bytes_("nm")
+        position = particles.create_group("position")
+        position["value"] = np.array([[[0, 0, 0]], [[0.25, 0.5, 1]]], dtype=np.float32)
+        position["value"].attrs["unit"] = np.bytes_("nm")
+        position["step"] = 5
+        position["step"].attrs["offset"] = 10
+        velocity = particles.create_group("velocity")
+        velocity["value"], velocity["step"] = np.ones((3, 1, 3)), [10, 12, 15]
+        velocity["value"].attrs["unit"] = "nm ps-1"
+        particles["mass"], particles["species"] = [4.0], np.array([2], dtype=np.uint8)
+        particles["mass"].attrs["unit"] = "u"
+        file["observables/density"] = 0.4
+        energy = file.create_group("observables/water/energy")
+        energy["value"], energy["step"] = [1.0, 2.0], [10, 15]
+
+
+def test_read_external_h5md(tmp_path: Path) -> None:
+    """Files of other programs convert to native units, steps and cells."""
+    _external_file(tmp_path / "external.h5md")
+    with TorchSimTrajectory.from_h5md(
+        tmp_path / "external.h5md", tmp_path / "imported.h5"
+    ) as traj:
+        assert traj.get_steps("positions").tolist() == [10, 15]
+        assert traj.get_steps("velocities").tolist() == [10, 12, 15]
+        velocities = traj.get_array("velocities") * float(MetalUnits.time)
+        np.testing.assert_allclose(velocities, 10, rtol=1e-15)
+        assert traj.get_array("density").tolist() == [0.4]
+        assert traj.get_array("water_energy").tolist() == [1, 2]
+        state = traj.get_state(1, device=torch.device("cpu"))
+    assert state.positions.tolist() == [[2.5, 5, 10]]
+    assert state.cell[0].tolist() == np.diag([10, 12.5, 20]).tolist()
+    assert state.atomic_numbers.tolist() == [2]
+    assert state.pbc.tolist() == [[True, True, False]]
+
+
+def _replace(group: h5py.Group, key: str, value: Any) -> None:
+    """Overwrite a dataset, also with another shape or type, keeping its unit."""
+    attrs = dict(group[key].attrs)
+    del group[key]
+    group[key] = value
+    group[key].attrs.update(attrs)
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        (lambda group: group["position/value"].attrs.update(unit="mile"), "'mile'"),
+        (lambda group: group["velocity/value"].attrs.pop("unit"), "unit None"),
+        (lambda group: _replace(group, "velocity/step", [10, 15, 15]), "increasing"),
+        (lambda group: _replace(group, "velocity/step", [10, 15]), "one increasing"),
+        (lambda group: _replace(group, "velocity/value", np.ones((3, 2, 3))), "shape"),
+        (lambda group: group["box"].pop("edges"), "no edges"),
+        (lambda group: group.pop("position"), "no positions"),
+        (lambda group: group.create_dataset("id/value", data=[[0], [0]]), "order"),
+        (lambda group: group.parent.create_group("ions"), "one particle group"),
+        (
+            lambda group: group.file.create_dataset("observables/positions", data=1),
+            "clashes",
+        ),
+    ],
+)
+def test_invalid_h5md_leaves_no_file(tmp_path: Path, change: Any, match: str) -> None:
+    """Files that can't be converted faithfully raise and leave no partial output."""
+    _external_file(tmp_path / "external.h5md")
+    with h5py.File(tmp_path / "external.h5md", "a") as file:
+        change(file["particles/water"])
+    with pytest.raises(ValueError, match=match):
+        TorchSimTrajectory.from_h5md(tmp_path / "external.h5md", tmp_path / "new.h5")
+    assert not (tmp_path / "new.h5").is_file()
+
+
+def test_h5md_never_overwrites(tmp_path: Path) -> None:
+    """Invalid or repeated conversions keep existing files and leave no partial ones."""
+    _write_run(tmp_path / "run.h5", variable=True)
+    target = tmp_path / "out.h5md"
+    target.write_bytes(b"earlier run")
+    _external_file(tmp_path / "external.h5md")
+    with TorchSimTrajectory(tmp_path / "run.h5") as traj:
+        with pytest.raises(FileExistsError):
+            traj.write_h5md(target, timestep=0.002)
+        for timestep in (0, -1, float("nan")):
+            with pytest.raises(ValueError, match="positive and finite"):
+                traj.write_h5md(tmp_path / "new.h5md", timestep=timestep)
+    with pytest.raises(FileExistsError):
+        TorchSimTrajectory.from_h5md(tmp_path / "external.h5md", target)
+    assert target.read_bytes() == b"earlier run"
+    with TorchSimTrajectory(tmp_path / "empty.h5", mode="w") as traj:
+        traj.write_arrays({"energy": np.ones(1)}, 0)
+        with pytest.raises(ValueError, match="missing"):
+            traj.write_h5md(tmp_path / "new.h5md", timestep=0.002)
+    assert not (tmp_path / "new.h5md").is_file()
+
+
+def test_long_h5md(tmp_path: Path) -> None:
+    """Arrays above the 8 MiB chunk size keep the order of their frames and steps."""
+    values = np.arange(1_200_000.0)
+    with h5py.File(tmp_path / "long.h5md", "w") as file:
+        file.create_group("h5md").attrs["version"] = [1, 1]
+        particles = file.create_group("particles/all")
+        particles.create_group("box").attrs.update(dimension=3, boundary=["none"] * 3)
+        particles["position"] = np.zeros((1, 3))
+        particles["position"].attrs["unit"] = "Angstrom"
+        energy = file.create_group("observables/energy")
+        energy["value"], energy["step"] = values, 2
+    with TorchSimTrajectory.from_h5md(
+        tmp_path / "long.h5md", tmp_path / "long.h5"
+    ) as traj:
+        np.testing.assert_array_equal(traj.get_array("energy"), values)
+        np.testing.assert_array_equal(traj.get_steps("energy"), 2 * values)
+        traj.write_h5md(tmp_path / "again.h5md", timestep=0.5)
+    with h5py.File(tmp_path / "again.h5md") as file:
+        np.testing.assert_array_equal(file["observables/energy/value"], values)
+        np.testing.assert_array_equal(file["observables/energy/time"], values)

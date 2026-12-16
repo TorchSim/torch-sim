@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import pathlib
 from typing import TYPE_CHECKING, Any, Literal, Self
 
@@ -9,6 +10,7 @@ import h5py
 import numpy as np
 import torch
 
+from torch_sim import h5md
 from torch_sim.state import SimState
 
 
@@ -78,6 +80,13 @@ def _chunk_shape(frame_shape: tuple[int, ...], itemsize: int) -> tuple[int, ...]
     frame_bytes = math.prod(frame_shape) * itemsize
     chunk_frames = min(_MAX_CHUNK_FRAMES, max(1, _TARGET_CHUNK_BYTES // frame_bytes))
     return (chunk_frames, *frame_shape)
+
+
+def _new_file(filename: str | pathlib.Path) -> str | pathlib.Path:
+    """Check that a conversion doesn't overwrite an earlier file."""
+    if os.path.lexists(filename):
+        raise FileExistsError(f"{filename} already exists")
+    return filename
 
 
 class TorchSimTrajectory:  # noqa: PLR0904
@@ -696,6 +705,64 @@ class TorchSimTrajectory:  # noqa: PLR0904
             for frame in range(len(self)):
                 traj.write(self.get_atoms(frame))
         return Trajectory(filename, mode="r")
+
+    def write_h5md(
+        self, filename: str | pathlib.Path, *, timestep: float, author: str = "unknown"
+    ) -> None:
+        """Export to a new H5MD file, e.g. for analysis with MDAnalysis.
+
+        Positions, cells, velocities, forces, masses and atomic numbers go to the
+        particle group ``all``, in Å, ps, amu and kJ/(mol·Å). All other arrays become
+        observables with their own steps and without units.
+
+        Args:
+            filename (str | pathlib.Path): Path of the file, which must not exist yet
+            timestep (float): Duration of one step in ps
+            author (str): Name stored as the file's author
+
+        Raises:
+            FileExistsError: If the file exists
+            ValueError: If the trajectory holds no states
+        """
+        if not (math.isfinite(timestep) and timestep > 0):
+            raise ValueError(f"{timestep=} must be positive and finite")
+        with h5py.File(_new_file(filename), "x") as file:
+            try:
+                h5md.write_h5md(self, file, timestep=timestep, author=author)
+            except BaseException:
+                os.remove(filename)
+                raise
+
+    @classmethod
+    def from_h5md(
+        cls, filename: str | pathlib.Path, destination: str | pathlib.Path
+    ) -> Self:
+        """Import an H5MD file with one particle group into a new trajectory file.
+
+        Species must be atomic numbers, and states can only be read back if the file
+        has species and masses. Only steps are kept, not times.
+
+        Args:
+            filename (str | pathlib.Path): Path of the H5MD file
+            destination (str | pathlib.Path): Path of the trajectory file to create,
+                which must not exist yet
+
+        Returns:
+            TorchSimTrajectory: The new trajectory, opened for reading
+
+        Raises:
+            FileExistsError: If the destination exists
+            ValueError: If the file has several particle groups or unknown units
+        """
+        with h5py.File(filename, "r") as file:
+            destination = _new_file(destination)
+            try:
+                with cls(destination, mode="w", coerce_to_float32=False) as trajectory:
+                    h5md.read_h5md(file, trajectory)
+            except BaseException:
+                os.remove(destination)
+                raise
+        return cls(destination)
 
     def truncate_to_step(self, step: int) -> None:
         """Truncate the trajectory to a specified step.
