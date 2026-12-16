@@ -120,7 +120,7 @@ def _correlate(data1: torch.Tensor, data2: torch.Tensor | None = None) -> torch.
 def _normalize(acf: torch.Tensor, dim: int = -1) -> torch.Tensor:
     """Divide correlation functions along ``dim`` by their zero-lag value."""
     zero_lag = acf.narrow(dim, 0, 1)
-    return torch.where(zero_lag.abs() > 1e-10, acf / zero_lag, acf)
+    return acf / torch.where(zero_lag == 0, 1.0, zero_lag)
 
 
 class CorrelationCalculator[S]:
@@ -177,7 +177,8 @@ class CorrelationCalculator[S]:
                        properties from a SimState
             device: Device for tensor storage and computation
             normalize: Whether to divide autocorrelations by their zero-lag value and
-                cross-correlations by ``sqrt(C_aa(0) * C_bb(0))``
+                cross-correlations by ``sqrt(C_aa(0) * C_bb(0))``. If the
+                normalizer is zero, return the unnormalized correlation.
         """
         self.window_size = window_size
         self.properties = dict(properties)
@@ -243,8 +244,9 @@ class CorrelationCalculator[S]:
                 data2 = data2[-n_steps:].reshape(n_steps, -1).mean(dim=1)
                 ccf = _correlate(data1, data2)
                 if self.normalize:
-                    scale = (data1.square().mean() * data2.square().mean()).sqrt()
-                    ccf = ccf / scale if scale > 1e-10 else ccf
+                    # Take the square roots before multiplying to avoid underflow.
+                    scale = data1.square().mean().sqrt() * data2.square().mean().sqrt()
+                    ccf = ccf / torch.where(scale == 0, 1.0, scale)
                 ccfs[name1, name2] = ccf
         return ccfs
 
