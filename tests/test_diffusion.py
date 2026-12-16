@@ -26,8 +26,8 @@ def test_msd_from_trajectory(
     """MSDs of wrapped frames match a direct sum over the origins of unwrapped paths.
 
     Each step strains the wrapped positions x and the cell by a random A, as a barostat
-    does, and moves the atoms by v. The unwrapped path moves by (A - I) x + v. The slab
-    has no third lattice vector, as ASE builds them.
+    does, and moves the atoms by v. The unwrapped path moves by v only. The slab has no
+    third lattice vector, as ASE builds them.
     """
     monkeypatch.setattr(diffusion, "_ATOM_FRAMES_PER_CHUNK", 200)  # a few atoms
     n_atoms, max_lag = 10, 30
@@ -51,7 +51,7 @@ def test_msd_from_trajectory(
             noise = cell_noise * torch.randn(3, 3, generator=gen, dtype=DTYPE)
             strain = torch.eye(3, dtype=DTYPE) + noise
             moved = wrapped @ strain.T + velocities
-            path.append(path[-1] + moved - wrapped)
+            path.append(path[-1] + velocities)
             cell = strain @ cell
             images = torch.linalg.solve(cell, moved.T).floor().T * torch.tensor(pbc)
             wrapped = moved - images @ cell.T
