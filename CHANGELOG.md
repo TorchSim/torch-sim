@@ -50,6 +50,7 @@ This release removes the PyTables dependency and with it the critical vulnerabil
 * `detach_state_graph` also detaches extras and Nosé-Hoover chains, so finished systems no longer keep autograd graphs alive by @janosh in [#678](https://github.com/TorchSim/torch-sim/pull/678)
 * `FixAtoms` and `FixCom` on the same system both hold exactly, and swap Monte Carlo respects them by @janosh in [#677](https://github.com/TorchSim/torch-sim/pull/677)
 * `unwrap_positions` no longer moves atoms with the cell fluctuations of NPT runs by @janosh in [#675](https://github.com/TorchSim/torch-sim/pull/675)
+* Normalized correlations of small signals, such as shear stress in large cells, are no longer returned unnormalized by @yezhengli-Mr9 in [#681](https://github.com/TorchSim/torch-sim/pull/681)
 * Continuing an MD run with a second `integrate` call keeps the thermostat and barostat variables by @janosh in [#671](https://github.com/TorchSim/torch-sim/pull/671)
 * `swap_mc_step` updates forces and stress after accepted swaps by @janosh in [#671](https://github.com/TorchSim/torch-sim/pull/671)
 * Rejected swaps keep the previous model extras by @janosh in [#666](https://github.com/TorchSim/torch-sim/pull/666)
