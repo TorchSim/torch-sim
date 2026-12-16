@@ -54,16 +54,19 @@ def _vesin_nl(
     system_mapping = [torch.zeros(0, dtype=torch.long, device=device)]
     shifts_idx = [torch.zeros((0, 3), dtype=dtype, device=device)]
     offset = 0
-    for sys_idx in range(n_systems):
-        system_mask = system_idx == sys_idx
-        n_atoms_in_system = int(system_mask.sum().item())
+    # Vesin runs on CPU in float64
+    n_atoms_per_system = system_idx.bincount(minlength=n_systems).tolist()
+    points = wrapped.detach().cpu().to(torch.float64).split(n_atoms_per_system)
+    boxes = cell.detach().cpu().to(torch.float64)
+    periodic = pbc.detach().cpu().to(torch.bool)
+    for sys_idx, n_atoms_in_system in enumerate(n_atoms_per_system):
         if n_atoms_in_system == 0:
             continue
-        # Vesin runs on CPU in float64. vesin<0.6 returns numpy arrays, later tensors
+        # vesin<0.6 returns numpy arrays, later tensors
         i, j, S = neighbor_list.compute(
-            points=wrapped[system_mask].detach().cpu().to(torch.float64),
-            box=cell[sys_idx].detach().cpu().to(torch.float64),
-            periodic=pbc[sys_idx].detach().cpu().to(torch.bool),
+            points=points[sys_idx],
+            box=boxes[sys_idx],
+            periodic=periodic[sys_idx],
             quantities="ijS",
         )
         edge_idx = offset + torch.stack(

@@ -251,7 +251,7 @@ assert len(final_states) == state.n_systems  # all states were processed
 
 Both batchers can return the original indices of states, which is useful for
 tracking the progress of individual states. This is especially critical when
-using the `TrajectoryReporter`, because the files must be regularly updated.
+recording trajectories, as each system keeps its own output file.
 """
 
 # %% Initialize batcher
@@ -319,10 +319,11 @@ print(f"Relaxed {relaxed_state.n_systems} systems on {len(devices)} devices")
 """
 Each device runs its own thread, and PyTorch releases Python's global interpreter
 lock while it runs operations, so the devices work at the same time when the batches
-are large enough for the GPU work to outweigh the Python code driving it. Property
-calculators of a `TrajectoryReporter` must then be plain functions, since a stateful
-calculator would see the batches of all devices interleaved. To use several nodes,
-give each node its share of the systems, e.g. `state[rank::world_size]`.
+are large enough for the GPU work to outweigh the Python code driving it. A
+recording passed as `trajectory` works as on one device, with one file per system.
+Quantities declared `stateful` and `stop_when` need one fixed batch, so they run on a
+single model only. To use several nodes, give each node its share of the systems, e.g.
+`state[rank::world_size]`.
 
 ## Conclusion
 

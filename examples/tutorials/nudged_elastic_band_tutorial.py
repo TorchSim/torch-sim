@@ -46,8 +46,8 @@ across the cell boundary: `run_neb` interpolates with the minimum-image conventi
 the hop goes through the boundary instead of across the whole cell.
 
 Bands can shift as a whole in a periodic cell, so we fix the atom farthest from the
-hop to pin them. Constraints are TorchSim constraints such as `FixAtoms`, shared by
-both endpoints and copied to every image.
+hop to pin them. Constraints such as `FixAtoms` must match on both endpoints and are
+copied to every image.
 """
 
 

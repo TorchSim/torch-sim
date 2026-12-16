@@ -44,6 +44,7 @@ NPT_INTEGRATORS = [
     "npt_langevin_anisotropic",
     "npt_langevin_isotropic",
     "npt_nose_hoover_isotropic",
+    "npt_nose_hoover_triclinic",
     "npt_crescale_isotropic",
     "npt_crescale_triclinic",
 ]

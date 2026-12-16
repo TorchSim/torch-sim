@@ -19,7 +19,6 @@ References:
 """
 
 from collections.abc import Callable, Mapping
-from typing import Any
 
 import torch
 
@@ -121,7 +120,7 @@ def _correlate(data1: torch.Tensor, data2: torch.Tensor | None = None) -> torch.
 def _normalize(acf: torch.Tensor, dim: int = -1) -> torch.Tensor:
     """Divide correlation functions along ``dim`` by their zero-lag value."""
     zero_lag = acf.narrow(dim, 0, 1)
-    return torch.where(zero_lag.abs() > 1e-10, acf / zero_lag, acf)
+    return acf / torch.where(zero_lag == 0, 1.0, zero_lag)
 
 
 class CorrelationCalculator[S]:
@@ -178,7 +177,8 @@ class CorrelationCalculator[S]:
                        properties from a SimState
             device: Device for tensor storage and computation
             normalize: Whether to divide autocorrelations by their zero-lag value and
-                cross-correlations by ``sqrt(C_aa(0) * C_bb(0))``
+                cross-correlations by ``sqrt(C_aa(0) * C_bb(0))``. If the
+                normalizer is zero, return the unnormalized correlation.
         """
         self.window_size = window_size
         self.properties = dict(properties)
@@ -244,8 +244,9 @@ class CorrelationCalculator[S]:
                 data2 = data2[-n_steps:].reshape(n_steps, -1).mean(dim=1)
                 ccf = _correlate(data1, data2)
                 if self.normalize:
-                    scale = (data1.square().mean() * data2.square().mean()).sqrt()
-                    ccf = ccf / scale if scale > 1e-10 else ccf
+                    # Take the square roots before multiplying to avoid underflow.
+                    scale = data1.square().mean().sqrt() * data2.square().mean().sqrt()
+                    ccf = ccf / torch.where(scale == 0, 1.0, scale)
                 ccfs[name1, name2] = ccf
         return ccfs
 
@@ -302,12 +303,11 @@ class _WindowedAutoCorrelation:
         """Reduce a raw window autocorrelation to shape (n_systems, window_size)."""
         raise NotImplementedError
 
-    def __call__(self, state: MDState, _: Any = None) -> torch.Tensor:
+    def __call__(self, state: MDState) -> torch.Tensor:
         """Sample a state and fold every complete window into the average.
 
         Args:
             state: Current simulation state, possibly with several systems
-            _: Unused model argument (required property calculator interface)
 
         Returns:
             Number of completed correlation windows, repeated for each system
@@ -358,8 +358,9 @@ class VelocityAutoCorrelation(_WindowedAutoCorrelation):
     ``(n_systems, window_size)``, or ``(window_size,)`` if the state holds a
     single system.
 
-    Using ``VelocityAutoCorrelation`` with
-    :class:`~ts.trajectory.TrajectoryReporter`::
+    Sample ``VelocityAutoCorrelation`` on a uniform grid::
+
+        from torch_sim.recording import every, per_system, to_file
 
         # Create VACF calculator
         vacf_calc = VelocityAutoCorrelation(
@@ -368,12 +369,8 @@ class VelocityAutoCorrelation(_WindowedAutoCorrelation):
             use_running_average=True,
         )
 
-        # Set up trajectory reporter
-        reporter = TrajectoryReporter(
-            "simulation_vacf.h5",
-            state_frequency=100,
-            prop_calculators={10: {"vacf": vacf_calc}},
-        )
+        samples = every(10, per_system(vacf_calc, name="vacf", stateful=True))
+        trajectory = to_file("simulation_vacf.h5", samples)
     """
 
     def __init__(
@@ -445,8 +442,9 @@ class HeatFluxAutoCorrelation(_WindowedAutoCorrelation):
     potential plus kinetic energy, in eV Å per internal time unit and not divided by
     the volume, so the unnormalized HFACF is in (eV Å / time)^2.
 
-    Using ``HeatFluxAutoCorrelation`` with
-    :class:`~ts.trajectory.TrajectoryReporter`::
+    Sample ``HeatFluxAutoCorrelation`` on a uniform grid::
+
+        from torch_sim.recording import every, per_system, to_file
 
         # Create HFACF calculator
         hfacf_calc = HeatFluxAutoCorrelation(
@@ -456,12 +454,8 @@ class HeatFluxAutoCorrelation(_WindowedAutoCorrelation):
             model=model,
         )
 
-        # Set up trajectory reporter
-        reporter = TrajectoryReporter(
-            "simulation_hfacf.h5",
-            state_frequency=100,
-            prop_calculators={10: {"hfacf": hfacf_calc}},
-        )
+        samples = every(10, per_system(hfacf_calc, name="hfacf", stateful=True))
+        trajectory = to_file("simulation_hfacf.h5", samples)
     """
 
     def __init__(

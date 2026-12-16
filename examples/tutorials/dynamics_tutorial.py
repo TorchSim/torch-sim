@@ -206,9 +206,10 @@ print(f"Final temperature: {final_temp.item():.4f} K")
 ## MACE NPT Nosé-Hoover
 
 Constant-pressure dynamics lets the cell fluctuate, so the model must also compute
-stress. The isotropic Nosé-Hoover barostat scales the cell uniformly to reach the target
-pressure. We first equilibrate for a while, then keep stepping the same state and
-monitor temperature, pressure and cell lengths during the production run.
+stress. By default the Nosé-Hoover barostat scales the cell uniformly to reach the target
+pressure, while `cell_dof="triclinic"` lets its lengths and angles change independently.
+We first equilibrate for a while, then keep stepping the same state and monitor
+temperature, pressure and cell lengths during the production run.
 """
 
 # %%
@@ -229,20 +230,18 @@ dt = torch.tensor(0.001 * Units.time, device=device, dtype=dtype)  # 1 fs
 kT = torch.tensor(300 * Units.temperature, device=device, dtype=dtype)  # 300 K
 target_pressure = torch.tensor(0.0 * Units.pressure, device=device, dtype=dtype)
 
-state = ts.npt_nose_hoover_isotropic_init(
-    state=state, model=mace_model_stress, kT=kT, dt=dt
-)
+state = ts.npt_nose_hoover_init(state=state, model=mace_model_stress, kT=kT, dt=dt)
 
 for step in range(N_steps_npt):
     if step % 100 == 0:
         temp = state.calc_temperature()
-        invariant = ts.npt_nose_hoover_isotropic_invariant(
+        invariant = ts.npt_nose_hoover_invariant(
             state, kT=kT, external_pressure=target_pressure
         ).item()
         print(
             f"Step {step}: Temperature: {temp.item():.4f} K, Invariant: {invariant:.4f}"
         )
-    state = ts.npt_nose_hoover_isotropic_step(
+    state = ts.npt_nose_hoover_step(
         state, mace_model_stress, dt=dt, kT=kT, external_pressure=target_pressure
     )
 
@@ -251,19 +250,19 @@ for step in range(N_steps_npt):
 for step in range(N_steps_npt):
     if step % 100 == 0:
         temp = state.calc_temperature()
-        invariant = ts.npt_nose_hoover_isotropic_invariant(
+        invariant = ts.npt_nose_hoover_invariant(
             state, kT=kT, external_pressure=target_pressure
         ).item()
         pressure = to_gpa * ts.get_pressure(
             state.stress, kinetic_energy(state), state.volume
         )
-        xx, yy, zz = torch.diag(state.current_cell[0])
+        xx, yy, zz = torch.diag(state.cell[0])
         print(
             f"Step {step}: Temperature: {temp.item():.4f} K, Invariant: {invariant:.4f}, "
             f"Pressure: {pressure.item():.3f} GPa, "
             f"Cell: [{xx.item():.4f}, {yy.item():.4f}, {zz.item():.4f}]"
         )
-    state = ts.npt_nose_hoover_isotropic_step(
+    state = ts.npt_nose_hoover_step(
         state, mace_model_stress, dt=dt, kT=kT, external_pressure=target_pressure
     )
 
@@ -279,9 +278,7 @@ print(f"Final pressure: {final_pressure.item():.3f} GPa")
 ## Velocity Autocorrelation Function
 
 The velocity autocorrelation function (VACF) measures how long atoms remember their
-velocity; its Fourier transform is the vibrational density of states. The
-`VelocityAutoCorrelation` property calculator is passed to a `TrajectoryReporter`, which
-samples it every `correlation_dt` steps and averages over consecutive windows. We run
+velocity; its Fourier transform is the vibrational density of states. The recording schedule samples `VelocityAutoCorrelation` every `correlation_dt` steps and the calculator averages over consecutive windows. We run
 NVE dynamics of solid Argon in float64, with momenta initialized at 50 K. As in the first
 section, the atoms start on their lattice sites, so the temperature settles at roughly
 half of that (near 30 K), and the Lennard-Jones cutoff sits between two neighbor shells.
@@ -322,20 +319,19 @@ vacf_calc = VelocityAutoCorrelation(
     use_running_average=True,
     normalize=True,
 )
-reporter = ts.TrajectoryReporter(
-    "vacf_example.h5",
-    state_frequency=100,
-    prop_calculators={correlation_dt: {"vacf": vacf_calc}},
-)
+from torch_sim.recording import every, frames, per_system, to_file
 
+
+samples = every(correlation_dt, per_system(vacf_calc, name="vacf", stateful=True))
 num_steps = 100 if SMOKE_TEST else 15_000
-for step in range(num_steps):
-    state = ts.nve_step(state=state, model=vacf_lj_model, dt=dt)
-    reporter.report(state, step)
-    if step % 1000 == 0 and not SMOKE_TEST:
-        total_energy = state.energy + kinetic_energy(state)
-        print(f"Step {step}: Total energy: {total_energy.item():.4f} eV")
-reporter.close()
+with to_file("vacf_example.h5", frames(every=100), samples).open() as record:
+    for step in range(num_steps):
+        state = ts.nve_step(state=state, model=vacf_lj_model, dt=dt)
+        record(state, step)
+        if step % 1000 == 0 and not SMOKE_TEST:
+            total_energy = state.energy + kinetic_energy(state)
+            print(f"Step {step}: Total energy: {total_energy.item():.4f} eV")
+
 
 # %% [markdown]
 """
@@ -357,5 +353,70 @@ plt.ylabel("VACF (normalized)", fontsize=12)
 plt.title(f"VACF of Argon initialized at {temperature} K", fontsize=14)
 plt.axhline(y=0, color="k", linestyle="--", alpha=0.3)
 plt.grid(visible=True, alpha=0.3)
+plt.tight_layout()
+plt.show()
+
+# %% [markdown]
+"""
+## Structure and Diffusion of Liquid Argon
+
+Melt argon at liquid density and 150 K, then save a frame every 10 steps of an NVE run, as a thermostat's friction would slow diffusion. `include_final=False` keeps the frames equally spaced, which the mean squared displacement (MSD) needs.
+"""
+
+# %%
+from torch_sim.properties.diffusion import msd_from_trajectory
+from torch_sim.properties.structure import (
+    radial_distribution_function,
+    static_structure_factor,
+)
+
+
+liquid = ts.io.atoms_to_state(
+    bulk("Ar", "fcc", a=5.8, cubic=True).repeat(3), device=device, dtype=vacf_dtype
+)
+save_frames = to_file("liquid_ar.h5", frames(every=10, include_final=False))
+for integrator, n_steps, trajectory in (
+    (ts.Integrator.nvt_langevin, 2_500, None),
+    (ts.Integrator.nve, 5_000, save_frames),
+):
+    liquid = ts.integrate(
+        liquid,
+        vacf_lj_model,
+        integrator=integrator,
+        n_steps=100 if SMOKE_TEST else n_steps,
+        temperature=150,
+        timestep=0.004,  # ps
+        trajectory=trajectory,
+    )
+
+# %% [markdown]
+"""
+The radial distribution function g(r) and static structure factor S(q) treat each frame as one system of a batch, so averaging over systems averages over time. The diffusion coefficient is a sixth of the MSD's slope after the ballistic regime.
+"""
+
+# %%
+with ts.TorchSimTrajectory("liquid_ar.h5") as traj:
+    n_frames = len(traj)
+    max_lag = min(100, n_frames - 1)
+    msd = msd_from_trajectory(traj, max_lag=max_lag).mean(dim=0)  # over atoms
+    states = [traj.get_state(idx, device=device) for idx in range(n_frames)]
+batch = ts.concatenate_states(states)
+rdf = radial_distribution_function(batch, r_max=8, n_bins=80)
+sq = static_structure_factor(batch, q_max=4, n_bins=40)
+
+times = 10 * 0.004 * np.arange(max_lag + 1)  # ps
+fit = slice(max_lag // 2, None)
+diffusion = np.polyfit(times[fit], msd[fit], 1)[0] / 6
+print(f"First peak of g(r) at {rdf.r[rdf.g.mean(dim=0).argmax()]:.2f} Å")
+print(f"Diffusion coefficient: {diffusion * 1e-4:.2e} cm²/s")
+
+fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+for ax, x, y, labels in (
+    (axes[0], rdf.r.cpu(), rdf.g.mean(dim=0).cpu(), ("r (Å)", "g(r)")),
+    (axes[1], sq.q.cpu(), sq.s.mean(dim=0).cpu(), ("q (1/Å)", "S(q)")),
+    (axes[2], times, msd, ("t (ps)", "MSD (Å²)")),
+):
+    ax.plot(x, y)
+    ax.set(xlabel=labels[0], ylabel=labels[1])
 plt.tight_layout()
 plt.show()

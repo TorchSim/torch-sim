@@ -112,6 +112,10 @@ class SystemExtras(StrEnum):
     RMSD_BIAS_DEPOSITED = "rmsd_bias_deposited"
     LOXODYNAMICS_WALL_ENERGY = "loxodynamics_wall_energy"
     LOXODYNAMICS_CV = "loxodynamics_cv"
+    REPLICA_WALKER = "replica_walker"
+    REPLICA_STEP = "replica_step"
+    REPLICA_ATTEMPTS = "replica_exchange_attempts"
+    REPLICA_ACCEPTS = "replica_exchange_accepts"
 
 
 class BravaisType(StrEnum):

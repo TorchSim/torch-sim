@@ -250,6 +250,7 @@ class SimState:
     _system_extras: dict[str, torch.Tensor] = field(default_factory=dict)
     _atom_extras: dict[str, torch.Tensor] = field(default_factory=dict)
     _rng: PRNGLike = field(default=None, repr=False)
+    _model_output_keys: frozenset[str] = field(default=frozenset(), repr=False)
 
     if TYPE_CHECKING:
 
@@ -263,7 +264,7 @@ class SimState:
             pbc: torch.Tensor | list[bool] | bool,
             system_idx: torch.Tensor | None = None,
             group_idx: torch.Tensor | None = None,
-            _constraints: list[Constraint] | None = None,
+            _constraints: list[Constraint] = ...,
             _rng: PRNGLike = None,
             **kwargs: Any,
         ) -> None: ...
@@ -276,7 +277,7 @@ class SimState:
     }
     _system_attributes: ClassVar[set[str]] = {"cell", "pbc", "group_idx"}
     _group_attributes: ClassVar[set[str]] = set()
-    _global_attributes: ClassVar[set[str]] = {"_rng"}
+    _global_attributes: ClassVar[set[str]] = {"_rng", "_model_output_keys"}
     # per-system and per-group settings whose writes __setattr__ checks
     _sized_attributes: ClassVar[dict[str, str]] = {}
 
@@ -426,8 +427,8 @@ class SimState:
             n_groups = _validate_group_idx(self.group_idx, n_systems)
         object.__setattr__(self, "_n_groups", n_groups)
 
-        if self.constraints:
-            validate_constraints(self.constraints, state=self)
+        if self._constraints:
+            self.constraints = self._constraints
 
         ts.transforms.check_pbc_shape(self.pbc, n_systems)
 
@@ -453,6 +454,11 @@ class SimState:
                     raise ValueError(
                         f"{kind} extra '{key}' leading dim must be "
                         f"{size_name}={size}, got shape {tuple(val.shape)}"
+                    )
+                if val.device != self.device:
+                    raise ValueError(
+                        f"{kind} extra '{key}' is on {val.device}, "
+                        f"but the state is on {self.device}"
                     )
 
     def _check_group_attributes(self, n_groups: int) -> None:
@@ -517,6 +523,27 @@ class SimState:
         """Check if an extras key exists."""
         return key in self._system_extras or key in self._atom_extras
 
+    @property
+    def model_outputs(self) -> dict[str, torch.Tensor]:
+        """Per-atom and per-system predictions retained from the latest evaluation.
+
+        Input extras and predictions from earlier calls are excluded. Values share
+        storage with the state. Optimizers retain the original forces before
+        projection, and constant-volume MD can report stress without using it.
+        """
+        outputs = {}
+        for key in self._model_output_keys:
+            if key in _CANONICAL_MODEL_KEYS:
+                # The raw prediction can differ from the field used for stepping.
+                value = self.__dict__.get(f"_model_{key}")
+                if value is None:
+                    value = self.__dict__.get(key)
+            else:
+                value = self._atom_extras.get(key, self._system_extras.get(key))
+            if value is not None:
+                outputs[key] = value
+        return outputs
+
     def store_model_extras(self, model_output: dict[str, torch.Tensor]) -> None:
         """Store non-canonical model outputs into state extras (in-place).
 
@@ -533,15 +560,23 @@ class SimState:
         Args:
             model_output: Full dict returned by ``model.forward()``.
         """
+        keys = set()
         for key, val in model_output.items():
-            if key in _CANONICAL_MODEL_KEYS:
-                continue
             if not isinstance(val, torch.Tensor) or val.ndim == 0:
                 continue
+            if key in _CANONICAL_MODEL_KEYS:
+                keys.add(key)
+                continue
             if _is_atom_extra(key, val.shape[0], self.n_atoms, self.n_systems):
+                self._system_extras.pop(key, None)
                 self._atom_extras[key] = val
             elif val.shape[0] == self.n_systems:
+                self._atom_extras.pop(key, None)
                 self._system_extras[key] = val
+            else:
+                continue
+            keys.add(key)
+        self._model_output_keys = frozenset(keys)
 
     @property
     def wrap_positions(self) -> torch.Tensor:
@@ -641,13 +676,18 @@ class SimState:
 
     @property
     def constraints(self) -> list[Constraint]:
-        """The constraints applied to the state, validated on assignment."""
+        """The constraints applied to the state.
+
+        Change them by assignment, not in place: it validates them and stores copies
+        on the state's device and dtype.
+        """
         return self._constraints
 
     @constraints.setter
     def constraints(self, constraints: list[Constraint] | Constraint) -> None:
         if isinstance(constraints, Constraint):
             constraints = [constraints]
+        constraints = [con.to(self.device, self.dtype) for con in constraints]
         validate_constraints(constraints, state=self)
         self._constraints = constraints
 
@@ -696,14 +736,26 @@ class SimState:
         # Every system has at least one atom, so only constraints can remove all of
         # its degrees of freedom. Skipping the check otherwise avoids a host sync.
         if self.constraints and (dof_per_system <= 0).any():
-            raise ValueError("Degrees of freedom cannot be zero or negative")
+            stuck = (dof_per_system <= 0).nonzero().flatten().tolist()
+            raise ValueError(
+                "Degrees of freedom cannot be zero or negative, but constraints remove "
+                f"all of them in systems {stuck}"
+            )
         return dof_per_system
 
     @staticmethod
     def _clone_attr(value: object) -> object:
-        """Clone one attribute value, preserving RNG generator state."""
+        """Clone one attribute value, preserving RNG generator state.
+
+        Tensors are cloned rather than deep-copied, also inside extras and dataclasses:
+        a deep copy of a view, as ``split`` returns, copies the memory of all systems.
+        """
         if isinstance(value, torch.Tensor):
             return value.clone()
+        if isinstance(value, dict):
+            return {key: SimState._clone_attr(val) for key, val in value.items()}
+        if is_dataclass(value):
+            return _map_tensor_fields(value, torch.clone)
         if isinstance(value, torch.Generator):
             cloned_generator = torch.Generator(device=value.device)
             cloned_generator.set_state(value.get_state())
@@ -907,11 +959,12 @@ class SimState:
         for scope in SCOPE_SETS.values():
             merged = set().union(*(vars(base).get(scope, ()) for base in cls.__mro__))
             setattr(cls, scope, merged)
+        # Settings only: private caches such as MDState._model_stress may become None
         cls._sized_attributes = {
             name: scope
             for scope in ("per-system", "per-group")
             for name in getattr(cls, SCOPE_SETS[scope])
-            if name not in {"cell", "pbc", "group_idx"}
+            if name not in {"cell", "pbc", "group_idx"} and not name.startswith("_")
         }
         cls._assert_no_tensor_attributes_can_be_none()
         cls._assert_all_attributes_have_defined_scope()
@@ -1042,7 +1095,7 @@ def _normalize_system_indices(
                     f"got {tuple(system_indices.shape)}"
                 )
             return system_indices.to(device=device).nonzero().flatten()
-        system_indices = system_indices.reshape(-1)
+        system_indices = system_indices.reshape(-1).to(device)
         # checked here since indexing would silently wrap a still-negative index
         if ((system_indices < -n_systems) | (system_indices >= n_systems)).any():
             raise IndexError(
@@ -1078,14 +1131,11 @@ def _state_to_device[T: SimState](
         else:
             attrs[attr_name] = _map_tensor_fields(attr_value, move)
     attrs["atomic_numbers"] = attrs["atomic_numbers"].to(dtype=torch.int)
-    attrs["_constraints"] = [
-        con.to(device=device, dtype=dtype) for con in attrs["_constraints"]
-    ]
     return type(state)(**attrs)
 
 
 def detach_state_graph[T: SimState](state: T) -> T:
-    """Detach any autograd-graph-carrying tensors on a state, in place.
+    """Detach any autograd-graph-carrying tensors and extras on a state, in place.
 
     Some models return graph-carrying outputs - notably UMA, whose ``energy``
     keeps ``requires_grad=True`` even though its forces are already detached.
@@ -1104,10 +1154,13 @@ def detach_state_graph[T: SimState](state: T) -> T:
     Returns:
         SimState: The same state instance, with grad-carrying tensors detached.
     """
-    for attr_name, attr_value in state.attributes.items():
-        if torch.is_tensor(attr_value) and attr_value.requires_grad:
-            # Only the graph changes, including for settings fixed at initialization.
-            vars(state)[attr_name] = attr_value.detach()
+    # vars() since only the graph changes, also for settings fixed at initialization
+    for tensors in (vars(state), state.atom_extras, state.system_extras):
+        for name, value in tensors.items():
+            if isinstance(value, torch.Tensor) and value.requires_grad:
+                tensors[name] = value.detach()
+            elif is_dataclass(value):  # e.g. a NoseHooverChain
+                tensors[name] = _map_tensor_fields(value, torch.detach)
     return state
 
 
@@ -1317,11 +1370,7 @@ def _split_state[T: SimState](
     split_atom_extras = {
         key: torch.split(val, output_atom_sizes) for key, val in state.atom_extras.items()
     }
-    system_atom_offsets = (
-        [0, *itertools.accumulate(n_atoms_per_system.tolist())]
-        if state.constraints
-        else []
-    )
+    system_constraints = _split_constraints(state)
 
     states: list[T] = []
     for out_idx, (start, stop) in enumerate(itertools.pairwise(system_offsets)):
@@ -1335,11 +1384,9 @@ def _split_state[T: SimState](
             "_atom_extras": {
                 key: values[out_idx] for key, values in split_atom_extras.items()
             },
-            "_constraints": _split_constraints(
-                state, range(start, stop), system_atom_offsets
-            )
-            if state.constraints
-            else [],
+            "_constraints": _join_constraints(
+                system_constraints[start:stop], n_atoms_per_system[start:stop]
+            ),
         }
         states.append(type(state)(**attrs))
 
@@ -1354,7 +1401,11 @@ def _select_systems[T: SimState](state: T, system_mask: torch.Tensor) -> T:
 
 
 def _slice_system_range[T: SimState](
-    state: T, start: int, stop: int, system_atom_offsets: Sequence[int]
+    state: T,
+    start: int,
+    stop: int,
+    system_atom_offsets: Sequence[int],
+    system_constraints: Sequence[list[Constraint]],
 ) -> T:
     """Copy the consecutive systems ``start`` to ``stop - 1`` of a state.
 
@@ -1366,6 +1417,8 @@ def _slice_system_range[T: SimState](
         stop (int): System after the last one of the slice.
         system_atom_offsets (Sequence[int]): First atom of every system of
             ``state``, followed by ``n_atoms``.
+        system_constraints (Sequence[list[Constraint]]): Constraints of every system
+            of ``state``, from ``_split_constraints``.
 
     Returns:
         SimState: The systems as a new state, with groups numbered from 0.
@@ -1395,42 +1448,31 @@ def _slice_system_range[T: SimState](
     attrs["_atom_extras"] = {
         key: take(val, atom_start, atom_stop) for key, val in state.atom_extras.items()
     }
-    attrs["_constraints"] = (
-        _split_constraints(state, range(start, stop), system_atom_offsets)
-        if state.constraints
-        else []
+    n_atoms = torch.tensor(system_atom_offsets[start : stop + 1], device=state.device)
+    attrs["_constraints"] = _join_constraints(
+        system_constraints[start:stop], n_atoms.diff()
     )
     return type(state)(**attrs)
 
 
-def _split_constraints(
-    state: SimState, systems: range, system_atom_offsets: Sequence[int]
+def _split_constraints(state: SimState) -> list[list[Constraint]]:
+    """The constraints of every system, with indices relative to the system."""
+    per_constraint = [con.split(state.n_atoms_per_system) for con in state.constraints]
+    return [
+        [sub for split in per_constraint if (sub := split[sys_idx]) is not None]
+        for sys_idx in range(state.n_systems)
+    ]
+
+
+def _join_constraints(
+    system_constraints: Sequence[list[Constraint]], n_atoms_per_system: torch.Tensor
 ) -> list[Constraint]:
-    """Select the constraints of consecutive systems, relative to their first atom."""
-    per_system_constraints = []
-    for sys_idx in systems:
-        atom_idx = torch.arange(
-            system_atom_offsets[sys_idx],
-            system_atom_offsets[sys_idx + 1],
-            device=state.device,
-        )
-        per_system_constraints.append(
-            [
-                sub
-                for constraint in state.constraints
-                if (sub := constraint.select_sub_constraint(atom_idx, sys_idx))
-                is not None
-            ]
-        )
-    if len(per_system_constraints) == 1:
-        return per_system_constraints[0]
-    # Merge the systems' constraints into one frame, as concatenate_states does
-    n_atoms = [system_atom_offsets[idx + 1] - system_atom_offsets[idx] for idx in systems]
-    return merge_constraints(
-        per_system_constraints,
-        torch.tensor(n_atoms, device=state.device),
-        torch.ones(len(systems), device=state.device, dtype=torch.int64),
-    )
+    """Merge the constraints of consecutive systems, as concatenate_states does."""
+    if len(system_constraints) == 1:
+        return system_constraints[0]
+    if not any(system_constraints):
+        return []
+    return merge_constraints(system_constraints, n_atoms_per_system)
 
 
 def _pop_states[T: SimState](state: T, pop_indices: torch.Tensor) -> tuple[T, list[T]]:
@@ -1519,6 +1561,9 @@ def _pad_optimizer_tensors(
 
 def _shared_setting(attr_name: str, values: Sequence[Any]) -> Any:
     """The setting all states to concatenate share, raising if they disagree on it."""
+    if attr_name == "_model_output_keys":
+        # A prediction is reportable only when every system has a current value.
+        return values[0].intersection(*values[1:])
     for value in values[1:]:
         same = (
             torch.equal(value, values[0])
@@ -1614,6 +1659,8 @@ def concatenate_states[T: SimState](  # noqa: C901
     has_cell_dofs = "cell_positions" in getattr(first_state, SCOPE_SETS["per-system"])
 
     for prop, tensors in per_system_tensors.items():
+        if prop == "_model_stress" and any(value is None for value in tensors):
+            continue  # optional stress cache, absent when any model omitted stress
         if isinstance(tensors[0], torch.Tensor):
             if prop in padded_attrs:
                 padded = _pad_optimizer_tensors(tensors, has_cell_dofs=has_cell_dofs)

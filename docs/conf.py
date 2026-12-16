@@ -70,7 +70,6 @@ autodoc_mock_imports = [
     "metatomic_torchsim",
     "nequip",
     "nequix",
-    "orb_models",
     "sevenn",
 ]
 

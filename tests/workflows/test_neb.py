@@ -17,9 +17,10 @@ from ase.optimize import FIRE
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
-from torch_sim.constraints import Constraint, FixAtoms
+from torch_sim.constraints import Constraint, FixAtoms, FixCom
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.recording import frames, to_file
 from torch_sim.workflows.neb import interpolate_path, neb_forces, run_neb
 
 
@@ -209,6 +210,14 @@ def test_interpolate_path_rejects_invalid_endpoints(
     with pytest.raises(ValueError, match=match):
         # non-int n_images on purpose
         interpolate_path(fixed_pair(), final, n_images=n_images)  # ty: ignore[invalid-argument-type]
+
+
+def test_interpolate_path_rejects_fix_com_on_different_systems() -> None:
+    """FixCom must hold the same bands at both endpoints."""
+    initial, final = endpoints(10, 10)
+    initial.constraints, final.constraints = FixCom([0]), FixCom([1])
+    with pytest.raises(ValueError, match="same atoms and systems"):
+        interpolate_path(initial, final, n_images=1)
 
 
 def test_interpolate_path_accepts_equivalent_fixed_atoms() -> None:
@@ -412,23 +421,14 @@ def test_run_neb_matches_ase_for_a_periodic_vacancy_hop(
     start, end = start[1:], end[1:]
     end.wrap()
     fixed = [idx for idx in range(len(start)) if idx != hopper - 1][:3]
-    initial, final = (ts.initialize_state(atoms, DEVICE, DTYPE) for atoms in (start, end))
-    for state in (initial, final):
-        state.constraints = [FixAtoms(atom_idx=torch.tensor(fixed, device=DEVICE))]
+    for atoms in (start, end):
+        atoms.set_constraint(ASEFixAtoms(fixed))
     n_images, fmax, steps = 3, 0.01, 60
 
     result = run_neb(
-        initial,
-        final,
-        lj_model,
-        n_images=n_images,
-        climb=True,
-        fmax=fmax,
-        max_steps=steps,
+        start, end, lj_model, n_images=n_images, climb=True, fmax=fmax, max_steps=steps
     )
 
-    for atoms in (start, end):
-        atoms.set_constraint(ASEFixAtoms(fixed))
     expected = ase_neb_positions(start, end, lj_model, n_images, fmax=fmax, steps=steps)
     # run_neb unwraps the final endpoint to the periodic image closest to the initial
     displacement = result.positions.cpu().numpy() - expected
@@ -617,7 +617,7 @@ def test_run_neb_reports_every_image(tmp_path: Path) -> None:
             DoubleWellModel(),
             n_images=3,
             max_steps=4,
-            trajectory_reporter={"filenames": filenames, "state_frequency": 1},
+            trajectory=to_file(filenames, frames(every=1)),
         )
 
     for filename in filenames:
@@ -631,12 +631,6 @@ def forceless_model() -> DoubleWellModel:
     return model
 
 
-def constrained_atoms() -> list[Atoms]:
-    atoms = endpoints(10)[0].to_atoms()
-    atoms[0].set_constraint(ASEFixAtoms([0]))
-    return atoms
-
-
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [
@@ -644,7 +638,6 @@ def constrained_atoms() -> list[Atoms]:
         ({"cell_filter": ts.CellFilter.frechet}, "cell filters"),
         ({"convergence_fn": lambda *_: None}, "set fmax instead"),
         ({"model": forceless_model()}, "model that computes forces"),
-        ({"initial": constrained_atoms()}, "constraints are dropped"),
         ({"spring_constant": -1.0}, "spring_constant must be finite"),
         ({"spring_constant": float("nan")}, "spring_constant must be finite"),
         ({"fmax": 0.0}, "fmax must be finite and positive"),
@@ -653,8 +646,8 @@ def constrained_atoms() -> list[Atoms]:
     ],
 )
 def test_run_neb_rejects_unsupported_settings(kwargs: dict, match: str) -> None:
-    """Quasi-Newton optimizers, cell filters, custom convergence, models without
-    forces and ASE constraints fail fast."""
+    """Quasi-Newton optimizers, cell filters, custom convergence and models without
+    forces fail fast."""
     initial, final = endpoints(10)
     defaults: dict[str, Any] = {"initial": initial, "final": final}
     defaults["model"] = DoubleWellModel()

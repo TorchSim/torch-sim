@@ -77,7 +77,9 @@ jobs:
           rm docs/tutorials/*.traj*
 
       - name: Generate package treemap
-        run: uv run docs/_static/draw_pkg_treemap.py
+        run: |
+          uv run --isolated --no-project --with-requirements docs/_static/draw_pkg_treemap.py playwright install --only-shell chromium
+          uv run docs/_static/draw_pkg_treemap.py
 
       - name: Build
         run: sphinx-build -j auto docs docs_build

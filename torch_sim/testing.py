@@ -511,7 +511,7 @@ def assert_model_calculator_consistency(
     model_results = model(sim_state)
 
     calc_forces = torch.tensor(
-        atoms.get_forces(),
+        atoms.get_forces(apply_constraint=False),
         device=sim_state.positions.device,
         dtype=model_results["forces"].dtype,
     )
@@ -531,7 +531,7 @@ def assert_model_calculator_consistency(
 
     if "stress" in model_results:
         calc_stress = torch.tensor(
-            atoms.get_stress(),
+            atoms.get_stress(apply_constraint=False),
             device=sim_state.positions.device,
             dtype=model_results["stress"].dtype,
         ).unsqueeze(0)

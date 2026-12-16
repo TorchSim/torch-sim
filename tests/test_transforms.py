@@ -863,7 +863,7 @@ def test_unwrap_positions(
     request: pytest.FixtureRequest,
     lj_model: LennardJonesModel,
 ) -> None:
-    """unwrap_positions recovers MD trajectories with a fixed (NVT) or varying cell."""
+    """unwrap_positions recovers MD paths, without NPT cell-scaling artifacts."""
     sim_state = request.getfixturevalue(sim_state_name)
     dt = torch.tensor(0.001, dtype=DTYPE) * MetalUnits.time
     kT = torch.tensor(300, dtype=DTYPE) * MetalUnits.temperature
@@ -894,14 +894,48 @@ def test_unwrap_positions(
         ]
     )
     unwrap_cells = torch.stack(cells) if variable_cell else state.cell
-    unwrapped_positions = tst.unwrap_positions(
-        wrapped_positions, unwrap_cells, state.system_idx
-    )
-    reference = torch.stack(positions)
+    raw = torch.stack(positions)
     # atoms did cross cell boundaries, so unwrapping is not a no-op
-    assert (wrapped_positions - reference).abs().max() > 1
+    assert (wrapped_positions - raw).abs().max() > 1
+    # The barostat scales the never-wrapped positions, so an atom at fractional position s
+    # also moves by (h(t + 1) - h(t)) s, which is not a displacement.
+    atom_cells = torch.stack(cells)[:, state.system_idx]
+    frac = torch.linalg.solve(atom_cells, raw.unsqueeze(-1))
+    artifact = (atom_cells.diff(dim=0) @ frac[:-1]).squeeze(-1)
+    reference = torch.cat([raw[:1], raw[0] + (raw.diff(dim=0) - artifact).cumsum(0)])
+    assert variable_cell == ((reference - raw).abs().max() > 1e-6)
     # measured max error 7e-15, from summing 50 steps of positions up to 10 A
-    torch.testing.assert_close(unwrapped_positions, reference, rtol=0, atol=1e-12)
+    for path in (wrapped_positions, raw):
+        unwrapped = tst.unwrap_positions(path, unwrap_cells, state.system_idx)
+        torch.testing.assert_close(unwrapped, reference, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("pbc", [[True, True, True], [True, True, False]])
+@pytest.mark.parametrize("origin", [0.0, 0.125, 3.0])
+def test_unwrap_positions_npt_solid(origin: float, pbc: list[bool]) -> None:
+    """Atoms vibrating in a breathing cell don't diffuse, on cell faces or off them."""
+    n_frames, vibration = 2000, 0.08
+    generator = torch.Generator().manual_seed(0)
+    sites = torch.cartesian_prod(*[torch.arange(4, dtype=DTYPE) / 4] * 3) + origin
+    noise = torch.randn(n_frames, len(sites) * 3 + 1, generator=generator, dtype=DTYPE)
+    periodic = torch.tensor([pbc])
+    # triclinic, with lattice vectors as columns
+    cell = torch.tensor([[14, 3, 1], [0, 13, 2], [0, 0, 15]], dtype=DTYPE)
+    cells = cell * torch.where(periodic, 1 + 0.003 * noise[:, :1], 1)[:, None]
+    displacements = vibration * noise[:, 1:].reshape(n_frames, -1, 3)
+    stored = (cells[:, None] @ sites.unsqueeze(-1)).squeeze(-1) + displacements
+    system_idx = torch.zeros(len(sites), dtype=torch.long)
+    wrapped = torch.stack(
+        [
+            tst.pbc_wrap_batched(pos, cell[None], system_idx, periodic)
+            for pos, cell in zip(stored, cells, strict=True)
+        ]
+    )
+    for path in (stored, wrapped):
+        unwrapped = tst.unwrap_positions(path, cells[:, None], system_idx, pbc=periodic)
+        msd = (unwrapped[n_frames // 2 :] - unwrapped[: n_frames // 2]).square()
+        expected = 6 * vibration**2
+        assert msd.sum(-1).mean().item() == pytest.approx(expected, rel=0.02)
 
 
 def test_unwrap_positions_invalid_cell_shape() -> None:

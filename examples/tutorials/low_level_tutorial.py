@@ -218,9 +218,7 @@ for step in range(5 if SMOKE_TEST else 30):
 
 # %% [markdown]
 """
-If we wanted to report the temperature over time, we could use a `TrajectoryReporter`
-to save the array over time. This sort of functionality is automatically handled by the
-high-level `integrate` function.
+Use `every(10, qty.temperature)` from the [recording tutorial](./reporting_tutorial.ipynb) to record the temperature every ten steps in this loop or in `integrate`.
 
 ## Concluding remarks
 

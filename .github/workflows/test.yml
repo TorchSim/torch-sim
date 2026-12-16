@@ -88,13 +88,6 @@ jobs:
           - { python: '3.14', resolution: highest }
         # entries listed in select_jobs.py, narrowed to the models a PR touches
         model: ${{ fromJSON(needs.changes.outputs.models) }}
-        exclude:
-          - version: { python: '3.14', resolution: highest }
-            model: { name: orb, test_path: 'tests/models/test_orb.py' }
-          - version: { python: '3.14', resolution: highest }
-            model: { name: fairchem, test_path: 'tests/models/test_fairchem.py'}
-          - version: { python: '3.14', resolution: highest }
-            model: { name: nequip, test_path: 'tests/models/test_nequip_framework.py'}
     runs-on: ubuntu-latest
 
     steps:

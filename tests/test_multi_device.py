@@ -15,11 +15,17 @@ import torch_sim as ts
 from tests.conftest import DTYPE
 from torch_sim import multi_device
 from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
+from torch_sim.enhanced_sampling import (
+    exchange_acceptance,
+    parallel_tempering,
+    replica_ladder,
+)
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.neighbors import torch_nl_linked_cell
-from torch_sim.properties.correlations import VelocityAutoCorrelation
+from torch_sim.recording import every, frames, in_memory, per_system, to_file
+from torch_sim.recording import quantities as qty
 from torch_sim.state import SimState
-from torch_sim.trajectory import TorchSimTrajectory, TrajectoryReporter
+from torch_sim.trajectory import TorchSimTrajectory
 
 
 N_DEVICES = 3
@@ -114,15 +120,16 @@ def assert_same_states(state: SimState, expected: SimState, atol: float) -> None
 
 
 def test_integrate_matches_one_device(tmp_path: Path) -> None:
-    """Langevin MD over three replicas equals one device: per-system temperatures,
-    timesteps and gammas, random seeds and trajectory files follow their systems.
+    """Langevin MD over three replicas equals one device, also when it resumes from the
+    returned state and files: per-system temperatures, timesteps and gammas, random
+    seeds and trajectory files follow their systems.
     """
     # several systems per batch, batched and seeded as on a single device
     state = ar_state([(3, 2, 1), (2, 2, 2), (3, 3, 1), (2, 2, 2)] * 2)
     n_systems = state.n_systems
     kwargs: dict[str, Any] = {
         "integrator": ts.Integrator.nvt_langevin,
-        "n_steps": 6,
+        "n_steps": 3,
         "temperature": torch.linspace(100, 400, n_systems),
         "timestep": torch.linspace(0.001, 0.004, n_systems),
         "gamma": torch.linspace(5, 20, n_systems),
@@ -131,32 +138,21 @@ def test_integrate_matches_one_device(tmp_path: Path) -> None:
     results, filenames = [], []
     for model, name in ((replicas[0], "one"), (share_barrier(replicas), "many")):
         files = [tmp_path / f"{name}_{idx}.h5" for idx in range(n_systems)]
-        batcher = BinningAutoBatcher(
-            replicas[0], memory_scales_with="n_atoms", max_memory_scaler=72
-        )
-        reporter = TrajectoryReporter(
-            files,
-            state_frequency=2,
-            prop_calculators={
-                3: {
-                    "ke": lambda state: ts.calc_kinetic_energy(
-                        momenta=state.momenta,
-                        masses=state.masses,
-                        system_idx=state.system_idx,
-                    )
-                }
-            },
-        )
+        schedules = frames(every=2), every(3, qty.kinetic_energy, include_final=False)
+        md_state: SimState = state.clone()
         torch.manual_seed(0)
-        results.append(
-            ts.integrate(
-                state.clone(),
+        for mode in ("w", "a"):
+            batcher = BinningAutoBatcher(
+                replicas[0], memory_scales_with="n_atoms", max_memory_scaler=72
+            )
+            md_state = ts.integrate(
+                md_state,
                 model,
                 **kwargs,
                 autobatcher=batcher,
-                trajectory_reporter=reporter,
+                trajectory=to_file(files, *schedules, mode=mode),
             )
-        )
+        results.append(md_state)
         filenames.append(files)
     assert all(replica.n_calls > 1 for replica in replicas)
     assert_same_states(results[1], results[0], atol=0)
@@ -164,6 +160,50 @@ def test_integrate_matches_one_device(tmp_path: Path) -> None:
         results[1].rng.get_state(), results[0].rng.get_state(), rtol=0, atol=0
     )
     assert_same_files(filenames[1], filenames[0], atol=0)
+    with TorchSimTrajectory(filenames[1][0]) as traj:
+        assert traj.get_steps("positions").tolist() == [0, 2, 3, 4, 6]
+
+
+def test_parallel_tempering_matches_one_device() -> None:
+    """Ladders stay whole on the device they run on, so their exchanges, walkers and
+    in-memory samples equal those of one device.
+    """
+    ladders, temperatures = replica_ladder(
+        ar_state([(2, 2, 1), (3, 1, 1)] * 3), [20, 25, 31]
+    )
+    walker = per_system(lambda state: state.replica_walker, name="walker")
+    replicas = make_replicas()
+    results, samples = [], []
+    for model in (replicas[0], share_barrier(replicas)):
+        log = in_memory(every(1, walker, qty.potential_energy))
+        torch.manual_seed(0)
+        results.append(
+            ts.integrate(
+                ladders.clone(),
+                model,
+                integrator=parallel_tempering(
+                    ts.Integrator.nvt_langevin, exchange_interval=2
+                ),
+                n_steps=8,
+                temperature=temperatures,
+                timestep=0.002,
+                autobatcher=BinningAutoBatcher(
+                    replicas[0], memory_scales_with="n_atoms", max_memory_scaler=50
+                ),
+                trajectory=log,
+            )
+        )
+        samples.append(log.results)
+    assert all(replica.n_calls > 1 for replica in replicas)
+    assert exchange_acceptance(results[0]).nansum() > 0
+    assert_same_states(results[1], results[0], atol=0)
+    for key, value in results[0].system_extras.items():
+        torch.testing.assert_close(results[1].system_extras[key], value, rtol=0, atol=0)
+    for series, expected in zip(*reversed(samples), strict=True):
+        assert series.keys() == expected.keys() == {"walker", "potential_energy"}
+        for name, (steps, values) in expected.items():
+            assert series[name].steps.tolist() == steps.tolist() == list(range(9))
+            assert torch.equal(series[name].values, values)
 
 
 def test_static_matches_one_device(tmp_path: Path) -> None:
@@ -183,7 +223,7 @@ def test_static_matches_one_device(tmp_path: Path) -> None:
                 state.clone(),
                 model,
                 autobatcher=batcher,
-                trajectory_reporter={"filenames": files},
+                trajectory=to_file(files, every(1, qty.potential_energy, qty.max_force)),
             )
         )
         filenames.append(files)
@@ -220,7 +260,7 @@ def test_optimize_matches_one_device(tmp_path: Path) -> None:
                 max_step=max_step,
                 convergence_fn=ts.generate_force_convergence_fn(1e-3),
                 autobatcher=batcher,
-                trajectory_reporter={"filenames": files, "state_frequency": 5},
+                trajectory=to_file(files, frames(every=5)),
             )
         )
         filenames.append(files)
@@ -286,17 +326,15 @@ def test_device_failure_surfaces(runner: str, tmp_path: Path) -> None:
             ),
         ),
     }
-    reporter = TrajectoryReporter(
-        [tmp_path / f"{idx}.h5" for idx in range(state.n_systems)], state_frequency=1
-    )
-    error = run_with_timeout(
-        lambda: runs[runner](state, replicas, trajectory_reporter=reporter)
-    )
+    files = [tmp_path / f"{idx}.h5" for idx in range(state.n_systems)]
+    plan = to_file(files, frames(every=1))
+    error = run_with_timeout(lambda: runs[runner](state, replicas, trajectory=plan))
     assert isinstance(error, RuntimeError)
     assert str(error) == "device failure"
     if runner != "static":  # the others stopped long before running out of steps
         assert all(replica.n_calls < n_steps for replica in replicas)
-    assert not any(traj.is_open for traj in reporter.trajectories)
+    with plan.open():  # HDF5 refuses to truncate a file that is still open
+        pass
 
 
 class BufferLJ(LennardJonesModel):
@@ -356,23 +394,21 @@ def test_as_replicas_checks_replicas(
     device of its own (unless that device is the CPU).
     """
     if error is None:
-        assert (
-            multi_device.as_replicas(models, autobatcher=True, trajectory_reporter=None)
-            == models
-        )
+        assert multi_device.as_replicas(models, autobatcher=True) == models
         return
     with pytest.raises(error, match=match):
-        multi_device.as_replicas(models, autobatcher=True, trajectory_reporter=None)
+        multi_device.as_replicas(models, autobatcher=True)
 
 
 @pytest.mark.parametrize("runner", ["integrate", "optimize", "static"])
 def test_runners_reject_unsupported_multi_device_setups(runner: str) -> None:
-    """Several replicas need an autobatcher and stateless property calculators, and
-    run without active torch function modes, which threads don't inherit.
+    """Several replicas need an autobatcher, which rules out stop_when and stateful
+    quantities, and run without active torch function modes, which threads don't
+    inherit.
     """
     state = ar_state([(1, 1, 1)] * 2)
     replicas = [lj(compute_stress=True), lj(compute_stress=True)]
-    run = {
+    runs: dict[str, Callable[..., object]] = {
         "integrate": functools.partial(
             ts.integrate,
             integrator=ts.Integrator.nve,
@@ -382,38 +418,27 @@ def test_runners_reject_unsupported_multi_device_setups(runner: str) -> None:
         ),
         "optimize": functools.partial(ts.optimize, optimizer=ts.Optimizer.fire),
         "static": ts.static,
-    }[runner]
+    }
+    run = runs[runner]
     batcher_cls = InFlightAutoBatcher if runner == "optimize" else BinningAutoBatcher
     batcher: Any = batcher_cls(
         replicas[0], memory_scales_with="n_atoms", max_memory_scaler=8
     )
     with pytest.raises(ValueError, match="need an autobatcher"):
         run(state, replicas, autobatcher=False)
-    vacf = VelocityAutoCorrelation(window_size=2, device=torch.device("cpu"))
-    reporter = {"filenames": None, "prop_calculators": {1: {"vacf": vacf}}}
-    with pytest.raises(ValueError, match="calculators must be plain functions"):
-        run(state, replicas, autobatcher=batcher, trajectory_reporter=reporter)
+    stateful = per_system(lambda state: state.energy, name="sum", stateful=True)
+    with pytest.raises(ValueError, match=r"(?i)stateful quantities"):
+        run(
+            state,
+            replicas,
+            autobatcher=batcher,
+            trajectory=in_memory(every(1, stateful)),
+        )
+    if runner == "integrate":
+        with pytest.raises(ValueError, match=r"stop_when requires .* a single model"):
+            run(state, replicas, autobatcher=batcher, stop_when=lambda _state: True)
     with torch.device("cpu"), pytest.raises(RuntimeError, match="torch function modes"):
         run(state, replicas, autobatcher=batcher)
-
-
-def test_check_calculators_unwraps_callable_objects() -> None:
-    """A stateful object taking only the state is caught behind the reporter's wrapper,
-    while plain functions and their partials pass.
-    """
-
-    class Counter:
-        def __call__(self, state: SimState) -> torch.Tensor:
-            return state.energy
-
-    def energy(state: SimState, scale: float) -> torch.Tensor:
-        return scale * state.energy
-
-    plain = {1: {"e": functools.partial(energy, scale=2.0), "f": lambda s: s.forces}}
-    multi_device.check_calculators(TrajectoryReporter(None, prop_calculators=plain))
-    reporter = TrajectoryReporter(None, prop_calculators={1: {"count": Counter()}})
-    with pytest.raises(ValueError, match="'count' is a Counter"):
-        multi_device.check_calculators(reporter)
 
 
 def test_workers_compile_nothing() -> None:
@@ -441,7 +466,7 @@ def test_workers_inherit_thread_local_modes(mode: Callable[[], Any]) -> None:
     thread-local.
     """
 
-    def modes(_model: object, _reporter: object) -> tuple[bool, bool, bool]:
+    def modes(_model: object, _record: None) -> tuple[bool, bool, bool]:
         return (
             torch.is_grad_enabled(),
             torch.is_inference_mode_enabled(),
@@ -455,7 +480,7 @@ def test_workers_inherit_thread_local_modes(mode: Callable[[], Any]) -> None:
     replicas = [Idle(), Idle()]
     with mode():
         expected = modes(None, None)
-        results = multi_device.run_workers(replicas, modes, ar_state([(1, 1, 1)]))
+        results = multi_device.run_workers(replicas, modes, ar_state([(1, 1, 1)]), None)
     assert results == [expected] * 2
 
 
@@ -574,7 +599,7 @@ def test_runners_on_real_devices_match_one_device(
             n_steps=4,
             timestep=torch.linspace(0.001, 0.004, n_systems),
             autobatcher=batcher(BinningAutoBatcher),
-            trajectory_reporter={"filenames": files, "state_frequency": 2},
+            trajectory=to_file(files, frames(every=2, velocities=True)),
         )
         relaxed = ts.optimize(
             state.clone(),

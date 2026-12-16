@@ -17,7 +17,7 @@ from typing import Any
 
 import torch
 
-from torch_sim.constraints import AtomConstraint, FixAtoms
+from torch_sim.constraints import FixAtoms
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import Optimizer, OptimState
@@ -74,14 +74,14 @@ def _validate_endpoints(initial: SimState, final: SimState) -> None:
     ]:
         raise ValueError("Initial and final states must have matching constraints.")
     for con_init, con_final in zip(initial.constraints, final.constraints, strict=True):
-        if (
-            isinstance(con_init, AtomConstraint)
-            and isinstance(con_final, AtomConstraint)
-            and not torch.equal(
-                con_init.atom_idx.sort().values, con_final.atom_idx.sort().values
-            )
-        ):
-            raise ValueError("Endpoint constraints must act on the same atoms.")
+        for index in ("atom_idx", "system_idx"):
+            if hasattr(con_init, index) and not torch.equal(
+                getattr(con_init, index).sort().values,
+                getattr(con_final, index).sort().values,
+            ):
+                raise ValueError(
+                    "Endpoint constraints must act on the same atoms and systems."
+                )
 
 
 def interpolate_path(initial: SimState, final: SimState, n_images: int) -> SimState:
@@ -289,7 +289,7 @@ def run_neb(
             assume forces that are the gradient of the energy, which NEB forces are
             not.
         **optimize_kwargs: Passed to :func:`torch_sim.optimize`, e.g. ``max_steps``,
-            ``autobatcher``, optimizer settings, or ``trajectory_reporter`` with one
+            ``autobatcher``, optimizer settings, or a ``trajectory`` schedule with one
             file per image. ``steps_between_swaps`` defaults to 1, so converged bands
             stop moving right away. Cell filters and ``convergence_fn`` are not
             supported.
@@ -311,19 +311,6 @@ def run_neb(
         raise ValueError(f"fmax must be finite and positive, got {fmax}")
     if "convergence_fn" in optimize_kwargs:
         raise ValueError("NEB converges on the NEB forces, set fmax instead.")
-    for endpoints in (initial, final):
-        items = endpoints if isinstance(endpoints, list | tuple) else [endpoints]
-        # ASE constraints are not converted, use torch_sim constraints instead
-        if any(
-            getattr(item, "constraints", None)
-            for item in items
-            if not isinstance(item, SimState)
-        ):
-            raise ValueError(
-                "Endpoint constraints are dropped when converting to a SimState. "
-                "Convert the endpoints with ts.initialize_state and add "
-                "torch_sim.constraints such as FixAtoms instead."
-            )
     initial_state = initialize_state(initial, model.device, model.dtype)
     final_state = initialize_state(final, model.device, model.dtype)
     bands = interpolate_path(initial_state, final_state, n_images)

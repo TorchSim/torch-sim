@@ -1,0 +1,101 @@
+"""Mean squared displacements.
+
+Diffusion coefficients follow from the Einstein relation ``MSD = 6 D t``, fitted after
+the ballistic regime and before lags that average few time origins::
+
+    with ts.TorchSimTrajectory("md.h5") as traj:  # frames every 10 steps of 0.002 ps
+        msd = msd_from_trajectory(traj, max_lag=200).mean(dim=0)  # all atoms
+    times = 10 * 0.002 * np.arange(201)
+    diffusion = np.polyfit(times[50:], msd[50:], 1)[0] / 6  # Å²/ps
+"""
+
+import numpy as np
+import torch
+
+from torch_sim.properties.correlations import _correlate
+from torch_sim.trajectory import TorchSimTrajectory
+from torch_sim.transforms import unwrap_positions
+
+
+_ATOM_FRAMES_PER_CHUNK = 2**18  # unwrapping takes a few hundred bytes for each
+
+
+def mean_squared_displacement(
+    positions: torch.Tensor, max_lag: int | None = None
+) -> torch.Tensor:
+    """Mean squared displacement of each atom, averaged over all time origins.
+
+    ``MSD(m) = sum_t |r(t + m) - r(t)|^2 / (T - m)``, computed with FFTs.
+
+    Args:
+        positions: Positions in equally spaced frames, shape ``(n_frames, n_atoms, 3)``,
+            unwrapped with :func:`~torch_sim.transforms.unwrap_positions`
+        max_lag: Largest lag in frames. Defaults to all.
+
+    Returns:
+        torch.Tensor: MSDs in Å², shape ``(n_atoms, max_lag + 1)``. Average the rows of
+            a species or system for its MSD.
+    """
+    n_frames = len(positions)
+    max_lag = n_frames - 1 if max_lag is None else max_lag
+    if not 0 <= max_lag < n_frames:
+        raise ValueError(f"max_lag must be in [0, {n_frames - 1}], got {max_lag}")
+    # centering keeps the sum of squares and the autocorrelation from canceling
+    centered = positions - positions.mean(dim=0)
+    squared = centered.square().sum(dim=-1).cumsum(dim=0)
+    squared = torch.cat([torch.zeros_like(squared[:1]), squared])
+    lags = torch.arange(max_lag + 1, device=positions.device)
+    n_origins = n_frames - lags
+    squares = squared[-1] - squared[lags] + squared[n_origins]
+    autocorrelation = _correlate(centered).sum(dim=-1)[: max_lag + 1]
+    # round-off can leave the zero lag slightly negative
+    return (squares / n_origins[:, None] - 2 * autocorrelation).clamp(min=0).T
+
+
+def msd_from_trajectory(
+    trajectory: TorchSimTrajectory,
+    *,
+    max_lag: int | None = None,
+    frames: slice = slice(None),
+) -> torch.Tensor:
+    """Mean squared displacement of each atom in a saved trajectory, in float64.
+
+    Positions are unwrapped along periodic axes, so atoms must move less than half the
+    cell between frames. For larger steps in a fixed cell, pass the saved positions to
+    :func:`mean_squared_displacement`, as TorchSim's integrators never wrap them.
+
+    Args:
+        trajectory: Trajectory of one system
+        max_lag: Largest lag in frames. Defaults to all.
+        frames: Frames to analyze, e.g. ``slice(100, None)`` to skip equilibration
+
+    Returns:
+        torch.Tensor: MSDs in Å², shape ``(n_atoms, max_lag + 1)``
+    """
+    intervals = np.unique(np.diff(trajectory.get_steps("positions")[frames]))
+    if len(intervals) > 1:
+        raise ValueError(
+            f"Frames must be equally spaced, got intervals of {intervals.tolist()} steps."
+            " If the run's last step was saved off the grid, leave it out with "
+            "frames=slice(None, -1)."
+        )
+    positions = torch.as_tensor(trajectory.get_array("positions")[frames])
+    cells = trajectory.get_array("cell")  # stored once if constant
+    cells = torch.as_tensor(cells[frames] if len(cells) > 1 else cells)
+    cells = cells[:, None].double()
+    pbc = torch.as_tensor(trajectory.get_array("pbc")).reshape(1, 3)
+    chunk_size = _ATOM_FRAMES_PER_CHUNK // (len(positions) + 1) + 1
+    return torch.cat(
+        [
+            mean_squared_displacement(
+                unwrap_positions(
+                    part.double(),
+                    cells,
+                    torch.zeros(part.shape[1], dtype=torch.long),
+                    pbc=pbc,
+                ),
+                max_lag,
+            )
+            for part in positions.split(chunk_size, dim=1)
+        ]
+    )

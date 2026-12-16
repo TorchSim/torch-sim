@@ -37,12 +37,15 @@ import torch_sim as ts
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.neighbors import torchsim_nl
+from torch_sim.quantities import cell_volume
 from torch_sim.state import (
     SimState,
     _select_systems,
     _slice_system_range,
+    _split_constraints,
     detach_state_graph,
 )
+from torch_sim.transforms import complete_cell
 from torch_sim.typing import MemoryScaling
 
 
@@ -340,6 +343,24 @@ def _n_edges_scalers(
     return scalers
 
 
+def _occupied_volume(state: SimState) -> torch.Tensor:
+    """Cell volume in Å^3 of each system, cut to the atoms + 2 Å along open axes."""
+    cell, pbc = state.row_vector_cell, state.pbc.unsqueeze(-1)
+    if not pbc.all():
+        # unit vectors along the open axes, orthogonal to the periodic ones
+        axes = complete_cell(torch.where(pbc, cell, 0), state.pbc)
+        coords = torch.einsum("ni,nai->na", state.positions, axes[state.system_idx])
+        index = state.system_idx.unsqueeze(-1).expand_as(coords)
+        low, high = (
+            torch.zeros_like(state.pbc, dtype=coords.dtype).scatter_reduce(
+                0, index, coords, reduce, include_self=False
+            )
+            for reduce in ("amin", "amax")
+        )
+        cell = torch.where(pbc, cell, axes * (high - low + 2).unsqueeze(-1))
+    return cell_volume(cell)
+
+
 def calculate_memory_scalers(
     state: SimState,
     memory_scales_with: MemoryScaling = "n_atoms_x_density",
@@ -355,8 +376,8 @@ def calculate_memory_scalers(
     The choice of metric can significantly impact the accuracy of memory requirement
     estimations for different types of simulation systems.
 
-    Uses vectorized operations for batched periodic states and ``state[i]``
-    indexing for non-periodic systems so no eager split is needed.
+    The density counts the cell along periodic axes, and the extent of the atoms plus
+    2 Å along the others, whose cell vectors are arbitrary.
 
     Args:
         state (SimState): State to calculate metric for, with shape information
@@ -394,26 +415,9 @@ def calculate_memory_scalers(
     if memory_scales_with == "n_atoms":
         return state.n_atoms_per_system.tolist()
     if memory_scales_with == "n_atoms_x_density":
-        if state.n_systems > 1 and state.pbc.all().item():
-            # Vectorized volume only valid when all axes periodic
-            n_atoms = state.n_atoms_per_system.to(state.volume.dtype)
-            volume = torch.abs(state.volume) / 1000  # A^3 -> nm^3
-            return torch.where(volume > 0, n_atoms * n_atoms / volume, n_atoms).tolist()
-        # per-system path (non-periodic or single system)
-        scalers = []
-        for system_idx in range(state.n_systems):
-            system_state = state[system_idx]
-            if system_state.pbc.all().item():
-                volume = system_state.volume[0] / 1000
-            else:
-                bbox = (
-                    system_state.positions.max(dim=0).values
-                    - system_state.positions.min(dim=0).values
-                )
-                bbox[~system_state.pbc.reshape(-1)] += 2.0
-                volume = bbox.prod() / 1000
-            scalers.append(system_state.n_atoms * (system_state.n_atoms / volume.item()))
-        return scalers
+        n_atoms = state.n_atoms_per_system.to(state.dtype)
+        volume = _occupied_volume(state) / 1000  # A^3 -> nm^3
+        return torch.where(volume > 0, n_atoms * n_atoms / volume, n_atoms).tolist()
     if memory_scales_with == "n_edges":
         return _n_edges_scalers(state, cutoff)
     raise ValueError(
@@ -985,6 +989,7 @@ class InFlightAutoBatcher[T: SimState]:
                 0,
                 *accumulate(batched.n_atoms_per_system.tolist()),
             ]
+            self._system_constraints = _split_constraints(batched)
             self._pending.extend(
                 (group_id, scaler, None)
                 for group_id, scaler in enumerate(self.memory_scalers)
@@ -1080,6 +1085,7 @@ class InFlightAutoBatcher[T: SimState]:
                     self._group_offsets[new_idx[0]],
                     self._group_offsets[new_idx[-1] + 1],
                     self._system_atom_offsets,
+                    self._system_constraints,
                 )
             ]
         if self._device is not None:

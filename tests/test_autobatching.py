@@ -1,11 +1,12 @@
 import itertools
 import operator
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
 import torch
-from ase.build import bulk
+from ase.build import bulk, graphene
 from ase.neighborlist import neighbor_list
 
 import torch_sim as ts
@@ -19,6 +20,7 @@ from torch_sim.autobatching import (
     estimate_max_memory_scaler,
     to_constant_volume_bins,
 )
+from torch_sim.constraints import FixAtoms
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.state import detach_state_graph
 from torch_sim.typing import MemoryScaling
@@ -113,17 +115,18 @@ def test_to_constant_volume_bins_invalid_bounds(
 
 
 def expected_density_scalers(state: ts.SimState) -> list[float]:
-    """n_atoms^2 per nm^3 of cell volume, or of the bbox padded by 2 A along open axes."""
+    """n_atoms^2 per nm^3 of the cell, cut to the atoms + 2 A along open axes."""
     expected = []
     for system in state.split():
-        if system.pbc.all():
-            volume = torch.abs(torch.linalg.det(system.cell[0]))
-        else:
-            positions = system.positions
-            bbox = positions.max(dim=0).values - positions.min(dim=0).values
-            bbox[~system.pbc.reshape(-1)] += 2.0
-            volume = bbox.prod()
-        expected.append(system.n_atoms**2 / (volume.item() / 1000))
+        periodic = system.row_vector_cell[0][system.pbc[0]]
+        # area or length of the periodic cell vectors, times the size across them
+        volume = torch.linalg.det(periodic @ periodic.mT).sqrt().item()
+        across = torch.linalg.svd(periodic).Vh[len(periodic) :]
+        if len(across) == 3:
+            across = torch.eye(3, dtype=across.dtype, device=across.device)
+        coords = system.positions @ across.mT
+        volume *= (coords.amax(0) - coords.amin(0) + 2).prod().item()
+        expected.append(system.n_atoms**2 / (volume / 1000))
     return expected
 
 
@@ -132,15 +135,18 @@ def expected_density_scalers(state: ts.SimState) -> list[float]:
     [
         lambda si, _benzene: si,
         lambda _si, benzene: benzene,
-        # mixed pbc in list form must not take the vectorized periodic-volume path
         lambda si, _benzene: ts.SimState.from_state(
             ts.concatenate_states([si, si]), pbc=[True, False, True]
         ),
         lambda si, benzene: ts.concatenate_states(
             [si, ts.SimState.from_state(si, pbc=[True, False, True]), benzene]
         ),
+        # flat along a periodic axis, with a zero cell vector along the open one
+        lambda _si, _benzene: ts.io.atoms_to_state(
+            [graphene(), graphene(size=(2, 1, 1))], DEVICE, DTYPE
+        ),
     ],
-    ids=["periodic", "molecule", "partial-pbc-batch", "mixed-pbc-batch"],
+    ids=["periodic", "molecule", "partial-pbc-batch", "mixed-pbc-batch", "graphene"],
 )
 def test_calculate_memory_scalers(
     si_sim_state: ts.SimState,
@@ -444,9 +450,18 @@ def test_determine_max_batch_size_without_oom(
 
 
 def test_detach_state_graph_drops_grad_but_keeps_values(
-    si_sim_state: ts.SimState,
+    si_sim_state: ts.SimState, lj_model: LennardJonesModel
 ) -> None:
-    """detach_state_graph detaches grad tensors in place (UMA leak), keeping values."""
+    """detach_state_graph detaches grad tensors, extras and thermostat chains in place
+    (UMA leak), keeping values."""
+    # models can return extra outputs that carry a graph as well
+    weight = torch.ones((), dtype=DTYPE, device=DEVICE, requires_grad=True)
+    si_sim_state.store_model_extras(
+        {
+            "node_feats": weight.expand(si_sim_state.n_atoms),
+            "uncertainty": weight.expand(si_sim_state.n_systems),
+        }
+    )
     # Give one tensor attribute an autograd graph, as UMA's energy would carry.
     grad_positions = (si_sim_state.positions.detach().clone().requires_grad_()) * 2
     values_before = grad_positions.detach().clone()
@@ -461,6 +476,19 @@ def test_detach_state_graph_drops_grad_but_keeps_values(
     assert si_sim_state.positions.grad_fn is None
     assert torch.allclose(si_sim_state.positions, values_before)  # values unchanged
     assert si_sim_state.masses is masses_before  # non-grad tensors left as-is
+    for extra in (
+        si_sim_state.atom_extras["node_feats"],
+        si_sim_state.system_extras["uncertainty"],
+    ):
+        assert not extra.requires_grad
+        assert (extra == 1).all()
+
+    # a chain picks up the graph of forces that carry one, and grows it every step
+    nvt = ts.nvt_nose_hoover_init(si_sim_state, lj_model, kT=0.01, dt=0.001)
+    nvt.chain = replace(nvt.chain, momenta=weight.expand_as(nvt.chain.momenta))
+    chain = detach_state_graph(nvt).chain
+    assert not chain.momenta.requires_grad
+    assert (chain.momenta == 1).all()
 
 
 @pytest.mark.parametrize(
@@ -731,8 +759,9 @@ def test_in_flight_restores_mixed_groups_with_random_convergence(
     lj_model: LennardJonesModel, source: str, max_memory_scaler: int
 ) -> None:
     """Multi-system groups and single systems come back in their original order
-    however the batch fills and drains."""
+    with their constraints however the batch fills and drains."""
     group_sizes = [3, 1, 1, 1, 4, 2]
+    fixed = [[0, 2], [1], [], [1], [0]]  # one atom per system
     items = []
     for item_idx, n_systems in enumerate([3, 2, 1, 4, 2]):
         positions = [
@@ -748,6 +777,7 @@ def test_in_flight_restores_mixed_groups_with_random_convergence(
         )
         if item_idx in {0, 3, 4}:  # one group of all systems, else one per system
             item.group_idx = torch.zeros(n_systems, dtype=torch.long, device=DEVICE)
+        item.constraints = [FixAtoms(fixed[item_idx])] if fixed[item_idx] else []
         items.append(item)
     loaded = ts.concatenate_states(items)
     assert torch.bincount(loaded.group_idx).tolist() == group_sizes
@@ -774,6 +804,9 @@ def test_in_flight_restores_mixed_groups_with_random_convergence(
     restored = ts.concatenate_states(batcher.restore_original_order(completed))
     assert torch.equal(restored.positions, loaded.positions)
     assert torch.equal(restored.group_idx, loaded.group_idx)
+    (fix_atoms,) = restored.constraints
+    assert isinstance(fix_atoms, FixAtoms)
+    assert fix_atoms.atom_idx.tolist() == [0, 2, 4, 7, 10]
 
 
 def test_in_flight_auto_batcher_streams_iterator_lazily(

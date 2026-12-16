@@ -10,14 +10,12 @@ stop at their next batch or step and the failure is raised in the caller.
 
 import contextlib
 import copy
-import functools
-import inspect
 import operator
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import fields, is_dataclass
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -27,8 +25,11 @@ from torch_sim.autobatching import (
     _sorted_by_index,
 )
 from torch_sim.models.interface import ModelInterface
+from torch_sim.recording._writer import _Recorder
 from torch_sim.state import SimState
-from torch_sim.trajectory import TrajectoryReporter
+
+
+type ModelLike = ModelInterface | Sequence[ModelInterface]
 
 
 class _Stopped(Exception):  # noqa: N818
@@ -57,13 +58,8 @@ def _normalized_device(device: torch.device | str) -> torch.device:
     return torch.device(device.type, index)
 
 
-def as_replicas(
-    model: ModelInterface | Sequence[ModelInterface],
-    *,
-    autobatcher: object,
-    trajectory_reporter: TrajectoryReporter | dict | None,
-) -> list[ModelInterface]:
-    """Check the model replicas a runner gets, one per device, and its other inputs.
+def as_replicas(model: ModelLike, *, autobatcher: object) -> list[ModelInterface]:
+    """Check the model replicas a runner gets, one per device.
 
     Args:
         model: A model, or a list or tuple of replicas of one model on different
@@ -71,8 +67,6 @@ def as_replicas(
             the underlying module).
         autobatcher: The runner's autobatcher, which several replicas need, as they
             share its batches.
-        trajectory_reporter: The runner's reporter, whose property calculators the
-            devices share (see :func:`check_calculators`).
 
     Returns:
         list[ModelInterface]: The replicas, the first one being the primary device's.
@@ -81,7 +75,7 @@ def as_replicas(
         TypeError: If ``model`` is neither a model nor a list or tuple of models.
         ValueError: If the replicas share an object, weights or an accelerator, or
             differ in type, dtype, outputs or memory scaling, or if several replicas
-            get no autobatcher or a property calculator that keeps state.
+            get no autobatcher.
     """
     if isinstance(model, ModelInterface):
         return [model]
@@ -112,7 +106,6 @@ def as_replicas(
     if len({id(replica) for replica in models}) < len(models):
         raise ValueError("Each device needs its own model object")
     _check_weights(models)
-    check_calculators(trajectory_reporter)
     return models
 
 
@@ -155,31 +148,6 @@ def probe_model(models: Sequence[ModelInterface]) -> ModelInterface:
         return models[0]
     free = [torch.cuda.mem_get_info(device)[0] for device in devices]
     return models[free.index(min(free))]
-
-
-def check_calculators(trajectory_reporter: TrajectoryReporter | dict | None) -> None:
-    """Reject property calculators that keep state, which the devices would share.
-
-    Raises:
-        ValueError: If a calculator is not a plain function or a partial of one.
-    """
-    if isinstance(trajectory_reporter, TrajectoryReporter):
-        calculators = trajectory_reporter.prop_calculators
-    elif isinstance(trajectory_reporter, dict):
-        calculators = trajectory_reporter.get("prop_calculators") or {}
-    else:
-        return
-    for by_name in calculators.values():
-        for name, calculator in by_name.items():
-            func = inspect.unwrap(calculator)
-            if isinstance(func, functools.partial):
-                func = func.func
-            if not (inspect.isfunction(func) or inspect.isbuiltin(func)):
-                raise ValueError(
-                    f"Property calculator {name!r} is a {type(func).__name__}: with "
-                    "several devices, calculators must be plain functions, as the "
-                    "devices would share and interleave a calculator's state"
-                )
 
 
 def to_device(value: Any, device: torch.device) -> Any:  # noqa: PLR0911
@@ -243,13 +211,13 @@ def _on_device(device: torch.device) -> contextlib.AbstractContextManager:
     )
 
 
-def run_workers[R](
+def run_workers[R, Rec: _Recorder | None](
     models: Sequence[ModelInterface],
-    work: Callable[[ModelInterface, TrajectoryReporter | None], R],
+    work: Callable[[ModelInterface, Rec], R],
     sample: SimState,
-    trajectory_reporter: TrajectoryReporter | None = None,
+    record: Rec,
 ) -> list[R]:
-    """Run ``work(model, reporter)`` for every replica, each in its own thread.
+    """Run ``work(model, record)`` for every replica, each in its own thread.
 
     First, each replica evaluates ``sample`` in the caller's thread, one after the
     other: libraries that compile or load kernels on first use, such as Warp, which
@@ -264,11 +232,10 @@ def run_workers[R](
     autocast modes, which are thread-local. Once one fails, the others stop at their
     next :func:`check_stop`. This returns after all workers have stopped.
 
-    The caller's reporter has created its files. It closes them, keeping them listed
-    so its ``filenames`` and ``last_written_steps`` cover all systems afterwards, and
-    each worker gets a copy without open files, which reopens the files of its batches
-    in append mode. The copies share the caller's property calculators, which must
-    therefore keep no state (see :func:`check_calculators`).
+    The caller's recorder has created its files and closes them here. Each worker gets
+    a recorder of its own for the systems of its batches (see ``_Recorder.worker``).
+    Scheduled quantities run in all workers at once, so one that accumulates has to be
+    declared ``stateful``, which runners reject with an autobatcher.
 
     Returns:
         list[R]: The workers' results, in the order of ``models``.
@@ -298,25 +265,22 @@ def run_workers[R](
         for device_type in {torch.device(model.device).type for model in models}
     }
 
-    if trajectory_reporter is not None:
-        trajectory_reporter.finish()
+    if record is not None:
+        record.select([])
 
     def run(model: ModelInterface) -> R:
         _worker.stop = stop
         device = _normalized_device(model.device)
         enabled, dtype = autocast_modes[device.type]
-        reporter = copy.copy(trajectory_reporter)
-        if reporter is not None:
-            reporter.trajectories = []
         try:
             with (
                 _on_device(device),
                 torch.inference_mode(inference_mode),
                 torch.set_grad_enabled(grad_enabled),
                 torch.autocast(device.type, dtype=dtype, enabled=enabled),
-                reporter or contextlib.nullcontext(),
+                contextlib.nullcontext() if record is None else record.worker() as own,
             ):
-                return work(model, reporter)
+                return work(model, cast("Rec", own))
         finally:
             _worker.stop = None
 
@@ -342,18 +306,17 @@ def run_workers[R](
     return [future.result() for future in futures]
 
 
-def map_batches[R](
+def map_batches[R, Rec: _Recorder | None](
     models: Sequence[ModelInterface],
     batcher: BinningAutoBatcher | Iterable[tuple[SimState, list[int]]],
     run_batches: Callable[
-        [ModelInterface, Iterator[tuple[SimState, list[int]]], TrajectoryReporter | None],
-        list[R],
+        [ModelInterface, Iterator[tuple[SimState, list[int]]], Rec], list[R]
     ],
-    trajectory_reporter: TrajectoryReporter | None,
+    record: Rec,
 ) -> list[R]:
     """Run the batches of a loaded ``BinningAutoBatcher`` on the replicas' devices.
 
-    Each worker calls ``run_batches(model, batches, reporter)``, which returns one
+    Each worker calls ``run_batches(model, batches, record)``, which returns one
     result per batch it draws. A worker draws the next batch when it is done with the
     last, sliced from the batcher only then and copied to its device. A single model
     runs all batches of any iterable in the caller's thread.
@@ -366,12 +329,12 @@ def map_batches[R](
         TypeError: If several replicas get batches other than a ``BinningAutoBatcher``.
     """
     if len(models) == 1:
-        return run_batches(models[0], iter(batcher), trajectory_reporter)
+        return run_batches(models[0], iter(batcher), record)
     if not isinstance(batcher, BinningAutoBatcher):
         raise TypeError("Several devices share the batches of a BinningAutoBatcher")
     lock = threading.Lock()
 
-    def work(model: ModelInterface, reporter: TrajectoryReporter | None) -> list[Any]:
+    def work(model: ModelInterface, record: Rec) -> list[tuple[int, R]]:
         device = _normalized_device(model.device)
         drawn: list[int] = []
 
@@ -386,9 +349,9 @@ def map_batches[R](
                 drawn.append(batch_idx)
                 yield state_to_device(state, device), system_indices
 
-        return list(zip(drawn, run_batches(model, batches(), reporter), strict=True))
+        return list(zip(drawn, run_batches(model, batches(), record), strict=True))
 
-    workers = run_workers(models, work, batcher._batched[0], trajectory_reporter)  # noqa: SLF001
+    workers = run_workers(models, work, batcher._batched[0], record)  # noqa: SLF001
     pairs = sorted(
         (pair for worker in workers for pair in worker), key=operator.itemgetter(0)
     )
@@ -399,14 +362,14 @@ def run_in_flight[T: SimState](
     models: Sequence[ModelInterface],
     autobatcher: InFlightAutoBatcher[T],
     step: torch.Tensor,
-    trajectory_reporter: TrajectoryReporter | None,
+    record: _Recorder[T] | None,
     run: Callable[..., tuple[list[T], torch.Tensor | int]],
 ) -> tuple[list[T], int]:
     """Share the groups of a loaded in-flight batcher among the replicas' devices.
 
     The batcher steps on the first replica's device, and replicas of it on the others
     admit groups from the same queue as their own retire. Each worker calls
-    ``run(batcher, model, step, reporter)`` with the per-system steps on its device.
+    ``run(batcher, model, step, record)`` with the per-system steps on its device.
     A single model runs the batcher in the caller's thread. Replicas on the CPU
     share ``step``, of which each advances the entries of its own groups.
 
@@ -415,7 +378,7 @@ def run_in_flight[T: SimState](
             the first replica's device, and the number that retired unconverged.
     """
     if len(models) == 1:
-        states, n_unconverged = run(autobatcher, models[0], step, trajectory_reporter)
+        states, n_unconverged = run(autobatcher, models[0], step, record)
         return autobatcher.restore_original_order(states), int(n_unconverged)
     batchers = {id(models[0]): autobatcher}
     for replica in models[1:]:
@@ -424,15 +387,15 @@ def run_in_flight[T: SimState](
             batchers[id(replica)] = batcher
 
     def work(
-        model: ModelInterface, reporter: TrajectoryReporter | None
+        model: ModelInterface, record: _Recorder[T] | None
     ) -> tuple[list[T], list[int], int]:
         batcher = batchers[id(model)]
-        states, n_unconverged = run(batcher, model, step.to(model.device), reporter)
+        states, n_unconverged = run(batcher, model, step.to(model.device), record)
         return states, batcher.completed_idx_og_order, int(n_unconverged)
 
     workers = [model for model in models if id(model) in batchers]
     sample = autobatcher._first_batch[0]  # noqa: SLF001
-    results = run_workers(workers, work, sample, trajectory_reporter)
+    results = run_workers(workers, work, sample, record)
     group_ids = [group_id for _, ids, _ in results for group_id in ids]
     states = [state for group_states, _, _ in results for state in group_states]
     ordered = [state_to_device(state, models[0].device) for state in states]

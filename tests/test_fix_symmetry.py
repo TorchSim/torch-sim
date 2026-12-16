@@ -463,14 +463,21 @@ class TestFixSymmetryMergeSelectReindex:
             forces[:n_fcc], torch.zeros(n_fcc, 3, dtype=DTYPE), atol=1e-10
         )
 
-    def test_select_sub_constraint(self, fcc_diamond: tuple) -> None:
-        """Select second system from batched constraint."""
-        _, constraint = fcc_diamond
-        selected = constraint.select_sub_constraint(torch.tensor([1, 2]), sys_idx=1)
-        assert selected is not None
-        # diamond has 2 atoms per unit cell
-        assert selected.symm_maps[0].shape[1] == 2 * REPEATS**3
-        assert selected.system_idx.item() == 0
+    def test_split(self, fcc_diamond: tuple) -> None:
+        """Every system gets its own operations, systems without any give None."""
+        state, constraint = fcc_diamond
+        # operations are matched by system_idx, not by their position in the lists
+        swapped = FixSymmetry(
+            constraint.rotations[::-1], constraint.symm_maps[::-1], torch.tensor([2, 0])
+        )
+        n_fcc, n_diamond = state.n_atoms_per_system.tolist()
+        fcc, unconstrained, diamond = swapped.split(torch.tensor([n_fcc, 4, n_diamond]))
+        assert unconstrained is None
+        for selected, idx in ((fcc, 0), (diamond, 1)):
+            assert selected is not None
+            assert selected.system_idx.tolist() == [0]
+            assert torch.equal(selected.rotations[0], constraint.rotations[idx])
+            assert torch.equal(selected.symm_maps[0], constraint.symm_maps[idx])
 
     def test_select_constraint_by_mask(self, fcc_diamond: tuple) -> None:
         """Select first system via system_mask."""
@@ -488,10 +495,9 @@ class TestFixSymmetryMergeSelectReindex:
         assert selected.rotations[0].shape[0] == n_ops
 
     def test_select_returns_none_for_nonexistent(self, fcc_diamond: tuple) -> None:
-        """select_sub_constraint and select_constraint return None when no match."""
+        """select_constraint returns None when no system matches."""
         state, constraint = fcc_diamond
         n_atoms = state.positions.shape[0]
-        assert constraint.select_sub_constraint(torch.tensor([0]), sys_idx=99) is None
         assert (
             constraint.select_constraint(
                 atom_mask=torch.zeros(n_atoms, dtype=torch.bool),

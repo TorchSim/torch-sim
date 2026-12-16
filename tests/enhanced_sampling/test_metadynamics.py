@@ -18,7 +18,7 @@ from torch_sim.enhanced_sampling.metadynamics import LogFermiWallModel, RMSDBias
 from torch_sim.integrators.md import _md_output
 from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
-from torch_sim.trajectory import TrajectoryReporter
+from torch_sim.recording import every, frames, in_memory, per_system, to_file
 
 
 _bias = partial(RMSDBiasModel, k_push=0.1, alpha=1.0, update_interval=1, device=DEVICE)
@@ -497,7 +497,7 @@ def test_npt_rejects_bias_before_seeding(
             n_steps=0,
             temperature=300,
             timestep=0.001,
-            trajectory_reporter={"filenames": filename},
+            trajectory=to_file(filename, frames(every=100)),
         )
     assert bias.refs is None
     assert filename.read_bytes() == b"earlier run"
@@ -518,18 +518,18 @@ def test_nvt_with_wall_and_rmsd_bias(ethanol_state: ts.SimState) -> None:
     assert torch.equal(final.log_fermi_wall_energy, wall(final)["energy"])
     expected = lj_model(final)["energy"] + final.log_fermi_wall_energy
     assert torch.equal(final.energy, expected + final.rmsd_bias_energy)
-    # Neither a resume nor a displaced reporter probe may advance the history.
+    # Neither a resume nor a displaced recording probe may advance the history.
     events = []
 
-    def probe(state: ts.SimState, model: ModelInterface) -> torch.Tensor:
+    def probe(state: ts.SimState) -> torch.Tensor:
         events.append((state.rmsd_bias_n_refs.item(), state.rmsd_bias_deposited.item()))
         return model(_perturbed(state, 11))["energy"]
 
     bias.reset()
     resumed = ethanol_state
     for _ in range(2):
-        reporter = TrajectoryReporter(None, prop_calculators={1: {"probe": probe}})
-        resumed = _nvt(resumed, model, n_steps=5, trajectory_reporter=reporter)
+        recording = in_memory(every(1, per_system(probe)))
+        resumed = _nvt(resumed, model, n_steps=5, trajectory=recording)
     assert events == [
         (1 + step // 2, step % 2 == 0) for step in [*range(6), *range(5, 11)]
     ]

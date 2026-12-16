@@ -3,7 +3,7 @@
 # dependencies = [
 #     "torch_sim_atomistic[mace, io]",
 #     "ipython",
-#     "pymatviz @ git+https://github.com/janosh/pymatviz",
+#     "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python",
 #     "seekpath",
 # ]
 # ///
@@ -19,7 +19,7 @@ Phonopy generates finite-displacement supercells; TorchSim evaluates the forces 
 of them in a single batched model call and hands them back to Phonopy to build the
 force constants.
 
-The band structure needs `seekpath` and the plot needs `pymatviz`. When the `CI`
+The band structure needs `seekpath` and the plot needs `matterviz`. When the `CI`
 environment variable is set, plotting is skipped.
 """
 
@@ -167,16 +167,16 @@ print(f"Number of bands: {len(frequencies[0][0])}")
 """
 ## Visualization
 
-When run locally (the docs build has no `pymatviz` and skips this cell), `pymatviz`
+When run locally (the docs build has no `matterviz` and skips this cell), `matterviz`
 shows the band structure and the DOS side by side on a shared frequency axis.
 """
 
 # %%
 if not SMOKE_TEST:
-    import pymatviz as pmv
+    import matterviz as mv
     from IPython.display import display
 
-    display(pmv.bands_and_dos(ph.band_structure, dos))
+    display(mv.bands_and_dos(ph.band_structure, dos))
 
 
 # %% [markdown]
