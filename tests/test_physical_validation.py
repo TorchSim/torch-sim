@@ -22,10 +22,7 @@ Tested integrators:
         - nvt_vrescale
 
     NPT:
-        - npt_langevin_anisotropic (independent per-dimension strain,
-          like LAMMPS couple=none)
-        - npt_langevin_isotropic (isotropic logarithmic strain)
-        - npt_langevin_triclinic (lengths and angles)
+        - npt_langevin with cell_dof isotropic, anisotropic and triclinic
         - npt_nose_hoover with cell_dof isotropic and triclinic
         - npt_crescale_isotropic
         - npt_crescale_triclinic
@@ -244,43 +241,13 @@ def _npt_integrator(
         "kT": kT,
         "external_pressure": external_pressure,
     }
-    langevin_kwargs = {
-        "alpha": 1 / (5 * dt),
-        "cell_alpha": 1 / (30 * dt),
-        "b_tau": 300 * dt,
-    }
-    if integrator_name == "npt_langevin_anisotropic":
+    if integrator_name.startswith("npt_langevin"):
+        langevin_dof: Any = integrator_name.removeprefix("npt_langevin_")
         return (
             partial(
-                ts.npt_langevin_anisotropic_init,
-                model=model,
-                kT=kT,
-                dt=dt,
-                **langevin_kwargs,
+                ts.npt_langevin_init, model=model, kT=kT, dt=dt, cell_dof=langevin_dof
             ),
-            partial(ts.npt_langevin_anisotropic_step, **step_kwargs),
-        )
-    if integrator_name == "npt_langevin_isotropic":
-        return (
-            partial(
-                ts.npt_langevin_isotropic_init,
-                model=model,
-                kT=kT,
-                dt=dt,
-                **langevin_kwargs,
-            ),
-            partial(ts.npt_langevin_isotropic_step, **step_kwargs),
-        )
-    if integrator_name == "npt_langevin_triclinic":
-        return (
-            partial(
-                ts.npt_langevin_triclinic_init,
-                model=model,
-                kT=kT,
-                dt=dt,
-                **langevin_kwargs,
-            ),
-            partial(ts.npt_langevin_triclinic_step, **step_kwargs),
+            partial(ts.npt_langevin_step, **step_kwargs),
         )
     if integrator_name.startswith("npt_nose_hoover"):
         cell_dof: Any = integrator_name.removeprefix("npt_nose_hoover_")

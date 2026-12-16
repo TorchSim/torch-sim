@@ -615,7 +615,7 @@ def test_ladder_temperature_order(
     ("integrator", "interval", "match"),
     [
         (ts.Integrator.nve, 10, "supports"),
-        (ts.Integrator.npt_langevin_isotropic, 10, "supports"),
+        (ts.Integrator.npt_langevin, 10, "supports"),
         (ts.Integrator.npt_crescale_triclinic, 10, "supports"),
         (ts.Integrator.bxd_langevin, 10, "supports"),
         (ts.Integrator.nvt_langevin, 0, "exchange_interval"),

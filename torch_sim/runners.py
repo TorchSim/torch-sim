@@ -25,9 +25,7 @@ from torch_sim.integrators.bxd import BoxedMDState, _check_bxd, bxd_langevin_ste
 from torch_sim.integrators.md import MDState, _check_stress, _update_from_model
 from torch_sim.integrators.npt import (
     NPTCRescaleState,
-    NPTLangevinAnisotropicState,
-    NPTLangevinIsotropicState,
-    NPTLangevinTriclinicState,
+    NPTLangevinState,
     NPTNoseHooverState,
     _check_system_shape,
 )
@@ -473,50 +471,16 @@ def integrate(
     system: StateLike,
     model: ModelInterface,
     *,
-    integrator: Literal[Integrator.npt_langevin_anisotropic],
+    integrator: Literal[Integrator.npt_langevin],
     n_steps: int,
     temperature: float | list | torch.Tensor,
     timestep: float | torch.Tensor,
-    trajectory: Recording[NPTLangevinAnisotropicState] | None = None,
+    trajectory: Recording[NPTLangevinState] | None = None,
     autobatcher: BinningAutoBatcher | bool = False,
     pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[NPTLangevinAnisotropicState], bool] | None = None,
+    stop_when: Callable[[NPTLangevinState], bool] | None = None,
     **integrator_kwargs: Any,
-) -> NPTLangevinAnisotropicState: ...
-
-
-@typing.overload
-def integrate(
-    system: StateLike,
-    model: ModelInterface,
-    *,
-    integrator: Literal[Integrator.npt_langevin_isotropic],
-    n_steps: int,
-    temperature: float | list | torch.Tensor,
-    timestep: float | torch.Tensor,
-    trajectory: Recording[NPTLangevinIsotropicState] | None = None,
-    autobatcher: BinningAutoBatcher | bool = False,
-    pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[NPTLangevinIsotropicState], bool] | None = None,
-    **integrator_kwargs: Any,
-) -> NPTLangevinIsotropicState: ...
-
-
-@typing.overload
-def integrate(
-    system: StateLike,
-    model: ModelInterface,
-    *,
-    integrator: Literal[Integrator.npt_langevin_triclinic],
-    n_steps: int,
-    temperature: float | list | torch.Tensor,
-    timestep: float | torch.Tensor,
-    trajectory: Recording[NPTLangevinTriclinicState] | None = None,
-    autobatcher: BinningAutoBatcher | bool = False,
-    pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[NPTLangevinTriclinicState], bool] | None = None,
-    **integrator_kwargs: Any,
-) -> NPTLangevinTriclinicState: ...
+) -> NPTLangevinState: ...
 
 
 @typing.overload

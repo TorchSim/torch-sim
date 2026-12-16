@@ -18,13 +18,8 @@ import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
 from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
 from torch_sim.constraints import FixAtoms
-from torch_sim.integrators.md import (
-    MDState,
-    NoseHooverChain,
-    PerSystemPressureVectorArg,
-    TimeArg,
-)
-from torch_sim.integrators.npt import NPTLangevinIsotropicState
+from torch_sim.integrators.md import MDState, NoseHooverChain, PerSystemStressArg, TimeArg
+from torch_sim.integrators.npt import NPTLangevinState, _check_system_shape
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.pair_potential import PairPotentialModel
 from torch_sim.optimizers import CellFireState, FireState
@@ -406,7 +401,7 @@ def test_integrate_resume_keeps_init_settings_and_rejects_new_ones(
     """A resumed state keeps its init settings, takes new step settings, and raises
     for init settings, which used to reset omitted ones to their defaults."""
     kwargs: dict[str, Any] = {
-        "integrator": ts.Integrator.npt_langevin_isotropic,
+        "integrator": ts.Integrator.npt_langevin,
         "n_steps": 2,
         "temperature": 80,
         "timestep": 0.002,
@@ -461,11 +456,8 @@ _PRESSURES = torch.tensor([[0.0, 1.0, 2.0], [1.0, 3.0, 4.0], [2.0, 4.0, 5.0]])
     ("integrator", "pressure", "shared"),
     [  # three systems, so a shared value of one system's shape has a dim of 3 as well
         (ts.Integrator.npt_crescale_isotropic, _PRESSURES[0], False),
-        (ts.Integrator.npt_langevin_anisotropic, _PRESSURES[0], True),
-        (ts.Integrator.npt_langevin_anisotropic, _PRESSURES[:1], True),
-        (ts.Integrator.npt_langevin_anisotropic, _PRESSURES, False),
-        (ts.Integrator.npt_langevin_triclinic, _PRESSURES[0], False),
-        (ts.Integrator.npt_langevin_triclinic, _PRESSURES, True),
+        (ts.Integrator.npt_langevin, _PRESSURES[0], False),
+        (ts.Integrator.npt_langevin, _PRESSURES, True),
         (ts.Integrator.npt_crescale_triclinic, _PRESSURES[0], False),
         (ts.Integrator.npt_crescale_triclinic, _PRESSURES, True),
         (ts.Integrator.npt_crescale_triclinic, _PRESSURES[None], True),
@@ -563,8 +555,10 @@ def test_batch_kwargs_reads_lists_like_tensors(si_sim_state: SimState) -> None:
         _prepare_batch_kwargs({"axes": shared}, global_scope, states)([2, 0])["axes"]
         == shared
     )
+    with pytest.raises(ValueError, match="pressure must have one of the shapes"):
+        _check_system_shape("pressure", torch.zeros(2), n_systems=2, value_ndim=1)
     with pytest.raises(TypeError, match="conflicting scopes"):
-        scope_from_annotation(PerSystemArg | PerSystemPressureVectorArg)
+        scope_from_annotation(PerSystemArg | PerSystemStressArg)
 
 
 @pytest.mark.parametrize("required_by", ["builtin", "init", "step"])
@@ -587,7 +581,7 @@ def test_integrate_checks_required_kwargs_before_writing(
         raise AssertionError("Should fail before calling the integrator")
 
     integrators = {
-        "builtin": ts.Integrator.npt_langevin_isotropic,
+        "builtin": ts.Integrator.npt_langevin,
         "init": (requires_pressure, ts.nve_step),
         "step": (ts.nve_init, requires_pressure),
     }
@@ -704,12 +698,7 @@ def test_integrate_rejects_unknown_and_reserved_kwargs(
             "external_pressure",
         ),
         (
-            ts.Integrator.npt_langevin_anisotropic,
-            {"external_pressure": torch.zeros(2)},
-            "external_pressure",
-        ),
-        (
-            ts.Integrator.npt_langevin_triclinic,
+            ts.Integrator.npt_langevin,
             {"external_pressure": torch.zeros(2, 3)},
             "external_pressure",
         ),
@@ -1752,7 +1741,7 @@ def test_runners_are_typed_by_state(
     """Recordings, callbacks and results use the integrator's or optimizer's own state."""
 
     @per_system
-    def cell_mass(state: NPTLangevinIsotropicState) -> torch.Tensor:
+    def cell_mass(state: NPTLangevinState) -> torch.Tensor:
         return state.cell_masses
 
     @per_system
@@ -1767,13 +1756,13 @@ def test_runners_are_typed_by_state(
     npt = ts.integrate(
         ar_supercell_sim_state,
         lj_model,
-        integrator=ts.Integrator.npt_langevin_isotropic,
+        integrator=ts.Integrator.npt_langevin,
         trajectory=to_file(tmp_path / "npt.h5", every(1, cell_mass, qty.temperature)),
         external_pressure=0.0,
         **md(),
     )
-    assert_type(npt, NPTLangevinIsotropicState)
-    assert isinstance(npt, NPTLangevinIsotropicState)
+    assert_type(npt, NPTLangevinState)
+    assert isinstance(npt, NPTLangevinState)
     fire = ts.optimize(
         ar_supercell_sim_state,
         lj_model,
