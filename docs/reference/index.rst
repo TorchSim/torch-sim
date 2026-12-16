@@ -39,10 +39,8 @@ Overview of the TorchSim API.
     workflows.free_energy_prediction
 
 
-TorchSim module treemap. Each node represents a Python module. Arrows indicate
-imports between modules. Node color indicates connectedness: blue nodes have fewer
-dependents, red nodes have more (up to 16). The number in parentheses is the number of
-lines of code in the module. Click on nodes to navigate to the file.
+TorchSim module treemap. Each cell is a Python module, sized and labeled by its number
+of lines that aren't blank or comments. Click on a cell to zoom in.
 
 .. raw:: html
 

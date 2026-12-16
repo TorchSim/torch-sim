@@ -249,8 +249,8 @@ allowed-unresolved-imports = [
     "upet",
     # dependencies of example scripts, declared in their PEP 723 headers
     "matbench_discovery.**",
+    "matterviz",
     "mp_api.**",
-    "pymatviz",
     "seekpath",
 ]
 

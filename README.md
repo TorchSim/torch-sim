@@ -134,7 +134,7 @@ To understand how TorchSim works, start with the [comprehensive tutorials](https
 
 TorchSim's package structure is summarized in the [API reference](https://torchsim.github.io/torch-sim/reference/index.html) documentation and drawn as a treemap below.
 
-![TorchSim package treemap](https://raw.githubusercontent.com/torchsim/torch-sim/main/docs/_static/torch-sim-pkg-treemap.svg)
+![TorchSim package treemap](https://torchsim.github.io/torch-sim/_static/torch-sim-pkg-treemap.svg)
 
 ## Contributing
 
