@@ -333,6 +333,32 @@ def test_correlate_matches_direct_sum(
     torch.testing.assert_close(result.double(), expected, rtol=tol, atol=tol * 100)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_normalized_correlations_preserve_small_signal_amplitude_invariance(
+    dtype: torch.dtype,
+) -> None:
+    signal = torch.tensor([[1, -3], [-2, 1], [4, 2], [3, -1]], dtype=dtype, device=DEVICE)
+    results = []
+    for amplitude in (1.0, 1e-12, 0.0):
+        calculator = CorrelationCalculator(
+            window_size=len(signal),
+            properties={"a": itemgetter(slice(1)), "b": itemgetter(slice(1, None))},
+            device=DEVICE,
+        )
+        for sample in signal * amplitude:
+            calculator.update(sample)
+        results.append(
+            (
+                calculator.get_auto_correlations()["a"],
+                calculator.get_cross_correlations()["a", "b"],
+            )
+        )
+
+    for normal, small, zero in zip(*results, strict=True):
+        torch.testing.assert_close(small, normal)
+        torch.testing.assert_close(zero, torch.zeros_like(normal))
+
+
 def test_velocity_autocorrelation_is_unbiased() -> None:
     """VACF of an AR(1) process matches its exact exp(-t/tau) and Green-Kubo integral."""
     window_size, tau, n_atoms = 100, 10.0, 500
