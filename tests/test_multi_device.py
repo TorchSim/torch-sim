@@ -659,7 +659,7 @@ def test_runners_on_real_devices_match_one_device(
             state.clone(),
             model,
             **md_kwargs,
-            n_steps=4,
+            n_steps=6,
             timestep=torch.linspace(0.001, 0.004, n_systems),
             autobatcher=batcher(BinningAutoBatcher),
             trajectory=to_file(files, frames(every=2, velocities=True)),
