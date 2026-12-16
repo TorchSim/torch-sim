@@ -385,17 +385,21 @@ def _triclinic_cell_force(
 
     A strain change δε stretches the cell by δU·U⁻¹ with U = exp(ε), and the pressure
     excess P does the work V·P:(δU·U⁻¹) on it. With δU = L(ε, δε), the Fréchet
-    derivative of the exponential, the force is V·L(ε, P)·U⁻¹, which is V·P at ε = 0.
+    derivative of the exponential, the force is the symmetric part of V·L(ε, P)·U⁻¹,
+    which is V·P at ε = 0.
     The kinetic pressure N·kT/V at the target kT (scalar or [n_systems]) only adds
     N·kT to the diagonal. ``external_pressure`` has shape [n_systems, 3, 3].
     """
     strain = state.log_strain(state.cell_positions)
-    drive = -state.volume[:, None, None] * (state.stress + external_pressure)
+    drive = -(state.stress + external_pressure)
     # BE and no finite check: no host sync, and a diverged system only affects itself
     _, work = tsm.expm_frechet(strain, drive, method="BE", check_finite=False)
+    # multiplied by the volume last: a large drive costs matrix_exp precision
+    work = state.volume[:, None, None] * (work @ tsm.matrix_exp(-strain))
     n_atoms = state.n_atoms_per_system.to(dtype=state.dtype)
     eye = torch.eye(3, device=state.device, dtype=state.dtype)
-    force = work @ tsm.matrix_exp(-strain) + (n_atoms * kT)[:, None, None] * eye
+    force = work + (n_atoms * kT)[:, None, None] * eye
+    # projecting on the symmetric basis takes the symmetric part
     return torch.einsum("sij,kij->sk", force, _cell_basis(6, state))
 
 
@@ -654,7 +658,7 @@ def npt_langevin_triclinic_step(
 
         \mathbf{h} = e^{\boldsymbol{\varepsilon}}\,\mathbf{h}_0
 
-    **Strain force**, exact at any strain:
+    **Strain force**, the symmetric part of
 
     .. math::
 
@@ -662,8 +666,9 @@ def npt_langevin_triclinic_step(
             -\boldsymbol{\sigma} - \mathbf{P}_{\text{ext}}\bigr)\,
             e^{-\boldsymbol{\varepsilon}} + N k_B T\,\mathbf{I}
 
-    where :math:`L` is the Fréchet derivative of the matrix exponential. At zero strain
-    this is the force of the anisotropic step, plus its off-diagonal counterpart.
+    where :math:`L` is the Fréchet derivative of the matrix exponential. This is exact at
+    any strain. At zero strain it is the force of the anisotropic step, plus its
+    off-diagonal counterpart.
 
     **Particle scaling:**
 

@@ -594,6 +594,7 @@ def test_single_atom_system_keeps_com_dof(lj_model: LennardJonesModel) -> None:
         ts.nvt_vrescale_init,
         ts.npt_langevin_isotropic_init,
         ts.npt_langevin_anisotropic_init,
+        ts.npt_langevin_triclinic_init,
         ts.npt_nose_hoover_init,
         ts.npt_crescale_init,
     ],

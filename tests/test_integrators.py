@@ -1359,7 +1359,7 @@ def test_compare_single_vs_batched_integrators(
         (  # zero particle and cell friction zero the GJF noise
             "npt_langevin_{}_init",
             "npt_langevin_{}_step",
-            ("isotropic", "anisotropic"),
+            ("isotropic", "anisotropic", "triclinic"),
             {"alpha": 0, "cell_alpha": 0},
             {},
         ),
@@ -1517,6 +1517,19 @@ def test_triclinic_langevin_samples_strains() -> None:
     expected_force = -md_state.cell_positions @ stiffness
     expected_force[:, :3] += n_atoms * kT
     torch.testing.assert_close(force, expected_force, rtol=1e-12, atol=1e-12)
+    # a cell 1e6 times larger keeps the precision of float32
+    md_state.cell = md_state.cell * 100
+    forces = [
+        _triclinic_cell_force(
+            big, torch.zeros_like(big.cell), torch.zeros_like(big.energy)
+        )
+        for big in (md_state.to(dtype=torch.float32), md_state)
+    ]
+    error = (forces[0].double() - forces[1]).abs().amax(dim=1)
+    assert (error / forces[1].abs().amax(dim=1)).max() < 20 * torch.finfo(
+        torch.float32
+    ).eps
+    md_state.cell = md_state.current_cell
     samples = []
     for step in range(600):
         md_state = ts.npt_langevin_triclinic_step(

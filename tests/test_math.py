@@ -190,6 +190,16 @@ LOGM_REFERENCE_CASES = {
 }
 
 
+@pytest.mark.parametrize("value", [math.inf, -math.inf, math.nan])
+def test_matrix_exp_isolates_non_finite_matrices(value: float) -> None:
+    """A diverged matrix gives NaN at once and leaves the others alone."""
+    matrices = torch.eye(3, dtype=DTYPE, device=device).repeat(2, 1, 1)
+    matrices[0, 0, 1] = value
+    diverged, finite = fm.matrix_exp(matrices)
+    assert not diverged.isfinite().all()
+    torch.testing.assert_close(finite, math.e * matrices[1], rtol=1e-15, atol=0)
+
+
 class TestLogM33:
     """3x3 matrix logarithm against analytical solutions, scipy and edge cases."""
 
