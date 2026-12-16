@@ -25,7 +25,7 @@ def count_lines(node: dict) -> int:
 
 
 static_dir = os.path.dirname(__file__)
-treemap = mv.py_pkg_hierarchy(
+treemap = mv.pkg_hierarchy(
     f"{static_dir}/../../torch_sim",
     label_text="label+value+percent",
     label_align="top-left",
