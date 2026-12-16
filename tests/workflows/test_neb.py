@@ -9,15 +9,17 @@ import torch
 from ase import Atoms
 from ase.build import bulk
 from ase.calculators.calculator import Calculator, all_changes
+from ase.cell import Cell
 from ase.constraints import FixAtoms as ASEFixAtoms
 from ase.geometry import find_mic
 from ase.mep import NEB as ASENEB
 from ase.mep.neb import ImprovedTangentMethod, NEBState
 from ase.optimize import FIRE
+from scipy.spatial.transform import Rotation
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
-from torch_sim.constraints import Constraint, FixAtoms, FixCom
+from torch_sim.constraints import Constraint, FixAtoms, FixCom, FixSymmetry
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.recording import frames, to_file
@@ -643,6 +645,9 @@ def forceless_model() -> DoubleWellModel:
         ({"fmax": 0.0}, "fmax must be finite and positive"),
         ({"fmax": float("nan")}, "fmax must be finite and positive"),
         ({"fmax": float("inf")}, "fmax must be finite and positive"),
+        ({"cell_deformation": True, "fire_flavor": "vv_fire"}, "ase_fire flavor"),
+        ({"cell_deformation": True, "scalar_pressure": 0.1}, "scalar_pressure"),
+        ({"cell_deformation": True, "cell_filter": "unit"}, "cell filters"),
     ],
 )
 def test_run_neb_rejects_unsupported_settings(kwargs: dict, match: str) -> None:
@@ -653,3 +658,131 @@ def test_run_neb_rejects_unsupported_settings(kwargs: dict, match: str) -> None:
     defaults["model"] = DoubleWellModel()
     with pytest.raises(ValueError, match=match):
         run_neb(**(defaults | kwargs), n_images=1)
+
+
+def make_crystal(cell: np.ndarray, fractional: np.ndarray | list) -> ts.SimState:
+    """A crystal of argon from row-vector cell and fractional coordinates."""
+    positions = np.asarray(fractional) @ cell
+    return ts.SimState(
+        positions=torch.tensor(positions, device=DEVICE, dtype=DTYPE),
+        masses=torch.ones(len(positions), device=DEVICE, dtype=DTYPE),
+        cell=torch.tensor(np.array(cell).T.copy(), device=DEVICE, dtype=DTYPE),
+        pbc=True,
+        atomic_numbers=torch.full((len(positions),), 18, device=DEVICE),
+    )
+
+
+BCT_BASIS = [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]
+
+
+@pytest.mark.parametrize("translation", [0.1, 0.45])
+def test_interpolate_path_deforms_cells(translation: float) -> None:
+    """Cells and positions are interpolated linearly along the shortest displacement,
+    which has no net translation unless atoms are fixed."""
+    cells = [np.diag([4.0, 5.0, 6.0]), np.array([[5.0, 0, 0], [1.0, 5.0, 0], [0, 0, 7]])]
+    start = np.array([[0.1, 0.1, 0.1], [0.9, 0.5, 0.5], [0.5, 0.9, 0.3]])
+    # The second atom crosses the boundary by 0.2. With the larger translation, the
+    # atoms are closest to different periodic images.
+    displacement = np.array([[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    ends = [
+        make_crystal(cells[0], start),
+        make_crystal(cells[1], (start + displacement + translation) % 1),
+    ]
+    centered = displacement - displacement.mean(axis=0)
+    positions = [start @ cells[0], (start + centered) @ cells[1]]
+
+    bands = interpolate_path(ends[0], ends[1], n_images=3, cell_deformation=True)
+
+    for idx, fraction in enumerate(np.linspace(0, 1, 5)):
+        cell = (1 - fraction) * cells[0] + fraction * cells[1]
+        image = bands[idx]
+        np.testing.assert_allclose(image.row_vector_cell[0].cpu(), cell, atol=1e-14)
+        expected = (1 - fraction) * positions[0] + fraction * positions[1]
+        np.testing.assert_allclose(image.positions.cpu(), expected, atol=1e-13)
+
+    ends[1].positions = torch.tensor(
+        (start + displacement) @ cells[1], device=DEVICE, dtype=DTYPE
+    )
+    for end in ends:
+        end.constraints = [FixAtoms(atom_idx=[0])]
+    pinned = interpolate_path(ends[0], ends[1], n_images=3, cell_deformation=True)
+    np.testing.assert_allclose(
+        pinned[4].positions.cpu(), (start + displacement) @ cells[1], atol=1e-13
+    )
+
+
+@pytest.mark.parametrize("handedness", [1, -1])
+def test_interpolate_path_rotates_without_mirroring(handedness: int) -> None:
+    """Cells get ASE's right-handed standard form, while the lattice and the atoms, which
+    form a chiral arrangement, only rotate together."""
+    rotations = Rotation.random(2, random_state=0).as_matrix()
+    cell = rotations[0] @ np.diag([4.0, 5.0, 6.0]) @ rotations[1]
+    cell *= handedness * np.sign(np.linalg.det(cell))
+    crystal = make_crystal(cell, np.random.default_rng(0).random((4, 3)))
+
+    band = interpolate_path(crystal, crystal, n_images=1, cell_deformation=True)
+
+    assert crystal.cell_handedness.tolist() == [handedness]
+    standard_cell, _ = Cell(handedness * cell).standard_form()
+    for row_vector_cell in band.row_vector_cell.cpu():
+        np.testing.assert_allclose(row_vector_cell, standard_cell, rtol=0, atol=1e-12)
+    rotation = np.linalg.solve(handedness * cell, band.row_vector_cell[0].cpu())
+    np.testing.assert_allclose(rotation @ rotation.T, np.eye(3), atol=1e-12)
+    assert np.linalg.det(rotation) > 0
+    np.testing.assert_allclose(
+        band[0].positions.cpu(), crystal.positions.cpu() @ rotation, atol=1e-12
+    )
+
+
+def altered_crystal(
+    length: float, axes: Sequence[int] = (0, 1, 2), **attributes: Any
+) -> ts.SimState:
+    """A cubic bcc crystal with permuted lattice vectors and other attributes set."""
+    crystal = make_crystal(np.eye(3)[list(axes)] * length, BCT_BASIS)
+    for name, value in attributes.items():
+        setattr(crystal, name, value)
+    return crystal
+
+
+SLAB_PBC = torch.tensor([[True, True, False]], device=DEVICE)
+FIELD = {"external_E_field": torch.tensor([[0.0, 0.0, 1.0]], device=DEVICE, dtype=DTYPE)}
+
+
+@pytest.mark.parametrize(
+    ("initial", "final", "match"),
+    [
+        (
+            altered_crystal(4, pbc=SLAB_PBC),
+            altered_crystal(5, pbc=SLAB_PBC),
+            "fully periodic",
+        ),
+        (altered_crystal(4), altered_crystal(5, axes=(1, 0, 2)), "same handedness"),
+        (
+            altered_crystal(4, constraints=FixSymmetry.from_state(altered_crystal(4))),
+            altered_crystal(5, constraints=FixSymmetry.from_state(altered_crystal(5))),
+            "FixSymmetry",
+        ),
+        (
+            # same positions, which are different fractional coordinates
+            altered_crystal(4, constraints=FixAtoms(atom_idx=[1])),
+            altered_crystal(
+                5,
+                constraints=FixAtoms(atom_idx=[1]),
+                positions=altered_crystal(4).positions,
+            ),
+            "relative to the cell",
+        ),
+        (
+            altered_crystal(4, axes=(1, 2, 0), _system_extras=FIELD),
+            altered_crystal(5, axes=(1, 2, 0), _system_extras=FIELD),
+            r"not their \['external_E_field'\]",
+        ),
+    ],
+)
+def test_interpolate_path_rejects_invalid_cell_deformations(
+    initial: ts.SimState, final: ts.SimState, match: str
+) -> None:
+    """Endpoints that can't deform into each other, or whose constraints and extras
+    can't follow the cell, fail fast."""
+    with pytest.raises(ValueError, match=match):
+        interpolate_path(initial, final, n_images=1, cell_deformation=True)
