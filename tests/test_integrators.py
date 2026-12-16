@@ -24,6 +24,7 @@ from torch_sim.integrators.npt import (
     _cell_basis,
     _exp_phi1,
     _npt_langevin_anisotropic_compute_cell_force,
+    _triclinic_cell_force,
     npt_crescale_triclinic_average_step,
 )
 from torch_sim.integrators.nvt import NVTVRescaleState, _ou_step, _vrescale_update
@@ -349,6 +350,7 @@ def test_initialize_momenta(atom_systems: list[int]) -> None:
         (ts.nvt_langevin_init, False),
         (ts.npt_langevin_isotropic_init, False),
         (ts.npt_langevin_anisotropic_init, False),
+        (ts.npt_langevin_triclinic_init, False),
     ],
 )
 @pytest.mark.parametrize("from_langevin", [False, True])
@@ -428,6 +430,17 @@ def test_initial_temperature_matches_target(
             150,
             (2, 3),
             id="npt_langevin_anisotropic",
+        ),
+        pytest.param(
+            ts.npt_langevin_triclinic_init,
+            ts.npt_langevin_triclinic_step,
+            DT,
+            LANGEVIN_KWARGS,
+            {"external_pressure": PRESSURE},
+            200,
+            150,
+            (2, 6),
+            id="npt_langevin_triclinic",
         ),
         pytest.param(
             ts.npt_langevin_isotropic_init,
@@ -991,6 +1004,12 @@ def test_npt_crescale_init_per_system_coupling(
             torch.tensor([[0, 1, 2], [1, 3, 4], [2, 4, 5]], dtype=DTYPE) * 1e-4,
             (3, 3, 3),
         ),
+        (
+            ts.npt_langevin_triclinic_init,
+            ts.npt_langevin_triclinic_step,
+            torch.tensor([[0, 1, 2], [1, 3, 4], [2, 4, 5]], dtype=DTYPE) * 1e-4,
+            (3, 3, 3),
+        ),
         (  # C-rescale scalar pressures; the average barostat takes no stress
             ts.npt_crescale_init,
             npt_crescale_triclinic_average_step,
@@ -1019,6 +1038,7 @@ def test_npt_crescale_init_per_system_coupling(
     ids=[
         "anisotropic",
         "triclinic",
+        "langevin-triclinic",
         "triclinic-average",
         "isotropic",
         "langevin",
@@ -1386,6 +1406,134 @@ def test_npt_per_system_dt(
                 assert torch.equal(getattr(state[idx], attr), getattr(single, attr))
 
 
+def test_triclinic_langevin_step(
+    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
+) -> None:
+    """Strain force, cell and drift match closed forms at a finite, skewed strain."""
+    ar_double_sim_state.rng = 300
+    dt = 0.02
+    state = ts.npt_langevin_triclinic_init(
+        ar_double_sim_state, lj_model, dt=dt, kT=KT, b_tau=0.5, alpha=0, cell_alpha=0
+    )
+    # the second system checks the limit of equal principal strains
+    strains = torch.tensor([[0.08, -0.12, 0.1], [0.1, 0.1, 0.1]], dtype=DTYPE)
+    state.cell_positions[:, :3] = strains.to(DEVICE)
+    state.set_cell(state.current_cell, scale_atoms=True)
+    output = lj_model(state)
+    state.stress, state.forces = output["stress"], output["forces"]
+    target = torch.tensor(
+        [[0.001, -0.002, 0.001], [-0.002, 0, 0.003], [0.001, 0.003, -0.001]],
+        dtype=DTYPE,
+        device=DEVICE,
+    )
+    # For principal strains ε_i, the shear work carries sinh(ε_i - ε_j) / (ε_i - ε_j)
+    drive = -state.volume[:, None, None] * (state.stress + target)
+    force = torch.zeros_like(state.cell_positions)
+    force[:, :3] = drive.diagonal(dim1=-2, dim2=-1)
+    force[:, :3] += state.n_atoms_per_system[:, None] * KT
+    for idx, (row, col) in enumerate([(0, 1), (1, 2), (2, 0)], start=3):
+        gap = state.cell_positions[0, row] - state.cell_positions[0, col]
+        force[:, idx] = math.sqrt(2) * drive[:, row, col]
+        force[0, idx] *= gap.sinh() / gap
+    strain = state.cell_positions + dt**2 * force / (2 * state.cell_masses[:, None])
+    old_cell, old_positions = state.cell[state.system_idx], state.positions
+    drift = dt * (state.velocities + dt * state.forces / (2 * state.masses[:, None]))
+
+    state = ts.npt_langevin_triclinic_step(
+        state, lj_model, dt=dt, kT=KT, external_pressure=target
+    )
+    tol = 64 * torch.finfo(DTYPE).eps  # a few 3x3 products and solves
+    torch.testing.assert_close(state.cell_positions, strain, rtol=tol, atol=tol)
+    assert state.cell_positions[:, 3:].abs().min() > 1e-6  # the cells did tilt
+    # The drift is constant in the cell halfway between the old and the new one
+    new_cell = state.cell[state.system_idx]
+    frac_step = torch.linalg.solve(new_cell, state.positions) - torch.linalg.solve(
+        old_cell, old_positions
+    )
+    actual = torch.einsum("nij,nj->ni", (old_cell + new_cell) / 2, frac_step)
+    torch.testing.assert_close(actual, drift, rtol=0, atol=10 * tol)
+
+
+class _ElasticCell(ModelInterface):
+    """Energy ½·ε·C·ε in the log strain ε of the cell, so no forces on the atoms."""
+
+    def __init__(self, reference_cell: torch.Tensor, stiffness: torch.Tensor) -> None:
+        super().__init__()
+        self._device, self._dtype = DEVICE, DTYPE
+        self._compute_stress = self._compute_forces = True
+        self.reference_cell, self.stiffness = reference_cell, stiffness
+
+    def forward(self, state: ts.SimState, **_kwargs: Any) -> dict[str, torch.Tensor]:
+        """Energy, zero forces and the stress from autograd through the strain."""
+        eye = torch.eye(3, device=DEVICE, dtype=DTYPE)
+        eta = torch.zeros_like(state.cell, requires_grad=True)
+        stretch = state.cell @ torch.linalg.inv(self.reference_cell)
+        stretch = (eye + (eta + eta.mT) / 2) @ stretch
+        eig_vals, eig_vecs = torch.linalg.eigh(stretch.mT @ stretch)
+        strain = eig_vecs @ torch.diag_embed(eig_vals.log() / 2) @ eig_vecs.mT
+        strain = torch.einsum("sij,kij->sk", strain, _cell_basis(6, state))
+        energy = torch.einsum("si,ij,sj->s", strain, self.stiffness, strain) / 2
+        (virial,) = torch.autograd.grad(energy.sum(), eta)
+        return {
+            "energy": energy.detach(),
+            "forces": torch.zeros_like(state.positions),
+            "stress": virial / state.volume[:, None, None],
+        }
+
+
+def test_triclinic_langevin_samples_strains() -> None:
+    """Strains of cells with a known Gaussian distribution have its mean and covariance,
+    also at finite strains and with a stiffness that couples lengths and angles."""
+    n_systems, n_atoms, kT, dt = 400, 4, 0.03, 0.1
+    kwargs: dict[str, Any] = {"dtype": DTYPE, "device": DEVICE}
+    cell = torch.tensor([[4, 1.2, -0.7], [0, 3.8, 0.9], [0, 0, 4.3]], **kwargs)
+    coupling = torch.tensor([1, -0.5, 0.5, 1, 0.5, -1], **kwargs)
+    stiffness = kT * 20 * (torch.eye(6, **kwargs) + torch.outer(coupling, coupling) / 4)
+    model = _ElasticCell(cell, stiffness)
+    covariance = kT * torch.linalg.inv(stiffness)
+    mean = n_atoms * covariance[:, :3].sum(dim=1)  # from the ideal gas pressure
+
+    state = ts.SimState(
+        positions=torch.zeros(n_systems * n_atoms, 3, **kwargs),
+        masses=torch.ones(n_systems * n_atoms, **kwargs),
+        cell=cell.expand(n_systems, 3, 3).clone(),
+        pbc=True,
+        atomic_numbers=torch.ones(n_systems * n_atoms, dtype=torch.long, device=DEVICE),
+        system_idx=torch.arange(n_systems, device=DEVICE).repeat_interleave(n_atoms),
+    )
+    state.rng = 0
+    init_kwargs: dict[str, Any] = {"b_tau": 1.0, "cell_alpha": 0.3}
+    md_state = ts.npt_langevin_triclinic_init(state, model, kT=kT, dt=dt, **init_kwargs)
+    # start from the target distribution; equal principal strains have no eigh gradient
+    noise = torch.randn(n_systems, 6, generator=md_state.rng, **kwargs)
+    md_state.cell_positions = mean + noise @ torch.linalg.cholesky(covariance).mT
+    md_state.cell = md_state.current_cell
+    md_state = ts.npt_langevin_triclinic_init(
+        md_state, model, kT=kT, dt=dt, **init_kwargs
+    )
+    force = _triclinic_cell_force(
+        md_state, torch.zeros(1, 3, 3, **kwargs), torch.tensor(kT, **kwargs)
+    )
+    expected_force = -md_state.cell_positions @ stiffness
+    expected_force[:, :3] += n_atoms * kT
+    torch.testing.assert_close(force, expected_force, rtol=1e-12, atol=1e-12)
+    samples = []
+    for step in range(600):
+        md_state = ts.npt_langevin_triclinic_step(
+            md_state, model, dt=dt, kT=kT, external_pressure=0.0
+        )
+        if step >= 200 and step % 10 == 0:
+            samples.append(md_state.cell_positions - mean)
+    deviation = torch.stack(samples, dim=1)
+    products = torch.einsum("sti,stj->sij", deviation, deviation) / len(samples)
+    for values, expected in (
+        (deviation.mean(dim=1), torch.zeros_like(mean)),
+        (products.flatten(1), covariance.flatten()),
+    ):
+        std_err = values.std(dim=0) / math.sqrt(n_systems)
+        assert ((values.mean(dim=0) - expected) / std_err).abs().max() < 4.5
+
+
 def test_compute_cell_force_atoms_per_system() -> None:
     """The anisotropic Langevin cell force scales with the atoms per system."""
     s1, s2 = torch.zeros(8, dtype=torch.long), torch.ones(64, dtype=torch.long)
@@ -1440,6 +1588,15 @@ def test_compute_cell_force_atoms_per_system() -> None:
             ("positions", "momenta", "cell"),
             id="npt_langevin_anisotropic",
         ),
+        pytest.param(
+            ts.npt_langevin_triclinic_init,
+            ts.npt_langevin_triclinic_step,
+            20,
+            {"alpha": 40 * DT, "cell_alpha": 40 * DT, "b_tau": DT},
+            {"external_pressure": PRESSURE},
+            ("positions", "momenta", "cell", "cell_velocities"),
+            id="npt_langevin_triclinic",
+        ),
     ],
 )
 def test_langevin_reproducibility(
@@ -1483,8 +1640,15 @@ def test_langevin_reproducibility(
         (ts.npt_crescale_init, ts.npt_crescale_triclinic_step),
         (ts.npt_nose_hoover_init, ts.npt_nose_hoover_step),
         (ts.npt_langevin_isotropic_init, ts.npt_langevin_isotropic_step),
+        (ts.npt_langevin_triclinic_init, ts.npt_langevin_triclinic_step),
     ],
-    ids=["crescale_isotropic", "crescale_triclinic", "nose_hoover", "langevin"],
+    ids=[
+        "crescale_isotropic",
+        "crescale_triclinic",
+        "nose_hoover",
+        "langevin",
+        "langevin_triclinic",
+    ],
 )
 def test_npt_is_independent_of_cell_handedness(
     init_fn: Callable,

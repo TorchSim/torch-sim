@@ -188,7 +188,7 @@ def expm_frechet_block_enlarge(
     M[:, n:, n:] = A
 
     # Use matrix exponential (supports batched input)
-    expm_M = torch.linalg.matrix_exp(M)
+    expm_M = matrix_exp(M)
     return expm_M[:, :n, :n], expm_M[:, :n, n:]
 
 

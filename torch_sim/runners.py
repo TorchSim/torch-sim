@@ -27,6 +27,7 @@ from torch_sim.integrators.npt import (
     NPTCRescaleState,
     NPTLangevinAnisotropicState,
     NPTLangevinIsotropicState,
+    NPTLangevinTriclinicState,
     NPTNoseHooverState,
     _check_system_shape,
 )
@@ -499,6 +500,23 @@ def integrate(
     stop_when: Callable[[NPTLangevinIsotropicState], bool] | None = None,
     **integrator_kwargs: Any,
 ) -> NPTLangevinIsotropicState: ...
+
+
+@typing.overload
+def integrate(
+    system: StateLike,
+    model: ModelInterface,
+    *,
+    integrator: Literal[Integrator.npt_langevin_triclinic],
+    n_steps: int,
+    temperature: float | list | torch.Tensor,
+    timestep: float | torch.Tensor,
+    trajectory: Recording[NPTLangevinTriclinicState] | None = None,
+    autobatcher: BinningAutoBatcher | bool = False,
+    pbar: bool | dict[str, Any] = False,
+    stop_when: Callable[[NPTLangevinTriclinicState], bool] | None = None,
+    **integrator_kwargs: Any,
+) -> NPTLangevinTriclinicState: ...
 
 
 @typing.overload

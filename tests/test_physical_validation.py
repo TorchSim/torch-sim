@@ -25,6 +25,7 @@ Tested integrators:
         - npt_langevin_anisotropic (independent per-dimension strain,
           like LAMMPS couple=none)
         - npt_langevin_isotropic (isotropic logarithmic strain)
+        - npt_langevin_triclinic (lengths and angles)
         - npt_nose_hoover with cell_dof isotropic and triclinic
         - npt_crescale_isotropic
         - npt_crescale_triclinic
@@ -99,6 +100,7 @@ NVT_INTEGRATORS = ["nvt_langevin", "nvt_nose_hoover", "nvt_vrescale"]
 NPT_INTEGRATORS = [
     "npt_langevin_anisotropic",
     "npt_langevin_isotropic",
+    "npt_langevin_triclinic",
     "npt_nose_hoover_isotropic",
     "npt_nose_hoover_triclinic",
     "npt_crescale_isotropic",
@@ -268,6 +270,17 @@ def _npt_integrator(
                 **langevin_kwargs,
             ),
             partial(ts.npt_langevin_isotropic_step, **step_kwargs),
+        )
+    if integrator_name == "npt_langevin_triclinic":
+        return (
+            partial(
+                ts.npt_langevin_triclinic_init,
+                model=model,
+                kT=kT,
+                dt=dt,
+                **langevin_kwargs,
+            ),
+            partial(ts.npt_langevin_triclinic_step, **step_kwargs),
         )
     if integrator_name.startswith("npt_nose_hoover"):
         cell_dof: Any = integrator_name.removeprefix("npt_nose_hoover_")

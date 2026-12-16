@@ -109,8 +109,8 @@ class _NPTLangevinState(NPTState):
 
     Attributes:
         reference_cell (torch.Tensor): Original cell [n_systems, d, d]
-        cell_positions (torch.Tensor): Strain, [n_systems] (isotropic) or
-            [n_systems, 3] (anisotropic)
+        cell_positions (torch.Tensor): Strain, [n_systems] (isotropic),
+            [n_systems, 3] (anisotropic) or [n_systems, 6] (triclinic)
         cell_velocities (torch.Tensor): Strain rate, same shape as cell_positions
         cell_masses (torch.Tensor): Mass of the strain DOF [n_systems]
         alpha (torch.Tensor): Particle friction [n_systems]
@@ -177,6 +177,26 @@ class NPTLangevinIsotropicState(_NPTLangevinState):
         dim = self.positions.shape[1]
         V_0 = ts.quantities.cell_volume(self.reference_cell)
         return V_0 * torch.exp(dim * self.cell_positions)
+
+
+@dataclass(kw_only=True)
+class NPTLangevinTriclinicState(_NPTLangevinState):
+    """State for NPT Langevin dynamics with independent cell lengths and angles.
+
+    The cell is h = exp(ε)·h₀, with a symmetric logarithmic strain ε whose components
+    in the orthonormal basis of :func:`_cell_basis` are ``cell_positions``
+    [n_systems, 6]: xx, yy, zz, √2·xy, √2·yz and √2·zx. In this basis, equal noise on
+    all six components favors no direction.
+    """
+
+    @property
+    def current_cell(self) -> torch.Tensor:
+        """Compute cell from strain: cell = exp(ε) · reference_cell."""
+        return tsm.matrix_exp(self.log_strain(self.cell_positions)) @ self.reference_cell
+
+    def log_strain(self, cell_positions: torch.Tensor) -> torch.Tensor:
+        """Symmetric strain [n_systems, 3, 3] of the components [n_systems, 6]."""
+        return torch.einsum("sk,kij->sij", cell_positions, _cell_basis(6, self))
 
 
 def _like_strain(values: torch.Tensor, state: _NPTLangevinState) -> torch.Tensor:
@@ -265,24 +285,33 @@ def _npt_langevin_position_step(
     """GJF position step of the particles, scaled by the strain change.
 
     Positions (per dimension, if the strain is) scale by s = exp(ε_new - ε_old) and
-    the time step term by 2·s/(s+1). Call after updating ``state.cell_positions``.
+    the time step term by 2·s/(s+1). For a triclinic cell, s is the matrix
+    exp(ε_new)·exp(-ε_old), since successive strains need not commute. Call after
+    updating ``state.cell_positions``.
     """
     M_2 = 2 * state.masses.unsqueeze(-1)  # (n_atoms, 1)
-    scale = torch.exp(state.cell_positions - eps_old)[state.system_idx]
-    scale = scale.reshape(state.n_atoms, -1)  # (n_atoms, 1) or (n_atoms, 3)
-
     alpha_atoms = state.alpha[state.system_idx]
     dt_atoms = _per_atom(dt, state)
     b = 1 / (1 + ((alpha_atoms * dt_atoms) / (2 * state.masses)))
 
-    c_1 = scale * state.positions
-    c_2 = (2 * scale / (scale + 1)) * b.unsqueeze(-1) * dt_atoms.unsqueeze(-1)
+    c_2 = b.unsqueeze(-1) * dt_atoms.unsqueeze(-1)
     c_3 = (
         state.velocities
         + dt_atoms.unsqueeze(-1) * state.forces / M_2
         + particle_beta / M_2
     )
-    state.set_constrained_positions(c_1 + c_2 * c_3)
+    if isinstance(state, NPTLangevinTriclinicState):
+        scale = tsm.matrix_exp(state.log_strain(state.cell_positions))
+        scale = scale @ tsm.matrix_exp(-state.log_strain(eps_old))
+        eye = torch.eye(3, device=state.device, dtype=state.dtype)
+        drift = torch.linalg.solve(scale + eye, 2 * scale)
+        positions = batch_matrix_vector(scale[state.system_idx], state.positions)
+        positions = positions + batch_matrix_vector(drift[state.system_idx], c_2 * c_3)
+    else:
+        scale = torch.exp(state.cell_positions - eps_old)[state.system_idx]
+        scale = scale.reshape(state.n_atoms, -1)  # (n_atoms, 1) or (n_atoms, 3)
+        positions = scale * state.positions + (2 * scale / (scale + 1)) * c_2 * c_3
+    state.set_constrained_positions(positions)
 
 
 def _npt_langevin_particle_velocity_step(
@@ -345,6 +374,29 @@ def _compute_isotropic_cell_force(
     n_atoms = state.n_atoms_per_system.to(dtype=state.dtype)
     kinetic_pressure = n_atoms * kT / volumes
     return dim * volumes * (avg_virial_pressure + kinetic_pressure - external_pressure)
+
+
+def _triclinic_cell_force(
+    state: NPTLangevinTriclinicState,
+    external_pressure: torch.Tensor,
+    kT: torch.Tensor,
+) -> torch.Tensor:
+    """Force on the strain components in eV [n_systems, 6].
+
+    A strain change δε stretches the cell by δU·U⁻¹ with U = exp(ε), and the pressure
+    excess P does the work V·P:(δU·U⁻¹) on it. With δU = L(ε, δε), the Fréchet
+    derivative of the exponential, the force is V·L(ε, P)·U⁻¹, which is V·P at ε = 0.
+    The kinetic pressure N·kT/V at the target kT (scalar or [n_systems]) only adds
+    N·kT to the diagonal. ``external_pressure`` has shape [n_systems, 3, 3].
+    """
+    strain = state.log_strain(state.cell_positions)
+    drive = -state.volume[:, None, None] * (state.stress + external_pressure)
+    # BE and no finite check: no host sync, and a diverged system only affects itself
+    _, work = tsm.expm_frechet(strain, drive, method="BE", check_finite=False)
+    n_atoms = state.n_atoms_per_system.to(dtype=state.dtype)
+    eye = torch.eye(3, device=state.device, dtype=state.dtype)
+    force = work @ tsm.matrix_exp(-strain) + (n_atoms * kT)[:, None, None] * eye
+    return torch.einsum("sij,kij->sk", force, _cell_basis(6, state))
 
 
 def _npt_langevin_init[T: _NPTLangevinState](
@@ -536,6 +588,123 @@ def npt_langevin_anisotropic_step(
         kT=torch.as_tensor(kT, device=state.device, dtype=state.dtype),
         external_pressure=external_pressure,
         cell_force_fn=_npt_langevin_anisotropic_compute_cell_force,
+    )
+
+
+def npt_langevin_triclinic_init(
+    state: SimState,
+    model: ModelInterface,
+    *,
+    kT: EnergyArg,
+    dt: TimeArg,
+    alpha: PerSystemInverseTimeArg | None = None,
+    cell_alpha: PerSystemInverseTimeArg | None = None,
+    b_tau: PerSystemTimeArg | None = None,
+) -> NPTLangevinTriclinicState:
+    """Initialize NPT Langevin state with independent cell lengths and angles.
+
+    Meant for solids: nothing restores the shape of a liquid's or gas's cell, which
+    tilts without bound. To seed the RNG set ``state.rng = seed`` before calling.
+
+    Args:
+        state: SimState containing positions, masses, cell, pbc
+        model: Model computing energy, forces, stress
+        kT: Target temperature in energy units
+        dt: Integration timestep
+        alpha: Particle friction. Defaults to 1/(5·dt).
+        cell_alpha: Cell friction. Defaults to 1/(30·dt).
+        b_tau: Barostat time constant. Defaults to 300·dt.
+
+    Returns:
+        NPTLangevinTriclinicState with zero strain
+    """
+    _warn_if_constrained(state, "NPT Langevin")
+    return _npt_langevin_init(
+        NPTLangevinTriclinicState,
+        state,
+        model,
+        kT=kT,
+        dt=dt,
+        alpha=alpha,
+        cell_alpha=cell_alpha,
+        b_tau=b_tau,
+        strain_shape=(state.n_systems, 6),
+    )
+
+
+@dcite("10.1063/1.4901303")
+def npt_langevin_triclinic_step(
+    state: NPTLangevinTriclinicState,
+    model: ModelInterface,
+    *,
+    dt: TimeArg,
+    kT: EnergyArg,
+    external_pressure: PerSystemStressArg,
+) -> NPTLangevinTriclinicState:
+    r"""Perform one NPT Langevin step with independent cell lengths and angles.
+
+    Extends the scheme of :func:`npt_langevin_anisotropic_step` from three to six cell
+    degrees of freedom, like the LAMMPS ``fix press/langevin`` [5]_ with a triclinic
+    cell, but as components of a symmetric logarithmic strain
+    :math:`\boldsymbol{\varepsilon}`, so the cell never rotates or inverts.
+
+    **Cell reconstruction**, with lattice vectors as columns:
+
+    .. math::
+
+        \mathbf{h} = e^{\boldsymbol{\varepsilon}}\,\mathbf{h}_0
+
+    **Strain force**, exact at any strain:
+
+    .. math::
+
+        \mathbf{F}_\varepsilon = V\,L\bigl(\boldsymbol{\varepsilon},
+            -\boldsymbol{\sigma} - \mathbf{P}_{\text{ext}}\bigr)\,
+            e^{-\boldsymbol{\varepsilon}} + N k_B T\,\mathbf{I}
+
+    where :math:`L` is the Fréchet derivative of the matrix exponential. At zero strain
+    this is the force of the anisotropic step, plus its off-diagonal counterpart.
+
+    **Particle scaling:**
+
+    .. math::
+
+        \mathbf{r}_k \to e^{\boldsymbol{\varepsilon}^{n+1}}
+            e^{-\boldsymbol{\varepsilon}^n}\,\mathbf{r}_k
+
+    Args:
+        state: Current NPT state
+        model: Model computing energy, forces, stress
+        dt: Integration timestep
+        kT: Target temperature in energy units
+        external_pressure: Target pressure, scalar or [n_systems] (so shape [3] is one
+            pressure per system for 3 systems, unlike the (x, y, z) pressure of
+            :func:`npt_langevin_anisotropic_step`), or a symmetric stress of shape
+            [3, 3] or [1, 3, 3] (shared by all systems) or [n_systems, 3, 3],
+            positive under compression. It acts along fixed Cartesian directions, so
+            under a non-hydrostatic one the work depends on the path of the strain
+            and the sampled distribution is only approximate.
+
+    Returns:
+        NPTLangevinTriclinicState: Updated state
+
+    References:
+        .. [5] LAMMPS fix press/langevin:
+           https://docs.lammps.org/fix_press_langevin.html
+    """
+    device, dtype = state.device, state.dtype
+    external_pressure = torch.as_tensor(external_pressure, device=device, dtype=dtype)
+    _check_system_shape("external_pressure", external_pressure, state.n_systems, 2)
+    if external_pressure.ndim < 2:
+        eye = torch.eye(3, device=device, dtype=dtype)
+        external_pressure = external_pressure.reshape(-1, 1, 1) * eye
+    return _npt_langevin_step(
+        state,
+        model,
+        dt=torch.as_tensor(dt, device=device, dtype=dtype),
+        kT=torch.as_tensor(kT, device=device, dtype=dtype),
+        external_pressure=external_pressure,
+        cell_force_fn=_triclinic_cell_force,
     )
 
 

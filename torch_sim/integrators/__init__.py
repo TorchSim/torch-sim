@@ -19,6 +19,8 @@ NPT:
     - Isotropic Langevin barostat :func:`npt.npt_langevin_isotropic_step` [4, 5]
     - Anisotropic Langevin barostat (independent cell lengths)
         :func:`npt.npt_langevin_anisotropic_step` [4, 5]
+    - Triclinic Langevin barostat (cell lengths and angles)
+        :func:`npt.npt_langevin_triclinic_step` [4, 5]
     - Nosé-Hoover barostat (isotropic, anisotropic or triclinic cell)
         :func:`npt.npt_nose_hoover_step` from [3, 10, 12]
     - Isotropic C-Rescale barostat :func:`npt.npt_crescale_isotropic_step`
@@ -101,6 +103,7 @@ from .md import (
 from .npt import (
     NPTLangevinAnisotropicState,
     NPTLangevinIsotropicState,
+    NPTLangevinTriclinicState,
     NPTNoseHooverState,
     npt_crescale_init,
     npt_crescale_isotropic_step,
@@ -109,6 +112,8 @@ from .npt import (
     npt_langevin_anisotropic_step,
     npt_langevin_isotropic_init,
     npt_langevin_isotropic_step,
+    npt_langevin_triclinic_init,
+    npt_langevin_triclinic_step,
     npt_nose_hoover_init,
     npt_nose_hoover_invariant,
     npt_nose_hoover_step,
@@ -141,6 +146,8 @@ class Integrator(StrEnum):
             (uniform volume scaling).
         - ``npt_langevin_anisotropic``: Anisotropic Langevin barostat
                 (independent cell lengths).
+        - ``npt_langevin_triclinic``: Triclinic Langevin barostat
+                (full cell flexibility, lengths and angles).
         - ``npt_nose_hoover``: Nosé-Hoover barostat, isotropic unless
                 ``cell_dof`` says otherwise.
         - ``npt_crescale_isotropic``: Isotropic C-Rescale barostat
@@ -156,6 +163,7 @@ class Integrator(StrEnum):
     bxd_langevin = "bxd_langevin"
     npt_langevin_anisotropic = "npt_langevin_anisotropic"
     npt_langevin_isotropic = "npt_langevin_isotropic"
+    npt_langevin_triclinic = "npt_langevin_triclinic"
     npt_nose_hoover = "npt_nose_hoover"
     npt_crescale_isotropic = "npt_crescale_isotropic"
     npt_crescale_triclinic = "npt_crescale_triclinic"
@@ -179,6 +187,10 @@ INTEGRATOR_REGISTRY: Final[
     Integrator.npt_langevin_isotropic: (
         npt_langevin_isotropic_init,
         npt_langevin_isotropic_step,
+    ),
+    Integrator.npt_langevin_triclinic: (
+        npt_langevin_triclinic_init,
+        npt_langevin_triclinic_step,
     ),
     Integrator.npt_nose_hoover: (npt_nose_hoover_init, npt_nose_hoover_step),
     Integrator.npt_crescale_isotropic: (npt_crescale_init, npt_crescale_isotropic_step),

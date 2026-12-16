@@ -464,6 +464,8 @@ _PRESSURES = torch.tensor([[0.0, 1.0, 2.0], [1.0, 3.0, 4.0], [2.0, 4.0, 5.0]])
         (ts.Integrator.npt_langevin_anisotropic, _PRESSURES[0], True),
         (ts.Integrator.npt_langevin_anisotropic, _PRESSURES[:1], True),
         (ts.Integrator.npt_langevin_anisotropic, _PRESSURES, False),
+        (ts.Integrator.npt_langevin_triclinic, _PRESSURES[0], False),
+        (ts.Integrator.npt_langevin_triclinic, _PRESSURES, True),
         (ts.Integrator.npt_crescale_triclinic, _PRESSURES[0], False),
         (ts.Integrator.npt_crescale_triclinic, _PRESSURES, True),
         (ts.Integrator.npt_crescale_triclinic, _PRESSURES[None], True),
@@ -704,6 +706,11 @@ def test_integrate_rejects_unknown_and_reserved_kwargs(
         (
             ts.Integrator.npt_langevin_anisotropic,
             {"external_pressure": torch.zeros(2)},
+            "external_pressure",
+        ),
+        (
+            ts.Integrator.npt_langevin_triclinic,
+            {"external_pressure": torch.zeros(2, 3)},
             "external_pressure",
         ),
     ],
