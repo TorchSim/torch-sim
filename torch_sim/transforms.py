@@ -1104,9 +1104,13 @@ def unwrap_positions(
 ) -> torch.Tensor:
     """Unwrap a trajectory by summing the minimum-image steps between its frames.
 
-    Steps use the later frame's cell. Scaling unwrapped fractional coordinates by a
-    variable cell instead would move atoms far from the origin with every cell
-    fluctuation (von Bülow et al., J. Chem. Phys. 153, 021101, 2020).
+    Steps use the later frame's cell and leave out the motion of a variable cell, as if
+    the atom's previous position had followed it. The TOR scheme (von Bülow et al.,
+    J. Chem. Phys. 153, 021101, 2020) keeps that motion for the part of a position
+    inside the cell. This hardly matters in liquids, but in solids that part jumps
+    whenever an atom vibrates across a cell face, which adds up to a slow artificial
+    diffusion. Save frames closely: each step neglects terms of the order of the cell
+    change times the atom's own motion.
 
     Args:
         positions: Cartesian positions of all systems [T, n_atoms, 3]
@@ -1132,8 +1136,10 @@ def unwrap_positions(
         return (matrices @ vectors.unsqueeze(-1)).squeeze(-1)
 
     frac = matvec(inverses, positions)
-    steps = matvec(cells, frac - frac.floor() * periodic).diff(dim=0)
-    later = slice(1 - len(positions), None)  # also keeps the one entry of constant cells
+    # both slices also keep the one entry of constant cells
+    later, earlier = slice(1 - len(positions), None), slice(len(positions) - 1)
+    cell_motion = matvec(cells[later] - cells[earlier], frac[:-1] * periodic)
+    steps = positions.diff(dim=0) - cell_motion
     images = matvec(inverses[later], steps).round() * periodic
     steps = steps - matvec(cells[later], images)
     return torch.cat([positions[:1], positions[0] + steps.cumsum(dim=0)])

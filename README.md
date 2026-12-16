@@ -14,7 +14,7 @@ era. By rewriting the core primitives of atomistic simulation in Pytorch, it all
 orders of magnitude acceleration of popular machine learning potentials.
 
 * Automatic batching and GPU memory management allowing significant simulation speedup
-* Support for MACE, Fairchem, SevenNet, ORB, MatterSim, metatomic, and Nequix MLIP models
+* Support for MACE, Fairchem, SevenNet, MatterSim, metatomic, and Nequix MLIP models
 * Support for classical lennard jones, morse, and soft-sphere potentials
 * Molecular dynamics integration schemes like NVE, NVT Langevin, and NPT Langevin
 * Relaxation of atomic positions and cell with gradient descent and FIRE
@@ -134,7 +134,7 @@ To understand how TorchSim works, start with the [comprehensive tutorials](https
 
 TorchSim's package structure is summarized in the [API reference](https://torchsim.github.io/torch-sim/reference/index.html) documentation and drawn as a treemap below.
 
-![TorchSim package treemap](https://raw.githubusercontent.com/torchsim/torch-sim/main/docs/_static/torch-sim-pkg-treemap.svg)
+![TorchSim package treemap](https://torchsim.github.io/torch-sim/_static/torch-sim-pkg-treemap.svg)
 
 ## Contributing
 

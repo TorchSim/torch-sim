@@ -53,7 +53,7 @@ uv.lock
 # agents
 .agents/
 
-# treemap html file
-docs/_static/torch-sim-pkg-treemap.html
+# package treemap, drawn by the docs build
+docs/_static/torch-sim-pkg-treemap.*
 
 !tests/files/*.h5

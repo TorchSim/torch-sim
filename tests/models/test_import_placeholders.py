@@ -15,7 +15,6 @@ from torch_sim.models.interface import _ImportFailedModel
         ("metatomic", "MetatomicModel"),
         ("nequip_framework", "NequIPFrameworkModel"),
         ("nequix", "NequixModel"),
-        ("orb", "OrbModel"),
         ("sevennet", "SevenNetModel"),
     ],
 )

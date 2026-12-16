@@ -1,6 +1,6 @@
 [project]
 name = "torch-sim-atomistic"
-version = "0.7.0"
+version = "0.8.0"
 description = "A pytorch toolkit for calculating material properties using MLIPs"
 authors = [
     { name = "TorchSim Maintainers", email = "torchsimatomistic@gmail.com" },
@@ -55,7 +55,6 @@ mace = ["mace-torch>=0.3.16"]
 # python-dateutil<3: with 3.x, uv backtracks to an old maggma whose pyzmq no longer builds.
 mattersim = ["mattersim>=1.2.5", "phono3py>=4.0.0", "python-dateutil<3"]
 metatomic = ["metatomic-torchsim>=0.1.1", "metatomic-ase>=0.1.0", "upet>=0.3.0"]
-orb = ["orb-models>=0.6.2"]
 sevenn = ["sevenn[torchsim]>=0.12.1"]
 nequip = ["nequip>=0.17.1"]
 # Since 0.8.1, openequivariance fails to build without CUDA, HIP or SYCL.
@@ -191,7 +190,7 @@ filterwarnings = [
     "ignore:warp.config.quiet is deprecated:DeprecationWarning",  # set by nvalchemiops
     "ignore:`torch.jit.",  # torch.jit on Python 3.14, a FutureWarning in newer torch
     "ignore:record_context_cpp is not support:UserWarning",  # torch.compile on macOS arm64
-    # raised inside torch.compile on torch 2.13+ (nequip, orb), not by the model code
+    # raised inside torch.compile on torch 2.13+ (nequip), not by the model code
     'ignore:`isinstance\(treespec, LeafSpec\)` is deprecated:FutureWarning',
     "ignore:The .grad attribute of a Tensor that is not a leaf Tensor:UserWarning",
 ]
@@ -246,13 +245,12 @@ allowed-unresolved-imports = [
     "metatomic_torchsim",
     "nequip.**",
     "nequix.**",
-    "orb_models.**",
     "sevenn.**",
     "upet",
     # dependencies of example scripts, declared in their PEP 723 headers
     "matbench_discovery.**",
+    "matterviz",
     "mp_api.**",
-    "pymatviz",
     "seekpath",
 ]
 
