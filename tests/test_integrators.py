@@ -1382,22 +1382,25 @@ def test_npt_per_system_dt(
     init_kwargs: dict[str, Any],
     step_kwargs: dict[str, Any],
 ) -> None:
-    """With per-system dt each system steps exactly as it would alone with its dt."""
+    """With per-system dt and pressure each system steps exactly as it would alone."""
     # 3 systems: a (3,) dt broadcast over the Cartesian axes instead of raising
     three = ts.concatenate_states([ar_double_sim_state, ar_double_sim_state[0]])
     three.rng = 42
     dts = torch.tensor([0.001, 0.002, 0.003], dtype=DTYPE)
-    kwargs = {"model": lj_model, "kT": KT, "external_pressure": PRESSURE} | step_kwargs
+    kwargs = {"model": lj_model, "kT": KT} | step_kwargs
     for kind in kinds:
+        pressures = PRESSURE + 1e-3 * torch.arange(3, dtype=DTYPE)
+        if kind == "anisotropic":  # three values are one (x, y, z) pressure
+            pressures = pressures[:, None].expand(3, 3)
         init_fn = getattr(npt, init_name.format(kind))
         step_fn = getattr(npt, step_name.format(kind))
         state = init_fn(three, lj_model, kT=KT, dt=dts, **init_kwargs)
         singles = [state[idx] for idx in range(state.n_systems)]
         for _ in range(10):
-            state = step_fn(state, dt=dts, **kwargs)
+            state = step_fn(state, dt=dts, external_pressure=pressures, **kwargs)
             singles = [
-                step_fn(sub, dt=dt, **kwargs)
-                for sub, dt in zip(singles, dts, strict=True)
+                step_fn(sub, dt=dt, external_pressure=pressure, **kwargs)
+                for sub, dt, pressure in zip(singles, dts, pressures, strict=True)
             ]
         # bit-exact also for the triclinic kinds: tsm.matrix_exp evaluates a lone matrix
         # on the batched path, and the CPU 3x3 inverse doesn't depend on the batch size
@@ -1412,8 +1415,9 @@ def test_triclinic_langevin_step(
     """Strain force, cell and drift match closed forms at a finite, skewed strain."""
     ar_double_sim_state.rng = 300
     dt = 0.02
+    kT = torch.tensor([KT, 3 * KT], dtype=DTYPE, device=DEVICE)  # per system
     state = ts.npt_langevin_triclinic_init(
-        ar_double_sim_state, lj_model, dt=dt, kT=KT, b_tau=0.5, alpha=0, cell_alpha=0
+        ar_double_sim_state, lj_model, dt=dt, kT=kT, b_tau=0.5, alpha=0, cell_alpha=0
     )
     # the second system checks the limit of equal principal strains
     strains = torch.tensor([[0.08, -0.12, 0.1], [0.1, 0.1, 0.1]], dtype=DTYPE)
@@ -1426,11 +1430,12 @@ def test_triclinic_langevin_step(
         dtype=DTYPE,
         device=DEVICE,
     )
+    target = torch.stack([target, -2 * target])  # per system
     # For principal strains ε_i, the shear work carries sinh(ε_i - ε_j) / (ε_i - ε_j)
     drive = -state.volume[:, None, None] * (state.stress + target)
     force = torch.zeros_like(state.cell_positions)
     force[:, :3] = drive.diagonal(dim1=-2, dim2=-1)
-    force[:, :3] += state.n_atoms_per_system[:, None] * KT
+    force[:, :3] += state.n_atoms_per_system[:, None] * kT[:, None]
     for idx, (row, col) in enumerate([(0, 1), (1, 2), (2, 0)], start=3):
         gap = state.cell_positions[0, row] - state.cell_positions[0, col]
         force[:, idx] = math.sqrt(2) * drive[:, row, col]
@@ -1440,7 +1445,7 @@ def test_triclinic_langevin_step(
     drift = dt * (state.velocities + dt * state.forces / (2 * state.masses[:, None]))
 
     state = ts.npt_langevin_triclinic_step(
-        state, lj_model, dt=dt, kT=KT, external_pressure=target
+        state, lj_model, dt=dt, kT=kT, external_pressure=target
     )
     tol = 64 * torch.finfo(DTYPE).eps  # a few 3x3 products and solves
     torch.testing.assert_close(state.cell_positions, strain, rtol=tol, atol=tol)
@@ -1547,11 +1552,29 @@ def test_triclinic_langevin_samples_strains() -> None:
         assert ((values.mean(dim=0) - expected) / std_err).abs().max() < 4.5
 
 
-def test_compute_cell_force_atoms_per_system() -> None:
-    """The anisotropic Langevin cell force scales with the atoms per system."""
+@pytest.mark.parametrize(
+    ("state_cls", "force_fn", "n_cell_dof", "pressure_shape"),
+    [
+        (
+            ts.NPTLangevinAnisotropicState,
+            _npt_langevin_anisotropic_compute_cell_force,
+            3,
+            (2, 3),
+        ),
+        (ts.NPTLangevinTriclinicState, _triclinic_cell_force, 6, (2, 3, 3)),
+    ],
+    ids=["anisotropic", "triclinic"],
+)
+def test_compute_cell_force_atoms_per_system(
+    state_cls: type[ts.NPTLangevinAnisotropicState | ts.NPTLangevinTriclinicState],
+    force_fn: Callable[..., torch.Tensor],
+    n_cell_dof: int,
+    pressure_shape: tuple[int, ...],
+) -> None:
+    """The Langevin cell force scales with the atoms per system."""
     s1, s2 = torch.zeros(8, dtype=torch.long), torch.ones(64, dtype=torch.long)
 
-    state = ts.NPTLangevinAnisotropicState(
+    state = state_cls(
         positions=torch.zeros((72, 3)),
         momenta=torch.zeros((72, 3)),
         energy=torch.zeros(2),
@@ -1563,20 +1586,19 @@ def test_compute_cell_force_atoms_per_system() -> None:
         atomic_numbers=torch.ones(72, dtype=torch.long),
         stress=torch.zeros((2, 3, 3)),
         reference_cell=torch.eye(3).repeat(2, 1, 1),
-        cell_positions=torch.zeros(2, 3),
-        cell_velocities=torch.zeros(2, 3),
+        cell_positions=torch.zeros(2, n_cell_dof),
+        cell_velocities=torch.zeros(2, n_cell_dof),
         cell_masses=torch.ones(2),
         alpha=torch.ones(2),
         cell_alpha=torch.ones(2),
         b_tau=torch.ones(2),
     )
 
-    cell_force = _npt_langevin_anisotropic_compute_cell_force(
-        state, torch.zeros(2, 3), torch.tensor([1.0, 1.0])
-    )
+    cell_force = force_fn(state, torch.zeros(pressure_shape), torch.tensor([1.0, 1.0]))
     # zero stress and target pressure leave the kinetic term V * N * kT / V = N
     expected = torch.tensor([8.0, 64.0]).unsqueeze(-1).expand(2, 3)
-    torch.testing.assert_close(cell_force, expected)
+    torch.testing.assert_close(cell_force[:, :3], expected)
+    assert not cell_force[:, 3:].any()  # no kinetic shear
 
 
 @pytest.mark.parametrize(
@@ -1693,3 +1715,24 @@ def test_npt_is_independent_of_cell_handedness(
             rtol=1e-5,
             atol=1e-5,
         )
+
+
+def test_triclinic_langevin_isolates_diverged_system(
+    ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel
+) -> None:
+    """A diverged system turns NaN and leaves the other system's trajectory as it was."""
+    finals = []
+    for strain in (0.0, torch.inf):
+        ar_double_sim_state.rng = 0
+        state = ts.npt_langevin_triclinic_init(
+            ar_double_sim_state, lj_model, dt=DT, kT=KT
+        )
+        state.cell_positions[0] = strain
+        for _ in range(2):
+            state = ts.npt_langevin_triclinic_step(
+                state, lj_model, dt=DT, kT=KT, external_pressure=PRESSURE
+            )
+        finals.append(state)
+    assert finals[1].cell[0].isnan().all()
+    for attr in ("positions", "momenta", "cell"):
+        assert torch.equal(getattr(finals[1][1], attr), getattr(finals[0][1], attr))
