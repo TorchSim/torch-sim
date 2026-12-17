@@ -68,10 +68,13 @@ def coerce_prng(rng: PRNGLike, device: DeviceLikeType | None) -> torch.Generator
         A ``torch.Generator`` on *device*.
     """
     device = torch.device("cpu" if device is None else device)
+    if isinstance(rng, torch.Generator) and rng.device == device:
+        return rng
+    # "cuda" means the current GPU, which a generator created on it wouldn't report, and
+    # "cpu:0" denotes the same device as "cpu"
+    device = torch.empty(0, device=device).device
     if isinstance(rng, torch.Generator):
-        # Resolve aliases only on a mismatch. "cuda" means the current GPU
-        # and "cpu:0" denotes the same device as "cpu".
-        if rng.device == device or rng.device == torch.empty(0, device=device).device:
+        if rng.device == device:
             return rng
         if rng.device.type == device.type:  # e.g. another GPU continues the stream
             return torch.Generator(device=device).set_state(rng.get_state())
