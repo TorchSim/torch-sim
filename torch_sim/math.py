@@ -15,7 +15,12 @@ def matrix_exp(matrices: torch.Tensor) -> torch.Tensor:
     0.2 come out with relative errors up to 7e-11 (torch 2.13), against 7e-16 when the
     same matrix sits in a batch. A lone matrix is therefore evaluated as a batch of
     two, so that a system gets the same result alone and in a batch.
+
+    An infinite 1-norm can hang ``torch.matrix_exp`` even when every entry is finite.
+    Replace only matrices with non-finite norms by NaN.
     """
+    norm = matrices.abs().sum(dim=-2).amax(dim=-1)
+    matrices = torch.where(norm.isfinite()[:, None, None], matrices, torch.nan)
     if matrices.shape[0] == 1:
         return torch.matrix_exp(matrices.expand(2, -1, -1))[:1]
     return torch.matrix_exp(matrices)
@@ -188,7 +193,7 @@ def expm_frechet_block_enlarge(
     M[:, n:, n:] = A
 
     # Use matrix exponential (supports batched input)
-    expm_M = torch.linalg.matrix_exp(M)
+    expm_M = matrix_exp(M)
     return expm_M[:, :n, :n], expm_M[:, :n, n:]
 
 

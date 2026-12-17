@@ -21,8 +21,8 @@ class ScopeAnnotation:
 
     ``value_ndim`` is the ndim of one system's (or group's) value. A value of that ndim
     (or a scalar) is shared by all systems, while one more leading dim holds a value
-    per system, e.g. an (x, y, z) pressure has ``value_ndim=1``, so shape (3,) is
-    shared and (n_systems, 3) is per system. A leading dim of 1 is shared too. Per-system
+    per system, e.g. a stress has ``value_ndim=2``, so shape (3, 3) is shared and
+    (n_systems, 3, 3) is per system. A leading dim of 1 is shared too. Per-system
     values with ``value_ndim > 0`` are pressures, whose dims have size 3, as
     ``ts.integrate`` checks before opening any trajectory files.
     Per-atom inputs always have one row per atom. Use a global scope for shared

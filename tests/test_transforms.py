@@ -868,10 +868,10 @@ def test_unwrap_positions(
     dt = torch.tensor(0.001, dtype=DTYPE) * MetalUnits.time
     kT = torch.tensor(300, dtype=DTYPE) * MetalUnits.temperature
     if variable_cell:
-        state = ts.npt_langevin_anisotropic_init(
-            state=sim_state, model=lj_model, kT=kT, dt=dt
+        state = ts.npt_langevin_init(
+            state=sim_state, model=lj_model, kT=kT, dt=dt, cell_dof="anisotropic"
         )
-        step_fn = ts.npt_langevin_anisotropic_step
+        step_fn = ts.npt_langevin_step
         step_kwargs = {"external_pressure": torch.tensor(0.0, dtype=DTYPE, device=DEVICE)}
     else:
         state = ts.nvt_langevin_init(state=sim_state, model=lj_model, kT=kT)
