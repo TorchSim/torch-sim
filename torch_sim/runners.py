@@ -16,7 +16,7 @@ import torch
 from tqdm import tqdm
 
 import torch_sim as ts
-from torch_sim import multi_device
+from torch_sim import _multi_device
 from torch_sim.autobatching import (
     BinningAutoBatcher,
     InFlightAutoBatcher,
@@ -39,7 +39,6 @@ from torch_sim.integrators.nve import NVEState
 from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
-from torch_sim.multi_device import ModelLike
 from torch_sim.optimizers import (
     OPTIM_REGISTRY,
     BFGSState,
@@ -64,7 +63,7 @@ from torch_sim.state import (
     _atom_indices,
     detach_state_graph,
 )
-from torch_sim.typing import ScopeAnnotation, StateLike, scope_from_annotation
+from torch_sim.typing import ModelLike, ScopeAnnotation, StateLike, scope_from_annotation
 from torch_sim.units import UnitSystem, unit_factor_from_annotation
 
 
@@ -92,7 +91,7 @@ def _configure_batches_iterator(
     _require_reorderable_model(models[0])
     if autobatcher is True:
         autobatcher = BinningAutoBatcher[SimState](
-            model=multi_device.probe_model(models), max_memory_padding=0.9
+            model=_multi_device.probe_model(models), max_memory_padding=0.9
         )
     if not isinstance(autobatcher, BinningAutoBatcher):
         autobatcher_type = type(autobatcher).__name__
@@ -597,7 +596,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
     so a stochastic integrator then continues with different noise.
 
     With a list of model replicas, one per device, the autobatcher's batches run on all
-    of their devices at once, see :mod:`torch_sim.multi_device`. Each batch keeps its
+    of their devices at once, one thread driving each device. Each batch keeps its
     seed and settings wherever it runs, and the batches are those of a single-device
     run, so the results equal one up to floating point. Devices pull batches as they
     finish one, so a run with fewer batches than devices leaves some idle (lower
@@ -637,7 +636,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
     """
     # close the trajectory files however the run ends, so a failed run can be retried
     with contextlib.ExitStack() as stack:
-        models = multi_device.as_replicas(model, autobatcher=autobatcher)
+        models = _multi_device.as_replicas(model, autobatcher=autobatcher)
         model = models[0]
         if stop_when is not None and autobatcher:
             raise ValueError("stop_when requires autobatcher=False and a single model")
@@ -736,9 +735,9 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
                     state=batch_state,
                     model=model,
                     **{key: inputs[key] for key in init_keys},
-                    **multi_device.to_device(init_for_batch(system_indices), device),
+                    **_multi_device.to_device(init_for_batch(system_indices), device),
                 )
-                batch_step_kwargs = multi_device.to_device(
+                batch_step_kwargs = _multi_device.to_device(
                     step_for_batch(system_indices), device
                 )
 
@@ -757,7 +756,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
                 for step in tqdm(
                     range(initial_step, initial_step + budget), **inner_pbar_kwargs
                 ):
-                    multi_device.check_stop()
+                    _multi_device.check_stop()
                     inputs["kT"] = batch_kT[step - initial_step]
                     state = step_func(
                         state=state,
@@ -779,7 +778,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
                         tqdm_pbar.update(state.n_systems)
             return final_states
 
-        final_states = multi_device.map_batches(
+        final_states = _multi_device.map_batches(
             models, batch_iterator, run_batches, record
         )
 
@@ -936,7 +935,7 @@ def _chunked_apply[T: SimState](
             callers can reuse it instead of estimating it again.
     """
     autobatcher = BinningAutoBatcher(
-        model=multi_device.probe_model(models), **batcher_kwargs
+        model=_multi_device.probe_model(models), **batcher_kwargs
     )
     autobatcher.load_states(states)
     # optimizer inits forward their extra kwargs to the cell filter init
@@ -956,7 +955,7 @@ def _chunked_apply[T: SimState](
                 fn(
                     model=model,
                     state=system,
-                    **multi_device.to_device(
+                    **_multi_device.to_device(
                         init_for_batch(system_indices), system.device
                     ),
                 )
@@ -964,7 +963,7 @@ def _chunked_apply[T: SimState](
             for system, system_indices in batches
         ]
 
-    initialized_states = multi_device.map_batches(models, autobatcher, run_batches, None)
+    initialized_states = _multi_device.map_batches(models, autobatcher, run_batches, None)
     ordered_states = autobatcher.restore_original_order(initialized_states)
     return ts.concatenate_states(ordered_states), autobatcher.max_memory_scaler
 
@@ -1261,7 +1260,7 @@ def optimize[T: OptimState](  # noqa: C901
 
     # close the trajectory files however the run ends, so a failed run can be retried
     with contextlib.ExitStack() as stack:
-        models = multi_device.as_replicas(model, autobatcher=autobatcher)
+        models = _multi_device.as_replicas(model, autobatcher=autobatcher)
         model = models[0]
         if steps_between_swaps < 1:  # a swap without steps would never retire a system
             raise ValueError(
@@ -1298,7 +1297,7 @@ def optimize[T: OptimState](  # noqa: C901
         if initial_state.n_systems > 1 or autobatcher is not False:
             _require_reorderable_model(model)
         autobatcher = _configure_in_flight_autobatcher(
-            initial_state, multi_device.probe_model(models), autobatcher=autobatcher
+            initial_state, _multi_device.probe_model(models), autobatcher=autobatcher
         )
 
         if isinstance(optimizer, Optimizer):
@@ -1353,7 +1352,7 @@ def optimize[T: OptimState](  # noqa: C901
             steps_between_swaps=steps_between_swaps,
             tqdm_pbar=tqdm_pbar,
         )
-        final_states_ordered, n_unconverged = multi_device.run_in_flight(
+        final_states_ordered, n_unconverged = _multi_device.run_in_flight(
             models, autobatcher, step, record, run
         )
     if n_unconverged:
@@ -1431,7 +1430,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901
 
         stepped = False
         for _step in range(steps_between_swaps):
-            multi_device.check_stop()
+            _multi_device.check_stop()
             # Checked before stepping, so no system steps past the limit: the
             # batch stops for the swap that retires a system out of steps, also one
             # that starts with none left (max_steps=0, or resumed at the limit)
@@ -1545,7 +1544,7 @@ def static(  # noqa: C901
     """
     # close the trajectory files however the run ends, so a failed run can be retried
     with contextlib.ExitStack() as stack:
-        models = multi_device.as_replicas(model, autobatcher=autobatcher)
+        models = _multi_device.as_replicas(model, autobatcher=autobatcher)
         model = models[0]
         if trajectory and trajectory.stateful and autobatcher:
             raise ValueError(
@@ -1587,7 +1586,6 @@ def static(  # noqa: C901
                 if autobatcher:
                     record.select(system_indices)
 
-                multi_device.check_stop()
                 model_outputs = model(sub_state)
                 static_state = StaticState.from_state(
                     state=sub_state,
@@ -1612,7 +1610,7 @@ def static(  # noqa: C901
                         tqdm_pbar.update(static_state.n_systems)
             return results
 
-        results = multi_device.map_batches(models, batch_iterator, run_batches, record)
+        results = _multi_device.map_batches(models, batch_iterator, run_batches, record)
         original_indices = [idx for indices, _ in results for idx in indices]
         all_props = [props for _, batch_props in results for props in batch_props]
 

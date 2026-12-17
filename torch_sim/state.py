@@ -73,8 +73,10 @@ def coerce_prng(rng: PRNGLike, device: DeviceLikeType | None) -> torch.Generator
         # and "cpu:0" denotes the same device as "cpu".
         if rng.device == device or rng.device == torch.empty(0, device=device).device:
             return rng
-        # generator states are device-specific, so seed the new generator from a draw
-        # of a copy of the old one, leaving the old one untouched
+        if rng.device.type == device.type:  # e.g. another GPU continues the stream
+            return torch.Generator(device=device).set_state(rng.get_state())
+        # generator states differ between device types, so seed the new generator from a
+        # draw of a copy of the old one, leaving the old one untouched
         source = torch.Generator(device=rng.device)
         source.set_state(rng.get_state())
         seed = int(torch.randint(2**62, (1,), generator=source, device=rng.device))

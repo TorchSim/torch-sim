@@ -24,7 +24,6 @@ Overview of the TorchSim API.
     models
     models.einstein
     monte_carlo
-    multi_device
     neighbors
     optimizers
     quantities

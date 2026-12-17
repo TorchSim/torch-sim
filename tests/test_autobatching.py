@@ -1,5 +1,7 @@
+import contextlib
 import itertools
 import operator
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
@@ -1198,9 +1200,7 @@ def ar_supercells(sizes: list[int]) -> ts.SimState:
 def test_in_flight_auto_batcher_replicas_share_pending_groups(
     lj_model: LennardJonesModel,
 ) -> None:
-    """Replicas admit groups from the queue they share with the loaded batcher, each
-    stopping once it holds its share, and track their own batches.
-    """
+    """Replicas admit a share each from one queue and track their own batches."""
     state = ar_supercells([3, 1, 1, 1, 2])  # scalers 12, 4, 4, 4, 8: share 16
     batcher = InFlightAutoBatcher(
         lj_model, memory_scales_with="n_atoms", max_memory_scaler=32
@@ -1230,3 +1230,60 @@ def test_in_flight_auto_batcher_replicas_share_pending_groups(
 
     with pytest.raises(ValueError, match="needs a list or state"):
         batcher.load_states(iter([state]), n_devices=2)
+
+
+@pytest.mark.parametrize(
+    ("sizes", "n_devices", "expected"),
+    [
+        ([5, 5, 5], 2, [0, 1]),  # 20 + 20 / 2 reaches the share of 30 exactly: rounds up
+        ([5, 6, 4], 2, [0]),  # 20 + 24 / 2 exceeds it: rounds down
+        ([10, 1, 1], 3, [0]),  # a group above the share still gets a batch
+    ],
+)
+def test_in_flight_auto_batcher_rounds_its_share_to_the_nearest_group(
+    lj_model: LennardJonesModel, sizes: list[int], n_devices: int, expected: list[int]
+) -> None:
+    """A batch takes groups until one overshoots the share by more than half of itself."""
+    batcher = InFlightAutoBatcher(
+        lj_model, memory_scales_with="n_atoms", max_memory_scaler=1000
+    )
+    batcher.load_states(ar_supercells(sizes), n_devices=n_devices)
+    assert batcher.current_idx == expected
+
+
+def test_in_flight_auto_batcher_replicas_admit_one_at_a_time(
+    lj_model: LennardJonesModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replicas whose batches retire at once admit disjoint groups from their queue."""
+    batcher = InFlightAutoBatcher(
+        lj_model, memory_scales_with="n_atoms", max_memory_scaler=8
+    )
+    batcher.load_states(ar_supercells([1] * 8), n_devices=2)
+    replica = batcher._replica(DEVICE)
+    assert replica is not None
+    assert (batcher.current_idx, replica.current_idx) == ([0, 1], [2, 3])
+    # threads that peek the queue together would meet here, between peek and pop
+    meet = threading.Barrier(2, timeout=0.1)
+    check_fits = InFlightAutoBatcher._check_fits
+
+    def check_fits_together(self: InFlightAutoBatcher, scaler: float) -> None:
+        with contextlib.suppress(threading.BrokenBarrierError):
+            meet.wait()
+        check_fits(self, scaler)
+
+    monkeypatch.setattr(InFlightAutoBatcher, "_check_fits", check_fits_together)
+
+    def retire_all(shared: InFlightAutoBatcher) -> None:
+        first, _ = shared.next_batch(None, None)
+        assert first is not None
+        shared.next_batch(first, torch.ones(first.n_systems, dtype=torch.bool))
+
+    threads = [
+        threading.Thread(target=retire_all, args=(shared,))
+        for shared in (batcher, replica)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(batcher.current_idx + replica.current_idx) == [4, 5, 6, 7]
