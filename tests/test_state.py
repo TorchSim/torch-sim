@@ -11,7 +11,7 @@ import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE, make_left_handed
 from torch_sim.integrators import MDState
 from torch_sim.integrators.md import NoseHooverChain, nose_hoover_chain_init
-from torch_sim.integrators.npt import NPTLangevinAnisotropicState, NPTNoseHooverState
+from torch_sim.integrators.npt import NPTLangevinState, NPTNoseHooverState
 from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
@@ -1016,7 +1016,7 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
         SimState: {},
         MDState: md,
         NVTVRescaleState: md,  # no extra fields beyond MDState
-        NPTLangevinAnisotropicState: md
+        NPTLangevinState: md
         | {
             "stress": torch.zeros(1, 3, 3),
             "alpha": torch.ones(1),
@@ -1078,7 +1078,7 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
         (MDState, True),
         (MDState, [True, True, False]),
         (NVTVRescaleState, True),
-        (NPTLangevinAnisotropicState, True),
+        (NPTLangevinState, True),
         (NVTNoseHooverState, True),
         (NPTNoseHooverState, True),
         (OptimState, [True, True, False]),

@@ -27,10 +27,13 @@ from torch_sim.integrators.bxd import BoxedMDState, _check_bxd, bxd_langevin_ste
 from torch_sim.integrators.md import MDState, _check_stress, _update_from_model
 from torch_sim.integrators.npt import (
     NPTCRescaleState,
-    NPTLangevinAnisotropicState,
-    NPTLangevinIsotropicState,
+    NPTLangevinState,
     NPTNoseHooverState,
+    _check_langevin_cell,
+    _check_langevin_targets,
     _check_system_shape,
+    _npt_langevin_step,
+    npt_langevin_step,
 )
 from torch_sim.integrators.nve import NVEState
 from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
@@ -212,6 +215,8 @@ def _resolve_integrator(
     _check_required_kwargs(step_func, step_kwargs)
     # BXDE refreshes its own state to check the floor even on a zero-step run.
     if resume and integrator != Integrator.bxd_langevin:
+        if isinstance(state, NPTLangevinState):
+            _check_langevin_cell(state)
         return _update_from_model, step_func, {"initial": True}, step_kwargs
     _check_required_kwargs(init_func, init_kwargs)
     return init_func, step_func, init_kwargs, step_kwargs
@@ -477,33 +482,16 @@ def integrate(
     system: StateLike,
     model: ModelLike,
     *,
-    integrator: Literal[Integrator.npt_langevin_anisotropic],
+    integrator: Literal[Integrator.npt_langevin],
     n_steps: int,
     temperature: float | list | torch.Tensor,
     timestep: float | torch.Tensor,
-    trajectory: Recording[NPTLangevinAnisotropicState] | None = None,
+    trajectory: Recording[NPTLangevinState] | None = None,
     autobatcher: BinningAutoBatcher | bool = False,
     pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[NPTLangevinAnisotropicState], bool] | None = None,
+    stop_when: Callable[[NPTLangevinState], bool] | None = None,
     **integrator_kwargs: Any,
-) -> NPTLangevinAnisotropicState: ...
-
-
-@typing.overload
-def integrate(
-    system: StateLike,
-    model: ModelLike,
-    *,
-    integrator: Literal[Integrator.npt_langevin_isotropic],
-    n_steps: int,
-    temperature: float | list | torch.Tensor,
-    timestep: float | torch.Tensor,
-    trajectory: Recording[NPTLangevinIsotropicState] | None = None,
-    autobatcher: BinningAutoBatcher | bool = False,
-    pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[NPTLangevinIsotropicState], bool] | None = None,
-    **integrator_kwargs: Any,
-) -> NPTLangevinIsotropicState: ...
+) -> NPTLangevinState: ...
 
 
 @typing.overload
@@ -703,6 +691,9 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             )
             for kwargs, func in ((init_kwargs, init_func), (step_kwargs, step_func))
         )
+        if step_func is npt_langevin_step:
+            _check_langevin_targets(kTs, step_kwargs["external_pressure"])
+            step_func = _npt_langevin_step
         batch_iterator = _configure_batches_iterator(
             initial_state, models, autobatcher=autobatcher
         )

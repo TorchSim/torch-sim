@@ -347,7 +347,7 @@ def test_system_constraint_validation_with_unbatched_cell(
     [
         ("nve", FixAtoms(atom_idx=[0, 1]), 100),
         ("nvt_nose_hoover", FixCom([0]), 200),
-        ("npt_langevin_anisotropic", FixAtoms(atom_idx=[0, 3]), 200),
+        ("npt_langevin", FixAtoms(atom_idx=[0, 3]), 200),
         ("npt_nose_hoover", FixCom([0]), 200),
     ],
 )
@@ -592,8 +592,7 @@ def test_single_atom_system_keeps_com_dof(lj_model: LennardJonesModel) -> None:
         ts.nvt_langevin_init,
         ts.nvt_nose_hoover_init,
         ts.nvt_vrescale_init,
-        ts.npt_langevin_isotropic_init,
-        ts.npt_langevin_anisotropic_init,
+        ts.npt_langevin_init,
         ts.npt_nose_hoover_init,
         ts.npt_crescale_init,
     ],

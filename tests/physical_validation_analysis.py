@@ -43,6 +43,7 @@ NVT_INTEGRATORS = ["nvt_langevin", "nvt_nose_hoover", "nvt_vrescale"]
 NPT_INTEGRATORS = [
     "npt_langevin_anisotropic",
     "npt_langevin_isotropic",
+    "npt_langevin_triclinic",
     "npt_nose_hoover_isotropic",
     "npt_nose_hoover_triclinic",
     "npt_crescale_isotropic",
