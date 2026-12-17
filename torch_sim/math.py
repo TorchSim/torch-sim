@@ -16,10 +16,11 @@ def matrix_exp(matrices: torch.Tensor) -> torch.Tensor:
     same matrix sits in a batch. A lone matrix is therefore evaluated as a batch of
     two, so that a system gets the same result alone and in a batch.
 
-    Matrices with infinite entries give NaN: ``torch.matrix_exp`` never returns for them,
-    so one diverged system would hang its whole batch.
+    An infinite 1-norm can hang ``torch.matrix_exp`` even when every entry is finite.
+    Replace only matrices with non-finite norms by NaN.
     """
-    matrices = torch.where(matrices.isfinite(), matrices, torch.nan)
+    norm = matrices.abs().sum(dim=-2).amax(dim=-1)
+    matrices = torch.where(norm.isfinite()[:, None, None], matrices, torch.nan)
     if matrices.shape[0] == 1:
         return torch.matrix_exp(matrices.expand(2, -1, -1))[:1]
     return torch.matrix_exp(matrices)

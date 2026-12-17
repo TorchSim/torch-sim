@@ -415,6 +415,9 @@ def test_integrate_resume_keeps_init_settings_and_rejects_new_ones(
     assert torch.equal(resumed.alpha, first.alpha)
     with pytest.raises(ValueError, match=r"so \['alpha'\] can't be applied to it"):
         ts.integrate(first, lj_model, alpha=7.0, external_pressure=0.0, **kwargs)
+    first.set_cell(first.cell * 2, scale_atoms=True)
+    with pytest.raises(ValueError, match="reference cell"):
+        ts.integrate(first, lj_model, external_pressure=0.0, **kwargs)
     # another integrator's state starts a new run with the given settings
     nve_state = ts.integrate(
         ar_double_sim_state,
@@ -702,9 +705,19 @@ def test_integrate_rejects_unknown_and_reserved_kwargs(
             {"external_pressure": torch.zeros(2, 3)},
             "external_pressure",
         ),
+        (
+            ts.Integrator.npt_langevin,
+            {"external_pressure": torch.arange(18).reshape(2, 3, 3)},
+            "symmetric",
+        ),
+        (
+            ts.Integrator.npt_langevin,
+            {"external_pressure": 0.0, "temperature": [[80], [0]]},
+            "temperature",
+        ),
     ],
 )
-def test_invalid_integrator_lengths(
+def test_invalid_integrator_settings(
     integrator: ts.Integrator,
     settings: dict[str, Any],
     match: str,
@@ -714,7 +727,8 @@ def test_invalid_integrator_lengths(
     *,
     autobatcher: bool,
 ) -> None:
-    """Invalid friction or pressure shapes fail before opening the trajectory."""
+    """Invalid friction, pressure or temperature fails before opening the trajectory."""
+    settings = settings.copy()
     filename = tmp_path / "md.h5"
     filename.write_bytes(b"earlier run")
     with pytest.raises(ValueError, match=match):
@@ -722,9 +736,9 @@ def test_invalid_integrator_lengths(
             ar_double_sim_state,
             lj_model,
             integrator=integrator,
-            n_steps=1,
-            temperature=80,
             timestep=0.002,
+            n_steps=2,
+            temperature=settings.pop("temperature", 80),
             **settings,
             autobatcher=BinningAutoBatcher(
                 lj_model, memory_scales_with="n_atoms", max_memory_scaler=10000

@@ -13,6 +13,7 @@ from phonopy.structure.atoms import PhonopyAtoms
 from pymatgen.core import Structure
 
 import torch_sim as ts
+from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.testing import SIMSTATE_GENERATORS
 
@@ -60,6 +61,24 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 DEVICE = torch.device("cpu")
 DTYPE = torch.float64
+
+
+class IdealGas(ModelInterface):
+    """Non-interacting atoms with zero forces and virial stress."""
+
+    def __init__(self, dtype: torch.dtype = DTYPE) -> None:
+        super().__init__()
+        self._device, self._dtype = DEVICE, dtype
+        self._compute_forces = self._compute_stress = True
+
+    def forward(self, state: ts.SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
+        """Return zeros."""
+        return {
+            "energy": state.positions.new_zeros(state.n_systems),
+            "forces": torch.zeros_like(state.positions),
+            "stress": torch.zeros_like(state.cell),
+        }
+
 
 # mace sets TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD on import, so torch.load warns about it
 MACE_WARNINGS = ("Environment variable TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD",)

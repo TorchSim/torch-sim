@@ -144,7 +144,30 @@ class NPTLangevinState(NPTState):
     @property
     def current_cell(self) -> torch.Tensor:
         """Compute cell from strain: cell = exp(ε) · reference_cell."""
-        return _strain_exp(self.cell_positions, self) @ self.reference_cell
+        if self.cell_positions.shape[1] < 6:
+            return (
+                _diagonal_stretch(self.cell_positions)[:, :, None] * self.reference_cell
+            )
+        return (
+            tsm.matrix_exp(_strain_matrix(self.cell_positions, self))
+            @ self.reference_cell
+        )
+
+
+def _check_langevin_cell(state: NPTLangevinState) -> None:
+    """Reject a resume that would overwrite a change to the cell."""
+    expected = state.current_cell
+    if torch.equal(state.cell, expected):
+        return
+    # Allow for recomputing the exponential and product after a device transfer.
+    tol = 32 * torch.finfo(state.dtype).eps
+    matches = torch.isclose(state.cell, expected, rtol=tol, atol=tol).all(dim=(1, 2))
+    # A diverged strain must not stop other systems in the batch.
+    if (~matches & expected.isfinite().all(dim=(1, 2))).any():
+        raise ValueError(
+            "The cell no longer matches the reference cell and strain. "
+            "Pass SimState.from_state(state) to start from the edited cell."
+        )
 
 
 def _cell_mass(state: SimState, kT: torch.Tensor, b_tau: torch.Tensor) -> torch.Tensor:
@@ -158,12 +181,11 @@ def _strain_matrix(components: torch.Tensor, state: SimState) -> torch.Tensor:
     return torch.einsum("sk,kij->sij", components, basis)
 
 
-def _strain_exp(components: torch.Tensor, state: SimState) -> torch.Tensor:
-    """Matrix exponential of the strain with the given components."""
-    strain = _strain_matrix(components, state)
-    if components.shape[1] < 6:  # diagonal
-        return torch.diag_embed(strain.diagonal(dim1=-2, dim2=-1).exp())
-    return tsm.matrix_exp(strain)
+def _diagonal_stretch(components: torch.Tensor) -> torch.Tensor:
+    """One stretch per system or per Cartesian direction."""
+    if components.shape[1] == 1:
+        components = components / math.sqrt(3)
+    return components.exp()
 
 
 def _strain_force(
@@ -175,23 +197,41 @@ def _strain_force(
     excess P does the work V·P:(δU·U⁻¹) on it. With δU = L(ε, δε), the Fréchet
     derivative of the exponential, the force is the symmetric part of V·L(ε, P)·U⁻¹.
     For a diagonal ε its diagonal is that of V·P.
-    The kinetic pressure N·kT/V at the target kT [n_systems] only adds N·kT to the
-    diagonal. ``external_pressure`` has shape [n_systems or 1, 3, 3].
+    The kinetic pressure adds N·kT to the diagonal and changing variables from volume
+    to log volume adds another kT. ``external_pressure`` is a shared or batched stress.
     """
     n_cell_dof = state.cell_positions.shape[1]
     work = -(state.stress + external_pressure)
-    if n_cell_dof == 6:
-        strain = _strain_matrix(state.cell_positions, state)
-        # BE and no finite check: no host sync, and a diverged system only affects itself
-        _, work = tsm.expm_frechet(strain, work, method="BE", check_finite=False)
-        work = work @ tsm.matrix_exp(-strain)
+    thermal = (state.n_atoms_per_system + 1) * kT
+    if n_cell_dof < 6:
+        force = state.volume[:, None] * work.diagonal(dim1=-2, dim2=-1) + thermal[:, None]
+        if n_cell_dof == 1:
+            return force.sum(dim=1, keepdim=True) / math.sqrt(3)
+        return force
+    strain = _strain_matrix(state.cell_positions, state)
+    # BE and no finite check: no host sync, and a diverged system only affects itself
+    _, work = tsm.expm_frechet(strain, work, method="BE", check_finite=False)
+    work = work @ tsm.matrix_exp(-strain)
     # multiplied by the volume last: a large argument costs matrix_exp precision
     work = state.volume[:, None, None] * work
-    n_atoms = state.n_atoms_per_system.to(dtype=state.dtype)
     eye = torch.eye(3, device=state.device, dtype=state.dtype)
-    force = work + (n_atoms * kT)[:, None, None] * eye
+    force = work + thermal[:, None, None] * eye
     # projecting on the symmetric basis takes the symmetric part
     return torch.einsum("sij,kij->sk", force, _cell_basis(n_cell_dof, state))
+
+
+def _check_langevin_targets(
+    kT: torch.Tensor, external_pressure: torch.Tensor | None = None
+) -> None:
+    """Validate a complete temperature schedule or a single step before any writes."""
+    if not ((kT > 0) & kT.isfinite()).all():
+        raise ValueError("NPT Langevin requires a finite, positive temperature.")
+    if (
+        external_pressure is not None
+        and external_pressure.ndim >= 2
+        and not torch.equal(external_pressure, external_pressure.mT)
+    ):
+        raise ValueError("external_pressure must be symmetric.")
 
 
 def npt_langevin_init(
@@ -209,15 +249,16 @@ def npt_langevin_init(
 
     A ``state`` that is already an ``NPTLangevinState``, e.g. the result of an earlier
     run, keeps its strain, strain rate and reference cell, so the run continues as if it
-    had not been interrupted. Another ``cell_dof`` restarts the cell at rest. To change
-    the settings of such a state in :func:`~torch_sim.runners.integrate`, pass
+    had not been interrupted. After editing the cell externally, use
+    ``SimState.from_state(state)`` to start fresh. Another ``cell_dof`` restarts
+    the cell at rest. To change the settings in :func:`~torch_sim.runners.integrate`, pass
     ``integrator=(npt_langevin_init, npt_langevin_step)``. To seed the RNG set
     ``state.rng = seed`` before calling.
 
     Args:
         state: SimState containing positions, masses, cell, pbc
         model: Model computing energy, forces, stress
-        kT: Target temperature in energy units
+        kT: Positive target temperature in energy units
         dt: Integration timestep
         cell_dof: How the cell can change, the same for all systems: ``"isotropic"``
             (volume only), ``"anisotropic"`` (stretching along x, y and z) or
@@ -239,15 +280,17 @@ def npt_langevin_init(
     """
     _warn_if_constrained(state, "NPT Langevin")
     kT = _system_tensor("kT", kT, state)
+    _check_langevin_targets(kT)
     b_tau = _system_tensor("b_tau", 300 * dt if b_tau is None else b_tau, state)
-    continued = isinstance(state, NPTLangevinState)
-    if cell_dof is not None or not continued:
-        n_cell_dof = {"isotropic": 1, "anisotropic": 3, "triclinic": 6}[
-            cell_dof or "isotropic"
-        ]
-        continued = continued and state.cell_positions.shape[1] == n_cell_dof
+    n_cell_dof = {"isotropic": 1, "anisotropic": 3, "triclinic": 6}[
+        cell_dof or "isotropic"
+    ]
     cell_fields: dict[str, torch.Tensor] = {}
-    if not continued:  # else the state's own cell DOF carry over
+    if isinstance(state, NPTLangevinState) and (
+        cell_dof is None or state.cell_positions.shape[1] == n_cell_dof
+    ):
+        _check_langevin_cell(state)
+    else:
         strain = kT.new_zeros(state.n_systems, n_cell_dof)
         cell_fields = {
             "reference_cell": state.cell.clone(),
@@ -277,7 +320,6 @@ def _gjf_coefficients(
     return (1 - damping) / (1 + damping), 1 / (1 + damping)
 
 
-@dcite("10.1063/1.4901303")
 def npt_langevin_step(
     state: NPTLangevinState,
     model: ModelInterface,
@@ -305,11 +347,15 @@ def npt_langevin_step(
 
         \mathbf{F}_\varepsilon = V\,L\bigl(\boldsymbol{\varepsilon},
             -\boldsymbol{\sigma} - \mathbf{P}_{\text{ext}}\bigr)\,
-            e^{-\boldsymbol{\varepsilon}} + N k_B T\,\mathbf{I}
+            e^{-\boldsymbol{\varepsilon}} + (N+1) k_B T\,\mathbf{I}
 
-    where :math:`L` is the Fréchet derivative of the matrix exponential. This is exact at
-    any strain. For an isotropic or anisotropic cell it reduces to
-    :math:`V\,(-\boldsymbol{\sigma} - \mathbf{P}_{\text{ext}}) + N k_B T\,\mathbf{I}`.
+    Here :math:`L` is the Fréchet derivative of the matrix exponential. For diagonal
+    strain only the diagonal of the pressure excess contributes.
+
+    With scaled particle coordinates the volume measure is :math:`V^N dV` (Eq. 9
+    of [4]_). Since :math:`\ln(V/V_0) = \mathrm{tr}\,\boldsymbol{\varepsilon}`,
+    this becomes :math:`V^{N+1} d\ln V`. The remaining, traceless log-strain
+    coordinates have a flat measure for both flexible cell modes.
 
     **Particle scaling:**
 
@@ -322,14 +368,14 @@ def npt_langevin_step(
         state: Current NPT state
         model: Model computing energy, forces, stress
         dt: Integration timestep
-        kT: Target temperature in energy units
+        kT: Positive target temperature in energy units
         external_pressure: Target pressure, scalar or [n_systems], or a symmetric stress
             of shape [3, 3] or [1, 3, 3] (shared by all systems) or [n_systems, 3, 3],
             positive under compression. An isotropic cell feels only its mean
             diagonal, an anisotropic one only its diagonal. It acts along fixed
-            Cartesian directions, so for a triclinic cell under a non-hydrostatic one
-            the work depends on the path of the strain and the sampled distribution is
-            only approximate.
+            Cartesian directions. For unequal diagonal pressures on an anisotropic
+            cell or a non-hydrostatic stress on a triclinic cell the work depends on
+            the strain path and the sampled distribution is only approximate.
 
     Returns:
         NPTLangevinState: Updated state
@@ -344,6 +390,24 @@ def npt_langevin_step(
         external_pressure, device=state.device, dtype=state.dtype
     )
     _check_system_shape("external_pressure", external_pressure, state.n_systems, 2)
+    kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
+    _check_langevin_targets(kT, external_pressure)
+    _check_langevin_cell(state)
+    return _npt_langevin_step(
+        state, model, dt=dt, kT=kT, external_pressure=external_pressure
+    )
+
+
+@dcite("10.1063/1.4901303", path="torch_sim.integrators.npt:npt_langevin_step")
+def _npt_langevin_step[State: NPTLangevinState](
+    state: State,
+    model: ModelInterface,
+    *,
+    dt: TimeArg,
+    kT: torch.Tensor,
+    external_pressure: torch.Tensor,
+) -> State:
+    """Step with validated targets, avoiding a GPU synchronization per runner step."""
     eye = torch.eye(3, device=state.device, dtype=state.dtype)
     if external_pressure.ndim < 2:
         external_pressure = external_pressure.reshape(-1, 1, 1) * eye
@@ -364,17 +428,23 @@ def npt_langevin_step(
     atom_noise = atom_noise * _randn_for_state(state, state.momenta.shape)
 
     forces, cell_force = state.forces, _strain_force(state, external_pressure, kT)
-    old_strain = state.cell_positions
+    old_strain, old_cell = state.cell_positions, state.cell
     kick = (cell_dt * cell_force + cell_noise) / (2 * cell_mass)
     state.cell_positions = old_strain + cell_b * cell_dt * (state.cell_velocities + kick)
     state.cell = state.current_cell
-    # successive strains need not commute, so this is not the exponential of their change
-    scale = _strain_exp(state.cell_positions, state) @ _strain_exp(-old_strain, state)
-    # solve_ex: no host sync, and no error if a system diverged
-    drift = torch.linalg.solve_ex(scale + eye, 2 * scale).result
     kick = (atom_dt * forces + atom_noise) / (2 * masses)
-    positions = batch_matrix_vector(scale[state.system_idx], state.positions)
-    drifted = batch_matrix_vector(drift[state.system_idx], state.velocities + kick)
+    if old_strain.shape[1] < 6:
+        scale = _diagonal_stretch(state.cell_positions - old_strain)[state.system_idx]
+        positions = scale * state.positions
+        drifted = (2 * scale / (scale + 1)) * (state.velocities + kick)
+    else:
+        # Successive stretches need not commute. Write h_new h_old⁻¹ as
+        # I + (h_new - h_old) h_old⁻¹ so an unchanged cell gives the identity exactly.
+        delta = state.cell - old_cell
+        scale = eye + torch.linalg.solve_ex(old_cell, delta, left=False).result
+        drift = torch.linalg.solve_ex(scale + eye, 2 * scale).result
+        positions = batch_matrix_vector(scale[state.system_idx], state.positions)
+        drifted = batch_matrix_vector(drift[state.system_idx], state.velocities + kick)
     state.set_constrained_positions(positions + atom_b * atom_dt * drifted)
 
     state = _update_from_model(state, model)

@@ -10,7 +10,7 @@ import torch
 from ase.build import bulk
 
 import torch_sim as ts
-from tests.conftest import DEVICE
+from tests.conftest import DEVICE, IdealGas
 from torch_sim.constraints import FixAtoms
 from torch_sim.enhanced_sampling import (
     RMSDBiasModel,
@@ -22,7 +22,7 @@ from torch_sim.enhanced_sampling import (
 from torch_sim.enhanced_sampling.replica_exchange import _REPLICA_FIELDS, _exchange
 from torch_sim.integrators import MDState
 from torch_sim.models.einstein import EinsteinModel
-from torch_sim.models.interface import ModelInterface, SumModel
+from torch_sim.models.interface import SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.pair_potential import PairForcesModel
 from torch_sim.recording import InMemoryRecording, every, in_memory, per_atom, per_system
@@ -368,25 +368,6 @@ def test_nose_hoover_replicas_match_plain_runs() -> None:
     torch.testing.assert_close(
         pt_temp, torch.tensor(temperatures, dtype=DTYPE), rtol=0.03, atol=0
     )
-
-
-class IdealGas(ModelInterface):
-    """Non-interacting atoms."""
-
-    def __init__(self) -> None:
-        """Compute zero energies, forces and stresses in float64 on the CPU."""
-        super().__init__()
-        self._device, self._dtype = torch.device("cpu"), DTYPE
-        self._compute_forces = self._compute_stress = True
-
-    def forward(self, state: ts.SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
-        """Return zeros."""
-        zeros = state.positions.new_zeros
-        return {
-            "energy": zeros(state.n_systems),
-            "forces": torch.zeros_like(state.positions),
-            "stress": zeros(state.n_systems, 3, 3),
-        }
 
 
 @pytest.mark.parametrize(

@@ -10,7 +10,7 @@ import torch
 from ase.build import bulk
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE, make_left_handed, md_init
+from tests.conftest import DEVICE, DTYPE, IdealGas, make_left_handed, md_init
 from torch_sim.integrators import NVTNoseHooverState, initialize_momenta, npt
 from torch_sim.integrators.md import (
     SUZUKI_YOSHIDA_WEIGHTS,
@@ -663,6 +663,12 @@ def test_npt_langevin_cell_dof(
             got, previous = getattr(again, attr), getattr(state, attr)
             assert previous.all()
             assert torch.equal(got, previous) if kept else not got.any()
+
+    state.set_cell(2 * state.cell, scale_atoms=True)
+    with pytest.raises(ValueError, match="reference cell"):
+        ts.npt_langevin_init(state, **kwargs)
+    with pytest.raises(ValueError, match="reference cell"):
+        ts.npt_langevin_step(state, external_pressure=PRESSURE, **kwargs)
 
 
 @pytest.mark.parametrize("cell_dof", ["isotropic", "triclinic"])
@@ -1470,7 +1476,7 @@ def test_npt_langevin_step(
     # For principal strains ε_i, the shear work carries sinh(ε_i - ε_j) / (ε_i - ε_j)
     drive = -state.volume[:, None, None] * (state.stress + target)
     force = drive.diagonal(dim1=-2, dim2=-1)
-    force = force + state.n_atoms_per_system[:, None] * kT[:, None]
+    force = force + (state.n_atoms_per_system[:, None] + 1) * kT[:, None]
     if cell_dof == "isotropic":
         force = force.sum(dim=1, keepdim=True) / math.sqrt(3)
     if cell_dof == "triclinic":
@@ -1495,6 +1501,88 @@ def test_npt_langevin_step(
     )
     actual = torch.einsum("nij,nj->ni", (old_cell + new_cell) / 2, frac_step)
     torch.testing.assert_close(actual, drift, rtol=0, atol=10 * tol)
+
+
+@pytest.mark.parametrize(
+    ("temperature", "pressure", "match"),
+    [
+        ([KT, 0.0], 0.0, "temperature"),
+        ([KT, -KT], 0.0, "temperature"),
+        ([KT, KT], [[1, 2, 0], [0, 1, 0], [0, 0, 1]], "symmetric"),
+    ],
+)
+def test_npt_langevin_rejects_invalid_targets(
+    ar_double_sim_state: ts.SimState, temperature: list, pressure: Any, match: str
+) -> None:
+    """Reject invalid targets before changing any state or drawing noise."""
+    model = IdealGas()
+    kT = torch.tensor(temperature, dtype=DTYPE)
+    if match == "temperature":
+        with pytest.raises(ValueError, match=match):
+            ts.npt_langevin_init(ar_double_sim_state, model, kT=kT, dt=DT)
+    state = ts.npt_langevin_init(
+        ar_double_sim_state, model, kT=KT, dt=DT, cell_dof="triclinic"
+    )
+    before = state.clone()
+    with pytest.raises(ValueError, match=match):
+        ts.npt_langevin_step(
+            state, model, kT=kT, dt=DT, external_pressure=torch.tensor(pressure)
+        )
+    assert torch.equal(state.rng.get_state(), before.rng.get_state())
+    assert torch.equal(state.cell_masses, before.cell_masses)
+    assert torch.equal(state.positions, before.positions)
+
+
+def _cell_batch(n_systems: int, n_atoms: int, cell: torch.Tensor) -> ts.SimState:
+    """Build independent copies of one cell with unit masses."""
+    state = ts.SimState(
+        positions=cell.new_zeros(n_systems * n_atoms, 3),
+        masses=cell.new_ones(n_systems * n_atoms),
+        cell=cell.expand(n_systems, 3, 3).clone(),
+        pbc=True,
+        atomic_numbers=torch.ones(n_systems * n_atoms, dtype=torch.long, device=DEVICE),
+        system_idx=torch.arange(n_systems, device=DEVICE).repeat_interleave(n_atoms),
+    )
+    state.rng = 0
+    return state
+
+
+@pytest.mark.parametrize("cell_dof", ["isotropic", "anisotropic", "triclinic"])
+def test_npt_langevin_stationary_cell(cell_dof: Any) -> None:
+    """A fixed nonzero strain must leave stationary particles exactly in place."""
+    cell = torch.tensor([[2, 0.2, 0.4], [0, 2, 0.3], [0, 0, 1]], dtype=torch.float32)
+    gas = _cell_batch(64, 1, cell)
+    model = IdealGas(gas.dtype)
+    dt = 1e-5
+    state = ts.npt_langevin_init(
+        gas, model, kT=1.0, dt=dt, cell_dof=cell_dof, b_tau=1, alpha=0, cell_alpha=0
+    )
+    state.cell_positions.uniform_(0.01, 0.1, generator=state.rng)
+    state.cell = state.current_cell
+    state.positions.uniform_(0.2, 0.8, generator=state.rng)
+    state.momenta.zero_()
+    before = state.clone()
+    pressure = 2 / state.volume  # balance the one-particle gas plus the volume Jacobian
+    for _ in range(5):
+        ts.npt_langevin_step(state, model, dt=dt, kT=1.0, external_pressure=pressure)
+    assert torch.equal(state.cell, before.cell)
+    assert torch.equal(state.positions, before.positions)
+
+
+def test_npt_langevin_samples_ideal_gas_volumes() -> None:
+    """The unconstrained ideal gas samples V**N exp(-PV/kT) dV."""
+    n_systems, n_atoms, dt = 256, 4, 0.05
+    gas = _cell_batch(n_systems, n_atoms, torch.eye(3, dtype=DTYPE) * n_atoms ** (1 / 3))
+    model = IdealGas()
+    state = ts.npt_langevin_init(gas, model, kT=1.0, dt=dt, b_tau=1, cell_alpha=8)
+    samples = []
+    for step in range(600):
+        ts.npt_langevin_step(state, model, dt=dt, kT=1.0, external_pressure=1.0)
+        if step >= 200 and step % 10 == 0:
+            samples.append(state.volume)
+    # Independent chains, not time steps, determine the standard error.
+    means = torch.stack(samples).mean(dim=0)
+    assert (means.mean() - (n_atoms + 1)).abs() < 4.5 * means.std() / math.sqrt(n_systems)
 
 
 class _ElasticCell(ModelInterface):
@@ -1533,17 +1621,9 @@ def test_triclinic_langevin_samples_strains() -> None:
     stiffness = kT * 20 * (torch.eye(6, **kwargs) + torch.outer(coupling, coupling) / 4)
     model = _ElasticCell(cell, stiffness)
     covariance = kT * torch.linalg.inv(stiffness)
-    mean = n_atoms * covariance[:, :3].sum(dim=1)  # from the ideal gas pressure
+    mean = (n_atoms + 1) * covariance[:, :3].sum(dim=1)  # V**N dV in log strain
 
-    state = ts.SimState(
-        positions=torch.zeros(n_systems * n_atoms, 3, **kwargs),
-        masses=torch.ones(n_systems * n_atoms, **kwargs),
-        cell=cell.expand(n_systems, 3, 3).clone(),
-        pbc=True,
-        atomic_numbers=torch.ones(n_systems * n_atoms, dtype=torch.long, device=DEVICE),
-        system_idx=torch.arange(n_systems, device=DEVICE).repeat_interleave(n_atoms),
-    )
-    state.rng = 0
+    state = _cell_batch(n_systems, n_atoms, cell)
     init_kwargs: dict[str, Any] = {"kT": kT, "dt": dt, "b_tau": 1.0, "cell_alpha": 0.3}
     md_state = ts.npt_langevin_init(state, model, cell_dof="triclinic", **init_kwargs)
     # start from the target distribution; equal principal strains have no eigh gradient
@@ -1555,7 +1635,7 @@ def test_triclinic_langevin_samples_strains() -> None:
         md_state, torch.zeros(1, 3, 3, **kwargs), torch.tensor(kT, **kwargs)
     )
     expected_force = -md_state.cell_positions @ stiffness
-    expected_force[:, :3] += n_atoms * kT
+    expected_force[:, :3] += (n_atoms + 1) * kT
     torch.testing.assert_close(force, expected_force, rtol=1e-12, atol=1e-12)
     samples = []
     for step in range(600):
@@ -1601,12 +1681,13 @@ def test_strain_force_atoms_per_system(n_cell_dof: int) -> None:
     )
 
     force = _strain_force(state, torch.zeros(1, 3, 3), torch.ones(2))
-    # zero stress and target pressure leave the kinetic term V * N * kT / V = N, as the
-    # trace over √3 for one cell DOF and without shear for six
-    expected = torch.tensor([[8.0], [64.0]]).expand(2, min(n_cell_dof, 3))
+    # Zero stress and target pressure leave (N + 1) kT on the diagonal.
+    expected = torch.tensor([[9.0], [65.0]]).expand(2, min(n_cell_dof, 3))
     if n_cell_dof == 1:
         expected = math.sqrt(3) * expected
-    torch.testing.assert_close(force[:, :3], expected)
+    torch.testing.assert_close(
+        force[:, :3], expected, rtol=3 * torch.finfo(force.dtype).eps, atol=0
+    )
     assert not force[:, 3:].any()
 
     state = state.to(dtype=torch.float64)

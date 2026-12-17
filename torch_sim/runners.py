@@ -27,7 +27,11 @@ from torch_sim.integrators.npt import (
     NPTCRescaleState,
     NPTLangevinState,
     NPTNoseHooverState,
+    _check_langevin_cell,
+    _check_langevin_targets,
     _check_system_shape,
+    _npt_langevin_step,
+    npt_langevin_step,
 )
 from torch_sim.integrators.nve import NVEState
 from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
@@ -206,6 +210,8 @@ def _resolve_integrator(
     _check_required_kwargs(step_func, step_kwargs)
     # BXDE refreshes its own state to check the floor even on a zero-step run.
     if resume and integrator != Integrator.bxd_langevin:
+        if isinstance(state, NPTLangevinState):
+            _check_langevin_cell(state)
         return _update_from_model, step_func, {"initial": True}, step_kwargs
     _check_required_kwargs(init_func, init_kwargs)
     return init_func, step_func, init_kwargs, step_kwargs
@@ -668,6 +674,9 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             )
             for kwargs, func in ((init_kwargs, init_func), (step_kwargs, step_func))
         )
+        if step_func is npt_langevin_step:
+            _check_langevin_targets(kTs, step_kwargs["external_pressure"])
+            step_func = _npt_langevin_step
         batch_iterator = _configure_batches_iterator(
             initial_state, model, autobatcher=autobatcher
         )
