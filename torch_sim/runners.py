@@ -20,8 +20,8 @@ from torch_sim import _multi_device
 from torch_sim.autobatching import (
     Batching,
     BatchPlan,
-    BinningAutoBatcher,
-    InFlightAutoBatcher,
+    _FixedBatches,
+    _InFlightBatches,
     _require_reorderable_model,
     _sorted_by_index,
 )
@@ -95,7 +95,7 @@ def _configure_batches_iterator(
     *,
     batching: Batching | BatchPlan | None,
     host: SimState | None = None,
-) -> BinningAutoBatcher[SimState] | list[tuple[SimState, list[int]]]:
+) -> _FixedBatches[SimState] | list[tuple[SimState, list[int]]]:
     """Bind the plan to this run without caching states or cursors on the policy.
 
     Batches are sliced from ``host``, a copy of ``state`` from ``on_host``, if given.
@@ -103,13 +103,12 @@ def _configure_batches_iterator(
     if batching is None:
         return [(state, [])]
     _require_reorderable_model(models[0])
-    batches = BinningAutoBatcher[SimState](models[0])
     if isinstance(batching, BatchPlan):
         if len(batching.limits) != len(models):
             raise ValueError("Plan requires the original number of replicas")
-        batches.load_states(state, plan=batching)
+        batches = _FixedBatches(state, batching)
     else:
-        batches.load_states(state, budget=batching._budget(state, models))  # noqa: SLF001
+        batches = _FixedBatches(state, *batching._plan(state, models))  # noqa: SLF001
     if host is not None and host is not state:
         batches._slice_from(host)  # noqa: SLF001
     return batches
@@ -597,7 +596,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
     Each kwarg goes to the integrator function that takes it, the init (e.g. ``tau_p``,
     ``chain_length``) or the step (e.g. ``external_pressure``, ``gamma``), and a kwarg
     neither takes raises. Settings that take one value per system follow their systems
-    into the autobatcher's batches.
+    into their batches.
 
     Resuming with the same integrator preserves momenta, thermostat and barostat
     variables and init settings. For reproducible stochastic restarts across batches,
@@ -634,7 +633,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         pbar (bool | dict[str, Any], optional): Show a progress bar. If a dict is given,
             it's passed to `tqdm` as kwargs.
         stop_when: Stop the whole run when this predicate returns true on the
-            initial state or after any step. Requires autobatching to be disabled.
+            initial state or after any step. Requires ``batching=None``.
             For example, stop BXDE after any system places five boundaries with
             ``lambda state: bool((state.n_floors >= 5).any())``.
         **integrator_kwargs: Settings of the integrator's init or step function
@@ -717,8 +716,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         )
 
         multiple_batches = (
-            isinstance(batch_iterator, BinningAutoBatcher)
-            and len(batch_iterator.index_bins) > 1
+            isinstance(batch_iterator, _FixedBatches) and len(batch_iterator.batches) > 1
         )
 
         def run_batch(
@@ -783,8 +781,8 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             models, batch_iterator, run_batch, record, forwards=n_steps + 1
         )
 
-    if isinstance(batch_iterator, BinningAutoBatcher):
-        order = [idx for batch in batch_iterator.index_bins for idx in batch]
+    if isinstance(batch_iterator, _FixedBatches):
+        order = [idx for batch in batch_iterator.batches for idx in batch]
         if order != sorted(order):
             restored = batch_iterator.restore_original_order(final_states)
             final_states = typing.cast("list[T]", restored)
@@ -1257,14 +1255,11 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         init_for_batch = _prepare_batch_kwargs(optimizer_kwargs, scopes, source)
         policy = resolved or Batching(max_atoms=initial_state.n_atoms)
         budget = policy._budget(initial_state, models)  # noqa: SLF001
-        autobatcher = InFlightAutoBatcher[Any](model)
-        autobatcher.load_states(
-            initial_state,
-            n_devices=min(len(models), initial_state.n_groups),
-            budget=budget,
+        batches = _InFlightBatches[Any](
+            initial_state, budget, n_devices=min(len(models), initial_state.n_groups)
         )
         if source is not initial_state:
-            autobatcher._slice_from(source)  # noqa: SLF001
+            batches._slice_from(source)  # noqa: SLF001
         step = torch.zeros(initial_state.n_systems, dtype=torch.long)  # on the CPU
 
         def initialize(replica: ModelInterface, raw: SimState, indices: list[int]) -> T:
@@ -1295,7 +1290,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             tqdm_pbar=tqdm_pbar,
         )
         final_states_ordered, n_unconverged = _multi_device.run_in_flight(
-            models, autobatcher, record, run
+            models, batches, record, run
         )
     if n_unconverged:
         grouped = initial_state.n_groups < initial_state.n_systems
@@ -1313,7 +1308,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
 
 
 def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
-    autobatcher: InFlightAutoBatcher[T],
+    batches: _InFlightBatches[T],
     model: ModelInterface,
     record: _Recorder[T] | None,
     *,
@@ -1348,11 +1343,11 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
                 record(arrivals if len(fresh) == len(indices) else arrivals[fresh], 0)
         return arrivals
 
-    state, _ = autobatcher.next_batch(None, None, initialize=start)
+    state: T | None = batches.start(start)
     all_converged_states: list[OptimState] = []
     n_unconverged: torch.Tensor | int = 0
     while state is not None:
-        active_og_sys_idx = autobatcher.system_indices(autobatcher.current_idx)
+        active_og_sys_idx = batches.system_indices(batches.current_idx)
 
         if record:
             record.select(active_og_sys_idx)
@@ -1392,15 +1387,13 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
             (exceeded & ~convergence_tensor).long(), state.group_idx, state.n_groups
         )
         n_unconverged = n_unconverged + (unconverged > 0).sum()  # stays on device
-        remaining, retired = autobatcher.retire(state, convergence_tensor | exceeded)
+        remaining, retired = batches.retire(state, convergence_tensor | exceeded)
         if tqdm_pbar and retired:
             with tqdm_pbar.get_lock():
                 tqdm_pbar.update(sum(group.n_systems for group in retired))
         if record and retired:
             # Flush final samples even if initializing the next batch fails.
-            indices = autobatcher.system_indices(
-                autobatcher.completed_idx_og_order[-len(retired) :]
-            )
+            indices = batches.system_indices(batches.retired_idx[-len(retired) :])
             finished = (system for group in retired for system in group.split())
             for idx, single in zip(indices, finished, strict=True):
                 record.finish_system(idx, single, int(step[idx]))
@@ -1408,7 +1401,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
             all_converged_states.extend(retired)
         else:
             all_converged_states.extend(OptimState.from_state(group) for group in retired)
-        state = autobatcher.refill(state, remaining, initialize=start)
+        state = batches.refill(state, remaining, initialize=start)
     return all_converged_states, n_unconverged
 
 
@@ -1468,7 +1461,7 @@ def static(  # noqa: C901
     return potential energy and the model's enabled forces and stress. An explicit
     recording selects the quantities to evaluate at step zero.
 
-    With a list of model replicas, one per device, the autobatcher's batches are
+    With a list of model replicas, one per device, the batches are
     evaluated on all of their devices at once, and the properties are returned on the
     first replica's device.
 
@@ -1480,7 +1473,7 @@ def static(  # noqa: C901
             (one filename per input system) or ``in_memory`` (read its ``results``).
         batching: Settings or fixed plan. Auto enables batching for multiple replicas.
         pbar (bool | dict[str, Any], optional): Show a progress bar.
-            Only works with an autobatcher in interactive shell. If a dict is given,
+            Only works with batching in an interactive shell. If a dict is given,
             it's passed to `tqdm` as kwargs.
 
     Returns:
@@ -1521,8 +1514,7 @@ def static(  # noqa: C901
         )
 
         multiple_bins = (
-            isinstance(batch_iterator, BinningAutoBatcher)
-            and len(batch_iterator.index_bins) > 1
+            isinstance(batch_iterator, _FixedBatches) and len(batch_iterator.batches) > 1
         )
 
         def run_batch(
@@ -1566,6 +1558,6 @@ def static(  # noqa: C901
         original_indices = [idx for indices, _ in results for idx in indices]
         all_props = [props for _, batch_props in results for props in batch_props]
 
-    if isinstance(batch_iterator, BinningAutoBatcher):
+    if isinstance(batch_iterator, _FixedBatches):
         return _sorted_by_index(original_indices, all_props)
     return all_props

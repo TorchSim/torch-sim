@@ -63,7 +63,7 @@ Different simulation models have different memory scaling characteristics:
 All systems in this tutorial have the same density, so both metrics order them the same
 way and we use the simpler `"n_atoms"`.
 
-The autobatchers will use the memory scaler to determine the maximum batch size for
+The runners use the memory scaler to determine the maximum batch size for
 your model. Generally this max memory metric is roughly fixed for a given model and
 hardware, assuming you choose the right scaling metric.
 """
@@ -138,6 +138,45 @@ relaxed = ts.optimize(
     max_steps=10 if SMOKE_TEST else 100,
 )
 assert relaxed.n_systems == state.n_systems
+
+# %% [markdown]
+"""
+## Datasets larger than memory
+
+The runners take a loaded state or a list of structures. To work through a dataset that does not fit in memory, load it in chunks and pass each chunk to the runner with the same `ts.Batching` object. That object keeps its memory probe and measures again only for a chunk with more atoms than it has probed. A call finishes its last groups without taking new ones from the next chunk, and several replicas warm up again on every call, so make a chunk tens of batches large. Structures that only exist once earlier ones have finished have to wait for the next call.
+"""
+
+# %%
+from itertools import batched
+
+# stands in for structures read lazily from disk
+structures = (cu_atoms.repeat((1, 1, 1 + idx % 2)) for idx in range(6))
+n_relaxed = 0
+for chunk in batched(structures, 3):
+    relaxed_chunk = ts.optimize(
+        list(chunk),
+        mace_model,
+        optimizer=ts.Optimizer.fire,
+        batching=policy,
+        max_steps=10 if SMOKE_TEST else 100,
+    )
+    n_relaxed += relaxed_chunk.n_systems  # save this chunk's results here
+assert n_relaxed == 6
+
+# %% [markdown]
+"""
+## Custom loops
+
+The runners also drive algorithms of your own. `ts.integrate` and `ts.optimize` accept an `(init, step)` pair of functions in place of a built-in integrator or optimizer, so a step can do more than one kind of move, for example a Monte Carlo swap every few MD steps. `ts.optimize` retires a group once `convergence_fn` is true for all of its systems, so your own criterion decides when a group leaves the batch. It calls the step as `step(state=state, model=model)` and reads `state.energy`. Returned states that are not optimizer states need the default `keep_optimizer_state=True`.
+
+For a computation that is not a simulation, plan the batches and split the state yourself. Each batch comes with the indices of its systems in the input.
+"""
+
+# %%
+volumes = torch.empty(state.n_systems, dtype=state.dtype, device=state.device)
+for batch, system_indices in plan.split(state):
+    volumes[system_indices] = torch.linalg.det(batch.cell).abs()
+print(f"Cell volumes: {volumes.tolist()}")
 
 # %% [markdown]
 """

@@ -2,7 +2,7 @@
 
 Each band is stored as consecutive systems ``[initial, image_1, ..., image_n, final]``
 that share one ``group_idx``, so FIRE couples all images of a band (power ``F · v``,
-velocity mixing and step size) and the autobatchers keep a band in one batch. Several
+velocity mixing and step size) and batching keeps a band in one batch. Several
 bands with different reactions, atom counts or cells can be optimized together: every
 band adapts its own FIRE parameters and leaves the batch once it has converged.
 

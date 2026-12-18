@@ -101,7 +101,7 @@ initial, final = (
 
 `run_neb` builds the bands with `interpolate_path` and optimizes them with
 `ts.optimize`. Each band holds `n_images + 2` systems, the endpoints included, which
-stay fixed. Further keyword arguments go to `ts.optimize`. Here, an autobatcher with
+stay fixed. Further keyword arguments go to `ts.optimize`. Here, a batch limit with
 room for two bands shows the batching: the third band starts when the first one has
 converged.
 """
@@ -109,7 +109,7 @@ converged.
 # %%
 n_images = 5
 n_atoms_per_band = initial.n_atoms // initial.n_systems * (n_images + 2)
-autobatcher = ts.Batching(max_atoms=2 * n_atoms_per_band)
+batching = ts.Batching(max_atoms=2 * n_atoms_per_band)
 bands = run_neb(
     initial,
     final,
@@ -117,7 +117,7 @@ bands = run_neb(
     n_images=n_images,
     climb=True,
     fmax=0.01,
-    batching=autobatcher,
+    batching=batching,
 )
 
 # %% [markdown]

@@ -17,6 +17,7 @@ from ase.build import bulk
 import torch_sim as ts
 from tests.conftest import DTYPE
 from torch_sim import _multi_device
+from torch_sim.autobatching import _FixedBatches, _InFlightBatches
 from torch_sim.constraints import FixAtoms
 from torch_sim.enhanced_sampling import (
     exchange_acceptance,
@@ -247,15 +248,13 @@ def test_optimize_matches_one_device(
     # the largest, most rattled systems first, so later ones retire before them
     state = state[list(reversed(range(state.n_systems)))]
     observed = []
-    restore = ts.InFlightAutoBatcher.restore_original_order
+    restore = _InFlightBatches.restore_original_order
 
-    def capture(
-        runtime: ts.InFlightAutoBatcher, completed: list[SimState]
-    ) -> list[SimState]:
+    def capture(runtime: _InFlightBatches, completed: list[SimState]) -> list[SimState]:
         observed.append(runtime)
         return restore(runtime, completed)
 
-    monkeypatch.setattr(ts.InFlightAutoBatcher, "restore_original_order", capture)
+    monkeypatch.setattr(_InFlightBatches, "restore_original_order", capture)
     max_step = torch.linspace(0.05, 0.2, state.n_systems)
     replicas = make_replicas()
     results, filenames = [], []
@@ -277,8 +276,7 @@ def test_optimize_matches_one_device(
         filenames.append(files)
     batcher = observed[-1]
     copy.deepcopy(batcher)  # fails if the run leaves a lock on it
-    assert sorted(batcher.completed_idx_og_order) == list(range(state.n_groups))
-    assert all(batcher.iteration_count)
+    assert sorted(batcher.retired_idx) == list(range(state.n_groups))
     # each replica initialized one of three batches, then stepped in-flight batches
     assert all(replica.n_calls > 2 for replica in replicas)
     assert_same_states(results[1], results[0], atol=1e-12)
@@ -706,8 +704,7 @@ def test_single_model_needs_no_model_interface() -> None:
 def test_warm_up_runs_on_the_cheapest_group(limit: int, copies: int, cost: int) -> None:
     """Warm-up uses the cheapest group, twice only if two copies fit every replica."""
     state = ar_state([(2, 1, 1), (1, 1, 1), (3, 1, 1)])
-    batcher = ts.BinningAutoBatcher(lj())
-    batcher.load_states(state, budget=ts.Batching(max_atoms=12)._budget(state, [lj()]))
+    batcher = _FixedBatches(state, *ts.Batching(max_atoms=12)._plan(state, [lj()]))
     sample, warm_up = _multi_device._warm_up_sample(batcher, limit)
     assert sample.n_atoms_per_system.tolist() == [4] * copies
     assert sample.group_idx.tolist() == list(range(copies))
@@ -817,9 +814,9 @@ def test_probe_model_picks_gpu_with_least_free_memory(
     free = {torch.device("cuda", 0): 30, torch.device("cuda", 1): 10}
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free[device], 40))
     models = [lj_on("cuda:0"), lj_on("cuda:1")]
-    assert ts.autobatching.probe_model(models) is models[1]
+    assert ts.autobatching._probe_model(models) is models[1]
     cpu_models = [lj(), lj()]
-    assert ts.autobatching.probe_model(cpu_models) is cpu_models[0]
+    assert ts.autobatching._probe_model(cpu_models) is cpu_models[0]
 
 
 def test_to_device_moves_only_what_is_elsewhere() -> None:

@@ -1241,7 +1241,7 @@ def test_autobatcher_swap_does_not_warn(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The InFlightAutoBatcher reopen path stays quiet under mismatched cadences."""
+    """The in-flight reopen path stays quiet under mismatched cadences."""
     torch.manual_seed(0)
     # staggered perturbations make systems converge in different swaps, so that a
     # surviving system's file is reopened mid-run with its property array ahead of

@@ -1,7 +1,7 @@
 """Radial distribution functions and static structure factors of batched states.
 
 Both functions analyze each system of a state separately. Average them over a run by
-recording them, which also works with an autobatcher::
+recording them, which also works with batching::
 
     rdf = per_system(
         lambda state: radial_distribution_function(state, r_max=8, n_bins=200).g,

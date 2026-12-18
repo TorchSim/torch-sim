@@ -7,7 +7,6 @@ failure stops its peers at the next batch or step and propagates to the caller.
 import contextlib
 import heapq
 import threading
-import typing
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
@@ -17,8 +16,8 @@ from torch.utils._pytree import tree_map  # noqa: PLC2701
 
 import torch_sim as ts
 from torch_sim.autobatching import (
-    BinningAutoBatcher,
-    InFlightAutoBatcher,
+    _FixedBatches,
+    _InFlightBatches,
     _reserve,
     _systems_of_groups,
     _WorkQueue,
@@ -272,17 +271,16 @@ def run_workers[R](
 
 
 def _warm_up_sample(
-    batcher: BinningAutoBatcher | InFlightAutoBatcher, limit: float
+    batcher: _FixedBatches | _InFlightBatches, limit: float
 ) -> tuple[SimState, float]:
     """The run's cheapest group, twice if that fits, and the cost of warming up on it.
 
     Warm-up runs one group, then two, so a compiler sees two shapes.
     """
-    costs = batcher.memory_scalers
+    costs = batcher.costs
     group = costs.index(min(costs))
     systems = _systems_of_groups([group], batcher._group_offsets)  # noqa: SLF001
-    # several devices need a loaded state, not a stream of them
-    sample = typing.cast("SimState", batcher._batched)[systems]  # noqa: SLF001
+    sample = batcher._batched[systems]  # noqa: SLF001
     sample._rng_streams = DEFERRED  # noqa: SLF001 (warm-up draws nothing, copies may not share)
     if 2 * costs[group] > limit:
         return sample, costs[group]
@@ -308,7 +306,7 @@ def _n_replicas(
 
 def map_batches[R](
     models: Sequence[ModelInterface],
-    batcher: BinningAutoBatcher | Iterable[tuple[SimState, list[int]]],
+    batcher: _FixedBatches | Iterable[tuple[SimState, list[int]]],
     run_batch: Callable[[ModelInterface, SimState, list[int], Any], R],
     record: _Recorder | None,
     *,
@@ -324,7 +322,7 @@ def map_batches[R](
         return [
             run_batch(models[0], state, indices, record) for state, indices in batcher
         ]
-    if not isinstance(batcher, BinningAutoBatcher):
+    if not isinstance(batcher, _FixedBatches):
         raise TypeError("Several devices need a batch plan")
 
     primary = _normalized_device(models[0].device)
@@ -363,22 +361,22 @@ def map_batches[R](
             work(active[0], record)
     else:
         run_workers(active, work, [sample], record, primary=primary)
-    return [results[index] for index in range(len(batcher.index_bins))]
+    return [results[index] for index in range(len(batcher.batches))]
 
 
 def run_in_flight[T: SimState](
     models: Sequence[ModelInterface],
-    autobatcher: InFlightAutoBatcher[T],
+    batches: _InFlightBatches[T],
     record: _Recorder | None,
     run: Callable[..., tuple[list[T], torch.Tensor | int]],
 ) -> tuple[list[T], int]:
     """Share one queue and restore retired groups in the original input order."""
     primary = _normalized_device(models[0].device)
-    active = [models[idx] for idx in autobatcher.workers]
+    active = [models[idx] for idx in batches.workers]
     if active[0] is not models[0]:
-        autobatcher._device = active[0].device  # noqa: SLF001
-        autobatcher._first_batch = autobatcher._first_batch.to(active[0].device)  # noqa: SLF001
-    batchers = {id(active[0]): autobatcher}
+        batches._device = active[0].device  # noqa: SLF001
+        batches._first_batch = batches._first_batch.to(active[0].device)  # noqa: SLF001
+    batchers = {id(active[0]): batches}
 
     def work(model: ModelInterface, record: _Recorder[T] | None) -> tuple[list[T], int]:
         states, n_unconverged = run(batchers[id(model)], model, record)
@@ -386,7 +384,7 @@ def run_in_flight[T: SimState](
 
     try:
         for idx, replica in enumerate(active[1:], start=1):
-            batcher = autobatcher._replica(replica.device, len(active) - idx)  # noqa: SLF001
+            batcher = batches._replica(replica.device, len(active) - idx)  # noqa: SLF001
             if batcher is None:
                 raise RuntimeError("No groups reserved for a device")
             batchers[id(replica)] = batcher
@@ -395,22 +393,19 @@ def run_in_flight[T: SimState](
                 results = [work(active[0], record)]
         else:
             # the budget sets the limit of each device, or the one they share
-            shared = typing.cast("float", autobatcher.max_memory_scaler)
-            limits = autobatcher._limits or (shared,)  # noqa: SLF001
-            sample, _ = _warm_up_sample(autobatcher, min(limits))
+            limits = batches._limits or (batches.limit,)  # noqa: SLF001
+            sample, _ = _warm_up_sample(batches, min(limits))
             results = run_workers(active, work, [sample], record, primary=primary)
     finally:
-        autobatcher._lock = contextlib.nullcontext()  # noqa: SLF001 (locks don't pickle)
+        batches._lock = contextlib.nullcontext()  # noqa: SLF001 (locks don't pickle)
 
     states: list[T] = []
     for model, (retired, _) in zip(active, results, strict=True):
         if model is not active[0]:
-            autobatcher.completed_idx_og_order.extend(
-                batchers[id(model)].completed_idx_og_order
-            )
+            batches.retired_idx.extend(batchers[id(model)].retired_idx)
         states.extend(
             retired
             if _normalized_device(model.device) == primary
             else to_device(retired, primary)
         )
-    return autobatcher.restore_original_order(states), sum(count for _, count in results)
+    return batches.restore_original_order(states), sum(count for _, count in results)

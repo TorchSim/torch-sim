@@ -332,7 +332,7 @@ class SimState:
         ``system_idx``, while ``group_idx`` binds consecutive coupled systems (such
         as the images of a Nudged Elastic Band path) into a single optimizer and
         autobatching unit. Optimizers like FIRE adapt velocities and step sizes
-        per group, and autobatchers keep all systems of a group together while
+        per group, and batching keeps all systems of a group together while
         batching independent groups simultaneously. Gradient descent, BFGS and
         L-BFGS still step each system on its own: a group only converges and
         batches together, so a system that converged early keeps stepping until
