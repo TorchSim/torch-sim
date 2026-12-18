@@ -14,7 +14,6 @@ from ase import Atoms
 
 import torch_sim as ts
 from tests.conftest import DEVICE
-from torch_sim.autobatching import InFlightAutoBatcher
 from torch_sim.integrators import MDState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
@@ -1260,9 +1259,7 @@ def test_autobatcher_swap_does_not_warn(
         str(tmp_path / f"swap_{idx}.h5") for idx in range(multi_state.n_systems)
     ]
     plan = to_file(traj_files, frames(every=10), every(1, qty.potential_energy))
-    autobatcher = InFlightAutoBatcher(
-        model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=70
-    )
+    autobatcher = ts.Batching(max_atoms=70)
 
     opened: set[str] = set()
     reopened_mid_run: list[str] = []
@@ -1284,7 +1281,7 @@ def test_autobatcher_swap_does_not_warn(
             optimizer=ts.Optimizer.fire,
             convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
             trajectory=plan,
-            autobatcher=autobatcher,
+            batching=autobatcher,
             max_steps=200,
             steps_between_swaps=5,
         )
@@ -1434,9 +1431,7 @@ def test_optimize_final_frame_for_early_converging_systems(
         str(tmp_path / f"early_conv_{idx}.h5") for idx in range(multi_state.n_systems)
     ]
     plan = to_file(traj_files, frames(every=10))
-    autobatcher = InFlightAutoBatcher(
-        model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=260
-    )
+    autobatcher = ts.Batching(max_atoms=260)
 
     final_states = ts.optimize(
         system=multi_state,
@@ -1444,7 +1439,7 @@ def test_optimize_final_frame_for_early_converging_systems(
         optimizer=ts.Optimizer.fire,
         convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
         trajectory=plan,
-        autobatcher=autobatcher,
+        batching=autobatcher,
         max_steps=50,
         steps_between_swaps=5,
     )

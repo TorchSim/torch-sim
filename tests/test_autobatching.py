@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 import torch
+from ase import Atoms
 from ase.build import bulk, graphene
 from ase.neighborlist import neighbor_list
 
@@ -18,6 +19,7 @@ from torch_sim.autobatching import (
     BinningAutoBatcher,
     InFlightAutoBatcher,
     _n_edges_scalers,
+    _WorkQueue,
     calculate_memory_scalers,
     determine_max_batch_size,
     estimate_max_memory_scaler,
@@ -535,6 +537,41 @@ def test_determine_max_batch_size_recognises_oom_variants(
     assert max_size >= 1
 
 
+@pytest.mark.parametrize(
+    ("max_groups", "expected"), [(10, [9, 1, 2, 3, 5, 8]), (4, [1, 2, 3])]
+)
+def test_preferred_size_respects_probe_limit_and_oom(
+    si_sim_state: ts.SimState,
+    lj_model: LennardJonesModel,
+    monkeypatch: pytest.MonkeyPatch,
+    max_groups: int,
+    expected: list[int],
+) -> None:
+    """A failed balanced probe searches smaller sizes and honors the atom ceiling."""
+    attempts = []
+
+    def measure(state: ts.SimState, _model: Any) -> float:
+        attempts.append(state.n_atoms // si_sim_state.n_atoms)
+        if attempts[-1] >= 9:
+            raise torch.cuda.OutOfMemoryError
+        return 0.1
+
+    monkeypatch.setattr(ts.autobatching, "measure_model_memory_forward", measure)
+    monkeypatch.setattr(ts.autobatching, "_forward_seconds", lambda *_args: 0.5)
+    timings: list[tuple[float, float]] = []
+    size = determine_max_batch_size(
+        si_sim_state,
+        lj_model,
+        max_atoms=max_groups * si_sim_state.n_atoms,
+        preferred_size=9,
+        timings=timings,
+        group_cost=4,
+    )
+    assert attempts == expected
+    assert size == expected[-1]
+    assert timings == [(4 * count, 8 * count) for count in expected if count < 9]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 @pytest.mark.parametrize("probe_ooms", [True, False])
 def test_determine_max_batch_size_releases_cached_memory(
@@ -839,12 +876,16 @@ def test_in_flight_auto_batcher_streams_iterator_lazily(
     # Must stop after filling the first batch + at most one lookahead item
     assert len(pulled) <= 3
 
+    def initialize(group: ts.SimState, indices: list[int]) -> ts.SimState:
+        assert group.n_systems == len(indices) == 4
+        return group
+
     finished: list[ts.SimState] = []
-    batch, _ = batcher.next_batch(None, None)
+    batch, _ = batcher.next_batch(None, None, initialize=initialize)
     while batch is not None:
         assert (batch.n_systems, batch.n_groups) == (4, 2)
         converged = torch.ones(batch.n_systems, dtype=torch.bool, device=batch.device)
-        batch, just_finished = batcher.next_batch(batch, converged)
+        batch, just_finished = batcher.next_batch(batch, converged, initialize=initialize)
         finished.extend(just_finished)
 
     assert len(pulled) == 10
@@ -947,6 +988,7 @@ def test_binning_restore_original_order_with_multi_system_groups(
 @pytest.fixture
 def probed_n_atoms(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Record the number of atoms of each system whose batch size is probed."""
+    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _model: True)
     probed: list[int] = []
 
     def recording_probe(state: ts.SimState, *_args: Any, **_kwargs: Any) -> int:
@@ -1026,7 +1068,7 @@ def test_optimize_reuses_the_memory_estimate_of_the_init(
         model=lj_model,
         optimizer=ts.Optimizer.fire,
         max_steps=5,
-        autobatcher=True,
+        batching=ts.Batching(),
     )
 
     assert probed_n_atoms == expected
@@ -1038,6 +1080,7 @@ def test_optimize_estimates_the_init_with_the_settings_of_the_autobatcher(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The limit estimated for the init uses the autobatcher's cutoff and growth."""
+    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _model: True)
     scale_factors: list[float] = []
 
     def recording_probe(*_args: Any, scale_factor: float, **_kwargs: Any) -> int:
@@ -1047,23 +1090,27 @@ def test_optimize_estimates_the_init_with_the_settings_of_the_autobatcher(
     monkeypatch.setattr(ts.autobatching, "determine_max_batch_size", recording_probe)
     # First neighbors only (3.7 A), where the default of 6.0 also counts the second
     cutoff = 4.0
-    autobatcher = InFlightAutoBatcher(
-        model=lj_model,
-        memory_scales_with="n_edges",
-        cutoff=cutoff,
-        memory_scaling_factor=2.0,
-    )
+    policy = ts.Batching(metric="n_edges", cutoff=cutoff, scale_factor=2.0, padding=1)
+    measured = []
+    original = ts.Batching._budget
+
+    def capture(policy: ts.Batching, state: ts.SimState, models: list) -> Any:
+        budget = original(policy, state, models)
+        measured.append(budget.limits[0])
+        return budget
+
+    monkeypatch.setattr(ts.Batching, "_budget", capture)
 
     ts.optimize(
         system=ar_supercell_sim_state,
         model=lj_model,
         optimizer=ts.Optimizer.fire,
         max_steps=5,
-        autobatcher=autobatcher,
+        batching=policy,
     )
 
     metrics = calculate_memory_scalers(ar_supercell_sim_state, "n_edges", cutoff)
-    assert autobatcher.max_memory_scaler == pytest.approx(200 * metrics[0])
+    assert measured == [pytest.approx(200 * metrics[0])]
     assert scale_factors == [2.0]
 
 
@@ -1304,10 +1351,10 @@ def test_in_flight_auto_batcher_replicas_admit_one_at_a_time(
     meet = threading.Barrier(2, timeout=0.1)
     check_fits = InFlightAutoBatcher._check_fits
 
-    def check_fits_together(self: InFlightAutoBatcher, scaler: float) -> None:
+    def check_fits_together(self: InFlightAutoBatcher, scaler: float) -> float:
         with contextlib.suppress(threading.BrokenBarrierError):
             meet.wait()
-        check_fits(self, scaler)
+        return check_fits(self, scaler)
 
     monkeypatch.setattr(InFlightAutoBatcher, "_check_fits", check_fits_together)
 
@@ -1324,3 +1371,201 @@ def test_in_flight_auto_batcher_replicas_admit_one_at_a_time(
         list(pool.map(retire_all, (batcher, replica)))
     assert sorted(batcher.current_idx + replica.current_idx) == [4, 5, 6, 7]
     assert batcher.iteration_count == [1] * 4 + [0] * 4
+
+
+@pytest.mark.parametrize(
+    ("weight", "cap"), [(0.0, 0.0), (0.1, 0.3), (2.0, 13.0), (8.0, 8.0)]
+)
+def test_uniform_packing_preserves_order(weight: float, cap: float) -> None:
+    """Equal weights retain input order and repeated-addition boundaries."""
+    items = dict.fromkeys(reversed(range(31)), weight)
+    actual = to_constant_volume_bins(items, cap)
+    expected = to_constant_volume_bins(list(items.items()), cap, weight_pos=1)
+    assert [list(batch.items()) for batch in actual] == expected
+
+
+@pytest.mark.parametrize("dimers", [0, 2])
+def test_edge_probe_bounds_isolated_atoms(
+    lj_model: LennardJonesModel, monkeypatch: pytest.MonkeyPatch, dimers: int
+) -> None:
+    """An edge budget still accounts for the atoms that have no neighbors."""
+    single = Atoms("Ar", cell=[10] * 3)
+    pair = Atoms("Ar2", positions=[[0, 0, 0], [1, 0, 0]], cell=[10] * 3)
+    state = ts.io.atoms_to_state([single] * 24 + [pair] * dimers, DEVICE, DTYPE)
+    probes = []
+
+    def capacity(sample: ts.SimState, *_args: Any, **_kwargs: Any) -> int:
+        probes.append(sample.n_atoms)
+        return 4 // sample.n_atoms
+
+    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _: True)
+    monkeypatch.setattr(ts.autobatching, "determine_max_batch_size", capacity)
+    plan = ts.Batching(metric="n_edges", cutoff=2, padding=1).plan(state, lj_model)
+    assert probes == ([1, 2] if dimers else [1])
+    batcher = BinningAutoBatcher(lj_model)
+    batcher.load_states(state, plan=plan)
+    assert max(batch.n_atoms for batch, _ in batcher) == 4
+
+
+def test_manual_plan_probe_uses_requested_width(
+    lj_model: LennardJonesModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Manual partitions probe their largest requested batch with padding."""
+    probes = []
+
+    def measure(sample: ts.SimState, _model: Any) -> float:
+        probes.append(sample.n_atoms)
+        return 0.1
+
+    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _: True)
+    monkeypatch.setattr(ts.autobatching, "measure_model_memory_forward", measure)
+    state = ar_supercells([1] * 16)
+    batches = [list(range(14)), [14, 15]]
+    plan = ts.Batching(metric="n_atoms").plan(state, lj_model, batches=batches)
+    assert probes == [64]
+    assert list(map(len, plan.batches)) == [14, 2]
+
+
+def test_batch_cost_inputs(lj_model: LennardJonesModel) -> None:
+    """Keep tensor metrics immutable and use consistent sums for implicit limits."""
+    state = ar_supercells([1] * 8)
+    values = state.n_atoms_per_system
+    original = values.clone()
+    policy = ts.Batching(metric=lambda _: values, limit=(12, 20))
+    budget = policy._budget(state, [lj_model, lj_model])
+    assert list(map(len, budget.pack())) == [3, 5]
+    assert torch.equal(values, original)
+    with pytest.raises(ValueError, match="1D"):
+        replace(policy, metric=lambda _: values[:, None]).plan(state, lj_model)
+
+    state = state[:6].to(torch.device("cpu"))
+    state.cell *= 1.1
+    plan = ts.Batching(metric="n_atoms_x_density").plan(
+        state, lj_model, batches=[list(range(6))]
+    )
+    assert plan.batches == (tuple(range(6)),)
+
+
+def test_batch_streams_avoid_cpu_collisions(lj_model: LennardJonesModel) -> None:
+    """Generated CPU keys are unique even when different seeds share low bits."""
+    base = ar_supercells([1]).to(torch.device("cpu"))
+    state = ts.concatenate_states([base] * 525)
+    state.rng = 731
+    batcher = BinningAutoBatcher(
+        lj_model, memory_scales_with="n_atoms", max_memory_scaler=4
+    )
+    batcher.load_states(state)
+    assert len({seed % 2**32 for seed in [731, *batcher._bin_seeds]}) == 525
+    samples = [
+        torch.randn(1000, generator=batcher._batch_at(idx)[0].rng, dtype=torch.float64)
+        for idx in (245, 524)
+    ]
+    assert not torch.equal(*samples)
+
+
+@pytest.mark.parametrize("limit", [4, 8])
+def test_system_streams_leave_global_rng_untouched(
+    lj_model: LennardJonesModel, limit: int
+) -> None:
+    """Explicit per-system seeds never require an extra global batch seed."""
+    state = ar_supercells([1, 1])
+    state.seed_systems(731)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(38)
+        before = torch.get_rng_state()
+        ts.integrate(
+            state,
+            lj_model,
+            n_steps=1,
+            integrator=ts.Integrator.nvt_langevin,
+            temperature=80,
+            timestep=0.001,
+            batching=ts.Batching(max_atoms=limit),
+        )
+        assert torch.equal(before, torch.get_rng_state())
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_initializer_continues_worker_stream(
+    lj_model: LennardJonesModel, *, partial: bool
+) -> None:
+    """Both partial and complete refills keep draws made inside the initializer."""
+    state = ar_supercells([1] * 6)
+    state.rng = 123
+    draws = []
+
+    def initialize(batch: ts.SimState, _indices: list[int]) -> ts.SimState:
+        draws.append(torch.rand(12, generator=batch.rng, device=DEVICE))
+        return batch
+
+    batcher = InFlightAutoBatcher(
+        lj_model, memory_scales_with="n_atoms", max_memory_scaler=8
+    )
+    batcher.load_states(state)
+    batch, _ = batcher.next_batch(None, None, initialize=initialize)
+    for _ in range(2):
+        assert batch is not None
+        batch, _ = batcher.next_batch(
+            batch, torch.tensor([True, not partial]), initialize=initialize
+        )
+    expected = torch.Generator(device=DEVICE).manual_seed(123)
+    for draw in draws:
+        assert torch.equal(draw, torch.rand(12, generator=expected, device=DEVICE))
+    assert len(draws) == 3
+
+
+def test_worker_stream_when_second_worker_gets_group_zero(
+    lj_model: LennardJonesModel,
+) -> None:
+    """Worker seed offsets are independent of which group fits first."""
+    state = ar_supercells([2, 1])
+    state.rng = 123
+    budget = ts.Batching(max_atoms=(4, 8))._budget(state, [lj_model, lj_model])
+    first = InFlightAutoBatcher(lj_model)
+    first.load_states(state, n_devices=2, budget=budget)
+    other = first._replica(DEVICE)
+    assert other is not None
+    assert (first.current_idx, other.current_idx) == ([1], [0])
+    draws = [
+        torch.rand(12, generator=worker._first_batch.rng, device=DEVICE)
+        for worker in (first, other)
+    ]
+    assert not torch.equal(*draws)
+
+
+def test_work_queue_eligibility() -> None:
+    """Large groups can wait without blocking any smaller eligible jobs."""
+    queue = _WorkQueue([8, 4, 8, 2, 4, 8], [8, 2, 4, 4], range(6))
+    assert [queue.pop(limit) for limit in (4, 2, 2, 8, 4, 4, 8, 8)] == [
+        1,
+        3,
+        None,
+        0,
+        4,
+        None,
+        2,
+        5,
+    ]
+    assert not queue
+
+
+@pytest.mark.parametrize("cap", [0.6, 3.0, 32.0])
+def test_mixed_best_fit_matches_exhaustive_search(cap: float) -> None:
+    """Preserve closest fit, insertion-order ties and exact fractional boundaries."""
+    costs = [0.1, 0.3, 0.2, 0.0, 1.0, 2.0, 4.0, 5.0] * 15
+    bins: list[list[int]] = []
+    filled: list[float] = []
+    for idx in sorted(range(len(costs)), key=costs.__getitem__, reverse=True):
+        candidates = [
+            pos for pos, total in enumerate(filled) if total + costs[idx] <= cap
+        ]
+        if candidates:
+            pos = max(candidates, key=filled.__getitem__)
+        else:
+            pos = len(bins)
+            bins.append([])
+            filled.append(0.0)
+        bins[pos].append(idx)
+        filled[pos] += costs[idx]
+    actual = to_constant_volume_bins(dict(enumerate(costs)), cap)
+    assert [list(batch) for batch in actual] == bins

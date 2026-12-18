@@ -182,9 +182,7 @@ def run_torchsim_optimization(
     sim_state: ts.SimState, model: Any, args: argparse.Namespace
 ) -> dict[str, Any]:
     """Run batched optimization and return timing + convergence metrics."""
-    autobatcher = ts.InFlightAutoBatcher(
-        model=model, memory_scales_with="n_atoms", max_memory_scaler=args.max_atoms
-    )
+    autobatcher = ts.Batching(max_atoms=args.max_atoms)
     relax_cell = args.cell_filter != "none"
     optimizer_kwargs: dict[str, Any] = (
         {"cell_filter": ts.CellFilter[args.cell_filter]} if relax_cell else {}
@@ -206,7 +204,7 @@ def run_torchsim_optimization(
         max_steps=args.max_steps,
         convergence_fn=convergence_fn,
         steps_between_swaps=1,  # like ASE, test convergence after every step
-        autobatcher=autobatcher,
+        batching=autobatcher,
         **optimizer_kwargs,
     )
     if model.device.type == "cuda":

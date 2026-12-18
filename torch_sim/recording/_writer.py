@@ -69,17 +69,20 @@ class Recording(Generic[State_contra]):  # noqa: UP046
 
     @contextmanager
     def open(
-        self, n_systems: int | None = None
+        self, n_systems: int | None = None, *, defer_creation: bool = False
     ) -> Generator[_Recorder[State_contra], None, None]:
         """Yield a callable accepting a batch and a shared or per-system step.
 
-        Every file is created (or truncated in mode "w") up front, but only the files
-        of the systems in the current batch stay open.
+        By default files are created or truncated up front. Only the current
+        batch's files stay open. With ``defer_creation=True`` in mode ``"w"``,
+        files are created or truncated on first selection. If initialization
+        fails, unselected files retain any previous contents and their
+        ``steps_at_open`` entries stay ``None``.
         """
         if self.filenames and n_systems is not None and n_systems != len(self.filenames):
             raise ValueError(f"Expected {n_systems} filenames, got {len(self.filenames)}")
         with ExitStack() as stack:
-            yield _Recorder(self, stack)
+            yield _Recorder(self, stack, defer_creation=defer_creation)
 
     @property
     def last_written_steps(self) -> list[int | None]:
@@ -130,12 +133,12 @@ class InMemoryRecording(Recording[State_contra]):
 
     @contextmanager
     def open(
-        self, n_systems: int | None = None
+        self, n_systems: int | None = None, *, defer_creation: bool = False
     ) -> Generator[_Recorder[State_contra], None, None]:
         """Yield a callable accepting a batch and a shared or per-system step."""
         self.results.clear()
         with ExitStack() as stack:
-            record = _Recorder(self, stack, keep=True)
+            record = _Recorder(self, stack, keep=True, defer_creation=defer_creation)
             try:
                 yield record
             finally:
@@ -198,7 +201,12 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
     """Files or kept samples of the systems in the current batch."""
 
     def __init__(
-        self, plan: Recording[State_contra], stack: ExitStack, *, keep: bool = False
+        self,
+        plan: Recording[State_contra],
+        stack: ExitStack,
+        *,
+        keep: bool = False,
+        defer_creation: bool = False,
     ) -> None:
         self.plan = plan
         self._stack = stack
@@ -209,6 +217,11 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
         self._indices: dict[int, int] = {}  # original system index -> batch position
         self.steps_at_open: list[int | None] = []  # last step each file held
         self._interrupted: dict[str, int] = {}  # file -> last frame, before other samples
+        self._unopened: set[int] = set()
+        if defer_creation and plan.mode == "w":
+            self._unopened.update(range(len(plan.filenames)))
+            self.steps_at_open = [None] * len(plan.filenames)
+            return
         for name in plan.filenames:  # create, or truncate in mode "w"
             with self._trajectory(name, plan.mode) as trajectory:
                 last, frame = trajectory.last_written_step, trajectory.last_step
@@ -247,17 +260,21 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
             )
 
     def select(self, indices: Sequence[int]) -> None:
-        """Switch to a batch's systems, opening only their files, in append mode."""
+        """Open the selected files, truncating deferred ones exactly once."""
         if list(self._indices) != list(indices):
             self._stack.close()
             self._indices = {idx: pos for pos, idx in enumerate(indices)}
             if self.plan.filenames:
                 self.files = [
                     self._stack.enter_context(
-                        self._trajectory(self.plan.filenames[idx], "a")
+                        self._trajectory(
+                            self.plan.filenames[idx],
+                            "w" if idx in self._unopened else "a",
+                        )
                     )
                     for idx in indices
                 ]
+                self._unopened.difference_update(indices)
 
     @contextmanager
     def worker(self) -> Generator[_Recorder[State_contra], None, None]:
