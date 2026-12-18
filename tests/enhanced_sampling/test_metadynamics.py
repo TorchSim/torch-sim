@@ -213,7 +213,7 @@ def test_rmsd_stationary_system(dtype: torch.dtype) -> None:
     assert torch.count_nonzero(forces[state.system_idx == 0]) == 0
     assert torch.count_nonzero(forces[state.system_idx == 1]) > 0
     state = state[0]
-    state.rng = 7
+    state.seed(7)
     bias.reset()
     final = ts.integrate(
         state,
@@ -370,7 +370,7 @@ def test_deposition_settings() -> None:
         "forces",
         "positions",
         "momenta",
-        "_rng",
+        "_rng_streams",
         "energy_floor",
         "rmsd_bias_n_refs",
         "trial_energy",
@@ -508,7 +508,7 @@ def test_nvt_with_wall_and_rmsd_bias(ethanol_state: ts.SimState) -> None:
     lj_model = LennardJonesModel(sigma=2.0, epsilon=0.01, cutoff=5.0, device=DEVICE)
     wall = _wall(radius=1.5, beta=10)
     bias = _bias(alpha=1.5, update_interval=2)
-    ethanol_state.rng = 0
+    ethanol_state.seed(0)
     model = SumModel(lj_model, wall, bias)
     final = _nvt(ethanol_state, model, n_steps=10)
     # Seed, then deposits at steps 2, 4, ..., 10.

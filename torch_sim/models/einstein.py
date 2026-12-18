@@ -6,7 +6,7 @@ import torch
 
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import SimState, _draw_streams
+from torch_sim.state import SimState
 from torch_sim.transforms import _periodic_geometry, _wrap_displacements
 from torch_sim.units import BaseConstant, MetalUnits, UnitConversion
 
@@ -197,20 +197,12 @@ class EinsteinModel(ModelInterface):
         )
 
     def sample(self, state: SimState, temperature: float) -> SimState:
-        """Draw equilibrium positions at T in K using a copy of the input RNG."""
+        """Draw equilibrium positions at T in K without advancing the input's streams."""
         self._check_layout(state)
         sample = SimState.from_state(state)
         widths, probability, axes = self._domain(thermal_energy(temperature))
         # Inverse CDF on the retained interval. Avoid erfinv(-1) on an exact zero draw.
-        if sample._rng_streams is not None:  # noqa: SLF001
-            uniform = _draw_streams(sample, self.sites.shape, uniform=True)
-        else:
-            uniform = torch.rand(
-                self.sites.shape,
-                device=self.device,
-                dtype=self.dtype,
-                generator=sample.rng,
-            )
+        uniform = sample.rand(self.sites.shape)
         centered = (2 * uniform - 1).clamp_min(-1 + torch.finfo(self.dtype).eps)
         displacement = math.sqrt(2) * widths * torch.erfinv(centered * probability)
         sample.positions = self.sites + (

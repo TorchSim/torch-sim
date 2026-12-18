@@ -19,7 +19,7 @@ def sites() -> ts.SimState:
         "HHe", positions=[[0.1, 0, 0], [1, 0, 0]], masses=[1, 2], cell=[10] * 3, pbc=True
     )
     state = ts.initialize_state(atoms, dtype=torch.float64)
-    state.rng = 42
+    state.seed(42)
     return state
 
 

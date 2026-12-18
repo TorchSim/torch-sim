@@ -149,7 +149,5 @@ StateLike = Union[
 # A model, or a sequence of its replicas, one per device
 ModelLike = Union["ModelInterface", Sequence["ModelInterface"]]
 
-# Type alias accepted by coerce_prng
-PRNGLike = int | torch.Generator | None
 
 MemoryScaling = Literal["n_atoms_x_density", "n_atoms", "n_edges"]

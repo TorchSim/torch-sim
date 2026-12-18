@@ -353,7 +353,7 @@ def test_integrate_continues_its_own_state(
 
     def run(*chunks: tuple[int, int | list[int]]) -> SimState:
         state = ar_double_sim_state.clone()
-        state.rng = 0
+        state.seed(0)
         for n_steps, temperature in chunks:
             state = ts.integrate(
                 state,
@@ -870,7 +870,7 @@ def test_integrate_with_autobatcher(
     replicas = ts.initialize_state(
         [ar_supercell_sim_state] * 2, lj_model.device, lj_model.dtype
     )
-    replicas.rng = 7
+    replicas.seed(7)
     one_per_batch = ts.Batching(max_atoms=40)
     runs = [
         ts.integrate(
@@ -1319,7 +1319,7 @@ def test_report_model_properties(
 ) -> None:
     """Report each system's raw predictions, even off cadence, with one call per step."""
     state = ts.concatenate_states([ar_supercell_sim_state, si_sim_state])
-    state.rng = 536
+    state.seed(536)
     files = [tmp_path / f"model_{idx}.h5" for idx in range(state.n_systems)]
     calls = 0
 
@@ -1918,7 +1918,7 @@ def test_in_memory_results_match_files(
     log = in_memory(*schedules)
     for plan in (to_file(files, *schedules, coerce_to_float32=False), log):
         state = ts.initialize_state(cells, DEVICE, DTYPE)
-        state.rng = 0
+        state.seed(0)
         runs[runner](state, lj_model, trajectory=plan)
     assert len(log.results) == len(files)
     for file, result in zip(files, log.results, strict=True):

@@ -62,6 +62,7 @@ from torch_sim.recording import quantities as qty
 from torch_sim.recording._writer import _Recorder, _splitter
 from torch_sim.state import (
     _CANONICAL_MODEL_KEYS,
+    DEFERRED,
     SimState,
     _atom_indices,
     _snapshot_predictions,
@@ -599,9 +600,9 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
     into their batches.
 
     Resuming with the same integrator preserves momenta, thermostat and barostat
-    variables and init settings. For reproducible stochastic restarts across batches,
-    call ``state.seed_systems(seed)`` before the first run. By default, batches after
-    the first get new seeds on every call, even with a fixed plan.
+    variables and init settings. For reproducible stochastic restarts, call
+    ``state.seed(seed)`` before the first run: the returned state then continues each
+    system's random stream. An unseeded state draws from torch's global generator.
     ``temperature``, ``timestep`` and the step kwargs are those of the new call,
     while init kwargs raise: write a stored setting on the state instead, in internal
     units, e.g. ``state.tau_p = 0.5 * ts.units.MetalUnits.time``. Defaults derived
@@ -658,6 +659,8 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         unit_system = UnitSystem.metal
 
         initial_state: SimState = ts.initialize_state(system, model.device, model.dtype)
+        unseeded = initial_state._rng_streams is None  # noqa: SLF001
+        initial_state = _multi_device.seeded(initial_state, models)
         logger.info(
             "integrate: n_systems=%d, n_steps=%d, integrator=%s",
             initial_state.n_systems,
@@ -787,9 +790,12 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             restored = batch_iterator.restore_original_order(final_states)
             final_states = typing.cast("list[T]", restored)
     logger.info("integrate: complete")
-    if len(final_states) == 1:
-        return final_states[0]
-    return ts.concatenate_states(final_states)
+    final = (
+        final_states[0] if len(final_states) == 1 else ts.concatenate_states(final_states)
+    )
+    if unseeded:  # drop the streams several devices ran on
+        final._rng_streams = DEFERRED  # noqa: SLF001
+    return final
 
 
 def _batch_value(

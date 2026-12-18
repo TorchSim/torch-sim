@@ -110,7 +110,7 @@ For `static` and `integrate`, pass a fixed plan to keep batch membership and ord
 
 # %%
 custom = policy.plan(state, mace_model, batches=[[4, 0], [1, 3], [2]])
-state.seed_systems(42)
+state.seed(42)
 md_state = ts.integrate(
     state,
     mace_model,
@@ -186,7 +186,7 @@ Create independent weights for each replica. `MaceModel` moves its module in pla
 
 Use a tuple such as `ts.Batching(max_atoms=(512, 1024))` to specify different limits in replica order. Workers only claim batches that fit. The limit is a ceiling, and the planner can choose smaller batches to distribute work. Each replica warms up on the cheapest group before the run, one at a time, so `static` and short `integrate` runs leave replicas idle when warming them up would take longer than the work they save.
 
-By default, stochastic integrators sample one vector of noise per batch. Call `state.seed_systems(42)` before partitioning to keep independent random streams through regrouping and restarts. Each system then draws the same numbers in any batch and on any device. Identical noise does not guarantee identical model outputs or trajectories.
+By default, stochastic integrators draw each batch's noise from PyTorch's global generator. Call `state.seed(42)` before partitioning to keep independent random streams through regrouping and restarts. Each system then draws the same numbers in any batch and on any device. Identical noise does not guarantee identical model outputs or trajectories.
 """
 
 

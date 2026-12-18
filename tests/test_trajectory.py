@@ -1183,7 +1183,7 @@ def test_sparse_resume(
     expected: list[int],
 ) -> None:
     """An off-grid endpoint advances the restart counter even without any frames."""
-    si_sim_state.rng = 42
+    si_sim_state.seed(42)
     path = tmp_path / "sparse.h5"
     state = _integrate(si_sim_state, lj_model, to_file(path, samples), 7)
     plan = to_file(path, samples, mode="a")

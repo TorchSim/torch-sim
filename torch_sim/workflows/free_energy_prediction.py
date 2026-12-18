@@ -10,7 +10,7 @@ A short argon example. Increase sampling times before making predictions::
     model = LennardJonesModel(sigma=3.405, epsilon=0.0104, cutoff=8.5)
     atoms = bulk("Ar", "fcc", a=5.26, cubic=True)
     crystal = ts.initialize_state(atoms, dtype=model.dtype)
-    crystal.rng = 42
+    crystal.seed(42)
     omega = free_energy.compute_einstein_frequencies_from_nvt(
         crystal, model, 30, n_equilibration_steps=100, n_steps=200
     )
@@ -25,7 +25,6 @@ in its solid basin. No indistinguishability, center-of-mass or finite-size
 corrections are applied.
 """
 
-import copy
 import math
 from dataclasses import dataclass
 from functools import partial
@@ -35,13 +34,7 @@ import torch
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.einstein import EinsteinModel, thermal_energy
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import (
-    DEFERRED,
-    SimState,
-    _child_streams,
-    concatenate_states,
-    require_full_pbc,
-)
+from torch_sim.state import SimState, _copies, require_full_pbc
 from torch_sim.steered_md import (
     Schedule,
     _check_finite,
@@ -131,13 +124,7 @@ def _replicas(
             frequencies = omega.repeat(count)
         elif omega.shape not in {(), (1,)}:
             raise ValueError("frequencies must be scalar or one per site of one crystal")
-        streams = system._rng_streams  # noqa: SLF001
-        system = copy.copy(system)
-        system._rng_streams = DEFERRED  # noqa: SLF001
-        system = concatenate_states([system] * count)
-        if streams is not None:  # copies need streams of their own, copy by copy
-            children = _child_streams(streams, count).view(-1, count, 2)
-            system._rng_streams = children.transpose(0, 1).reshape(-1, 2)  # noqa: SLF001
+        system = _copies(system, count)
     return system, EinsteinModel(system, frequencies)
 
 

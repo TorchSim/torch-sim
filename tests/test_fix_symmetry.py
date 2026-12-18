@@ -140,12 +140,12 @@ class NoisyModelWrapper(ModelInterface):
             if key in results:
                 shape = results[key].shape
                 # Random direction on the unit sphere (per element for stress)
-                direction = torch.randn(shape, generator=state.rng)
+                direction = state.randn(shape)
                 direction = direction / torch.norm(direction, dim=-1, keepdim=True).clamp(
                     min=1e-12
                 )
                 # Weibull magnitude via inverse CDF: scale * (-ln(U))^(1/k)
-                u = torch.rand(shape[0], generator=state.rng)
+                u = state.rand((shape[0],))
                 magnitudes = self.noise_scale * (-torch.log(u)).pow(
                     1.0 / self.concentration
                 )
@@ -294,7 +294,7 @@ class TestFixSymmetryCreation:
         state, constraint = fcc_diamond
         n_atoms = state.positions.shape[0]
         # Random asymmetric forces on all atoms
-        forces = torch.randn(n_atoms, 3, device=DEVICE, dtype=DTYPE, generator=state.rng)
+        forces = state.randn((n_atoms, 3))
         constraint.adjust_forces(state, forces)
         # All FCC atoms (first REPEATS**3) should have zero forces
         n_fcc = REPEATS**3
@@ -455,9 +455,7 @@ class TestFixSymmetryMergeSelectReindex:
         # Forces on FCC atoms should still vanish after symmetrization
         n_atoms = combined.positions.shape[0]
         n_fcc = REPEATS**3
-        forces = torch.randn(
-            n_atoms, 3, device=DEVICE, dtype=DTYPE, generator=combined.rng
-        )
+        forces = combined.randn((n_atoms, 3))
         constraint.adjust_forces(combined, forces)
         assert torch.allclose(
             forces[:n_fcc], torch.zeros(n_fcc, 3, dtype=DTYPE), atol=1e-10

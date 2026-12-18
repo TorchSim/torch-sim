@@ -16,7 +16,6 @@ import heapq
 import logging
 import math
 import operator
-import random
 import threading
 import time
 import weakref
@@ -25,7 +24,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, fields
 from itertools import accumulate, chain, pairwise, starmap
-from typing import Any, get_args
+from typing import get_args
 
 import torch
 
@@ -36,6 +35,7 @@ from torch_sim.neighbors import torchsim_nl
 from torch_sim.quantities import cell_volume
 from torch_sim.state import (
     SimState,
+    _copies,
     _select_systems,
     _slice_system_range,
     _snapshot_predictions,
@@ -53,148 +53,57 @@ logger = logging.getLogger(__name__)
 # raises "CUDA out of memory", cuequivariance raises "out of memory", and
 # Warp-based neighbor lists (e.g. the nvalchemiops kernels used by ORB v3) raise
 # "Failed to allocate <n> bytes".
-DEFAULT_OOM_ERROR_MESSAGES = ("out of memory", "Failed to allocate")
+_OOM_ERROR_MESSAGES = ("out of memory", "Failed to allocate")
 
 # Atoms per neighbor-list pass when computing n_edges scalers. Alchemiops holds
 # fixed-width buffers of ~4.4 KiB per atom at a 6 A cutoff, so this caps the
 # pass at about 1 GiB however large the state is.
-N_EDGES_MAX_ATOMS_PER_CHUNK = 250_000
+_N_EDGES_MAX_ATOMS_PER_CHUNK = 250_000
 
 
-def to_constant_volume_bins(  # noqa: C901
-    items: dict[int, float] | list[Any],
-    max_volume: float,
-    *,
-    weight_pos: int | None = None,
-    key: Callable[[Any], float] | None = None,
-    lower_bound: float | None = None,
-    upper_bound: float | None = None,
-) -> list[Any]:
-    """Distribute items into bins of fixed maximum volume.
+def _pack_bins(weights: Sequence[float], max_volume: float) -> list[list[int]]:
+    """Pack item indices into bins whose weights sum to at most ``max_volume``.
 
-    Groups items into the minimum number of bins possible while ensuring each bin's
-    total weight does not exceed max_volume. Items are sorted by weight in descending
-    order before binning to improve packing efficiency.
-
-    Ported here from binpacking by @benmaier. https://pypi.org/project/binpacking.
-
-    Args:
-        items (dict[int, float] | list[float] | list[tuple]): Items to distribute,
-            provided as either:
-            - Dictionary with numeric weights as values: maps system_idx -> weight
-            - List of numeric weights. Useful when you care about how many bins
-              are needed since the index isn't tracked.
-            - List of tuples containing weights (requires weight_pos or key)
-        max_volume (float): Maximum allowed weight sum per bin.
-        weight_pos (int | None): For tuple lists, index of weight in each tuple.
-            Defaults to None.
-        key (callable | None): Function to extract weight from list items.
-            Defaults to None.
-        lower_bound (float | None): Exclude items with weights below this value.
-            Defaults to None.
-        upper_bound (float | None): Exclude items with weights above this value.
-            Defaults to None.
-
-    Returns:
-        list[dict[int, float]] | list[list[float]] | list[list[tuple]]:
-            List of bins, where each bin contains items of the same type as input:
-            - List of dictionaries if input was a dictionary
-            - List of lists if input was a list of numbers
-            - List of lists of tuples if input was a list of tuples
-
-    Raises:
-        ValueError: If weight_pos or key is not provided for tuple list input,
-            or if lower_bound >= upper_bound.
+    Best-fit decreasing: the heaviest items go first, each into the fullest bin
+    that still has room, opening a bin when none has. An item heavier than
+    ``max_volume`` gets a bin of its own. Equal weights keep their order.
     """
-    if lower_bound is not None and upper_bound is not None and lower_bound >= upper_bound:
-        raise ValueError("lower_bound is greater or equal to upper_bound")
-    if not hasattr(items, "__len__"):
-        raise TypeError("items must be iterable")
-    if len(items) == 0:
-        return []
-
-    # Normalize input to (weight, payload) entries. The payload is whatever gets
-    # placed in the output bin: the dict key, the original tuple, or the weight.
-    is_dict = isinstance(items, dict)
-    if is_dict:
-        entries = [(weight, k) for k, weight in items.items()]
-    # list of objects: dispatch on how to extract the weight from each item
-    elif weight_pos is not None:
-        # weight lives at a fixed tuple/list position; payload is the original item
-        entries = [(item[weight_pos], item) for item in items]
-    elif key is not None:
-        # custom extractor for arbitrary item types; payload is the original item
-        entries = [(key(item), item) for item in items]
-    elif isinstance(items[0], (tuple, list)):
-        # structured items but caller didn't say how to extract a weight
-        raise ValueError("Must provide weight_pos or key for tuple list")
-    else:
-        # plain numeric weights; the item is its own payload
-        entries = [(weight, weight) for weight in items]
-
-    if lower_bound is not None:
-        entries = [e for e in entries if e[0] > lower_bound]
-    if upper_bound is not None:
-        entries = [e for e in entries if e[0] < upper_bound]
-
-    # Pack heaviest first, opening a new bin only when nothing fits.
-    entries.sort(key=lambda e: -e[0])
-    bin_entries: list[list[tuple[float, Any]]] = []
+    bins: list[list[int]] = []
     # Weights only decrease. Move newly eligible bins into a max heap, where
     # the fullest fit wins and equal fills retain their original bin order.
     waiting: list[tuple[float, int]] = []
     ready: list[tuple[float, int]] = []
-    for weight, payload in entries:
+    for idx in sorted(range(len(weights)), key=lambda idx: -weights[idx]):
+        weight = weights[idx]
         while waiting and waiting[0][0] + weight <= max_volume:
-            filled, idx = heapq.heappop(waiting)
-            heapq.heappush(ready, (-filled, idx))
+            filled, bin_idx = heapq.heappop(waiting)
+            heapq.heappush(ready, (-filled, bin_idx))
         if ready:
-            negative, idx = heapq.heappop(ready)
+            negative, bin_idx = heapq.heappop(ready)
             filled = -negative
         else:
-            idx = len(bin_entries)
-            bin_entries.append([])
+            bin_idx = len(bins)
+            bins.append([])
             filled = 0.0
-        bin_entries[idx].append((weight, payload))
-        heapq.heappush(waiting, (filled + weight, idx))
-
-    if is_dict:
-        return [{payload: weight for weight, payload in bin_} for bin_ in bin_entries]
-    return [[payload for _, payload in bin_] for bin_ in bin_entries]
+        bins[bin_idx].append(idx)
+        heapq.heappush(waiting, (filled + weight, bin_idx))
+    return bins
 
 
-def measure_model_memory_forward(state: SimState, model: ModelInterface) -> float:
-    """Measure peak GPU memory usage during a model's forward pass.
+def _measure_model_memory_forward(state: SimState, model: ModelInterface) -> float:
+    """Peak GPU memory in GiB of one forward pass of ``model`` on ``state``.
 
-    Clears GPU cache, runs a forward pass with the provided state, and measures
-    the maximum memory allocated during execution. This function helps determine
-    the actual GPU memory requirements for processing a simulation state.
-
-    Args:
-        state (SimState): Input state to pass to the model, with shape information
-            determined by the specific SimState instance.
-        model (ModelInterface): Model to measure memory usage for, implementing
-            the ModelInterface protocol.
-
-    Returns:
-        float: Peak memory usage in gigabytes.
-
-    Raises:
-        ValueError: If the model device is CPU, as memory estimation is only
-            meaningful for GPU-based models.
-
-    Notes:
-        This function performs a synchronization and cache clearing operation
-        before measurement, which may impact performance if called frequently.
+    Synchronizes the device and empties its cache first, so it's slow to call often.
     """
     if torch.device(model.device).type == "cpu":
         raise ValueError(
             "Memory estimation does not make sense on CPU and is unsupported."
         )
 
-    print(  # noqa: T201
-        "Model Memory Estimation: Running forward pass on state with "
-        f"{state.n_atoms} atoms and {state.n_systems} systems.",
+    logger.info(
+        "Memory estimation: forward pass on %d atoms in %d systems",
+        state.n_atoms,
+        state.n_systems,
     )
     # Clear GPU memory, measuring on the model's GPU rather than the current one
     with torch.cuda.device(model.device):
@@ -223,21 +132,20 @@ def _probe_fits(
     timings: list[tuple[float, float]] | None,
     *,
     group_cost: float,
-    start_size: int,
 ) -> bool:
     """Check capacity and optionally time a warm forward without allocator cleanup."""
     try:
-        sample = ts.concatenate_states([state] * count)
-        measure_model_memory_forward(sample, model)
+        sample = _copies(state, count)
+        _measure_model_memory_forward(sample, model)
         if timings is not None and group_cost > 0:
             cost = group_cost * count
             timings.append((cost, cost / _forward_seconds(sample, model)))
     except Exception as exc:
         if not isinstance(exc, torch.cuda.OutOfMemoryError) and not any(
-            msg in str(exc) for msg in DEFAULT_OOM_ERROR_MESSAGES
+            msg in str(exc) for msg in _OOM_ERROR_MESSAGES
         ):
             raise
-        if count == start_size:
+        if count == 1:
             raise RuntimeError(
                 f"A batch of {count} system(s) with "
                 f"{state.n_atoms * count} atoms does not fit on the device."
@@ -246,81 +154,55 @@ def _probe_fits(
     return True
 
 
-def determine_max_batch_size(
+def _determine_max_batch_size(
     state: SimState,
     model: ModelInterface,
     max_atoms: int = 500_000,
-    start_size: int = 1,
     scale_factor: float = 1.6,
     *,
     timings: list[tuple[float, float]] | None = None,
     group_cost: float = 1.0,
     preferred_size: int | None = None,
 ) -> int:
-    """Determine maximum batch size that fits in GPU memory.
+    """The largest number of copies of ``state`` that fit in GPU memory.
 
-    Uses a geometric sequence to efficiently search for the largest number of
-    batches that can be processed without running out of GPU memory. This function
-    incrementally tests larger batch sizes until it encounters an out-of-memory
-    error or reaches the specified maximum atom count.
+    Tries 1 copy, then ``scale_factor`` times more each time, until one runs out of
+    memory or exceeds ``max_atoms``, and returns the size two steps below the failure
+    as a safety margin.
 
     Args:
-        timings: Collect (cost, cost per second) for warmed CUDA forwards.
-        group_cost: Cost of one copy of the input group.
-        preferred_size: Try this many groups first when a single batch per
-            device could cover the input. If it fits, skip the throughput sweep.
-        state (SimState): State to replicate for testing.
-        model (ModelInterface): Model to test with.
-        max_atoms (int): Upper limit on number of atoms to try (for safety).
-            Defaults to 500,000.
-        start_size (int): Initial batch size to test. Defaults to 1.
-        scale_factor (float): Factor to multiply batch size by in each iteration.
-            Defaults to 1.6.
-
-    Returns:
-        int: Maximum number of batches that fit in GPU memory.
+        state: Group to replicate.
+        model: Model to run.
+        max_atoms: Most atoms to try.
+        scale_factor: Growth of the number of copies per try.
+        timings: Collects (cost, cost per second) of the warmed CUDA forwards.
+        group_cost: Cost of one copy of ``state``.
+        preferred_size: Tried first, for a single batch per device that could cover
+            the input. If it fits, the sweep is skipped.
 
     Raises:
-        RuntimeError: If a RuntimeError occurs that is not a
-            torch.cuda.OutOfMemoryError and doesn't match any of the specified
-            OOM error messages, or if the first batch size already runs out of
-            memory.
-
-    Example::
-
-        # Find the maximum batch size for a Lennard-Jones model
-        max_batches = determine_max_batch_size(
-            state=sample_state, model=lj_model, max_atoms=100_000
-        )
+        RuntimeError: If a single copy runs out of memory, or the model raises
+            anything but an out-of-memory error.
 
     Notes:
-        The function returns a batch size slightly smaller than the actual maximum
-        (with a safety margin) to avoid operating too close to memory limits.
-
         On CUDA devices the caching allocator is released before returning, so that
         separately-allocating backends - such as the Warp/cudaMallocAsync pool behind
         the alchemiops neighbor lists - are not starved by memory the probe left
         cached.
     """
-    fits = functools.partial(
-        _probe_fits,
-        state,
-        model,
-        group_cost=group_cost,
-        start_size=start_size,
-    )
+    fits = functools.partial(_probe_fits, state, model, group_cost=group_cost)
     try:
         # A balanced run that fits in one pass needs no search for a larger bin.
         if (
             preferred_size is not None
-            and start_size < preferred_size
+            and preferred_size > 1
             and preferred_size * state.n_atoms <= max_atoms
         ):
             if fits(preferred_size, None):
                 return preferred_size
             # stay two steps below the failed size, as the sweep does
             max_atoms = int(preferred_size / scale_factor**2) * state.n_atoms
-        sizes = [start_size]
+        sizes = [1]
         while (
             next_size := max(round(sizes[-1] * scale_factor), sizes[-1] + 1)
         ) * state.n_atoms <= max_atoms:
@@ -346,7 +228,7 @@ def determine_max_batch_size(
 def _n_edges_scalers(
     state: SimState,
     cutoff: float,
-    max_atoms_per_chunk: int = N_EDGES_MAX_ATOMS_PER_CHUNK,
+    max_atoms_per_chunk: int = _N_EDGES_MAX_ATOMS_PER_CHUNK,
 ) -> list[float]:
     """Return per-system edge counts from the neighbor list as memory scalers.
 
@@ -503,29 +385,34 @@ def _sorted_by_index[V](indices: Sequence[int], items: Sequence[V]) -> list[V]:
 
 
 def estimate_max_memory_scaler(
-    states: SimState,
+    state: SimState,
     model: ModelInterface,
     metric_values: Sequence[float] | torch.Tensor,
-    **kwargs: Any,
+    *,
+    max_atoms: int = 500_000,
+    scale_factor: float = 1.6,
+    timings: list[tuple[float, float]] | None = None,
+    preferred_size: int | None = None,
 ) -> float:
-    """Estimate maximum memory scaling metric that fits in GPU memory.
+    """Estimate the largest total memory metric of a batch that fits in GPU memory.
 
-    Tests both minimum and maximum metric states to determine a safe upper bound
-    for the memory scaling metric. This approach ensures the estimated value works
-    for both small, dense systems and large, sparse systems.
+    Fills the GPU with copies of the optimizer group with the smallest metric and of
+    the one with the largest, and returns the smaller of the two totals, so the
+    estimate holds for both small, dense systems and large, sparse ones.
 
     Args:
-        states (SimState): Batched state. Only its two extreme optimizer groups are
-            materialized.
-        model (ModelInterface): Model to test with, implementing the ModelInterface
-            protocol.
-        metric_values (list[float]): One metric value per optimizer group (one per
-            system by default, as calculated by calculate_memory_scalers()).
-        **kwargs: Additional keyword arguments passed to determine_max_batch_size.
+        state: Batched state. Only its two extreme optimizer groups are materialized.
+        model: Model to run, on a GPU.
+        metric_values: One metric value per optimizer group (one per system by
+            default), e.g. from :func:`calculate_memory_scalers`.
+        max_atoms: Most atoms to try in one batch.
+        scale_factor: Growth of the number of copies per try.
+        timings: Collects (metric, metric per second) of the warmed CUDA forwards.
+        preferred_size: Number of copies to try first. If it fits, larger batches
+            aren't tried.
 
     Returns:
-        float: Maximum safe metric value that fits in GPU memory: the smaller of the
-            smallest and the largest state's estimates.
+        float: Largest metric total found to fit, with a safety margin of two tries.
 
     Example::
 
@@ -534,46 +421,34 @@ def estimate_max_memory_scaler(
     """
     # with the float32 default, a single system's limit could round below its own metric
     metric_tensor = torch.as_tensor(metric_values, dtype=torch.float64)
-    min_metric, max_metric = metric_tensor.min(), metric_tensor.max()
     min_idx, max_idx = int(metric_tensor.argmin()), int(metric_tensor.argmax())
-    if len(metric_tensor) != states.n_groups:
+    if len(metric_tensor) != state.n_groups:
         raise ValueError(
-            f"Expected one metric value per optimizer group ({states.n_groups}), "
+            f"Expected one metric value per optimizer group ({state.n_groups}), "
             f"got {len(metric_tensor)}"
         )
-    offsets = _group_system_offsets(states)
-    min_state = states[_systems_of_groups([min_idx], offsets)]
-    max_state = states[_systems_of_groups([max_idx], offsets)]
-    if min_metric.item() <= 0:
+    offsets = _group_system_offsets(state)
+    if metric_tensor[min_idx] <= 0:
         raise ValueError("Memory calibration needs positive costs for all groups")
-    # probe on the model's device, which may differ from the states' (several devices)
-    if min_state.device != model.device:
-        min_state = min_state.to(model.device)
-    if max_state.device != model.device:
-        max_state = max_state.to(model.device)
-
-    print(  # noqa: T201
-        "Model Memory Estimation: Estimating memory from worst case of "
-        f"largest and smallest system. Largest system has {max_state.n_atoms} atoms "
-        f"and {max_state.n_systems} batches, and smallest system has "
-        f"{min_state.n_atoms} atoms and {min_state.n_systems} batches.",
-    )
-
-    # determine_max_batch_size releases the caching allocator on its way out, so
-    # the device is already handed back before the real optimization run starts.
-    if "timings" in kwargs:
-        kwargs["group_cost"] = min_metric.item()
-    min_state_max_batches = determine_max_batch_size(min_state, model, **kwargs)
-    if max_idx == min_idx:
-        return min_state_max_batches * min_metric.item()
-    if "timings" in kwargs:
-        kwargs["group_cost"] = max_metric.item()
-    max_state_max_batches = determine_max_batch_size(max_state, model, **kwargs)
-
-    return min(
-        min_state_max_batches * min_metric.item(),
-        max_state_max_batches * max_metric.item(),
-    )
+    logger.info("Memory estimation: probing the smallest and the largest group")
+    # _determine_max_batch_size releases the caching allocator on its way out, so
+    # the device is already handed back before the real run starts.
+    totals = []
+    for group_idx in dict.fromkeys((min_idx, max_idx)):
+        # probe on the model's device, which may differ from the state's
+        group = state[_systems_of_groups([group_idx], offsets)].to(model.device)
+        metric = metric_tensor[group_idx].item()
+        n_copies = _determine_max_batch_size(
+            group,
+            model,
+            max_atoms=max_atoms,
+            scale_factor=scale_factor,
+            timings=timings,
+            group_cost=metric,
+            preferred_size=preferred_size,
+        )
+        totals.append(n_copies * metric)
+    return min(totals)
 
 
 def _materialize[T: SimState](
@@ -863,9 +738,8 @@ class BatchPlan:
                 for idx, result in zip(system_indices, compute(batch)):
                     results[idx] = result
 
-        Batches of an unseeded state draw from random streams of their own, as in
-        the runners. Call ``state.seed_systems`` first for draws that don't depend
-        on the batches.
+        Random draws of an unseeded state depend on its batches. Call ``state.seed``
+        first for draws that don't.
 
         Raises:
             ValueError: If the group layout or costs no longer fit the plan.
@@ -931,8 +805,7 @@ class _Budget:
             if max(loads)[0] <= target:
                 return bins
             target = min(target, total / n_workers)
-        items = dict(enumerate(self.costs))
-        bins = [list(batch) for batch in to_constant_volume_bins(items, target)]
+        bins = _pack_bins(self.costs, target)
         # Even zero-cost groups need a worker.
         while len(bins) < n_workers:
             largest = max(bins, key=len)
@@ -1011,21 +884,6 @@ class _FixedBatches[T: SimState]:
         self._bin_system_idx = [
             _systems_of_groups(index_bin, offsets) for index_bin in self.batches
         ]
-        # Per-system streams own their draws. Looking up an unused default
-        # generator would consume a seed from the global generator.
-        self._bin_seeds: list[int] = []
-        if len(self.batches) > 1 and state._rng_streams is None:  # noqa: SLF001
-            parent = state.rng
-            draw = torch.randint(
-                2**62, (1,), generator=parent.clone_state(), device=state.device
-            )
-            # CPU generators keep the low 32 bits of a seed, so draw distinct 32-bit
-            # seeds that also differ from the parent's
-            reserved = parent.initial_seed() % 2**32
-            sample = random.Random(int(draw)).sample(  # noqa: S311
-                range(2**32 - 1), len(self.batches) - 1
-            )
-            self._bin_seeds = [seed + (seed >= reserved) for seed in sample]
         logger.info(
             "%d group(s) across %d system(s) → %d batch(es), limit=%.3g",
             state.n_groups,
@@ -1044,8 +902,6 @@ class _FixedBatches[T: SimState]:
         state = _materialize(
             self._batched, system_indices, self._atom_offsets, self._constraints
         )
-        if index and self._bin_seeds:
-            state._rng = self._bin_seeds[index - 1]  # noqa: SLF001
         logger.info(
             "returning batch %d/%d with %d system(s)",
             index + 1,
@@ -1213,10 +1069,6 @@ class _InFlightBatches[T: SimState]:
         replica.retired_idx = []
         (replica._first_batch,) = replica._admit_groups(n_devices)  # noqa: SLF001
         self._remaining_cost = replica._remaining_cost  # noqa: SLF001
-        # Start each device on a distinct stream without advancing the primary.
-        replica._first_batch._rng = (  # noqa: SLF001
-            self._first_batch.rng.initial_seed() + len(self.workers) - n_devices
-        ) % 2**64
         return replica
 
     def start(self, initialize: Callable[[T, list[int]], T] | None = None) -> T:
@@ -1292,13 +1144,12 @@ class _InFlightBatches[T: SimState]:
         *,
         initialize: Callable[[T, list[int]], T] | None = None,
     ) -> T | None:
-        """Initialize all new groups on the worker's stream before joining survivors."""
+        """Admit the groups that fit, initialize them and join them to the survivors."""
         before = len(self.current_idx)
         new_states = self._admit_groups()
         if not new_states:
             return remaining
         (arrivals,) = new_states
-        arrivals._rng = updated_state._rng  # noqa: SLF001
         if initialize:
             if remaining is updated_state:
                 # Initializing arrivals may overwrite the surviving model outputs.
@@ -1308,7 +1159,6 @@ class _InFlightBatches[T: SimState]:
             )
         if remaining is None:
             return arrivals
-        remaining._rng = arrivals._rng  # noqa: SLF001
         return ts.concatenate_states([remaining, arrivals])
 
     def restore_original_order(self, completed_states: Sequence[T]) -> list[T]:

@@ -20,7 +20,6 @@ reference/index
 :hidden:
 dev/dev_install
 dev/add_model
-dev/batching
 ```
 
 ```{toctree}

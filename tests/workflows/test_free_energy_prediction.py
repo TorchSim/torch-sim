@@ -36,8 +36,13 @@ def crystal() -> ts.SimState:
         Atoms("NaCl", positions=[[0, 0, 0], [2, 2, 2]], cell=[5] * 3, pbc=True),
         dtype=torch.float64,
     )
-    state.rng = 123
+    state.seed(123)
     return state
+
+
+def unseeded(state: ts.SimState) -> ts.SimState:
+    """A copy without random streams, which copies of one system may not share."""
+    return ts.SimState.from_state(state, _rng_streams=None)
 
 
 def test_jarzynski_total_work() -> None:
@@ -147,7 +152,7 @@ def test_switching_step(
 @pytest.mark.parametrize("reverse", [False, True])
 def test_offset_switching(crystal: ts.SimState, *, reverse: bool) -> None:
     """A constant shift is recovered with either direction and a nonlinear schedule."""
-    batch = ts.concatenate_states([crystal] * 3)
+    batch = ts.concatenate_states([unseeded(crystal)] * 3)
     frequencies = crystal.positions.new_tensor([0.3, 0.5])
     target = EinsteinModel(batch, frequencies.repeat(3), reference_energy=0.75)
     switch = partial(run_switching_from_einstein, crystal, target, 300, n_trajectories=3)
@@ -178,7 +183,8 @@ def test_offset_switching(crystal: ts.SimState, *, reverse: bool) -> None:
 def test_equilibrium_windows(crystal: ts.SimState, *, parallel: bool) -> None:
     """Unevenly spaced windows integrate a known constant derivative in eV."""
     grid = crystal.positions.new_tensor([0, 0.1, 0.45, 1])
-    batch = ts.concatenate_states([crystal] * len(grid)) if parallel else crystal
+    # the workflow's own copies, each with a child of the crystal's random stream
+    batch, _ = _replicas(crystal, 0.4, len(grid) if parallel else 1)
     integrate = partial(
         run_thermodynamic_integration_from_einstein,
         crystal,
@@ -234,7 +240,7 @@ def test_replicas_of_seeded_crystal_draw_independently(crystal: ts.SimState) -> 
     """Copies of a crystal with per-system streams sample reproducibly, each on its
     own stream, without advancing the crystal's.
     """
-    crystal.seed_systems(7)
+    crystal.seed(7)
     batch, model = _replicas(crystal, 1.0, 3)
     first, again = model.sample(batch, 300), model.sample(batch, 300)
     assert torch.equal(first.positions, again.positions)
@@ -252,15 +258,15 @@ def test_replicas_of_seeded_crystal_draw_independently(crystal: ts.SimState) -> 
     momenta = md.momenta.reshape(3, -1)
     assert torch.cdist(momenta, momenta).fill_diagonal_(1).min() > 1e-3
     reference = crystal.clone()
-    reference.seed_systems(7)
+    reference.seed(7)
     assert torch.equal(crystal._rng_streams, reference._rng_streams)
 
 
 def test_resume_single_site_window(crystal: ts.SimState) -> None:
     """A sliced replica must never reuse the previous window's energy difference."""
     atom = ts.initialize_state(Atoms("Na", cell=[5] * 3, pbc=True), dtype=crystal.dtype)
-    batch = ts.concatenate_states([atom, crystal])
-    batch.rng = 42
+    batch = ts.concatenate_states([atom, unseeded(crystal)])
+    batch.seed(42)
 
     def switch(state: ts.SimState, sites: ts.SimState, offset: float) -> SteeredMDResult:
         reference = EinsteinModel(sites, 1)

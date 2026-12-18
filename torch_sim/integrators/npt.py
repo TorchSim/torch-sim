@@ -28,7 +28,6 @@ from torch_sim.integrators.md import (
     _init_md_state,
     _kinetic_energy,
     _per_atom,
-    _randn_for_state,
     _update_from_model,
     momentum_conserving_dof,
     momentum_step,
@@ -258,8 +257,8 @@ def npt_langevin_init(
     had not been interrupted. After editing the cell externally, use
     ``SimState.from_state(state)`` to start fresh. Another ``cell_dof`` restarts
     the cell at rest. To change the settings in :func:`~torch_sim.runners.integrate`, pass
-    ``integrator=(npt_langevin_init, npt_langevin_step)``. To seed the RNG set
-    ``state.rng = seed`` before calling.
+    ``integrator=(npt_langevin_init, npt_langevin_step)``. To seed the random
+    numbers call ``state.seed(seed)`` first.
 
     Args:
         state: SimState containing positions, masses, cell, pbc
@@ -429,9 +428,9 @@ def _npt_langevin_step[State: NPTLangevinState](
 
     # noise ~ N(0, 2·friction·kT·dt), shared by the position and velocity updates
     cell_noise = torch.sqrt(2 * state.cell_alpha * kT * dt)[:, None]
-    cell_noise = cell_noise * _randn_for_state(state, state.cell_positions.shape)
+    cell_noise = cell_noise * state.randn(state.cell_positions.shape)
     atom_noise = torch.sqrt(2 * alpha * atom_kT * atom_dt)
-    atom_noise = atom_noise * _randn_for_state(state, state.momenta.shape)
+    atom_noise = atom_noise * state.randn(state.momenta.shape)
 
     forces, cell_force = state.forces, _strain_force(state, external_pressure, kT)
     old_strain, old_cell = state.cell_positions, state.cell
@@ -538,8 +537,8 @@ def npt_nose_hoover_init(
     earlier run, keeps its cell momentum and chains, so the run continues as if it had
     not been interrupted. Another ``cell_dof`` restarts the cell at rest. To change the
     settings of such a state in :func:`~torch_sim.runners.integrate`, pass
-    ``integrator=(npt_nose_hoover_init, npt_nose_hoover_step)``. To seed the RNG set
-    ``state.rng = seed`` before calling.
+    ``integrator=(npt_nose_hoover_init, npt_nose_hoover_step)``. To seed the random
+    numbers call ``state.seed(seed)`` first.
 
     Args:
         state: Initial system state as SimState containing positions, masses,
@@ -911,7 +910,7 @@ def _crescale_sqrt_volume_half_step(
     beta, tau_p = state.isothermal_compressibility, state.tau_p
     prefactor = beta * torch.sqrt(volume) / (2 * tau_p)
     prefactor_random = torch.sqrt(kT * beta * dt / (4 * tau_p))
-    noise = _randn_for_state(state, volume.shape)
+    noise = state.randn(volume.shape)
     drift = external_pressure - trace_P_int / 3 - kT / (2 * volume)
     return -prefactor * drift * dt / 2 + prefactor_random * noise
 
@@ -943,7 +942,7 @@ def _crescale_triclinic_scaling(
     prefactor_random_matrix = (
         torch.sqrt(2 * beta * kT * dt / (3 * tau_p)) / new_sqrt_volume
     )
-    random_matrix = _randn_for_state(state, (state.n_systems, 3, 3))
+    random_matrix = state.randn((state.n_systems, 3, 3))
     random_matrix_tilde = (
         random_matrix - torch.einsum("bii->b", random_matrix)[:, None, None] / 3 * I
     )
@@ -1069,7 +1068,7 @@ def _crescale_isotropic_barostat_step(
     prefactor = beta * sqrt_vol / (2 * tau_p)
     change_sqrt_vol = -prefactor * (
         external_pressure - trace_P_int / 3 - kT / (2 * volume)
-    ) * dt + math.sqrt(2) * prefactor_random * _randn_for_state(state, sqrt_vol.shape)
+    ) * dt + math.sqrt(2) * prefactor_random * state.randn(sqrt_vol.shape)
     new_sqrt_volume = sqrt_vol + change_sqrt_vol
 
     # Update positions and momenta (barostat + half momentum step)
@@ -1371,8 +1370,8 @@ def npt_crescale_init(
     triclinic cell rescaling.
 
     A ``state`` that is already an ``NPTCRescaleState``, e.g. the result of an earlier
-    run, keeps its reference cell. To seed the RNG set ``state.rng = seed`` before
-    calling.
+    run, keeps its reference cell. Call ``state.seed(seed)`` first to seed
+    the random numbers.
 
     Args:
         state: Initial system state as SimState containing positions, masses,

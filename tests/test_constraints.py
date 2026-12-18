@@ -16,7 +16,7 @@ from torch_sim.constraints import (
     merge_constraints,
     validate_constraints,
 )
-from torch_sim.integrators.md import initialize_momenta
+from torch_sim.integrators.md import MDState, sample_momenta
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.state import _split_state
 from torch_sim.transforms import get_centers_of_mass
@@ -601,18 +601,13 @@ def test_md_init_samples_momenta_through_constraints(
     cu_sim_state: ts.SimState, lj_model: LennardJonesModel, init_fn: Callable
 ) -> None:
     """Fixed atoms start at rest, mobile ones keep their sample without COM removal."""
+    cu_sim_state.seed(7)
+    # an unconstrained Langevin state keeps the raw Maxwell-Boltzmann sample
+    raw = sample_momenta(cu_sim_state.clone(), KT, MDState)
     cu_sim_state.constraints = [FixAtoms(atom_idx=[0, 1])]
-    cu_sim_state.rng = 7
     momenta = md_init(init_fn, state=cu_sim_state, model=lj_model, kT=KT, dt=DT).momenta
     assert torch.all(momenta[:2] == 0)
-    raw = initialize_momenta(
-        cu_sim_state.positions,
-        cu_sim_state.masses,
-        cu_sim_state.system_idx,
-        KT,
-        torch.Generator().manual_seed(7),
-        remove_com=torch.tensor([False]),
-    )
+    assert raw[:2].abs().min() > 0
     torch.testing.assert_close(momenta[2:], raw[2:], rtol=0, atol=0)
 
 

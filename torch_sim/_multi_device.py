@@ -5,6 +5,7 @@ failure stops its peers at the next batch or step and propagates to the caller.
 """
 
 import contextlib
+import copy
 import heapq
 import threading
 from collections.abc import Callable, Iterable, Sequence
@@ -14,7 +15,6 @@ from typing import Any
 import torch
 from torch.utils._pytree import tree_map  # noqa: PLC2701
 
-import torch_sim as ts
 from torch_sim.autobatching import (
     _FixedBatches,
     _InFlightBatches,
@@ -25,7 +25,7 @@ from torch_sim.autobatching import (
 from torch_sim.models.interface import ModelInterface
 from torch_sim.neighbors import torchsim_nl
 from torch_sim.recording._writer import _Recorder
-from torch_sim.state import DEFERRED, SimState
+from torch_sim.state import SimState, _copies
 from torch_sim.typing import ModelLike
 
 
@@ -117,14 +117,23 @@ def on_host[T: SimState](state: T, models: Sequence[ModelInterface]) -> T:
     """Where several devices slice batches and settings from: a CPU copy of ``state``.
 
     Copying a slice of the input to a device would otherwise wait for all the work
-    queued on the device that holds the input. The copy draws from the caller's
-    generator, as slices of the input would. One model uses ``state`` as it is.
+    queued on the device that holds the input. One model uses ``state`` as it is.
     """
-    if len(models) == 1:
+    return state if len(models) == 1 else state.to(torch.device("cpu"))
+
+
+def seeded[T: SimState](state: T, models: Sequence[ModelInterface]) -> T:
+    """``state``, with a random stream per system if several devices run it.
+
+    After ``torch.manual_seed`` all GPUs hold the same generator state, so unseeded
+    batches of equal shape would draw the same noise on each of them. The caller's
+    state stays unseeded, and so does the one the run returns.
+    """
+    if len(models) == 1 or state._rng_streams is not None:  # noqa: SLF001
         return state
-    host = state.to(torch.device("cpu"))
-    host._rng = state.rng  # noqa: SLF001 (shared, so neither creates another)
-    return host
+    state = copy.copy(state)
+    state.seed()
+    return state
 
 
 def to_device(value: Any, device: torch.device) -> Any:
@@ -156,7 +165,7 @@ def _warm_up(model: ModelInterface, device: torch.device, batch: SimState) -> No
     list even if the model doesn't, so it runs here too, with and without periodicity.
     """
     # Give torch.compile up to two shapes, keeping coupled groups intact. Slice
-    # private samples so warm-up cannot change a worker's state or consume its RNG.
+    # private samples so warm-up cannot change a worker's state or random streams.
     with _on_device(device):
         for n_groups in range(1, min(2, batch.n_groups) + 1):
             sample = (
@@ -164,7 +173,6 @@ def _warm_up(model: ModelInterface, device: torch.device, batch: SimState) -> No
                 if batch.n_groups == batch.n_systems
                 else batch[batch.group_idx < n_groups]
             )
-            sample.rng = 0
             model(to_device(sample, device))
         if device.type == "mps":  # unsupported by Warp
             return
@@ -281,10 +289,9 @@ def _warm_up_sample(
     group = costs.index(min(costs))
     systems = _systems_of_groups([group], batcher._group_offsets)  # noqa: SLF001
     sample = batcher._batched[systems]  # noqa: SLF001
-    sample._rng_streams = DEFERRED  # noqa: SLF001 (warm-up draws nothing, copies may not share)
     if 2 * costs[group] > limit:
         return sample, costs[group]
-    return ts.concatenate_states([sample, sample]), 3 * costs[group]
+    return _copies(sample, 2), 3 * costs[group]
 
 
 def _n_replicas(

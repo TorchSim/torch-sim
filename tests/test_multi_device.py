@@ -28,7 +28,7 @@ from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.neighbors import torch_nl_linked_cell, torchsim_nl
 from torch_sim.recording import every, frames, in_memory, per_system, to_file
 from torch_sim.recording import quantities as qty
-from torch_sim.state import SimState, _draw_streams
+from torch_sim.state import SimState, _draw
 from torch_sim.trajectory import TorchSimTrajectory
 
 
@@ -154,7 +154,7 @@ def test_integrate_matches_one_device(integrator: str, tmp_path: Path) -> None:
         files = [tmp_path / f"{name}_{idx}.h5" for idx in range(n_systems)]
         schedules = frames(every=2), every(3, qty.kinetic_energy, include_final=False)
         md_state: SimState = state.clone()
-        torch.manual_seed(0)
+        md_state.seed(0)
         for mode in ("w", "a"):
             batcher = ts.Batching(max_atoms=72)
             md_state = ts.integrate(
@@ -169,12 +169,48 @@ def test_integrate_matches_one_device(integrator: str, tmp_path: Path) -> None:
         filenames.append(files)
     assert all(replica.n_calls > 1 for replica in replicas)
     assert_same_states(results[1], results[0], atol=0)
-    torch.testing.assert_close(
-        results[1].rng.get_state(), results[0].rng.get_state(), rtol=0, atol=0
-    )
+    assert not torch.equal(results[0]._rng_streams[:, 1], torch.zeros(n_systems))
+    assert torch.equal(results[1]._rng_streams, results[0]._rng_streams)
     assert_same_files(filenames[1], filenames[0], atol=0)
     with TorchSimTrajectory(filenames[1][0]) as traj:
         assert traj.get_steps("positions").tolist() == [0, 2, 4, 5, 6, 8, 10]
+
+
+def test_several_devices_seed_an_unseeded_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replicas must not share torch's global generator, so the run seeds a copy of
+    the state from it, while one device draws from the generator itself. Either way
+    an unseeded state stays unseeded. Probing memory copies a group of that seeded copy.
+    """
+    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _: True)
+    monkeypatch.setattr(
+        ts.autobatching, "_measure_model_memory_forward", lambda *_args: 0.1
+    )
+    state = ar_state([(1, 1, 1)] * 4)
+    replicas = make_replicas()
+    kwargs: dict[str, Any] = {
+        "integrator": ts.Integrator.nvt_langevin,
+        "n_steps": 3,
+        "temperature": 100,
+        "timestep": 0.002,
+    }
+    runs = []
+    for model in (replicas, replicas, replicas[0]):
+        torch.manual_seed(3)
+        runs.append(ts.integrate(state, model, **kwargs))
+    assert state._rng_streams is None
+    assert [run._rng_streams for run in runs] == [None] * 3
+    assert_same_states(runs[1], runs[0], atol=0)
+    assert not torch.equal(runs[2].positions, runs[0].positions)
+    # equal systems draw different noise, also when they run on different devices
+    momenta = runs[0].momenta.view(4, -1)
+    assert len(torch.unique(momenta, dim=0)) == 4
+    # optimizers draw nothing, so they neither seed the state nor use the generator
+    before = torch.get_rng_state()
+    relaxed = ts.optimize(state, replicas, optimizer=ts.Optimizer.fire, max_steps=2)
+    assert relaxed._rng_streams is None
+    assert torch.equal(torch.get_rng_state(), before)
 
 
 def test_parallel_tempering_matches_one_device() -> None:
@@ -182,12 +218,12 @@ def test_parallel_tempering_matches_one_device() -> None:
     ladders, temperatures = replica_ladder(
         ar_state([(2, 2, 1), (3, 1, 1)] * 3), [20, 25, 31]
     )
+    ladders.seed(0)
     walker = per_system(lambda state: state.replica_walker, name="walker")
     replicas = make_replicas()
     results, samples = [], []
     for model in (replicas[0], share_barrier(replicas)):
         log = in_memory(every(1, walker, qty.potential_energy))
-        torch.manual_seed(0)
         results.append(
             ts.integrate(
                 ladders.clone(),
@@ -726,22 +762,22 @@ def test_warm_up_precedes_workers(
     class Logged(LennardJonesModel):
         def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
             assert threading.current_thread() is threading.main_thread()
-            torch.rand(1, generator=state.rng)
+            state.rand((state.n_systems,))
             events.append(("model", state.n_systems))
             return super().forward(state, **kwargs)
 
     monkeypatch.setattr(_multi_device, "torchsim_nl", neighbors)
     sample = ar_state([(1, 1, 1)] * (3 * group_size))
     sample.group_idx = torch.arange(3).repeat_interleave(group_size)
-    sample.rng = 123
-    before = sample.rng.get_state()
+    sample.seed(123)
+    before = sample._rng_streams.clone()
     _multi_device.run_workers(
         [Logged(), Logged()],
         lambda _model, _record: events.append(("work", None)),
         [sample],
         None,
     )
-    assert torch.equal(sample.rng.get_state(), before)
+    assert torch.equal(sample._rng_streams, before)
     warm_up = [
         ("model", group_size),
         ("model", 2 * group_size),
@@ -855,17 +891,12 @@ def test_workers_inherit_cuda_streams() -> None:
 def test_moved_state_continues_random_stream() -> None:
     """A state moved to another GPU draws the noise it would draw on the first."""
     state = ar_state([(1, 1, 1)]).to(torch.device("cuda", 0))
-    state.rng = torch.Generator(state.device).manual_seed(7)
-    moved = state.to(torch.device("cuda", 1))
-    expected = torch.randn(4, generator=state.rng, device=state.device)
-    drawn = torch.randn(4, generator=moved.rng, device=moved.device)
-    assert torch.equal(drawn.cpu(), expected.cpu())
-    state.seed_systems(27)
-    _draw_streams(state, state.positions.shape)
+    state.seed(27)
+    _draw(state, state.positions.shape)
     moved = state.to(torch.device("cuda", 1))
     assert torch.equal(
-        _draw_streams(moved, moved.positions.shape).cpu(),
-        _draw_streams(state, state.positions.shape).cpu(),
+        _draw(moved, moved.positions.shape).cpu(),
+        _draw(state, state.positions.shape).cpu(),
     )
 
 
@@ -890,6 +921,7 @@ def test_runners_on_real_devices_match_one_device(
     dtype = torch.float32 if "mps" in devices else torch.float64
     atol = 1e-4 if "mps" in devices else 1e-10
     state = ar_state([(3, 2, 1), (2, 2, 2), (3, 3, 1), (2, 2, 2)], dtype=dtype)
+    state.seed(0)  # one device and several draw the same noise only from streams
     # Warp, which the default neighbor list runs on, doesn't support MPS
     replicas = [
         ReplicaLJ(
@@ -908,8 +940,8 @@ def test_runners_on_real_devices_match_one_device(
     def prepare(model: ReplicaLJ | list[ReplicaLJ]) -> ReplicaLJ | list[ReplicaLJ]:
         return share_barrier(model) if isinstance(model, list) else model
 
-    # Generators of different device types draw different streams from one seed, so
-    # those compare deterministic MD (NVE from rest), and GPUs compare Langevin MD.
+    # Noise differs by a few ulp between device types, which MD amplifies, so those
+    # compare deterministic MD (NVE from rest), and GPUs compare Langevin MD.
     md_kwargs: dict[str, Any]
     if replicas[0].device.type == replicas[1].device.type:
         md_kwargs = {
@@ -930,7 +962,6 @@ def test_runners_on_real_devices_match_one_device(
     for model, name in ((replicas[0], "one"), (replicas, "many")):
         files = [tmp_path / f"{name}_{idx}.h5" for idx in range(n_systems)]
         sliced_from.clear()
-        torch.manual_seed(0)
         md = ts.integrate(
             state.clone(),
             prepare(model),
@@ -1054,7 +1085,7 @@ def test_system_streams_survive_repacking(
     """Checkpointing and repacking unequal systems preserve the next random draws."""
     models = make_replicas(2)
     state = ar_state([(2, 1, 1), (1, 1, 1), (2, 2, 1), (1, 1, 1)])
-    state.seed_systems(71)
+    state.seed(71)
     settings: dict[str, Any] = {
         "integrator": integrator,
         "temperature": 80,
@@ -1165,8 +1196,9 @@ def test_auto_probes_one_balanced_batch(
         return 0.1
 
     monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _: True)
-    monkeypatch.setattr(ts.autobatching, "measure_model_memory_forward", measure)
+    monkeypatch.setattr(ts.autobatching, "_measure_model_memory_forward", measure)
     state = ar_state([(1, 1, 1)] * 16)
+    state.seed(0)  # the probe's copies of a group need streams of their own
     plan = ts.Batching().plan(state, make_replicas(workers))
     assert probes == [probe_size]
     assert [len(batch) for batch in plan.batches] == [16 // workers] * workers

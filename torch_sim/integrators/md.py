@@ -9,7 +9,7 @@ from torch_sim._duecredit import dcite
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.quantities import calc_kinetic_energy, calc_kT
-from torch_sim.state import DEFERRED, SimState, _draw_streams
+from torch_sim.state import DEFERRED, SimState
 from torch_sim.typing import PER_SYSTEM, ScopeAnnotation, SystemExtras
 from torch_sim.units import MetalUnits, UnitAnnotation
 
@@ -36,8 +36,8 @@ PerSystemStressArg = Annotated[PressureArg, ScopeAnnotation("per-system", value_
 class MDState(SimState):
     """SimState with the momenta, potential energy and forces of an MD simulation.
 
-    Stochastic integrators draw from ``state.rng``, so the random stream advances
-    consistently across steps and can be serialised for reproducibility.
+    Stochastic integrators draw with ``state.randn``, so the random streams of a
+    seeded state advance with the steps and are saved with it.
 
     Attributes:
         momenta (torch.Tensor): Particle momenta [n_particles, n_dim]
@@ -103,47 +103,6 @@ class MDState(SimState):
         )
 
 
-def initialize_momenta(
-    positions: torch.Tensor,
-    masses: torch.Tensor,
-    system_idx: torch.Tensor,
-    kT: torch.Tensor,
-    generator: torch.Generator | None = None,
-    remove_com: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Initialize particle momenta based on temperature.
-
-    Generates random momenta for particles following the Maxwell-Boltzmann
-    distribution at the specified temperature. The center of mass motion
-    is removed to prevent system drift, by default in every system with more
-    than one atom.
-
-    Args:
-        positions (torch.Tensor): Particle positions [n_particles, n_dim]
-        masses (torch.Tensor): Particle masses [n_particles]
-        system_idx (torch.Tensor): System indices [n_particles]
-        kT (torch.Tensor): Temperature in energy units [n_systems]
-        generator: Optional ``torch.Generator`` for reproducibility.
-        remove_com (torch.Tensor | None): Per-system bool mask of systems whose
-            center-of-mass momentum is removed [n_systems]
-
-    Returns:
-        torch.Tensor: Initialized momenta [n_particles, n_dim]
-    """
-    if kT.ndim > 0:
-        kT = kT[system_idx]
-    momenta = torch.randn(
-        positions.shape,
-        device=positions.device,
-        dtype=positions.dtype,
-        generator=generator,
-    ) * torch.sqrt(masses * kT).unsqueeze(-1)
-
-    if remove_com is None:
-        remove_com = torch.bincount(system_idx) > 1
-    return remove_com_momentum(momenta, masses, system_idx, remove_com)
-
-
 def remove_com_momentum(
     momenta: torch.Tensor,
     masses: torch.Tensor,
@@ -167,7 +126,7 @@ def sample_momenta(
     """Initial momenta of a ``state_cls`` state built from ``state``.
 
     Takes ``momenta``, else ``state.momenta`` (e.g. from a previous run), else samples
-    them at ``kT`` from ``state.rng``. If ``state_cls`` conserves momentum, the
+    them at ``kT`` with ``state.randn``. If ``state_cls`` conserves momentum, the
     center-of-mass momentum is removed in systems that conserve it (see
     ``conserves_momentum``), so their temperature's 3N - 3 DOF carry all the kinetic
     energy, also when continuing from Langevin, which thermalizes it. The momenta
@@ -180,7 +139,7 @@ def sample_momenta(
         momenta = getattr(state, "momenta", None)
     if momenta is None:
         atom_kT = kT[state.system_idx] if kT.ndim else kT
-        noise = _randn_for_state(state, state.positions.shape)
+        noise = state.randn(state.positions.shape)
         momenta = noise * torch.sqrt(state.masses * atom_kT).unsqueeze(-1)
     momenta = remove_com_momentum(momenta, state.masses, state.system_idx, remove_com)
     for constraint in state.constraints:
@@ -205,15 +164,6 @@ def momentum_conserving_dof(state: SimState) -> torch.Tensor:
     """Degrees of freedom per system, minus 3 center-of-mass DOF where conserved."""
     dof = SimState.get_number_of_degrees_of_freedom(state)
     return torch.where(conserves_momentum(state), dof - 3, dof)
-
-
-def _randn_for_state(
-    state: SimState, shape: torch.Size | tuple[int, ...]
-) -> torch.Tensor:
-    """Sample standard normal noise on the state's device/dtype using state RNG."""
-    if state._rng_streams is not None:  # noqa: SLF001
-        return _draw_streams(state, tuple(shape))
-    return torch.randn(shape, device=state.device, dtype=state.dtype, generator=state.rng)
 
 
 def _kinetic_energy(state: SimState, momenta: torch.Tensor | None = None) -> torch.Tensor:

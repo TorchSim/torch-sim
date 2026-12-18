@@ -64,11 +64,10 @@ from torch_sim.integrators.md import MDState, _check_stress, _update_from_model
 from torch_sim.integrators.npt import NPTState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import (
-    DEFERRED,
     SimState,
-    _child_streams,
+    _copies,
     _declared_attrs,
-    _draw_streams,
+    _draw,
     _take,
     concatenate_states,
 )
@@ -224,14 +223,9 @@ def _exchange[T: MDState](
     if external_pressure is not None:
         beta_p = beta * external_pressure.expand(state.n_systems)
         log_ratio += (beta_p - beta_p.roll(-1)) * (state.volume - state.volume.roll(-1))
-    if state._rng_streams is not None:  # noqa: SLF001
-        # Only the lower slot of each proposed pair draws. A neighboring
-        # ladder on a different schedule must not advance this ladder's streams.
-        uniform = _draw_streams(state, (state.n_systems,), uniform=True, advance=lower)
-    else:
-        uniform = torch.rand(
-            state.n_systems, generator=state.rng, device=state.device, dtype=state.dtype
-        )
+    # Only the lower slot of each proposed pair draws from its stream. A neighboring
+    # ladder on a different schedule must not advance this ladder's streams.
+    uniform = _draw(state, (state.n_systems,), uniform=True, advance=lower)
     accepted = lower & (torch.log(uniform) < log_ratio)
     systems = torch.arange(state.n_systems, device=state.device)
     partner = torch.where(
@@ -259,8 +253,8 @@ def parallel_tempering(
     walker in each replica (``state.replica_walker``), the steps since
     initialization (``state.replica_step``) and the attempted and accepted swaps of
     each replica with the next (:func:`exchange_acceptance`). Each proposal draws
-    from the lower replica's stream when ``seed_systems`` is enabled, otherwise
-    from ``state.rng``. A pair is proposed every second attempt, so in a ladder
+    from the lower replica's stream if the state is seeded, otherwise from torch's
+    global generator. A pair is proposed every second attempt, so in a ladder
     of two replicas every ``2 * exchange_interval`` steps.
 
     Build ladders with :func:`replica_ladder`. Under constant pressure a ladder may
@@ -392,10 +386,7 @@ def replica_ladder(
     state = SimState.from_state(state)
     for key in (WALKER, *_COUNTERS):
         state.system_extras.pop(key, None)
-    streams, state._rng_streams = state._rng_streams, DEFERRED  # noqa: SLF001
-    ladder = concatenate_states([system for system in state.split() for _ in temps])
-    if streams is not None:  # copies need streams of their own
-        ladder._rng_streams = _child_streams(streams, len(temps))  # noqa: SLF001
+    ladder = concatenate_states([_copies(system, len(temps)) for system in state.split()])
     ladder.group_idx = torch.arange(
         state.n_systems, device=state.device
     ).repeat_interleave(len(temps))
