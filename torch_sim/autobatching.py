@@ -30,10 +30,11 @@ import operator
 import random
 import threading
 import time
+import weakref
 from bisect import bisect_left
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields
 from itertools import accumulate, chain, pairwise, starmap
 from typing import Any, get_args
 
@@ -724,7 +725,9 @@ class Batching:
     per optimizer group. Automatic edge calibration charges at least one unit
     per atom, so even isolated atoms consume capacity. With no
     limit CUDA probes the model, while CPU splits by estimated work. Explicit
-    limits skip calibration. A group is never split.
+    limits skip calibration. A group is never split. A probe's result is kept
+    for later runs with this object and the same model, unless an input has more
+    atoms than were probed. Create a new object to probe again.
     """
 
     max_atoms: int | tuple[int, ...] | None = None
@@ -734,6 +737,23 @@ class Batching:
     scale_factor: float = 1.6
     padding: float = 0.9
     max_probe_atoms: int = 500_000
+    # model -> (metric, preferred size) -> (atoms probed, capacity, timings)
+    _probes: weakref.WeakKeyDictionary[
+        ModelInterface, dict[tuple, tuple[int, float, list[tuple[float, float]]]]
+    ] = field(
+        default_factory=weakref.WeakKeyDictionary, init=False, repr=False, compare=False
+    )
+
+    def __getstate__(self) -> tuple:
+        """Pickle the settings, not the probe results of models in this process."""
+        return tuple(getattr(self, f.name) for f in fields(self) if f.init)
+
+    def __setstate__(self, values: tuple) -> None:
+        """Restore the settings with no probe results."""
+        names = [f.name for f in fields(self) if f.init]
+        for name, value in zip(names, values, strict=True):
+            object.__setattr__(self, name, value)
+        object.__setattr__(self, "_probes", weakref.WeakKeyDictionary())
 
     def __post_init__(self) -> None:
         """Reject conflicting capacity units and invalid probe parameters."""
@@ -801,22 +821,30 @@ class Batching:
         if limit is None:
             model = probe_model(models)
             if _can_probe(model):
-                timings: list[tuple[float, float]] = []
                 preferred_size = None
                 if (largest or len(models) > 1) and min(costs) == max(costs):
                     per_worker = largest or math.ceil(len(costs) / len(models))
                     preferred_size = math.ceil(per_worker / self.padding)
-                capacity = estimate_max_memory_scaler(
-                    state,
-                    model,
-                    costs,
-                    max_atoms=self.max_probe_atoms
+                probe_atoms = (
+                    self.max_probe_atoms
                     if largest and preferred_size
-                    else min(self.max_probe_atoms, state.n_atoms),
-                    scale_factor=self.scale_factor,
-                    timings=timings,
-                    preferred_size=preferred_size,
+                    else min(self.max_probe_atoms, state.n_atoms)
                 )
+                probes = self._probes.setdefault(model, {})
+                key = (self.metric or models[0].memory_scales_with, preferred_size)
+                if key not in probes or probes[key][0] < probe_atoms:
+                    timings: list[tuple[float, float]] = []
+                    capacity = estimate_max_memory_scaler(
+                        state,
+                        model,
+                        costs,
+                        max_atoms=probe_atoms,
+                        scale_factor=self.scale_factor,
+                        timings=timings,
+                        preferred_size=preferred_size,
+                    )
+                    probes[key] = (probe_atoms, capacity, timings)
+                _, capacity, timings = probes[key]
                 limit = max(capacity * self.padding, *costs)
                 eligible = [(size, rate) for size, rate in timings if size <= limit]
                 if eligible:

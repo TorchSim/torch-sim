@@ -843,6 +843,28 @@ def test_integrate_with_autobatcher(
         )
         assert memory_probe.call_count == int(policy.max_atoms is None)
         assert_moved_in_order(final_states, ar_fe_ar_states)
+    # a reused policy keeps its probe, unlike a new one or one given a larger input
+    larger = ts.concatenate_states([triple_state, triple_state])
+    for system, again, n_probes in (
+        (triple_state, policy, 1),
+        (triple_state, ts.Batching(), 2),
+        (larger, policy, 3),
+        (triple_state, policy, 3),
+    ):
+        ts.integrate(
+            system,
+            lj_model,
+            integrator=ts.Integrator.nve,
+            n_steps=1,
+            temperature=300.0,
+            timestep=0.001,
+            batching=again,
+        )
+        assert memory_probe.call_count == n_probes
+    saved = io.BytesIO()
+    torch.save(policy, saved)
+    saved.seek(0)
+    assert torch.load(saved, weights_only=False) == policy  # without probe results
 
     # Replicas in different batches get different noise, reproducibly for a seed
     replicas = ts.initialize_state(
