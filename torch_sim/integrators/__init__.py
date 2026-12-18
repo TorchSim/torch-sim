@@ -16,9 +16,8 @@ NVT:
     - Langevin thermostat with boxed MD in energy space (BXDE)
         :func:`bxd.bxd_langevin_step` from [11]
 NPT:
-    - Isotropic Langevin barostat :func:`npt.npt_langevin_isotropic_step` [4, 5]
-    - Anisotropic Langevin barostat (independent cell lengths)
-        :func:`npt.npt_langevin_anisotropic_step` [4, 5]
+    - Langevin barostat (isotropic, anisotropic or triclinic cell)
+        :func:`npt.npt_langevin_step` [4, 5]
     - Nosé-Hoover barostat (isotropic, anisotropic or triclinic cell)
         :func:`npt.npt_nose_hoover_step` from [3, 10, 12]
     - Isotropic C-Rescale barostat :func:`npt.npt_crescale_isotropic_step`
@@ -99,16 +98,13 @@ from .md import (
     velocity_verlet_step,
 )
 from .npt import (
-    NPTLangevinAnisotropicState,
-    NPTLangevinIsotropicState,
+    NPTLangevinState,
     NPTNoseHooverState,
     npt_crescale_init,
     npt_crescale_isotropic_step,
     npt_crescale_triclinic_step,
-    npt_langevin_anisotropic_init,
-    npt_langevin_anisotropic_step,
-    npt_langevin_isotropic_init,
-    npt_langevin_isotropic_step,
+    npt_langevin_init,
+    npt_langevin_step,
     npt_nose_hoover_init,
     npt_nose_hoover_invariant,
     npt_nose_hoover_step,
@@ -137,10 +133,8 @@ class Integrator(StrEnum):
         - ``nvt_nose_hoover``: Nosé-Hoover thermostat for constant temperature.
         - ``bxd_langevin``: Langevin thermostat under a rising lower bound on
             the potential energy (boxed MD in energy space).
-        - ``npt_langevin_isotropic``: Isotropic Langevin barostat
-            (uniform volume scaling).
-        - ``npt_langevin_anisotropic``: Anisotropic Langevin barostat
-                (independent cell lengths).
+        - ``npt_langevin``: Langevin barostat, isotropic unless ``cell_dof`` says
+                otherwise.
         - ``npt_nose_hoover``: Nosé-Hoover barostat, isotropic unless
                 ``cell_dof`` says otherwise.
         - ``npt_crescale_isotropic``: Isotropic C-Rescale barostat
@@ -154,8 +148,7 @@ class Integrator(StrEnum):
     nvt_langevin = "nvt_langevin"
     nvt_nose_hoover = "nvt_nose_hoover"
     bxd_langevin = "bxd_langevin"
-    npt_langevin_anisotropic = "npt_langevin_anisotropic"
-    npt_langevin_isotropic = "npt_langevin_isotropic"
+    npt_langevin = "npt_langevin"
     npt_nose_hoover = "npt_nose_hoover"
     npt_crescale_isotropic = "npt_crescale_isotropic"
     npt_crescale_triclinic = "npt_crescale_triclinic"
@@ -172,14 +165,7 @@ INTEGRATOR_REGISTRY: Final[
     Integrator.nvt_langevin: (nvt_langevin_init, nvt_langevin_step),
     Integrator.nvt_nose_hoover: (nvt_nose_hoover_init, nvt_nose_hoover_step),
     Integrator.bxd_langevin: (bxd_langevin_init, bxd_langevin_step),
-    Integrator.npt_langevin_anisotropic: (
-        npt_langevin_anisotropic_init,
-        npt_langevin_anisotropic_step,
-    ),
-    Integrator.npt_langevin_isotropic: (
-        npt_langevin_isotropic_init,
-        npt_langevin_isotropic_step,
-    ),
+    Integrator.npt_langevin: (npt_langevin_init, npt_langevin_step),
     Integrator.npt_nose_hoover: (npt_nose_hoover_init, npt_nose_hoover_step),
     Integrator.npt_crescale_isotropic: (npt_crescale_init, npt_crescale_isotropic_step),
     Integrator.npt_crescale_triclinic: (

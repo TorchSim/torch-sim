@@ -28,10 +28,6 @@ PerSystemTimeArg = Annotated[TimeArg, PER_SYSTEM]
 PerSystemInverseTimeArg = Annotated[InverseTimeArg, PER_SYSTEM]
 PerSystemPressureArg = Annotated[PressureArg, PER_SYSTEM]
 PerSystemInversePressureArg = Annotated[InversePressureArg, PER_SYSTEM]
-# an (x, y, z) pressure, shared or one per system
-PerSystemPressureVectorArg = Annotated[
-    PressureArg, ScopeAnnotation("per-system", value_ndim=1)
-]
 # a scalar pressure or (3, 3) stress, shared or one per system
 PerSystemStressArg = Annotated[PressureArg, ScopeAnnotation("per-system", value_ndim=2)]
 

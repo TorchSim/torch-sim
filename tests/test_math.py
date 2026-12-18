@@ -190,6 +190,32 @@ LOGM_REFERENCE_CASES = {
 }
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("value", [math.inf, -math.inf, math.nan, "overflow"])
+def test_matrix_exp_isolates_non_finite_matrices(
+    value: float | str, dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-finite 1-norm gives NaN only for the affected matrix."""
+    matrix_exp = torch.matrix_exp
+
+    def checked_exp(batch: torch.Tensor) -> torch.Tensor:
+        # Fail instead of hanging the test process on an unguarded torch.matrix_exp.
+        assert not batch.abs().sum(dim=-2).isinf().any()
+        return matrix_exp(batch)
+
+    monkeypatch.setattr(torch, "matrix_exp", checked_exp)
+    matrices = torch.eye(3, dtype=dtype, device=device).repeat(2, 1, 1)
+    if isinstance(value, str):
+        matrices[0, :, 1] = torch.finfo(dtype).max / 2
+        assert matrices.isfinite().all()
+    else:
+        matrices[0, 0, 1] = value
+    diverged, finite = fm.matrix_exp(matrices)
+    assert diverged.isnan().all()
+    tol = 1e-15 if dtype == torch.float64 else 5 * torch.finfo(dtype).eps
+    torch.testing.assert_close(finite, math.e * matrices[1], rtol=tol, atol=0)
+
+
 class TestLogM33:
     """3x3 matrix logarithm against analytical solutions, scipy and edge cases."""
 

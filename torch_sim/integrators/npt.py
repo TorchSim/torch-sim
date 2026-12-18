@@ -13,13 +13,11 @@ import torch_sim.math as tsm
 from torch_sim._duecredit import dcite
 from torch_sim.integrators.md import (
     EnergyArg,
-    InverseTimeArg,
     MDState,
     NoseHooverChain,
     PerSystemInversePressureArg,
     PerSystemInverseTimeArg,
     PerSystemPressureArg,
-    PerSystemPressureVectorArg,
     PerSystemStressArg,
     PerSystemTimeArg,
     PressureArg,
@@ -58,11 +56,11 @@ def _check_system_shape(
 ) -> None:
     """Check the shape of a shared or per-system setting before any write.
 
-    One system's value has ``value_ndim`` dims of size 3: a scalar, an (x, y, z)
-    pressure or a stress.
+    One system's value has ``value_ndim`` dims of size 3, e.g. 0 for a scalar and 2 for
+    a stress.
     """
     shapes = {()}
-    # A vector always means (x, y, z) for anisotropic Langevin, even with 3 systems.
+    # A vector is always one system's value, even with 3 systems.
     if value_ndim != 1:
         shapes.update({(1,), (n_systems,)})
     if value_ndim:
@@ -104,15 +102,21 @@ class NPTState(MDState):
 
 
 @dataclass(kw_only=True)
-class _NPTLangevinState(NPTState):
-    """Shared state of the GJF Langevin barostats, whose cell DOF are log strains.
+class NPTLangevinState(NPTState):
+    """State of NPT Langevin dynamics, whose cell DOF are logarithmic strains.
+
+    The cell is h = exp(ε)·h₀ (column vectors), with a symmetric strain ε whose
+    components in the orthonormal basis of :func:`_cell_basis` are ``cell_positions``:
+    √3·ln(L/L₀) for an isotropic cell, xx, yy and zz for an anisotropic one, plus √2·xy,
+    √2·yz and √2·zx for a triclinic one. In this basis, equal noise on all components
+    favors no direction. The cell never inverts, nor does ε rotate it.
 
     Attributes:
-        reference_cell (torch.Tensor): Original cell [n_systems, d, d]
-        cell_positions (torch.Tensor): Strain, [n_systems] (isotropic) or
-            [n_systems, 3] (anisotropic)
+        reference_cell (torch.Tensor): Cell h₀ at zero strain [n_systems, 3, 3]
+        cell_positions (torch.Tensor): Strain components [n_systems, n_cell_dof], with
+            1, 3 or 6 DOF for an isotropic, anisotropic or triclinic cell
         cell_velocities (torch.Tensor): Strain rate, same shape as cell_positions
-        cell_masses (torch.Tensor): Mass of the strain DOF [n_systems]
+        cell_masses (torch.Tensor): Mass of the cell DOF [n_systems]
         alpha (torch.Tensor): Particle friction [n_systems]
         cell_alpha (torch.Tensor): Cell friction [n_systems]
         b_tau (torch.Tensor): Barostat time constant [n_systems]
@@ -137,53 +141,33 @@ class _NPTLangevinState(NPTState):
         "b_tau",
     }
 
-
-@dataclass(kw_only=True)
-class NPTLangevinAnisotropicState(_NPTLangevinState):
-    """State for NPT Langevin dynamics with independent per-dimension cell lengths.
-
-    Each spatial dimension has its own logarithmic strain coordinate
-    εi = ln(Li/Li0) in ``cell_positions`` [n_systems, 3], driven by the corresponding
-    diagonal pressure component P_ii. This is analogous to LAMMPS
-    ``fix press/langevin`` with ``couple none``. With three identical target
-    pressures the sum of forces equals the isotropic strain force, so the isotropic
-    limit is recovered.
-    """
-
-    @property
-    def current_cell(self) -> torch.Tensor:
-        """Compute cell from per-dimension strain: cell[i,:] = exp(εi) · ref[i,:]."""
-        return torch.exp(self.cell_positions).unsqueeze(-1) * self.reference_cell
-
-
-@dataclass(kw_only=True)
-class NPTLangevinIsotropicState(_NPTLangevinState):
-    """State for NPT Langevin dynamics using a logarithmic strain coordinate.
-
-    The cell degree of freedom is the isotropic logarithmic strain
-    ε = (1/d)·ln(V/V₀) in ``cell_positions`` [n_systems], which is dimensionless.
-    This guarantees V > 0 and gives the conjugate force F_ε = d·V·(P_avg - P_ext) in
-    energy units, providing numerically well-scaled dynamics.
-    """
-
     @property
     def current_cell(self) -> torch.Tensor:
         """Compute cell from strain: cell = exp(ε) · reference_cell."""
-        return torch.exp(self.cell_positions)[:, None, None] * self.reference_cell
+        if self.cell_positions.shape[1] < 6:
+            return (
+                _diagonal_stretch(self.cell_positions)[:, :, None] * self.reference_cell
+            )
+        return (
+            tsm.matrix_exp(_strain_matrix(self.cell_positions, self))
+            @ self.reference_cell
+        )
 
-    @property
-    def volume(self) -> torch.Tensor:
-        """Current volume V = V₀ · exp(d·ε)."""
-        dim = self.positions.shape[1]
-        V_0 = ts.quantities.cell_volume(self.reference_cell)
-        return V_0 * torch.exp(dim * self.cell_positions)
 
-
-def _like_strain(values: torch.Tensor, state: _NPTLangevinState) -> torch.Tensor:
-    """Reshape scalar or per-system values to broadcast against the strain."""
-    if values.ndim == 0:
-        return values
-    return values.reshape(-1, *[1] * (state.cell_positions.ndim - 1))
+def _check_langevin_cell(state: NPTLangevinState) -> None:
+    """Reject a resume that would overwrite a change to the cell."""
+    expected = state.current_cell
+    if torch.equal(state.cell, expected):
+        return
+    # Allow for recomputing the exponential and product after a device transfer.
+    tol = 32 * torch.finfo(state.dtype).eps
+    matches = torch.isclose(state.cell, expected, rtol=tol, atol=tol).all(dim=(1, 2))
+    # A diverged strain must not stop other systems in the batch.
+    if (~matches & expected.isfinite().all(dim=(1, 2))).any():
+        raise ValueError(
+            "The cell no longer matches the reference cell and strain. "
+            "Pass SimState.from_state(state) to start from the edited cell."
+        )
 
 
 def _cell_mass(state: SimState, kT: torch.Tensor, b_tau: torch.Tensor) -> torch.Tensor:
@@ -191,335 +175,213 @@ def _cell_mass(state: SimState, kT: torch.Tensor, b_tau: torch.Tensor) -> torch.
     return (state.n_atoms_per_system + 1) * kT * torch.square(b_tau)
 
 
-def _npt_langevin_particle_beta(
-    state: _NPTLangevinState, kT: torch.Tensor, dt: torch.Tensor
+def _strain_matrix(components: torch.Tensor, state: SimState) -> torch.Tensor:
+    """Symmetric strain [n_systems, 3, 3] of the components [n_systems, n_cell_dof]."""
+    basis = _cell_basis(components.shape[1], state)
+    return torch.einsum("sk,kij->sij", components, basis)
+
+
+def _diagonal_stretch(components: torch.Tensor) -> torch.Tensor:
+    """One stretch per system or per Cartesian direction."""
+    if components.shape[1] == 1:
+        components = components / math.sqrt(3)
+    return components.exp()
+
+
+def _strain_force(
+    state: NPTLangevinState, external_pressure: torch.Tensor, kT: torch.Tensor
 ) -> torch.Tensor:
-    """GJF noise β ~ N(0, 2·α·kT·dt) on the particles [n_particles, n_dim].
+    """Force on the strain components in eV [n_systems, n_cell_dof].
 
-    Satisfies the fluctuation-dissipation theorem for the particle friction α.
+    A strain change δε stretches the cell by δU·U⁻¹ with U = exp(ε), and the pressure
+    excess P does the work V·P:(δU·U⁻¹) on it. With δU = L(ε, δε), the Fréchet
+    derivative of the exponential, the force is the symmetric part of V·L(ε, P)·U⁻¹.
+    For a diagonal ε its diagonal is that of V·P.
+    The kinetic pressure adds N·kT to the diagonal and changing variables from volume
+    to log volume adds another kT. ``external_pressure`` is a shared or batched stress.
     """
-    noise = _randn_for_state(state, state.momenta.shape)
-    alpha_atoms = state.alpha[state.system_idx]
-    prefactor = torch.sqrt(2 * alpha_atoms * _per_atom(kT, state) * _per_atom(dt, state))
-    return prefactor.unsqueeze(-1) * noise
+    n_cell_dof = state.cell_positions.shape[1]
+    work = -(state.stress + external_pressure)
+    thermal = (state.n_atoms_per_system + 1) * kT
+    if n_cell_dof < 6:
+        force = state.volume[:, None] * work.diagonal(dim1=-2, dim2=-1) + thermal[:, None]
+        if n_cell_dof == 1:
+            return force.sum(dim=1, keepdim=True) / math.sqrt(3)
+        return force
+    strain = _strain_matrix(state.cell_positions, state)
+    # BE and no finite check: no host sync, and a diverged system only affects itself
+    _, work = tsm.expm_frechet(strain, work, method="BE", check_finite=False)
+    work = work @ tsm.matrix_exp(-strain)
+    # multiplied by the volume last: a large argument costs matrix_exp precision
+    work = state.volume[:, None, None] * work
+    eye = torch.eye(3, device=state.device, dtype=state.dtype)
+    force = work + thermal[:, None, None] * eye
+    # projecting on the symmetric basis takes the symmetric part
+    return torch.einsum("sij,kij->sk", force, _cell_basis(n_cell_dof, state))
 
 
-def _npt_langevin_cell_beta(
-    state: _NPTLangevinState, kT: torch.Tensor, dt: torch.Tensor
-) -> torch.Tensor:
-    """GJF noise β ~ N(0, 2·α_c·kT·dt) on the strain, shaped like cell_positions."""
-    noise = _randn_for_state(state, state.cell_positions.shape)
-    scaling = torch.sqrt(2.0 * state.cell_alpha * kT * dt)
-    return _like_strain(scaling, state) * noise
-
-
-def _npt_langevin_cell_position_step(
-    state: _NPTLangevinState,
-    dt: torch.Tensor,
-    strain_force: torch.Tensor,
-    cell_beta: torch.Tensor,
+def _check_langevin_targets(
+    kT: torch.Tensor, external_pressure: torch.Tensor | None = None
 ) -> None:
-    """GJF position step of the strain ε.
-
-    ε_{n+1} = ε_n + b·dt·dε/dt + b·dt²·F_ε/(2Q) + b·dt·β/(2Q)
-    """
-    Q_2 = _like_strain(2 * state.cell_masses, state)
-    dt = _like_strain(dt, state)
-    cell_b = 1 / (1 + (_like_strain(state.cell_alpha, state) * dt) / Q_2)
-
-    c_1 = cell_b * dt * state.cell_velocities
-    c_2 = cell_b * dt * dt * strain_force / Q_2
-    c_3 = cell_b * dt * cell_beta / Q_2
-    state.cell_positions = state.cell_positions + c_1 + c_2 + c_3
+    """Validate a complete temperature schedule or a single step before any writes."""
+    if not ((kT > 0) & kT.isfinite()).all():
+        raise ValueError("NPT Langevin requires a finite, positive temperature.")
+    if (
+        external_pressure is not None
+        and external_pressure.ndim >= 2
+        and not torch.equal(external_pressure, external_pressure.mT)
+    ):
+        raise ValueError("external_pressure must be symmetric.")
 
 
-def _npt_langevin_cell_velocity_step(
-    state: _NPTLangevinState,
-    F_eps_n: torch.Tensor,
-    dt: torch.Tensor,
-    strain_force: torch.Tensor,
-    cell_beta: torch.Tensor,
-) -> None:
-    """GJF velocity step of the strain rate, with the noise β of the position step.
-
-    dε/dt_{n+1} = a·dε/dt_n + dt/(2Q)·(a·F_ε^n + F_ε^{n+1}) + b·β/Q
-    """
-    dt = _like_strain(dt, state)
-    Q = _like_strain(state.cell_masses, state)
-    alpha_c = _like_strain(state.cell_alpha, state)
-    a = (1 - (alpha_c * dt) / (2 * Q)) / (1 + (alpha_c * dt) / (2 * Q))
-    b = 1 / (1 + (alpha_c * dt) / (2 * Q))
-
-    c_1 = a * state.cell_velocities
-    c_2 = dt * ((a * F_eps_n) + strain_force) / (2 * Q)
-    c_3 = b * cell_beta / Q
-    state.cell_velocities = c_1 + c_2 + c_3
-
-
-def _npt_langevin_position_step(
-    state: _NPTLangevinState,
-    eps_old: torch.Tensor,
-    dt: torch.Tensor,
-    particle_beta: torch.Tensor,
-) -> None:
-    """GJF position step of the particles, scaled by the strain change.
-
-    Positions (per dimension, if the strain is) scale by s = exp(ε_new - ε_old) and
-    the time step term by 2·s/(s+1). Call after updating ``state.cell_positions``.
-    """
-    M_2 = 2 * state.masses.unsqueeze(-1)  # (n_atoms, 1)
-    scale = torch.exp(state.cell_positions - eps_old)[state.system_idx]
-    scale = scale.reshape(state.n_atoms, -1)  # (n_atoms, 1) or (n_atoms, 3)
-
-    alpha_atoms = state.alpha[state.system_idx]
-    dt_atoms = _per_atom(dt, state)
-    b = 1 / (1 + ((alpha_atoms * dt_atoms) / (2 * state.masses)))
-
-    c_1 = scale * state.positions
-    c_2 = (2 * scale / (scale + 1)) * b.unsqueeze(-1) * dt_atoms.unsqueeze(-1)
-    c_3 = (
-        state.velocities
-        + dt_atoms.unsqueeze(-1) * state.forces / M_2
-        + particle_beta / M_2
-    )
-    state.set_constrained_positions(c_1 + c_2 * c_3)
-
-
-def _npt_langevin_particle_velocity_step(
-    state: _NPTLangevinState,
-    forces: torch.Tensor,
-    dt: torch.Tensor,
-    particle_beta: torch.Tensor,
-) -> None:
-    """GJF velocity step of the particles.
-
-    Averages the ``forces`` from before the position step with the current ones
-    and adds the noise ``particle_beta`` of the position step.
-    """
-    M_2 = 2 * state.masses
-    alpha_atoms = state.alpha[state.system_idx]
-    dt_atoms = _per_atom(dt, state)
-
-    a = (1 - (alpha_atoms * dt_atoms) / M_2) / (1 + (alpha_atoms * dt_atoms) / M_2)
-    a = a.unsqueeze(-1)
-    b = 1 / (1 + (alpha_atoms * dt_atoms) / M_2).unsqueeze(-1)
-
-    c_1 = a * state.velocities
-    c_2 = dt_atoms.unsqueeze(-1) * ((a * forces) + state.forces) / M_2.unsqueeze(-1)
-    c_3 = b * particle_beta / state.masses.unsqueeze(-1)
-    state.set_constrained_momenta((c_1 + c_2 + c_3) * state.masses.unsqueeze(-1))
-
-
-def _npt_langevin_anisotropic_compute_cell_force(
-    state: NPTLangevinAnisotropicState,
-    external_pressure: torch.Tensor,
-    kT: torch.Tensor,
-) -> torch.Tensor:
-    """Per-dimension force F_εi = V·(P_ii - P_ext_i) on the strain in eV [n_systems, 3].
-
-    P_ii = -σ_ii + N·kT/V is the diagonal pressure component at the target kT
-    (scalar or [n_systems]). ``external_pressure`` has shape [n_systems, 3].
-    """
-    volumes = state.volume
-    n_atoms = state.n_atoms_per_system.to(dtype=state.dtype)
-    kinetic_pressure = n_atoms * kT / volumes
-    P_diag = -torch.diagonal(state.stress, dim1=-2, dim2=-1) + kinetic_pressure.unsqueeze(
-        -1
-    )
-    return volumes.unsqueeze(-1) * (P_diag - external_pressure)
-
-
-def _compute_isotropic_cell_force(
-    state: NPTLangevinIsotropicState,
-    external_pressure: torch.Tensor,
-    kT: torch.Tensor,
-) -> torch.Tensor:
-    """Force F_ε = d·V·(P_avg - P_ext) on the strain in eV [n_systems].
-
-    P_avg = -(1/3)·Tr(σ) + N·kT/V and d·V is the Jacobian dV/dε.
-    ``external_pressure`` and kT are scalars or per-system tensors.
-    """
-    dim = state.positions.shape[1]
-    volumes = state.volume
-    avg_virial_pressure = -torch.einsum("nii->n", state.stress) / 3
-    n_atoms = state.n_atoms_per_system.to(dtype=state.dtype)
-    kinetic_pressure = n_atoms * kT / volumes
-    return dim * volumes * (avg_virial_pressure + kinetic_pressure - external_pressure)
-
-
-def _npt_langevin_init[T: _NPTLangevinState](
-    state_cls: type[T],
+def npt_langevin_init(
     state: SimState,
     model: ModelInterface,
     *,
     kT: EnergyArg,
     dt: TimeArg,
-    alpha: InverseTimeArg | None,
-    cell_alpha: InverseTimeArg | None,
-    b_tau: TimeArg | None,
-    strain_shape: tuple[int, ...],
-) -> T:
-    """Initialize a GJF Langevin NPT state with zero strain of ``strain_shape``.
+    cell_dof: Literal["isotropic", "anisotropic", "triclinic"] | None = None,
+    alpha: PerSystemInverseTimeArg | None = None,
+    cell_alpha: PerSystemInverseTimeArg | None = None,
+    b_tau: PerSystemTimeArg | None = None,
+) -> NPTLangevinState:
+    """Initialize the NPT Langevin state.
 
-    A ``state`` that is already a ``state_cls`` keeps its strain, strain rate and
-    reference cell, so a run continued from it goes on as if not interrupted.
+    A ``state`` that is already an ``NPTLangevinState``, e.g. the result of an earlier
+    run, keeps its strain, strain rate and reference cell, so the run continues as if it
+    had not been interrupted. After editing the cell externally, use
+    ``SimState.from_state(state)`` to start fresh. Another ``cell_dof`` restarts
+    the cell at rest. To change the settings in :func:`~torch_sim.runners.integrate`, pass
+    ``integrator=(npt_langevin_init, npt_langevin_step)``. To seed the RNG set
+    ``state.rng = seed`` before calling.
+
+    Args:
+        state: SimState containing positions, masses, cell, pbc
+        model: Model computing energy, forces, stress
+        kT: Positive target temperature in energy units
+        dt: Integration timestep
+        cell_dof: How the cell can change, the same for all systems: ``"isotropic"``
+            (volume only), ``"anisotropic"`` (stretching along x, y and z) or
+            ``"triclinic"`` (lengths and angles). Defaults to that of an
+            ``NPTLangevinState``, else to ``"isotropic"``, which liquids need, as
+            nothing restores the shape of their cell. Non-periodic axes change too.
+        alpha: Particle friction. The velocity of an atom of mass m is damped over a time
+            m/alpha, in internal units. Defaults to 1/(5·dt).
+        cell_alpha: Cell friction. The strain rate is damped over a time
+            ``cell_masses``/cell_alpha, in internal units, which with the default of
+            1/(30·dt) is far longer than 30 steps.
+        b_tau: Barostat time constant, which sets the cell mass (N + 1)·kT·b_tau².
+            Defaults to 300·dt. The volume oscillates with a period of
+            2π·b_tau·sqrt(kT/(3·B·v)) for a bulk modulus B and a volume v per atom. Below
+            about 20·dt the sampled volume fluctuations become too large.
+
+    Returns:
+        NPTLangevinState: Initialized state, with zero strain unless continued
     """
-    if alpha is None:
-        alpha = 1.0 / (5 * dt)
-    if cell_alpha is None:
-        cell_alpha = 1.0 / (30 * dt)
-    if b_tau is None:
-        b_tau = 300 * dt
-    b_tau = _system_tensor("b_tau", b_tau, state)
-    kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
+    _warn_if_constrained(state, "NPT Langevin")
+    kT = _system_tensor("kT", kT, state)
+    _check_langevin_targets(kT)
+    b_tau = _system_tensor("b_tau", 300 * dt if b_tau is None else b_tau, state)
+    n_cell_dof = {"isotropic": 1, "anisotropic": 3, "triclinic": 6}[
+        cell_dof or "isotropic"
+    ]
     cell_fields: dict[str, torch.Tensor] = {}
-    if not isinstance(state, state_cls):  # else the state's own cell DOF carry over
-        strain = torch.zeros(strain_shape, device=state.device, dtype=state.dtype)
+    if isinstance(state, NPTLangevinState) and (
+        cell_dof is None or state.cell_positions.shape[1] == n_cell_dof
+    ):
+        _check_langevin_cell(state)
+    else:
+        strain = kT.new_zeros(state.n_systems, n_cell_dof)
         cell_fields = {
             "reference_cell": state.cell.clone(),
             "cell_positions": strain,
             "cell_velocities": torch.zeros_like(strain),
         }
     return _init_md_state(
-        state_cls,
+        NPTLangevinState,
         state,
         model,
         kT,
-        alpha=_system_tensor("alpha", alpha, state),
-        cell_alpha=_system_tensor("cell_alpha", cell_alpha, state),
+        alpha=_system_tensor("alpha", 1 / (5 * dt) if alpha is None else alpha, state),
+        cell_alpha=_system_tensor(
+            "cell_alpha", 1 / (30 * dt) if cell_alpha is None else cell_alpha, state
+        ),
         b_tau=b_tau,
         cell_masses=_cell_mass(state, kT, b_tau),
         **cell_fields,
     )
 
 
-def _npt_langevin_step[T: _NPTLangevinState](
-    state: T,
-    model: ModelInterface,
-    *,
-    dt: torch.Tensor,
-    kT: torch.Tensor,
-    external_pressure: torch.Tensor,
-    cell_force_fn: Callable[[T, torch.Tensor, torch.Tensor], torch.Tensor],
-) -> T:
-    """One GJF Langevin NPT step, drawing the noise once for position and velocity."""
-    state.cell_masses = _cell_mass(state, kT, state.b_tau)
-    forces = state.forces
-    eps_old = state.cell_positions  # the position step rebinds, not mutates, it
-    F_eps_n = cell_force_fn(state, external_pressure, kT)
-
-    cell_beta = _npt_langevin_cell_beta(state, kT, dt)
-    particle_beta = _npt_langevin_particle_beta(state, kT, dt)
-
-    _npt_langevin_cell_position_step(state, dt, F_eps_n, cell_beta)
-    state.cell = state.current_cell
-    _npt_langevin_position_step(state, eps_old, dt, particle_beta)
-
-    state = _update_from_model(state, model)
-    F_eps_new = cell_force_fn(state, external_pressure, kT)
-    _npt_langevin_cell_velocity_step(state, F_eps_n, dt, F_eps_new, cell_beta)
-    _npt_langevin_particle_velocity_step(state, forces, dt, particle_beta)
-    return state
+def _gjf_coefficients(
+    friction: torch.Tensor, mass: torch.Tensor, dt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """GJF a = (1 - x)/(1 + x) and b = 1/(1 + x), with x = friction·dt/(2·mass)."""
+    damping = friction * dt / (2 * mass)
+    return (1 - damping) / (1 + damping), 1 / (1 + damping)
 
 
-def npt_langevin_anisotropic_init(
-    state: SimState,
-    model: ModelInterface,
-    *,
-    kT: EnergyArg,
-    dt: TimeArg,
-    alpha: PerSystemInverseTimeArg | None = None,
-    cell_alpha: PerSystemInverseTimeArg | None = None,
-    b_tau: PerSystemTimeArg | None = None,
-) -> NPTLangevinAnisotropicState:
-    """Initialize NPT Langevin state with independent per-dimension cell lengths.
-
-    Each spatial dimension gets its own strain DOF εi = ln(Li/Li0),
-    driven by the corresponding diagonal pressure component.
-
-    To seed the RNG set ``state.rng = seed`` before calling.
-
-    Args:
-        state: SimState containing positions, masses, cell, pbc
-        model: Model computing energy, forces, stress
-        kT: Target temperature in energy units
-        dt: Integration timestep
-        alpha: Particle friction. Defaults to 1/(5·dt).
-        cell_alpha: Cell friction. Defaults to 1/(30·dt).
-        b_tau: Barostat time constant. Defaults to 300·dt.
-
-    Returns:
-        NPTLangevinAnisotropicState with εi = 0 for all dimensions
-    """
-    _warn_if_constrained(state, "NPT Langevin")
-    return _npt_langevin_init(
-        NPTLangevinAnisotropicState,
-        state,
-        model,
-        kT=kT,
-        dt=dt,
-        alpha=alpha,
-        cell_alpha=cell_alpha,
-        b_tau=b_tau,
-        strain_shape=(state.n_systems, state.positions.shape[1]),
-    )
-
-
-@dcite("10.1063/1.4901303")
-def npt_langevin_anisotropic_step(
-    state: NPTLangevinAnisotropicState,
+def npt_langevin_step(
+    state: NPTLangevinState,
     model: ModelInterface,
     *,
     dt: TimeArg,
     kT: EnergyArg,
-    external_pressure: PerSystemPressureVectorArg,
-) -> NPTLangevinAnisotropicState:
-    r"""Perform one NPT Langevin step with independent per-dimension cell lengths.
+    external_pressure: PerSystemStressArg,
+) -> NPTLangevinState:
+    r"""Perform one NPT step with Langevin noise and friction on particles and cell.
 
-    Implements constant-pressure Langevin dynamics based on Gronbech-Jensen &
-    Farago (2014) [4]_ and the LAMMPS ``fix press/langevin`` scheme [5]_.
+    Implements the constant-pressure scheme of Grønbech-Jensen & Farago (2014) [4]_,
+    like the LAMMPS ``fix press/langevin`` [5]_, but with a symmetric logarithmic strain
+    :math:`\boldsymbol{\varepsilon}` as the cell coordinate instead of the volume or cell
+    lengths.
 
-    Each spatial dimension *i* has its own logarithmic strain
-    :math:`\varepsilon_i = \ln(L_i/L_{i,0})` driven by the diagonal
-    pressure component :math:`P_{ii}`.
-
-    **Per-dimension strain force:**
+    **Cell reconstruction**, with lattice vectors as columns:
 
     .. math::
 
-        F_{\varepsilon_i} = V \cdot (P_{ii} - P_{\text{ext},i})
+        \mathbf{h} = e^{\boldsymbol{\varepsilon}}\,\mathbf{h}_0
 
-    where :math:`P_{ii} = -\sigma_{ii} + N k_B T / V`.
-
-    With three identical target pressures the sum
-    :math:`\sum_i F_{\varepsilon_i}` equals the isotropic strain force.
-
-    **Cell reconstruction:**
+    **Strain force**, projected onto the cell DOF:
 
     .. math::
 
-        \mathbf{h}_i = e^{\varepsilon_i}\,\mathbf{h}_{i,0}
+        \mathbf{F}_\varepsilon = V\,L\bigl(\boldsymbol{\varepsilon},
+            -\boldsymbol{\sigma} - \mathbf{P}_{\text{ext}}\bigr)\,
+            e^{-\boldsymbol{\varepsilon}} + (N+1) k_B T\,\mathbf{I}
 
-    **Particle scaling (per component):**
+    Here :math:`L` is the Fréchet derivative of the matrix exponential. For diagonal
+    strain only the diagonal of the pressure excess contributes.
+
+    With scaled particle coordinates the volume measure is :math:`V^N dV` (Eq. 9
+    of [4]_). Since :math:`\ln(V/V_0) = \mathrm{tr}\,\boldsymbol{\varepsilon}`,
+    this becomes :math:`V^{N+1} d\ln V`. The remaining, traceless log-strain
+    coordinates have a flat measure for both flexible cell modes.
+
+    **Particle scaling:**
 
     .. math::
 
-        r_{k,i} \to e^{\varepsilon_i^{n+1} - \varepsilon_i^n}\, r_{k,i}
+        \mathbf{r}_k \to e^{\boldsymbol{\varepsilon}^{n+1}}
+            e^{-\boldsymbol{\varepsilon}^n}\,\mathbf{r}_k
 
     Args:
         state: Current NPT state
         model: Model computing energy, forces, stress
         dt: Integration timestep
-        kT: Target temperature in energy units
-        external_pressure: Target pressure: a scalar (same for all dims), an
-            (x, y, z) pressure of shape [3] or [1, 3] shared by all systems, or one
-            per system, of shape [n_systems, 3]
+        kT: Positive target temperature in energy units
+        external_pressure: Target pressure, scalar or [n_systems], or a symmetric stress
+            of shape [3, 3] or [1, 3, 3] (shared by all systems) or [n_systems, 3, 3],
+            positive under compression. An isotropic cell feels only its mean
+            diagonal, an anisotropic one only its diagonal. It acts along fixed
+            Cartesian directions. For unequal diagonal pressures on an anisotropic
+            cell or a non-hydrostatic stress on a triclinic cell the work depends on
+            the strain path and the sampled distribution is only approximate.
 
     Returns:
-        NPTLangevinAnisotropicState: Updated state
+        NPTLangevinState: Updated state
 
     References:
-        .. [4] Gronbech-Jensen, N. & Farago, O. "Constant pressure and temperature
+        .. [4] Grønbech-Jensen, N. & Farago, O. "Constant pressure and temperature
            discrete-time Langevin molecular dynamics." J. Chem. Phys. 141(19) (2014).
         .. [5] LAMMPS fix press/langevin:
            https://docs.lammps.org/fix_press_langevin.html
@@ -527,120 +389,71 @@ def npt_langevin_anisotropic_step(
     external_pressure = torch.as_tensor(
         external_pressure, device=state.device, dtype=state.dtype
     )
-    _check_system_shape("external_pressure", external_pressure, state.n_systems, 1)
-    external_pressure = external_pressure.expand(state.n_systems, 3)
+    _check_system_shape("external_pressure", external_pressure, state.n_systems, 2)
+    kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
+    _check_langevin_targets(kT, external_pressure)
+    _check_langevin_cell(state)
     return _npt_langevin_step(
-        state,
-        model,
-        dt=torch.as_tensor(dt, device=state.device, dtype=state.dtype),
-        kT=torch.as_tensor(kT, device=state.device, dtype=state.dtype),
-        external_pressure=external_pressure,
-        cell_force_fn=_npt_langevin_anisotropic_compute_cell_force,
+        state, model, dt=dt, kT=kT, external_pressure=external_pressure
     )
 
 
-def npt_langevin_isotropic_init(
-    state: SimState,
-    model: ModelInterface,
-    *,
-    kT: EnergyArg,
-    dt: TimeArg,
-    alpha: PerSystemInverseTimeArg | None = None,
-    cell_alpha: PerSystemInverseTimeArg | None = None,
-    b_tau: PerSystemTimeArg | None = None,
-) -> NPTLangevinIsotropicState:
-    """Initialize an NPT Langevin state using logarithmic strain coordinate.
-
-    The strain coordinate ε = (1/d)·ln(V/V₀) provides well-scaled dynamics
-    where the conjugate force F_ε = d·V·(P_avg - P_ext) is in energy units.
-
-    To seed the RNG set ``state.rng = seed`` before calling.
-
-    Args:
-        state: Initial SimState
-        model: Model that computes energy, forces, stress
-        kT: Target temperature in energy units
-        dt: Integration timestep
-        alpha: Particle friction coefficient. Defaults to 1/(5·dt).
-        cell_alpha: Cell friction coefficient. Defaults to 1/(30·dt).
-        b_tau: Barostat time constant. Defaults to 300·dt.
-
-    Returns:
-        NPTLangevinIsotropicState: Initialized state with ε = 0
-    """
-    _warn_if_constrained(state, "NPT Langevin")
-    return _npt_langevin_init(
-        NPTLangevinIsotropicState,
-        state,
-        model,
-        kT=kT,
-        dt=dt,
-        alpha=alpha,
-        cell_alpha=cell_alpha,
-        b_tau=b_tau,
-        strain_shape=(state.n_systems,),
-    )
-
-
-@dcite("10.1063/1.4901303")
-def npt_langevin_isotropic_step(
-    state: NPTLangevinIsotropicState,
+@dcite("10.1063/1.4901303", path="torch_sim.integrators.npt:npt_langevin_step")
+def _npt_langevin_step[State: NPTLangevinState](
+    state: State,
     model: ModelInterface,
     *,
     dt: TimeArg,
-    kT: EnergyArg,
-    external_pressure: PerSystemPressureArg,
-) -> NPTLangevinIsotropicState:
-    r"""Perform one NPT Langevin step using logarithmic strain coordinate.
+    kT: torch.Tensor,
+    external_pressure: torch.Tensor,
+) -> State:
+    """Step with validated targets, avoiding a GPU synchronization per runner step."""
+    eye = torch.eye(3, device=state.device, dtype=state.dtype)
+    if external_pressure.ndim < 2:
+        external_pressure = external_pressure.reshape(-1, 1, 1) * eye
+    dt = _system_tensor("dt", dt, state)
+    kT = _system_tensor("kT", kT, state)
+    state.cell_masses = _cell_mass(state, kT, state.b_tau)
 
-    Uses the same GJF integrator as :func:`npt_langevin_anisotropic_step` but with the
-    cell degree of freedom being the isotropic logarithmic strain
-    :math:`\varepsilon = \frac{1}{d}\ln(V/V_0)` instead of the raw volume.
+    cell_dt, cell_mass = dt[:, None], state.cell_masses[:, None]
+    cell_a, cell_b = _gjf_coefficients(state.cell_alpha[:, None], cell_mass, cell_dt)
+    atom_dt, masses = dt[state.system_idx, None], state.masses[:, None]
+    alpha, atom_kT = state.alpha[state.system_idx, None], kT[state.system_idx, None]
+    atom_a, atom_b = _gjf_coefficients(alpha, masses, atom_dt)
 
-    **Strain force:**
+    # noise ~ N(0, 2·friction·kT·dt), shared by the position and velocity updates
+    cell_noise = torch.sqrt(2 * state.cell_alpha * kT * dt)[:, None]
+    cell_noise = cell_noise * _randn_for_state(state, state.cell_positions.shape)
+    atom_noise = torch.sqrt(2 * alpha * atom_kT * atom_dt)
+    atom_noise = atom_noise * _randn_for_state(state, state.momenta.shape)
 
-    .. math::
+    forces, cell_force = state.forces, _strain_force(state, external_pressure, kT)
+    old_strain, old_cell = state.cell_positions, state.cell
+    kick = (cell_dt * cell_force + cell_noise) / (2 * cell_mass)
+    state.cell_positions = old_strain + cell_b * cell_dt * (state.cell_velocities + kick)
+    state.cell = state.current_cell
+    kick = (atom_dt * forces + atom_noise) / (2 * masses)
+    if old_strain.shape[1] < 6:
+        scale = _diagonal_stretch(state.cell_positions - old_strain)[state.system_idx]
+        positions = scale * state.positions
+        drifted = (2 * scale / (scale + 1)) * (state.velocities + kick)
+    else:
+        # Successive stretches need not commute. Write h_new h_old⁻¹ as
+        # I + (h_new - h_old) h_old⁻¹ so an unchanged cell gives the identity exactly.
+        delta = state.cell - old_cell
+        scale = eye + torch.linalg.solve_ex(old_cell, delta, left=False).result
+        drift = torch.linalg.solve_ex(scale + eye, 2 * scale).result
+        positions = batch_matrix_vector(scale[state.system_idx], state.positions)
+        drifted = batch_matrix_vector(drift[state.system_idx], state.velocities + kick)
+    state.set_constrained_positions(positions + atom_b * atom_dt * drifted)
 
-        F_\varepsilon = d \cdot V \cdot (P_{\text{avg}} - P_{\text{ext}})
-
-    where the Jacobian :math:`dV/d\varepsilon = d \cdot V` naturally provides
-    a volume factor that makes :math:`F_\varepsilon` an energy (eV), giving
-    numerically well-scaled dynamics.
-
-    **Cell reconstruction:**
-
-    .. math::
-
-        V = V_0 \exp(d\,\varepsilon), \quad
-        \mathbf{h} = e^\varepsilon \, \mathbf{h}_0
-
-    **Particle scaling:**
-
-    .. math::
-
-        \mathbf{r}_i \to e^{\varepsilon_{n+1} - \varepsilon_n} \, \mathbf{r}_i
-
-    Args:
-        state: Current strain-based NPT state
-        model: Model computing energy, forces, stress
-        dt: Integration timestep
-        kT: Target temperature in energy units
-        external_pressure: Target pressure
-
-    Returns:
-        NPTLangevinIsotropicState: Updated state
-    """
-    device, dtype = state.device, state.dtype
-    external_pressure = torch.as_tensor(external_pressure, device=device, dtype=dtype)
-    _check_system_shape("external_pressure", external_pressure, state.n_systems, 0)
-    return _npt_langevin_step(
-        state,
-        model,
-        dt=torch.as_tensor(dt, device=device, dtype=dtype),
-        kT=torch.as_tensor(kT, device=device, dtype=dtype),
-        external_pressure=external_pressure,
-        cell_force_fn=_compute_isotropic_cell_force,
-    )
+    state = _update_from_model(state, model)
+    new_cell_force = _strain_force(state, external_pressure, kT)
+    kick = cell_dt * (cell_a * cell_force + new_cell_force) / 2 + cell_b * cell_noise
+    state.cell_velocities = cell_a * state.cell_velocities + kick / cell_mass
+    kick = atom_dt * (atom_a * forces + state.forces) / 2 + atom_b * atom_noise
+    state.set_constrained_momenta(atom_a * state.momenta + kick)
+    return state
 
 
 @dataclass(kw_only=True)
@@ -1391,10 +1204,8 @@ def npt_crescale_triclinic_step(
         state: Current system state
         dt: Integration timestep
         kT: Target temperature
-        external_pressure: Target external pressure, scalar or [n_systems] (so
-            shape [3] is one pressure per system for 3 systems, unlike the (x, y, z)
-            pressure of :func:`npt_langevin_anisotropic_step`), or a stress of shape
-            [3, 3] or [1, 3, 3] (shared by all systems) or [n_systems, 3, 3]
+        external_pressure: Target external pressure, scalar or [n_systems], or a stress
+            of shape [3, 3] or [1, 3, 3] (shared by all systems) or [n_systems, 3, 3]
         tau: V-Rescale thermostat relaxation time. If None, defaults to dt
 
     Returns:
