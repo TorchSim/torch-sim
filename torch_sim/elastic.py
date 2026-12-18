@@ -22,16 +22,16 @@ import itertools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import numpy as np
 import torch
 
 import torch_sim as ts
+from torch_sim._multi_device import as_replicas
 from torch_sim.autobatching import Batching, BatchPlan
-from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState, require_full_pbc
-from torch_sim.typing import BravaisType
+from torch_sim.typing import BravaisType, ModelLike
 
 
 @dataclass
@@ -538,13 +538,13 @@ def get_elastic_tensor_from_coeffs(  # noqa: C901, PLR0915
 
 def calculate_elastic_tensor(
     state: SimState,
-    model: ModelInterface,
+    model: ModelLike,
     *,
     bravais_type: BravaisType | Sequence[BravaisType] = BravaisType.TRICLINIC,
     max_strain_normal: float = 0.01,
     max_strain_shear: float = 0.06,
     n_deform: int = 5,
-    batching: Batching | BatchPlan | None = None,
+    batching: Literal["auto"] | Batching | BatchPlan | None = "auto",
     pbar: bool | dict[str, Any] = False,
 ) -> torch.Tensor:
     """Calculate the elastic tensors of the systems of a state.
@@ -555,7 +555,7 @@ def calculate_elastic_tensor(
 
     Args:
         state: SimState containing the reference structures, usually relaxed ones
-        model: Model to use for stress calculation
+        model: Model to use for stress calculation, or one replica per device
         bravais_type: Bravais type of the structures, or one per system. It sets the
             deformations applied and the symmetry the fit imposes. The default
             triclinic fit is valid for every crystal. :func:`get_bravais_type` detects
@@ -564,7 +564,8 @@ def calculate_elastic_tensor(
         max_strain_normal: Maximum normal strain
         max_strain_shear: Maximum shear strain
         n_deform: Number of deformations
-        batching: Pass ``Batching`` to plan after generating the deformations.
+        batching: As for :func:`torch_sim.static`. Pass ``Batching`` to plan after
+            generating the deformations.
             A fixed ``BatchPlan`` must cover all undeformed references first,
             followed by each system's ``get_elementary_deformations`` in input
             order. A plan for ``state`` alone omits the deformations.
@@ -575,7 +576,7 @@ def calculate_elastic_tensor(
         torch.Tensor: Elastic tensors in Voigt notation, shape (n_systems, 6, 6)
     """
     require_full_pbc(state, "Elastic tensor calculation")
-    if not model.compute_stress:
+    if not as_replicas(model)[0].compute_stress:
         raise ValueError("Model must compute stress for elastic tensor calculation")
     n_systems = state.n_systems
     if isinstance(bravais_type, str):

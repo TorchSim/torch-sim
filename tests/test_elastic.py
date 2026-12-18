@@ -1,3 +1,4 @@
+import copy
 import traceback
 
 import pytest
@@ -60,6 +61,9 @@ def test_calculate_elastic_tensor_of_a_batch(lj_model: LennardJonesModel) -> Non
     batch = ts.concatenate_states(states)
     elastic_64 = calculate_elastic_tensor(batch, lj_model, bravais_type=bravais_types)
     assert elastic_64.shape == (3, 6, 6)
+    replicas = [lj_model, copy.deepcopy(lj_model)]
+    on_replicas = calculate_elastic_tensor(batch, replicas, bravais_type=bravais_types)
+    torch.testing.assert_close(on_replicas, elastic_64, rtol=0, atol=1e-12)
     for system_idx, (state, bravais_type) in enumerate(
         zip(states, bravais_types, strict=True)
     ):

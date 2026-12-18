@@ -17,13 +17,14 @@ from typing import Any
 
 import torch
 
+from torch_sim._multi_device import as_replicas
 from torch_sim.constraints import FixAtoms
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import Optimizer, OptimState
 from torch_sim.runners import generate_force_convergence_fn, optimize
 from torch_sim.state import SimState, concatenate_states, initialize_state
-from torch_sim.typing import StateLike
+from torch_sim.typing import ModelLike, StateLike
 
 
 def _minimum_image(
@@ -265,7 +266,7 @@ class _NEBModel(ModelInterface):
 def run_neb(
     initial: StateLike,
     final: StateLike,
-    model: ModelInterface,
+    model: ModelLike,
     *,
     n_images: int,
     spring_constant: float = 0.1,
@@ -279,7 +280,8 @@ def run_neb(
     Args:
         initial (StateLike): Initial endpoints, one system per band.
         final (StateLike): Final endpoints, matching ``initial`` system by system.
-        model (ModelInterface): Model for the true energies and forces.
+        model (ModelLike): Model for the true energies and forces, or one replica per
+            device. Bands stay whole on one device.
         n_images (int): Number of movable images per band.
         spring_constant (float): Spring constant in eV/Å².
         climb (bool): Whether the highest-energy image of each band climbs to the
@@ -311,14 +313,19 @@ def run_neb(
         raise ValueError(f"fmax must be finite and positive, got {fmax}")
     if "convergence_fn" in optimize_kwargs:
         raise ValueError("NEB converges on the NEB forces, set fmax instead.")
-    initial_state = initialize_state(initial, model.device, model.dtype)
-    final_state = initialize_state(final, model.device, model.dtype)
+    replicas = as_replicas(model)
+    primary = replicas[0]
+    initial_state = initialize_state(initial, primary.device, primary.dtype)
+    final_state = initialize_state(final, primary.device, primary.dtype)
     bands = interpolate_path(initial_state, final_state, n_images)
-    neb_model = _NEBModel(model, spring_constant=spring_constant, climb=climb)
+    neb_models = [
+        _NEBModel(replica, spring_constant=spring_constant, climb=climb)
+        for replica in replicas
+    ]
     optimize_kwargs.setdefault("steps_between_swaps", 1)
     return optimize(
         bands,
-        neb_model,
+        neb_models if len(neb_models) > 1 else neb_models[0],
         optimizer=optimizer,
         convergence_fn=generate_force_convergence_fn(fmax),
         **optimize_kwargs,

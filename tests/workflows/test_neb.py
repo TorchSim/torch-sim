@@ -477,11 +477,13 @@ def test_run_neb_starts_from_relaxed_endpoints(optimizer: ts.Optimizer) -> None:
     assert torch.equal(result.positions, expected.positions)
 
 
-def test_run_neb_batches_bands_one_after_another() -> None:
+@pytest.mark.parametrize("n_devices", [1, 2])
+def test_run_neb_batches_bands_one_after_another(n_devices: int) -> None:
     """With room for two bands per batch, each band of five with different barriers
-    ends exactly as when run alone, the progress bar counts each system once and the
-    result feeds ts.static."""
+    ends exactly as when run alone, also on two replicas, the progress bar counts each
+    system once and the result feeds ts.static."""
     model = DoubleWellModel()
+    replicas = [model, DoubleWellModel()][:n_devices]
     atomic_numbers = (5, 8, 11, 13, 15)
     kwargs: dict[str, Any] = {"n_images": 4, "climb": True, "fmax": 1e-3}
     progress = io.StringIO()
@@ -489,7 +491,7 @@ def test_run_neb_batches_bands_one_after_another() -> None:
 
     in_turn = run_neb(
         *endpoints(*atomic_numbers),
-        model,
+        replicas if n_devices > 1 else model,
         batching=two_bands_at_a_time,
         pbar={"file": progress, "disable": False},
         **kwargs,
