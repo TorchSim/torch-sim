@@ -915,12 +915,19 @@ def test_index_with_tensor_on_another_device(
 def test_seeded_streams_move_between_device_types(
     ar_double_sim_state: SimState, device: str
 ) -> None:
-    """A state seeded on the CPU draws the same numbers on a GPU."""
+    """A state seeded on the CPU draws the same numbers on a GPU, and seeding there
+    gives the same streams. torch.unique miscounts these 2000 keys on MPS.
+    """
     if not getattr(torch, device).is_available():
         pytest.skip(f"{device} not available")
-    on_cpu = ar_double_sim_state.to(torch.device("cpu"), torch.float32)
-    on_cpu.seed_systems(5)
+    on_cpu = ts.concatenate_states(
+        [ar_double_sim_state.to(torch.device("cpu"), torch.float32)] * 1000
+    )
+    on_cpu.seed_systems(0)
     on_gpu = on_cpu.to(torch.device(device))
+    seeded_there = on_cpu.to(torch.device(device))
+    seeded_there.seed_systems(0)
+    assert torch.equal(seeded_there._rng_streams.cpu(), on_cpu._rng_streams)
     shape = on_cpu.positions.shape
     # float32 log, cos and sin may differ by a few ulp (4.8e-7 measured on MPS)
     torch.testing.assert_close(

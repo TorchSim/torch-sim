@@ -114,7 +114,8 @@ def _philox(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Four random 32-bit words from the counter (block, word, tag) and a 64-bit key."""
     c0, c1 = block & _MASK, (block >> 32) & _MASK
-    c2, c3 = torch.as_tensor(word, device=block.device), tag
+    # a tensor made on the device, since copying an int to it waits for queued work
+    c2, c3 = (torch.full_like(block, word) if isinstance(word, int) else word), tag
     k0, k1 = key & _MASK, (key >> 32) & _MASK
     for round_idx in range(10):
         if round_idx:
@@ -150,6 +151,12 @@ def _child_streams(streams: torch.Tensor, count: int) -> torch.Tensor:
     low, high, _, _ = _philox(counter[:, None], copy_idx, _CHILD_TAG, key[:, None])
     keys = ((high << 32) | low).reshape(-1)
     return torch.stack((keys, torch.zeros_like(keys)), 1)
+
+
+def _repeats(keys: torch.Tensor) -> bool:
+    """Whether any stream key repeats (torch.unique drops bits of int64 on MPS)."""
+    ordered = keys.sort().values
+    return bool((ordered[1:] == ordered[:-1]).any())
 
 
 def _draw_streams(
@@ -414,7 +421,7 @@ class SimState:
         keys = torch.tensor([(val + 2**63) % 2**64 - 2**63 for val in seeds])
         parents = torch.stack((keys, torch.zeros_like(keys)), 1).to(self.device)
         streams = _child_streams(parents, count)
-        if len(torch.unique(streams[:, 0])) != self.n_systems:
+        if _repeats(streams[:, 0]):
             raise ValueError("Provide one distinct seed per system")
         self._rng_streams = streams
 
@@ -536,8 +543,7 @@ class SimState:
         n_systems = len(torch.unique_consecutive(self.system_idx))
         streams = self._rng_streams
         if streams is not None and (
-            streams.shape != (n_systems, 2)
-            or len(torch.unique(streams[:, 0])) < n_systems
+            streams.shape != (n_systems, 2) or _repeats(streams[:, 0])
         ):
             raise ValueError(
                 "Systems need distinct random streams, but copies of a seeded system "
