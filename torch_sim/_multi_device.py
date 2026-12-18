@@ -26,7 +26,7 @@ from torch_sim.autobatching import (
 from torch_sim.models.interface import ModelInterface
 from torch_sim.neighbors import torchsim_nl
 from torch_sim.recording._writer import _Recorder
-from torch_sim.state import SimState
+from torch_sim.state import DEFERRED, SimState
 from torch_sim.typing import ModelLike
 
 
@@ -269,6 +269,7 @@ def _warm_up_sample(
     systems = _systems_of_groups([group], batcher._group_offsets)  # noqa: SLF001
     # several devices need a loaded state, not a stream of them
     sample = typing.cast("SimState", batcher._batched)[systems]  # noqa: SLF001
+    sample._rng_streams = DEFERRED  # noqa: SLF001 (warm-up draws nothing, copies may not share)
     if 2 * costs[group] > limit:
         return sample, costs[group]
     return ts.concatenate_states([sample, sample]), 3 * costs[group]
