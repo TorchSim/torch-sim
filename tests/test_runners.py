@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn, assert_type
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -813,19 +814,24 @@ def read_trajectory_energies(
     return energies_and_steps
 
 
+@pytest.fixture
+def memory_probe(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Exercise automatic CUDA calibration on CPU runners too."""
+    probe = Mock(return_value=10_000.0)
+    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _: True)
+    monkeypatch.setattr(ts.autobatching, "estimate_max_memory_scaler", probe)
+    return probe
+
+
 def test_integrate_with_autobatcher(
     ar_supercell_sim_state: SimState,
     ar_fe_ar_states: list[SimState],
     lj_model: LennardJonesModel,
-    monkeypatch: pytest.MonkeyPatch,
+    memory_probe: Mock,
 ) -> None:
-    """integrate batches with a given autobatcher or, if True, an estimated limit."""
-    monkeypatch.setattr(
-        "torch_sim.autobatching.estimate_max_memory_scaler", lambda *_a, **_k: 10_000.0
-    )
+    """integrate only probes for automatic settings and preserves input order."""
     triple_state = ts.initialize_state(ar_fe_ar_states, lj_model.device, lj_model.dtype)
-    given = ts.Batching(max_atoms=260)
-    for autobatcher in (given, ts.Batching()):
+    for policy in (ts.Batching(max_atoms=260), ts.Batching()):
         final_states = ts.integrate(
             system=triple_state,
             model=lj_model,
@@ -833,8 +839,9 @@ def test_integrate_with_autobatcher(
             n_steps=10,
             temperature=300.0,
             timestep=0.001,
-            batching=autobatcher,
+            batching=policy,
         )
+        assert memory_probe.call_count == int(policy.max_atoms is None)
         assert_moved_in_order(final_states, ar_fe_ar_states)
 
     # Replicas in different batches get different noise, reproducibly for a seed
@@ -1074,23 +1081,20 @@ def test_optimize_reused_energy_buffer(
 def test_optimize_with_autobatcher(
     ar_fe_ar_states: list[SimState],
     lj_model: LennardJonesModel,
-    monkeypatch: pytest.MonkeyPatch,
+    memory_probe: Mock,
 ) -> None:
-    """optimize batches with a given autobatcher or, if True, an estimated limit."""
-    monkeypatch.setattr(
-        "torch_sim.autobatching.determine_max_batch_size", lambda *_a, **_k: 200
-    )
+    """optimize only probes for automatic settings and preserves input order."""
     triple_state = ts.initialize_state(ar_fe_ar_states, lj_model.device, lj_model.dtype)
-    given = ts.Batching(max_atoms=260)
-    for autobatcher in (given, ts.Batching()):
+    for policy in (ts.Batching(max_atoms=260), ts.Batching()):
         final_states = ts.optimize(
             system=triple_state,
             model=lj_model,
             optimizer=ts.Optimizer.fire,
             convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
-            batching=autobatcher,
+            batching=policy,
             cell_filter=ts.CellFilter.unit,
         )
+        assert memory_probe.call_count == int(policy.max_atoms is None)
         assert_moved_in_order(final_states, ar_fe_ar_states)
 
 

@@ -252,24 +252,9 @@ for sys_idx, filename in enumerate(filenames):
 """
 ## Autobatching
 
-The `integrate` function also supports autobatching, which automatically determines
-the maximum number of systems that can fit in memory and splits up the systems to make
-optimal use of the GPU. This abstracts away the complexity of managing memory when
-running more systems than can fit on the GPU.
-
-Ignore the following cell, it just exists so that the example runs on CPU.
+Pass `batching=ts.Batching()` to enable batching for a single model. CUDA estimates a batch size from memory and throughput probes. A single CPU model takes the whole input unless you supply a limit such as `ts.Batching(max_atoms=1024)`.
 """
 
-
-# %%
-# skip the GPU memory probe so the tutorial runs on CPU
-ts.autobatching.determine_max_batch_size = lambda *args, **kwargs: 10  # ty: ignore[invalid-assignment]
-
-
-# %% [markdown]
-"""
-Pass `batching=ts.Batching()` to estimate a batch size for a single model.
-"""
 
 # %% Run the simulation with autobatching
 final_state = ts.integrate(

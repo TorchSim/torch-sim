@@ -73,9 +73,11 @@ class Recording(Generic[State_contra]):  # noqa: UP046
     ) -> Generator[_Recorder[State_contra], None, None]:
         """Yield a callable accepting a batch and a shared or per-system step.
 
-        Every file is created (or truncated in mode "w") up front, but only the files
-        of the systems in the current batch stay open. With defer_creation,
-        mode "w" files are first created when their system is selected.
+        By default files are created or truncated up front. Only the current
+        batch's files stay open. With ``defer_creation=True`` in mode ``"w"``,
+        files are created or truncated on first selection. If initialization
+        fails, unselected files retain any previous contents and their
+        ``steps_at_open`` entries stay ``None``.
         """
         if self.filenames and n_systems is not None and n_systems != len(self.filenames):
             raise ValueError(f"Expected {n_systems} filenames, got {len(self.filenames)}")

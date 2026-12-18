@@ -564,7 +564,10 @@ def calculate_elastic_tensor(
         max_strain_normal: Maximum normal strain
         max_strain_shear: Maximum shear strain
         n_deform: Number of deformations
-        batching: Settings or fixed plan for the deformations.
+        batching: Pass ``Batching`` to plan after generating the deformations.
+            A fixed ``BatchPlan`` must cover all undeformed references first,
+            followed by each system's ``get_elementary_deformations`` in input
+            order. A plan for ``state`` alone omits the deformations.
         pbar: Show a progress bar. If True, displays default progress bar.
             If a dict, passed as kwargs to tqdm. Defaults to False.
 
