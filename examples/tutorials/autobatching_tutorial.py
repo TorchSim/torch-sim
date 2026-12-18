@@ -89,7 +89,7 @@ if probe_memory:
 """
 ## One policy for all runners
 
-When you supply replicas, TorchSim splits independent optimizer groups across devices automatically. With one model, pass `batching=ts.Batching()` to enable automatic batching. CUDA measures warmed throughput during the memory probe and targets the smallest tested size within 5% of the best observed rate. The estimate covers model forwards. Leave room for optimizer state, especially dense BFGS Hessians.
+When you supply replicas, TorchSim splits independent optimizer groups across devices automatically. With one model, pass `batching=ts.Batching()` to enable automatic batching. For equal-cost groups on multiple GPUs, CUDA first checks whether one padded batch per GPU fits. When searching for a batch size, it measures warmed throughput and targets the smallest tested size within 5% of the best observed rate. The estimate covers model forwards. Leave room for optimizer state, especially dense BFGS Hessians.
 
 An explicit limit skips probing. The same policy works for static prediction, MD and optimization. Use `max_atoms` for atom counts or `metric="n_edges", cutoff=6, limit=...` for a neighbor budget. A callable metric receives a state and returns one nonnegative cost per optimizer group.
 """

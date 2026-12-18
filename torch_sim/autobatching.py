@@ -226,6 +226,47 @@ def measure_model_memory_forward(state: SimState, model: ModelInterface) -> floa
         return torch.cuda.max_memory_allocated() / 1024**3
 
 
+def _forward_seconds(sample: SimState, model: ModelInterface) -> float:
+    """Time one warm CUDA forward including host overhead and outstanding kernels."""
+    with torch.cuda.device(model.device):
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        model(sample)
+        torch.cuda.synchronize()
+        return time.perf_counter() - start
+
+
+def _probe_fits(
+    state: SimState,
+    model: ModelInterface,
+    count: int,
+    timings: list[tuple[float, float]] | None,
+    *,
+    group_cost: float,
+    start_size: int,
+    oom_messages: Sequence[str],
+) -> bool:
+    """Check capacity and optionally time a warm forward without allocator cleanup."""
+    try:
+        sample = ts.concatenate_states([state] * count)
+        measure_model_memory_forward(sample, model)
+        if timings is not None and group_cost > 0:
+            cost = group_cost * count
+            timings.append((cost, cost / _forward_seconds(sample, model)))
+    except Exception as exc:
+        if not isinstance(exc, torch.cuda.OutOfMemoryError) and not any(
+            msg in str(exc) for msg in oom_messages
+        ):
+            raise
+        if count == start_size:
+            raise RuntimeError(
+                f"A batch of {count} system(s) with "
+                f"{state.n_atoms * count} atoms does not fit on the device."
+            ) from exc
+        return False
+    return True
+
+
 def determine_max_batch_size(
     state: SimState,
     model: ModelInterface,
@@ -236,6 +277,7 @@ def determine_max_batch_size(
     *,
     timings: list[tuple[float, float]] | None = None,
     group_cost: float = 1.0,
+    preferred_size: int | None = None,
 ) -> int:
     """Determine maximum batch size that fits in GPU memory.
 
@@ -247,6 +289,8 @@ def determine_max_batch_size(
     Args:
         timings: Collect (cost, cost per second) for warmed CUDA forwards.
         group_cost: Cost of one copy of the input group.
+        preferred_size: Try this many groups first when a single batch per
+            device could cover the input. If it fits, skip the throughput sweep.
         state (SimState): State to replicate for testing.
         model (ModelInterface): Model to test with.
         max_atoms (int): Upper limit on number of atoms to try (for safety).
@@ -285,57 +329,41 @@ def determine_max_batch_size(
         the alchemiops neighbor lists - are not starved by memory the probe left
         cached.
     """
-    if isinstance(oom_error_message, str):
-        oom_error_message = [oom_error_message]
-
-    # Create a geometric sequence of batch sizes
-    sizes = [start_size]
-    while (
-        next_size := max(round(sizes[-1] * scale_factor), sizes[-1] + 1)
-    ) * state.n_atoms <= max_atoms:
-        sizes.append(next_size)
-
-    def measure(count: int) -> None:
-        sample = ts.concatenate_states([state] * count)
-        measure_model_memory_forward(sample, model)
-        if timings is not None and group_cost > 0:
-            # Exclude allocator cleanup and the cold forward from the timing.
-            with torch.cuda.device(model.device):
-                torch.cuda.synchronize()
-                start = time.perf_counter()
-                model(sample)
-                torch.cuda.synchronize()
-                elapsed = time.perf_counter() - start
-            timings.append((group_cost * count, group_cost * count / elapsed))
-
+    fits = functools.partial(
+        _probe_fits,
+        state,
+        model,
+        group_cost=group_cost,
+        start_size=start_size,
+        oom_messages=[oom_error_message]
+        if isinstance(oom_error_message, str)
+        else oom_error_message,
+    )
     try:
-        for sys_idx, n_systems in enumerate(sizes):
-            try:
-                measure(n_systems)
-            except Exception as exc:
-                exc_str = str(exc)
-                # Check the OOM exception type or any of the OOM error messages
-                if isinstance(exc, torch.cuda.OutOfMemoryError) or any(
-                    msg in exc_str for msg in oom_error_message
-                ):
-                    if sys_idx == 0:
-                        raise RuntimeError(
-                            f"A batch of {n_systems} system(s) with "
-                            f"{state.n_atoms * n_systems} atoms does not fit "
-                            "on the device."
-                        ) from exc
-                    safe_size = sizes[max(0, sys_idx - 2)]
-                    logger.debug(
-                        "OOM at %d systems (%d atoms), returning safe batch size %d",
-                        n_systems,
-                        state.n_atoms * n_systems,
-                        safe_size,
-                    )
-                    return safe_size
-
-                # Not an OOM error - re-raise
-                raise
-
+        # A balanced run that fits in one pass needs no search for a larger bin.
+        if (
+            preferred_size is not None
+            and start_size < preferred_size
+            and preferred_size * state.n_atoms <= max_atoms
+        ):
+            if fits(preferred_size, None):
+                return preferred_size
+            max_atoms = (preferred_size - 1) * state.n_atoms
+        sizes = [start_size]
+        while (
+            next_size := max(round(sizes[-1] * scale_factor), sizes[-1] + 1)
+        ) * state.n_atoms <= max_atoms:
+            sizes.append(next_size)
+        for idx, size in enumerate(sizes):
+            if not fits(size, timings):
+                safe_size = sizes[max(0, idx - 2)]
+                logger.debug(
+                    "OOM at %d systems (%d atoms), returning safe batch size %d",
+                    size,
+                    state.n_atoms * size,
+                    safe_size,
+                )
+                return safe_size
         return sizes[-1]
     finally:
         # release the memory the probe left cached on every exit path (see Notes)
@@ -710,6 +738,10 @@ class Batching:
             model = probe_model(models)
             if _can_probe(model) and max(costs) > 0:
                 timings: list[tuple[float, float]] = []
+                preferred_size = None
+                if len(models) > 1 and min(costs) == max(costs):
+                    per_worker = math.ceil(len(costs) / len(models))
+                    preferred_size = math.ceil(per_worker / self.padding)
                 capacity = estimate_max_memory_scaler(
                     state,
                     model,
@@ -717,6 +749,7 @@ class Batching:
                     max_atoms=min(self.max_probe_atoms, state.n_atoms),
                     scale_factor=self.scale_factor,
                     timings=timings,
+                    preferred_size=preferred_size,
                 )
                 limit = max(capacity * self.padding, *costs)
                 eligible = [(size, rate) for size, rate in timings if size <= limit]

@@ -535,6 +535,41 @@ def test_determine_max_batch_size_recognises_oom_variants(
     assert max_size >= 1
 
 
+@pytest.mark.parametrize(
+    ("max_groups", "expected"), [(10, [9, 1, 2, 3, 5, 8]), (4, [1, 2, 3])]
+)
+def test_preferred_size_respects_probe_limit_and_oom(
+    si_sim_state: ts.SimState,
+    lj_model: LennardJonesModel,
+    monkeypatch: pytest.MonkeyPatch,
+    max_groups: int,
+    expected: list[int],
+) -> None:
+    """A failed balanced probe searches smaller sizes and honors the atom ceiling."""
+    attempts = []
+
+    def measure(state: ts.SimState, _model: Any) -> float:
+        attempts.append(state.n_atoms // si_sim_state.n_atoms)
+        if attempts[-1] >= 9:
+            raise torch.cuda.OutOfMemoryError
+        return 0.1
+
+    monkeypatch.setattr(ts.autobatching, "measure_model_memory_forward", measure)
+    monkeypatch.setattr(ts.autobatching, "_forward_seconds", lambda *_args: 0.5)
+    timings: list[tuple[float, float]] = []
+    size = determine_max_batch_size(
+        si_sim_state,
+        lj_model,
+        max_atoms=max_groups * si_sim_state.n_atoms,
+        preferred_size=9,
+        timings=timings,
+        group_cost=4,
+    )
+    assert attempts == expected
+    assert size == expected[-1]
+    assert timings == [(4 * count, 8 * count) for count in expected if count < 9]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 @pytest.mark.parametrize("probe_ooms", [True, False])
 def test_determine_max_batch_size_releases_cached_memory(

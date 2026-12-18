@@ -1066,6 +1066,25 @@ def test_use_all_workers_when_costs_vary(costs: list[int]) -> None:
     assert len(plan.batches) == 4
 
 
+@pytest.mark.parametrize(("workers", "probe_size"), [(2, 9), (4, 5)])
+def test_auto_probes_one_balanced_batch(
+    monkeypatch: pytest.MonkeyPatch, workers: int, probe_size: int
+) -> None:
+    """One padded probe suffices when equal groups fit in one pass per worker."""
+    probes: list[int] = []
+
+    def measure(state: SimState, _model: Any) -> float:
+        probes.append(state.n_groups)
+        return 0.1
+
+    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _: True)
+    monkeypatch.setattr(ts.autobatching, "measure_model_memory_forward", measure)
+    state = ar_state([(1, 1, 1)] * 16)
+    plan = ts.Batching().plan(state, make_replicas(workers))
+    assert probes == [probe_size]
+    assert [len(batch) for batch in plan.batches] == [16 // workers] * workers
+
+
 def test_probe_target_is_soft(monkeypatch: pytest.MonkeyPatch) -> None:
     """A throughput plateau can shrink batches without rejecting a larger group."""
     models = make_replicas(1)

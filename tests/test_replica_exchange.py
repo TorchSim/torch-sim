@@ -327,7 +327,8 @@ def test_einstein_ladders_sample_canonical_distributions() -> None:
     accepts = state.replica_exchange_accepts - accepts0
     rate = (accepts.view(n_ladders, -1).sum(0) / attempts.view(n_ladders, -1).sum(0))[:-1]
     gamma = torch.distributions.Gamma(1.5 * n_atoms, 1 / kT[0])
-    with torch.random.fork_rng():
+    # manual_seed affects every GPU, so restore all their streams afterward.
+    with torch.random.fork_rng(devices=range(torch.cuda.device_count())):
         torch.manual_seed(0)
         samples = gamma.sample((1_000_000,))
     beta = 1 / kT[0]
