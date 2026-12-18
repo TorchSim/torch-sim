@@ -25,6 +25,7 @@ in its solid basin. No indistinguishability, center-of-mass or finite-size
 corrections are applied.
 """
 
+import copy
 import math
 from dataclasses import dataclass
 from functools import partial
@@ -34,7 +35,13 @@ import torch
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.einstein import EinsteinModel, thermal_energy
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import SimState, concatenate_states, require_full_pbc
+from torch_sim.state import (
+    DEFERRED,
+    SimState,
+    _child_streams,
+    concatenate_states,
+    require_full_pbc,
+)
 from torch_sim.steered_md import (
     Schedule,
     _check_finite,
@@ -124,14 +131,13 @@ def _replicas(
             frequencies = omega.repeat(count)
         elif omega.shape not in {(), (1,)}:
             raise ValueError("frequencies must be scalar or one per site of one crystal")
-        streams = system._streams  # noqa: SLF001
+        streams = system._rng_streams  # noqa: SLF001
+        system = copy.copy(system)
+        system._rng_streams = DEFERRED  # noqa: SLF001
         system = concatenate_states([system] * count)
-        if streams:  # copies would share their system's stream
-            seeds = streams.child_seeds(count)
-            # reorder from system by system to copy by copy
-            system.seed_systems(
-                [seed for copy in range(count) for seed in seeds[copy::count]]
-            )
+        if streams is not None:  # copies need streams of their own, copy by copy
+            children = _child_streams(streams, count).view(-1, count, 2)
+            system._rng_streams = children.transpose(0, 1).reshape(-1, 2)  # noqa: SLF001
     return system, EinsteinModel(system, frequencies)
 
 

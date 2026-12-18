@@ -77,9 +77,9 @@ In practice, exact reproducibility also depends on hardware, driver/library vers
 
 By default each batch uses one `torch.Generator`. Changing batch membership or order changes the draws, and batches after the first receive new seeds on each call. A fixed `Batching.plan` preserves membership but does not store generator state.
 
-Call `state.seed_systems(42)` once before batching to make built-in MD draws follow each system through slicing, reordering and restarts. Alternatively, supply one distinct integer seed per system to assign stable identities before changing input order. The opt-in mode makes separate draws per system, including initial momenta, Langevin noise, velocity rescaling and replica exchange. Save the complete state to continue the streams. Assigning `state.rng` switches back to batch draws.
+Call `state.seed_systems(42)` once before batching to make built-in MD draws follow each system through slicing, reordering, restarts and device changes. Alternatively, supply one distinct integer seed per system to assign stable identities before changing input order. The opt-in mode gives each system a Philox4x32-10 stream, a key and a counter stored as integers on the state, for initial momenta, Langevin noise, velocity rescaling, replica exchange and Einstein crystal samples. A system then draws the same numbers in any batch and on any device, up to float32 rounding of a few ulp between devices. Each draw costs a fixed ~0.7 ms on CPU and Apple GPUs, regardless of the number of systems. Save the complete state to continue the streams. Assigning `state.rng` switches back to batch draws.
 
-Use the same device type for the entire run. Model reductions, hardware differences and user-defined callbacks can still change numerical results.
+Identical random numbers give identical trajectories only if the model's results don't depend on the batch. Model reductions, hardware differences and user-defined callbacks can still change numerical results. Monte Carlo swaps don't use these streams.
 
 ### Serialising state for reproducible restarts
 

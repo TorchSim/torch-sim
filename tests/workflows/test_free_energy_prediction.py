@@ -240,7 +240,7 @@ def test_replicas_of_seeded_crystal_draw_independently(crystal: ts.SimState) -> 
     assert torch.equal(first.positions, again.positions)
     displaced = (first.positions - batch.positions).reshape(3, -1)
     assert torch.cdist(displaced, displaced).fill_diagonal_(1).min() > 1e-3
-    assert batch._streams
+    assert batch._rng_streams is not None
     md = ts.integrate(
         batch,
         model,
@@ -253,12 +253,7 @@ def test_replicas_of_seeded_crystal_draw_independently(crystal: ts.SimState) -> 
     assert torch.cdist(momenta, momenta).fill_diagonal_(1).min() > 1e-3
     reference = crystal.clone()
     reference.seed_systems(7)
-    assert crystal._streams
-    assert reference._streams
-    for stream, expected in zip(
-        crystal._streams._generators, reference._streams._generators, strict=True
-    ):
-        assert torch.equal(stream.get_state(), expected.get_state())
+    assert torch.equal(crystal._rng_streams, reference._rng_streams)
 
 
 def test_resume_single_site_window(crystal: ts.SimState) -> None:

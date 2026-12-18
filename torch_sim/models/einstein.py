@@ -6,7 +6,7 @@ import torch
 
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import SimState
+from torch_sim.state import SimState, _draw_streams
 from torch_sim.transforms import _periodic_geometry, _wrap_displacements
 from torch_sim.units import BaseConstant, MetalUnits, UnitConversion
 
@@ -202,8 +202,8 @@ class EinsteinModel(ModelInterface):
         sample = SimState.from_state(state)
         widths, probability, axes = self._domain(thermal_energy(temperature))
         # Inverse CDF on the retained interval. Avoid erfinv(-1) on an exact zero draw.
-        if streams := sample._streams:  # noqa: SLF001
-            uniform = streams.draw(self.sites.shape, self.dtype, torch.rand)
+        if sample._rng_streams is not None:  # noqa: SLF001
+            uniform = _draw_streams(sample, self.sites.shape, uniform=True)
         else:
             uniform = torch.rand(
                 self.sites.shape,

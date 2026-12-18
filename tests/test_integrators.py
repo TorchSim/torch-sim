@@ -172,13 +172,19 @@ def test_ou_step_fluctuation_dissipation(friction: float) -> None:
 
 
 @pytest.mark.parametrize("dt_over_tau", [0.7, 50.0])
-def test_vrescale_kinetic_energy_statistics(dt_over_tau: float) -> None:
-    """A rescale moves each KE toward Gamma(N_f/2, kT) at its system's kT (Bussi A7)."""
+@pytest.mark.parametrize("seeded", [False, True])
+def test_vrescale_kinetic_energy_statistics(dt_over_tau: float, *, seeded: bool) -> None:
+    """A rescale moves each KE toward Gamma(N_f/2, kT) at its system's kT (Bussi A7),
+    also with per-system streams, which sum squared normals instead of a gamma draw.
+    """
     n_systems = 20_000  # of two atoms: N_f = 3 without the center-of-mass motion
     system_idx = torch.arange(n_systems).repeat_interleave(2)
     momenta = torch.randn(2 * n_systems, 3, dtype=DTYPE)
     state = _bare_md_state(NVTVRescaleState, system_idx, momenta)
-    state.rng = 0
+    if seeded:
+        state.seed_systems(0)
+    else:
+        state.rng = 0
     kT = torch.tensor([0.5, 2.0], dtype=DTYPE).repeat_interleave(n_systems // 2)
     old_kinetic = 1.5 * state.calc_kT()
     dt = torch.tensor(dt_over_tau, dtype=DTYPE)

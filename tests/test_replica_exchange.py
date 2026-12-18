@@ -190,7 +190,7 @@ def test_swap_moves_whole_configurations(
         "system_idx",
         "group_idx",
         "_rng",
-        "_streams",
+        "_rng_streams",
         "_model_output_keys",
     }  # global
     shared = {"atomic_numbers", "masses", "pbc"}  # equal along a ladder
@@ -668,44 +668,28 @@ def test_ladder_streams_stay_with_temperature_slots(
     source.group_idx = None
     source.seed_systems(91)
     ladder, temperatures = replica_ladder(source, [10.0, 20.0])
-    assert ladder._streams
-    seeds = [gen.initial_seed() for gen in ladder._streams.generators]
-    assert len({seed % 2**32 for seed in seeds}) == ladder.n_systems
+    keys = ladder._rng_streams[:, 0]
+    assert len(torch.unique(keys)) == ladder.n_systems
     init, step = parallel_tempering(ts.Integrator.nvt_langevin, exchange_interval=2)
     kT = temperatures * MetalUnits.temperature
     state = init(state=ladder, model=lj, kT=kT)
     state.replica_step[:2] = offset
     solo = state[2:]
-    reference = ts.nvt_langevin_step(state.clone(), lj, dt=0.001, kT=kT)
-    assert reference._streams
+    expected = ts.nvt_langevin_step(state.clone(), lj, dt=0.001, kT=kT)._rng_streams
     if offset == 1:  # Step 2 proposes the bottom pair. Step 4 has no odd pair.
-        torch.rand((), generator=reference._streams.generators[0], dtype=reference.dtype)
+        expected[0, 1] += 1
     for batch, target in ((state, kT), (solo, kT[2:])):
         step(state=batch, model=lj, dt=torch.tensor(0.001), kT=target)
-    assert state._streams
-    assert solo._streams
-    assert [gen.initial_seed() for gen in state._streams.generators] == seeds
-    for actual, expected in zip(
-        state._streams.generators, reference._streams.generators, strict=True
-    ):
-        assert torch.equal(actual.get_state(), expected.get_state())
-    for actual, expected in zip(
-        state._streams.generators[2:], solo._streams.generators, strict=True
-    ):
-        assert torch.equal(actual.get_state(), expected.get_state())
+    assert torch.equal(state._rng_streams, expected)
+    assert torch.equal(state._rng_streams[:, 0], keys)
+    assert torch.equal(state._rng_streams[2:], solo._rng_streams)
 
 
-def test_ladder_streams_follow_parents_through_seed_collision() -> None:
-    """Reordering parents preserves child streams even when CPU seed keys collide."""
+def test_ladder_streams_follow_parents() -> None:
+    """Reordering parents reorders the streams of their ladders with them."""
     source = _argon((1, 1, 1), (1, 1, 1))
-    # These two parents generate children with identical low 32 bits on CPU.
     source.seed_systems([55284, 22447])
-    reversed_source = source[[1, 0]]
-    ladder, _ = replica_ladder(source, [100, 200])
-    reversed_ladder, _ = replica_ladder(reversed_source, [100, 200])
-    assert ladder._streams
-    assert reversed_ladder._streams
-    seeds = [gen.initial_seed() for gen in ladder._streams.generators]
-    reordered = [gen.initial_seed() for gen in reversed_ladder._streams.generators]
-    assert len({seed % 2**32 for seed in seeds}) == 4
-    assert seeds == reordered[2:] + reordered[:2]
+    streams = replica_ladder(source, [100, 200])[0]._rng_streams
+    reordered = replica_ladder(source[[1, 0]], [100, 200])[0]._rng_streams
+    assert len(torch.unique(streams[:, 0])) == 4
+    assert torch.equal(streams, torch.cat([reordered[2:], reordered[:2]]))

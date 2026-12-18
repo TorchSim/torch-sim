@@ -63,7 +63,15 @@ from torch_sim.integrators import INTEGRATOR_REGISTRY, Integrator
 from torch_sim.integrators.md import MDState, _check_stress, _update_from_model
 from torch_sim.integrators.npt import NPTState
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import SimState, _declared_attrs, _take, concatenate_states
+from torch_sim.state import (
+    DEFERRED,
+    SimState,
+    _child_streams,
+    _declared_attrs,
+    _draw_streams,
+    _take,
+    concatenate_states,
+)
 from torch_sim.steered_md import _require_energy
 from torch_sim.typing import SystemExtras
 
@@ -164,7 +172,7 @@ def _swap_systems(state: SimState, partner: torch.Tensor, keep: frozenset[str]) 
     The exchange counters always stay with their replica.
     """
     atom_partner = _atom_partners(state, partner)
-    keep |= frozenset(_COUNTERS) | {"_streams"}
+    keep |= frozenset(_COUNTERS) | {"_rng_streams"}
     for scope, index in (("per-atom", atom_partner), ("per-system", partner)):
         for name, value in _declared_attrs(state, scope):
             if name not in keep:
@@ -216,18 +224,10 @@ def _exchange[T: MDState](
     if external_pressure is not None:
         beta_p = beta * external_pressure.expand(state.n_systems)
         log_ratio += (beta_p - beta_p.roll(-1)) * (state.volume - state.volume.roll(-1))
-    if streams := state._streams:  # noqa: SLF001
+    if state._rng_streams is not None:  # noqa: SLF001
         # Only the lower slot of each proposed pair draws. A neighboring
         # ladder on a different schedule must not advance this ladder's streams.
-        draws = [
-            torch.rand((), generator=gen, device=state.device, dtype=state.dtype)
-            for gen, propose in zip(streams.generators, lower.tolist(), strict=True)
-            if propose
-        ]
-        if not draws:
-            return state
-        uniform = torch.ones_like(lower, dtype=state.dtype)
-        uniform.masked_scatter_(lower, torch.stack(draws))
+        uniform = _draw_streams(state, (state.n_systems,), uniform=True, advance=lower)
     else:
         uniform = torch.rand(
             state.n_systems, generator=state.rng, device=state.device, dtype=state.dtype
@@ -392,10 +392,10 @@ def replica_ladder(
     state = SimState.from_state(state)
     for key in (WALKER, *_COUNTERS):
         state.system_extras.pop(key, None)
-    replicas = [system for system in state.split() for _ in temps]
-    ladder = concatenate_states(replicas)
-    if streams := state._streams:  # noqa: SLF001
-        ladder.seed_systems(streams.child_seeds(len(temps)))
+    streams, state._rng_streams = state._rng_streams, DEFERRED  # noqa: SLF001
+    ladder = concatenate_states([system for system in state.split() for _ in temps])
+    if streams is not None:  # copies need streams of their own
+        ladder._rng_streams = _child_streams(streams, len(temps))  # noqa: SLF001
     ladder.group_idx = torch.arange(
         state.n_systems, device=state.device
     ).repeat_interleave(len(temps))

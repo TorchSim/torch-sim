@@ -28,6 +28,7 @@ from torch_sim.integrators.md import (
     position_step,
     velocity_verlet_step,
 )
+from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState
 from torch_sim.typing import PerAtomArg
@@ -376,21 +377,26 @@ def _vrescale_update[T: MDState](
     KE_old = dof * state.calc_kT() / 2
     KE_new = dof * kT / 2
 
-    r1 = _randn_for_state(state, (state.n_systems,))
-    # Sample Gamma((dof - 1)/2, 1/2) via _standard_gamma so we can seed it
-    concentration = (dof - 1) / 2
-    if streams := state._streams:  # noqa: SLF001
-        r2 = (
-            torch.stack(
-                [
-                    torch._standard_gamma(value, generator=gen)  # noqa: SLF001
-                    for value, gen in zip(concentration, streams.generators, strict=True)
-                ]
-            )
-            * 2
-        )
+    if state._rng_streams is None:  # noqa: SLF001
+        r1 = _randn_for_state(state, (state.n_systems,))
+        # Sample Gamma((dof - 1)/2, 1/2) via _standard_gamma so we can seed it
+        r2 = torch._standard_gamma((dof - 1) / 2, generator=state.rng) * 2  # noqa: SLF001
     else:
-        r2 = torch._standard_gamma(concentration, generator=state.rng) * 2  # noqa: SLF001
+        # Value 0 of each system's 3 N normals is r1, and the squares of values 1 to
+        # dof - 1 sum to r2 ~ chi-square(dof - 1), as dof <= 3 N
+        noise = _randn_for_state(state, state.momenta.shape)
+        counts = state.n_atoms_per_system
+        first_atom = counts.cumsum(0) - counts
+        local = (
+            torch.arange(state.n_atoms, device=state.device)
+            - first_atom[state.system_idx]
+        )
+        value_idx = 3 * local[:, None] + torch.arange(3, device=state.device)
+        used = (value_idx >= 1) & (value_idx < dof[state.system_idx, None])
+        r1 = noise[first_atom, 0]
+        r2 = _sum_per_system(
+            torch.where(used, noise.square(), 0).sum(1), state.system_idx, state.n_systems
+        )
 
     c1 = torch.exp(-dt / tau)
     c2 = (1 - c1) * KE_new / KE_old / dof

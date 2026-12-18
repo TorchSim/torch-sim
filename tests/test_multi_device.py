@@ -27,7 +27,7 @@ from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.neighbors import torch_nl_linked_cell, torchsim_nl
 from torch_sim.recording import every, frames, in_memory, per_system, to_file
 from torch_sim.recording import quantities as qty
-from torch_sim.state import SimState
+from torch_sim.state import SimState, _draw_streams
 from torch_sim.trajectory import TorchSimTrajectory
 
 
@@ -864,14 +864,11 @@ def test_moved_state_continues_random_stream() -> None:
     drawn = torch.randn(4, generator=moved.rng, device=moved.device)
     assert torch.equal(drawn.cpu(), expected.cpu())
     state.seed_systems(27)
-    assert state._streams
-    state._streams.draw((4, 3), state.dtype)
+    _draw_streams(state, state.positions.shape)
     moved = state.to(torch.device("cuda", 1))
-    assert moved._streams
-    assert moved._streams.generators[0].device == moved.device
     assert torch.equal(
-        moved._streams.draw((4, 3), moved.dtype).cpu(),
-        state._streams.draw((4, 3), state.dtype).cpu(),
+        _draw_streams(moved, moved.positions.shape).cpu(),
+        _draw_streams(state, state.positions.shape).cpu(),
     )
 
 
@@ -1064,12 +1061,7 @@ def test_system_streams_survive_repacking(
     result = ts.integrate(
         resumed, models, n_steps=2, batching=ts.Batching(max_atoms=16), **settings
     )
-    assert reference._streams
-    assert result._streams
-    for expected, actual in zip(
-        reference._streams.generators, result._streams.generators, strict=True
-    ):
-        assert torch.equal(expected.get_state(), actual.get_state())
+    assert torch.equal(reference._rng_streams, result._rng_streams)
     # Double precision small-system reductions can change order across batch shapes.
     for attr in ("positions", "momenta", "cell", "energy", "forces"):
         torch.testing.assert_close(

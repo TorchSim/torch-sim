@@ -27,6 +27,7 @@ import heapq
 import logging
 import math
 import operator
+import random
 import threading
 import time
 from bisect import bisect_left
@@ -49,7 +50,6 @@ from torch_sim.state import (
     _slice_system_range,
     _snapshot_predictions,
     _split_constraints,
-    _SystemStreams,
     detach_state_graph,
 )
 from torch_sim.transforms import complete_cell
@@ -1151,17 +1151,18 @@ class BinningAutoBatcher[T: SimState]:
         # Per-system streams own their draws. Looking up an unused default
         # generator would consume a seed from the global generator.
         self._bin_seeds: list[int] = []
-        if len(self.index_bins) > 1 and batched._streams is None:  # noqa: SLF001
+        if len(self.index_bins) > 1 and batched._rng_streams is None:  # noqa: SLF001
             parent = batched.rng
-            seeds = torch.randint(
-                2**62,
-                (len(self.index_bins) - 1,),
-                generator=parent.clone_state(),
-                device=batched.device,
-            ).tolist()
-            self._bin_seeds = _SystemStreams.unique_seeds(
-                seeds, reserved=parent.initial_seed()
+            draw = torch.randint(
+                2**62, (1,), generator=parent.clone_state(), device=batched.device
             )
+            # CPU generators keep the low 32 bits of a seed, so draw distinct 32-bit
+            # seeds that also differ from the parent's
+            reserved = parent.initial_seed() % 2**32
+            sample = random.Random(int(draw)).sample(  # noqa: S311
+                range(2**32 - 1), len(self.index_bins) - 1
+            )
+            self._bin_seeds = [seed + (seed >= reserved) for seed in sample]
         self.current_state_bin = 0
 
         logger.info(

@@ -9,7 +9,7 @@ from torch_sim._duecredit import dcite
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.quantities import calc_kinetic_energy, calc_kT
-from torch_sim.state import DEFERRED, SimState, _SystemStreams
+from torch_sim.state import DEFERRED, SimState, _draw_streams
 from torch_sim.typing import PER_SYSTEM, ScopeAnnotation, SystemExtras
 from torch_sim.units import MetalUnits, UnitAnnotation
 
@@ -108,7 +108,7 @@ def initialize_momenta(
     masses: torch.Tensor,
     system_idx: torch.Tensor,
     kT: torch.Tensor,
-    generator: torch.Generator | _SystemStreams | None = None,
+    generator: torch.Generator | None = None,
     remove_com: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Initialize particle momenta based on temperature.
@@ -132,17 +132,12 @@ def initialize_momenta(
     """
     if kT.ndim > 0:
         kT = kT[system_idx]
-    noise = (
-        generator.draw(positions.shape, positions.dtype)
-        if isinstance(generator, _SystemStreams)
-        else torch.randn(
-            positions.shape,
-            device=positions.device,
-            dtype=positions.dtype,
-            generator=generator,
-        )
-    )
-    momenta = noise * torch.sqrt(masses * kT).unsqueeze(-1)
+    momenta = torch.randn(
+        positions.shape,
+        device=positions.device,
+        dtype=positions.dtype,
+        generator=generator,
+    ) * torch.sqrt(masses * kT).unsqueeze(-1)
 
     if remove_com is None:
         remove_com = torch.bincount(system_idx) > 1
@@ -184,16 +179,10 @@ def sample_momenta(
     if momenta is None:
         momenta = getattr(state, "momenta", None)
     if momenta is None:
-        momenta = initialize_momenta(
-            state.positions,
-            state.masses,
-            state.system_idx,
-            kT,
-            state._streams or state.rng,  # noqa: SLF001
-            remove_com,
-        )
-    else:
-        momenta = remove_com_momentum(momenta, state.masses, state.system_idx, remove_com)
+        atom_kT = kT[state.system_idx] if kT.ndim else kT
+        noise = _randn_for_state(state, state.positions.shape)
+        momenta = noise * torch.sqrt(state.masses * atom_kT).unsqueeze(-1)
+    momenta = remove_com_momentum(momenta, state.masses, state.system_idx, remove_com)
     for constraint in state.constraints:
         constraint.adjust_momenta(state, momenta)
     return momenta
@@ -222,8 +211,8 @@ def _randn_for_state(
     state: SimState, shape: torch.Size | tuple[int, ...]
 ) -> torch.Tensor:
     """Sample standard normal noise on the state's device/dtype using state RNG."""
-    if streams := state._streams:  # noqa: SLF001
-        return streams.draw(shape, state.dtype)
+    if state._rng_streams is not None:  # noqa: SLF001
+        return _draw_streams(state, tuple(shape))
     return torch.randn(shape, device=state.device, dtype=state.dtype, generator=state.rng)
 
 
