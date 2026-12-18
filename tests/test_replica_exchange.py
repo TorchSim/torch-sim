@@ -186,7 +186,13 @@ def test_swap_moves_whole_configurations(
     )
     # every attribute of the state is classified, so a new one has to be placed here
     # or in replica_fields (mirroring _REPLICA_FIELDS) before swaps carry it along
-    index_fields = {"system_idx", "group_idx", "_rng", "_model_output_keys"}  # global
+    index_fields = {
+        "system_idx",
+        "group_idx",
+        "_rng",
+        "_streams",
+        "_model_output_keys",
+    }  # global
     shared = {"atomic_numbers", "masses", "pbc"}  # equal along a ladder
     configuration = {"positions", "momenta", "forces", "cell", "energy", "_model_stress"}
     configuration |= {"stress"} if hasattr(state, "stress") else set()
@@ -450,9 +456,7 @@ def test_demuxed_walkers_move_continuously(lj: LennardJonesModel) -> None:
 def test_autobatched_ladders_stay_together(lj: LennardJonesModel) -> None:
     """Autobatching runs each ladder in one batch and restores the input order."""
     ladder, temps = _rattled_ladders([10.0, 20.0], ((1, 1, 1), (1, 1, 2), (1, 1, 1)))
-    batcher = ts.BinningAutoBatcher(
-        model=lj, memory_scales_with="n_atoms", max_memory_scaler=16
-    )
+    batcher = ts.Batching(max_atoms=16).plan(ladder, lj)
     state = ts.integrate(
         ladder,
         lj,
@@ -460,9 +464,9 @@ def test_autobatched_ladders_stay_together(lj: LennardJonesModel) -> None:
         temperature=temps,
         timestep=0.002,
         n_steps=8,
-        autobatcher=batcher,
+        batching=batcher,
     )
-    assert sorted(map(sorted, batcher.index_bins)) == [[0, 2], [1]]
+    assert sorted(map(sorted, batcher.batches)) == [[0, 2], [1]]
     assert torch.equal(state.atomic_numbers, ladder.atomic_numbers)
     assert torch.equal(state.n_atoms_per_system, ladder.n_atoms_per_system)
     assert torch.equal(state.group_idx, ladder.group_idx)
@@ -652,3 +656,28 @@ def test_replica_ladder_layout() -> None:
         replica_ladder(state, [20.0, 10.0])
     _, level = replica_ladder(state, [10.0, 10.0])  # for pressure ladders
     assert level.tolist() == [10.0] * 4
+
+
+def test_ladder_streams_stay_with_temperature_slots(lj: LennardJonesModel) -> None:
+    """An exchange due on one ladder leaves other ladders' streams independent."""
+    source = _rattled_ladders([10.0, 20.0])[0][:2]
+    source.group_idx = None
+    source.seed_systems(91)
+    ladder, temperatures = replica_ladder(source, [10.0, 20.0])
+    assert ladder._streams
+    seeds = [gen.initial_seed() for gen in ladder._streams.generators]
+    assert len(set(seeds)) == ladder.n_systems
+    init, step = parallel_tempering(ts.Integrator.nvt_langevin, exchange_interval=2)
+    kT = temperatures * MetalUnits.temperature
+    state = init(state=ladder, model=lj, kT=kT)
+    state.replica_step[:2] = 1
+    solo = state[2:]
+    for batch, target in ((state, kT), (solo, kT[2:])):
+        step(state=batch, model=lj, dt=torch.tensor(0.001), kT=target)
+    assert state._streams
+    assert solo._streams
+    assert [gen.initial_seed() for gen in state._streams.generators] == seeds
+    for actual, expected in zip(
+        state._streams.generators[2:], solo._streams.generators, strict=True
+    ):
+        assert torch.equal(actual.get_state(), expected.get_state())

@@ -549,18 +549,16 @@ def test_bias_requires_original_batch(
     )
     # Dataclass models can be unhashable. The guard must not traverse modules().
     monkeypatch.setattr(type(model), "__hash__", None)
-    batcher = ts.BinningAutoBatcher(
-        model, memory_scales_with="n_atoms", max_memory_scaler=25
-    )
+    batcher = ts.Batching(max_atoms=25)
     batch = _states("H2O", "CH3CH2OH")
     with pytest.raises(ValueError, match="autobatch"):
-        _nvt(batch, model, n_steps=0, autobatcher=batcher)
-    for state, autobatch in ((batch, False), (_states("H2O"), True)):
+        _nvt(batch, model, n_steps=0, batching=batcher)
+    for state, autobatch in ((batch, None), (_states("H2O"), ts.Batching())):
         with pytest.raises(ValueError, match="original system order"):
             ts.optimize(
                 state,
                 model,
                 optimizer=ts.Optimizer.fire,
                 max_steps=0,
-                autobatcher=autobatch,
+                batching=autobatch,
             )

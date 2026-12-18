@@ -947,6 +947,7 @@ def test_binning_restore_original_order_with_multi_system_groups(
 @pytest.fixture
 def probed_n_atoms(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Record the number of atoms of each system whose batch size is probed."""
+    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _model: True)
     probed: list[int] = []
 
     def recording_probe(state: ts.SimState, *_args: Any, **_kwargs: Any) -> int:
@@ -1026,7 +1027,7 @@ def test_optimize_reuses_the_memory_estimate_of_the_init(
         model=lj_model,
         optimizer=ts.Optimizer.fire,
         max_steps=5,
-        autobatcher=True,
+        batching=ts.Batching(),
     )
 
     assert probed_n_atoms == expected
@@ -1038,6 +1039,7 @@ def test_optimize_estimates_the_init_with_the_settings_of_the_autobatcher(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The limit estimated for the init uses the autobatcher's cutoff and growth."""
+    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _model: True)
     scale_factors: list[float] = []
 
     def recording_probe(*_args: Any, scale_factor: float, **_kwargs: Any) -> int:
@@ -1047,23 +1049,27 @@ def test_optimize_estimates_the_init_with_the_settings_of_the_autobatcher(
     monkeypatch.setattr(ts.autobatching, "determine_max_batch_size", recording_probe)
     # First neighbors only (3.7 A), where the default of 6.0 also counts the second
     cutoff = 4.0
-    autobatcher = InFlightAutoBatcher(
-        model=lj_model,
-        memory_scales_with="n_edges",
-        cutoff=cutoff,
-        memory_scaling_factor=2.0,
-    )
+    policy = ts.Batching(metric="n_edges", cutoff=cutoff, scale_factor=2.0, padding=1)
+    measured = []
+    original = ts.Batching._budget
+
+    def capture(policy: ts.Batching, state: ts.SimState, models: list) -> Any:
+        budget = original(policy, state, models)
+        measured.append(budget.limits[0])
+        return budget
+
+    monkeypatch.setattr(ts.Batching, "_budget", capture)
 
     ts.optimize(
         system=ar_supercell_sim_state,
         model=lj_model,
         optimizer=ts.Optimizer.fire,
         max_steps=5,
-        autobatcher=autobatcher,
+        batching=policy,
     )
 
     metrics = calculate_memory_scalers(ar_supercell_sim_state, "n_edges", cutoff)
-    assert autobatcher.max_memory_scaler == pytest.approx(200 * metrics[0])
+    assert measured == [pytest.approx(200 * metrics[0])]
     assert scale_factors == [2.0]
 
 
@@ -1304,10 +1310,10 @@ def test_in_flight_auto_batcher_replicas_admit_one_at_a_time(
     meet = threading.Barrier(2, timeout=0.1)
     check_fits = InFlightAutoBatcher._check_fits
 
-    def check_fits_together(self: InFlightAutoBatcher, scaler: float) -> None:
+    def check_fits_together(self: InFlightAutoBatcher, scaler: float) -> float:
         with contextlib.suppress(threading.BrokenBarrierError):
             meet.wait()
-        check_fits(self, scaler)
+        return check_fits(self, scaler)
 
     monkeypatch.setattr(InFlightAutoBatcher, "_check_fits", check_fits_together)
 
@@ -1324,3 +1330,14 @@ def test_in_flight_auto_batcher_replicas_admit_one_at_a_time(
         list(pool.map(retire_all, (batcher, replica)))
     assert sorted(batcher.current_idx + replica.current_idx) == [4, 5, 6, 7]
     assert batcher.iteration_count == [1] * 4 + [0] * 4
+
+
+@pytest.mark.parametrize(
+    ("weight", "cap"), [(0.0, 0.0), (0.1, 0.3), (2.0, 13.0), (8.0, 8.0)]
+)
+def test_uniform_packing_preserves_order(weight: float, cap: float) -> None:
+    """Equal weights retain input order and repeated-addition boundaries."""
+    items = dict.fromkeys(reversed(range(31)), weight)
+    actual = to_constant_volume_bins(items, cap)
+    expected = to_constant_volume_bins(list(items.items()), cap, weight_pos=1)
+    assert [list(batch.items()) for batch in actual] == expected

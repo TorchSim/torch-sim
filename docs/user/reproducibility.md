@@ -75,9 +75,11 @@ In practice, exact reproducibility also depends on hardware, driver/library vers
 
 ### Batching and reproducibility
 
-Because TorchSim runs batched simulations, all systems in a batch share a single `torch.Generator`. Random numbers are drawn in a fixed order each step, so **identical batch composition** is required for exact reproducibility. Changing which systems are in a batch (or their order) will consume random numbers differently and cause trajectories to diverge.
+By default each batch uses one `torch.Generator`. Changing batch membership or order changes the draws, and batches after the first receive new seeds on each call. A fixed `Batching.plan` preserves membership but does not store generator state.
 
-A `BinningAutoBatcher` gives each batch after the first its own seed drawn from the state's generator, so replicas in different batches get independent noise.
+Call `state.seed_systems(42)` once before batching to make built-in MD draws follow each system through slicing, reordering and restarts. Alternatively, supply one distinct integer seed per system to assign stable identities before changing input order. The opt-in mode makes separate draws per system, including initial momenta, Langevin noise, velocity rescaling and replica exchange. Save the complete state to continue the streams. Assigning `state.rng` switches back to batch draws.
+
+Use the same device type for the entire run. Model reductions, hardware differences and user-defined callbacks can still change numerical results.
 
 ### Serialising state for reproducible restarts
 
@@ -93,9 +95,9 @@ restored = torch.load("checkpoint.pt", weights_only=False)
 
 This captures positions, momenta, forces, energy, cell, thermostat variables and the `torch.Generator` in a single file.
 
-`ts.integrate` continues the run of a state returned by the same integrator without initializing it again: positions, momenta, the generator, Nosé-Hoover chains, barostat variables and init settings such as `tau_p` carry over, so two calls of n steps end bit-identically where one call of 2n steps does. `temperature`, `timestep` and step settings such as `external_pressure` come from the new call, while init settings raise; change a stored one by writing it where the state keeps it (e.g. `state.tau_p` or `state.chain.tau`), in internal units. Defaults derived from the timestep, such as `tau_p`, keep the first call's timestep. With an autobatcher, batches after the first get new seeds on each call, so a stochastic integrator continues with different noise.
+`ts.integrate` continues the run of a state returned by the same integrator without initializing it again: positions, momenta, the generator, Nosé-Hoover chains, barostat variables and init settings such as `tau_p` carry over, so two calls of n steps end bit-identically where one call of 2n steps does. `temperature`, `timestep` and step settings such as `external_pressure` come from the new call, while init settings raise; change a stored one by writing it where the state keeps it (e.g. `state.tau_p` or `state.chain.tau`), in internal units. Defaults derived from the timestep, such as `tau_p`, keep the first call's timestep. With batching, use `seed_systems` for a stochastic restart.
 
-> **Pickle caveat**: The pickled state requires `weights_only=False` and may not unpickle across PyTorch or TorchSim versions. For portable checkpoints, save the tensors normally and extract the RNG state as a plain `uint8` tensor via `get_state()` — this loads with `weights_only=True` and is version-safe:
+> **Pickle caveat**: The pickled state requires `weights_only=False` and may not unpickle across PyTorch or TorchSim versions. For the default batch generator only, save the RNG state as a plain `uint8` tensor. The example below omits per-system streams. Save the complete state when using `seed_systems`.
 
 ```python
 # save RNG state as a plain uint8 tensor (no pickle needed)

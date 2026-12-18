@@ -38,7 +38,7 @@ def test_einstein_oscillators(
     monkeypatch.setattr(EinsteinModel, "__hash__", None)
     with pytest.raises(ValueError, match="original system order"):
         ts.optimize(
-            state, model, optimizer=ts.Optimizer.fire, max_steps=0, autobatcher=True
+            state, model, optimizer=ts.Optimizer.fire, max_steps=0, batching=ts.Batching()
         )
     if batched:
         with pytest.raises(ValueError, match="original system order"):
@@ -49,7 +49,7 @@ def test_einstein_oscillators(
                 n_steps=1,
                 timestep=0.001,
                 temperature=300,
-                autobatcher=True,
+                batching=ts.Batching(),
             )
     assert model.device == state.device
     assert model.dtype == state.dtype

@@ -16,7 +16,6 @@ from ase.build.bulk import bulk
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
-from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
 from torch_sim.constraints import FixAtoms
 from torch_sim.integrators.md import MDState, NoseHooverChain, PerSystemStressArg, TimeArg
 from torch_sim.integrators.npt import NPTLangevinState, _check_system_shape
@@ -219,20 +218,16 @@ def test_integrate_double_nvt_multiple_temperatures(
         n_steps=n_steps,
         timestep=0.001,  # ps
     )
-    batcher = ts.autobatching.BinningAutoBatcher(
-        model=lj_model,
-        memory_scales_with="n_atoms",
-        max_memory_scaler=ar_double_sim_state[0].n_atoms,
-    )
+    batcher = ts.Batching(max_atoms=ar_double_sim_state[0].n_atoms)
     integrate(temperature=[100.0, 200.0])  # K
-    integrate(temperature=[100.0, 200.0], autobatcher=batcher)
+    integrate(temperature=[100.0, 200.0], batching=batcher)
     temperatures = torch.tensor([100.0, 200.0])[None, :].repeat(n_steps, 1)
-    integrate(temperature=temperatures, autobatcher=batcher)
+    integrate(temperature=temperatures, batching=batcher)
     # (n_systems, n_steps) is the wrong way around
     with pytest.raises(ValueError, match="first dimension must be n_steps"):
-        integrate(temperature=temperatures.T, autobatcher=batcher)
+        integrate(temperature=temperatures.T, batching=batcher)
     with pytest.raises(ValueError, match="second dimension"):
-        integrate(temperature=torch.ones(n_steps, 3), autobatcher=batcher)
+        integrate(temperature=torch.ones(n_steps, 3), batching=batcher)
     # even without steps, the state is initialized at a temperature
     with pytest.raises(ValueError, match="Temperature must not be empty"):
         integrate(temperature=temperatures[:0], n_steps=0)
@@ -249,14 +244,12 @@ def test_integrate_double_nvt_multiple_temperatures(
     temps = torch.tensor([100.0, 200.0], dtype=DTYPE, device=DEVICE)
     schedule = torch.tensor([[100.0, 200.0], [300.0, 400.0]], dtype=DTYPE, device=DEVICE)
     n_ar, n_si = mixed_double_sim_state.n_atoms_per_system.tolist()
-    one_per_batch = BinningAutoBatcher(
-        model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=n_ar
-    )
+    one_per_batch = ts.Batching(max_atoms=n_ar)
     per_system = [(n_ar + n_si, [100.0, 200.0])] * 2
     for temperature, autobatcher, expected in (
-        (temps, False, per_system),
-        (temps.expand(2, 2), False, per_system),
-        (schedule, False, [(n_ar + n_si, row) for row in schedule.tolist()]),
+        (temps, None, per_system),
+        (temps.expand(2, 2), None, per_system),
+        (schedule, None, [(n_ar + n_si, row) for row in schedule.tolist()]),
         (
             schedule[:, :1],
             one_per_batch,
@@ -282,7 +275,7 @@ def test_integrate_double_nvt_multiple_temperatures(
                 n_steps=2,
                 temperature=temperature,
                 timestep=0.001,
-                autobatcher=autobatcher,
+                batching=autobatcher,
             )
         assert step_kTs == expected
 
@@ -349,11 +342,7 @@ def test_integrate_continues_its_own_state(
 ) -> None:
     """Two integrate calls end where one call with all their steps does."""
 
-    one_system_per_batch = BinningAutoBatcher(
-        lj_model,
-        memory_scales_with="n_atoms",
-        max_memory_scaler=ar_double_sim_state.n_atoms / 2,
-    )
+    one_system_per_batch = ts.Batching(max_atoms=ar_double_sim_state.n_atoms // 2)
 
     step_kwargs: dict[str, Any] = (
         {"external_pressure": 0.0} if integrator.startswith("npt") else {}
@@ -372,7 +361,7 @@ def test_integrate_continues_its_own_state(
                 n_steps=n_steps,
                 temperature=temperature,
                 timestep=0.002,
-                autobatcher=one_system_per_batch if autobatched else False,
+                batching=one_system_per_batch if autobatched else None,
                 **step_kwargs,
             )
         return state
@@ -533,9 +522,7 @@ def test_integrate_per_system_kwargs_follow_their_systems(
         return step_fn(state, model, **kwargs)
 
     init_kwargs: dict[str, Any] = {"tau_p": tau_p} if "crescale" in integrator else {}
-    batcher = BinningAutoBatcher(
-        lj_model, memory_scales_with="n_atoms", max_memory_scaler=max_memory_scaler
-    )
+    batcher = ts.Batching(metric="n_atoms", limit=max_memory_scaler)
     final = ts.integrate(
         state,
         lj_model,
@@ -543,7 +530,7 @@ def test_integrate_per_system_kwargs_follow_their_systems(
         n_steps=1,
         temperature=80,
         timestep=0.002,
-        autobatcher=batcher,
+        batching=batcher,
         external_pressure=pressure,
         **init_kwargs,
     )
@@ -660,10 +647,8 @@ def test_integrate_atom_inputs_follow_reordered_systems(
     if integrator == ts.Integrator.npt_nose_hoover:
         kwargs["external_pressure"] = 0.0
     expected = ts.integrate(state, model, **kwargs)
-    batcher = BinningAutoBatcher(
-        model, memory_scales_with="n_atoms", max_memory_scaler=max_memory_scaler
-    )
-    actual = ts.integrate(state, model, **kwargs, autobatcher=batcher)
+    batcher = ts.Batching(metric="n_atoms", limit=max_memory_scaler)
+    actual = ts.integrate(state, model, **kwargs, batching=batcher)
     assert torch.equal(actual.atomic_numbers, numbers)
     assert torch.equal(actual.momenta, expected.momenta)
     assert torch.equal(actual.energy, model(actual)["energy"])
@@ -764,11 +749,7 @@ def test_invalid_integrator_settings(
             n_steps=2,
             temperature=settings.pop("temperature", 80),
             **settings,
-            autobatcher=BinningAutoBatcher(
-                lj_model, memory_scales_with="n_atoms", max_memory_scaler=10000
-            )
-            if autobatcher
-            else False,
+            batching=ts.Batching(max_atoms=10000) if autobatcher else None,
             trajectory=to_file([filename, tmp_path / "other.h5"], frames(every=1)),
         )
     assert filename.read_bytes() == b"earlier run"
@@ -843,10 +824,8 @@ def test_integrate_with_autobatcher(
         "torch_sim.autobatching.estimate_max_memory_scaler", lambda *_a, **_k: 10_000.0
     )
     triple_state = ts.initialize_state(ar_fe_ar_states, lj_model.device, lj_model.dtype)
-    given = BinningAutoBatcher(
-        model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=260
-    )
-    for autobatcher in (given, True):
+    given = ts.Batching(max_atoms=260)
+    for autobatcher in (given, ts.Batching()):
         final_states = ts.integrate(
             system=triple_state,
             model=lj_model,
@@ -854,7 +833,7 @@ def test_integrate_with_autobatcher(
             n_steps=10,
             temperature=300.0,
             timestep=0.001,
-            autobatcher=autobatcher,
+            batching=autobatcher,
         )
         assert_moved_in_order(final_states, ar_fe_ar_states)
 
@@ -863,9 +842,7 @@ def test_integrate_with_autobatcher(
         [ar_supercell_sim_state] * 2, lj_model.device, lj_model.dtype
     )
     replicas.rng = 7
-    one_per_batch = BinningAutoBatcher(
-        model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=40
-    )
+    one_per_batch = ts.Batching(max_atoms=40)
     runs = [
         ts.integrate(
             system=replicas.clone(),
@@ -874,7 +851,7 @@ def test_integrate_with_autobatcher(
             n_steps=5,
             temperature=300.0,
             timestep=0.001,
-            autobatcher=one_per_batch,
+            batching=one_per_batch,
         ).positions
         for _ in range(2)
     ]
@@ -894,11 +871,7 @@ def test_integrate_with_autobatcher_and_reporting(
     triple_state = ts.initialize_state(ar_fe_ar_states, lj_model.device, lj_model.dtype)
     if group_idx is not None:
         triple_state.group_idx = torch.tensor(group_idx, device=triple_state.device)
-    autobatcher = BinningAutoBatcher(
-        model=lj_model,
-        memory_scales_with="n_atoms",
-        max_memory_scaler=300,
-    )
+    autobatcher = ts.Batching(max_atoms=300)
     trajectory_files = [
         tmp_path / f"nvt_{sys_idx}.h5md" for sys_idx in range(triple_state.n_systems)
     ]
@@ -911,7 +884,7 @@ def test_integrate_with_autobatcher_and_reporting(
         temperature=300.0,
         timestep=0.001,
         trajectory=plan,
-        autobatcher=autobatcher,
+        batching=autobatcher,
     )
 
     assert_moved_in_order(final_states, ar_fe_ar_states)
@@ -1108,16 +1081,14 @@ def test_optimize_with_autobatcher(
         "torch_sim.autobatching.determine_max_batch_size", lambda *_a, **_k: 200
     )
     triple_state = ts.initialize_state(ar_fe_ar_states, lj_model.device, lj_model.dtype)
-    given = InFlightAutoBatcher(
-        model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=260
-    )
-    for autobatcher in (given, True):
+    given = ts.Batching(max_atoms=260)
+    for autobatcher in (given, ts.Batching()):
         final_states = ts.optimize(
             system=triple_state,
             model=lj_model,
             optimizer=ts.Optimizer.fire,
             convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
-            autobatcher=autobatcher,
+            batching=autobatcher,
             cell_filter=ts.CellFilter.unit,
         )
         assert_moved_in_order(final_states, ar_fe_ar_states)
@@ -1136,9 +1107,7 @@ def test_optimize_with_autobatcher_and_reporting(
     if group_idx is not None:
         triple_state.group_idx = torch.tensor(group_idx, device=triple_state.device)
 
-    autobatcher = InFlightAutoBatcher(
-        model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=300
-    )
+    autobatcher = ts.Batching(max_atoms=300)
     trajectory_files = [
         tmp_path / f"opt_{sys_idx}.h5md" for sys_idx in range(triple_state.n_systems)
     ]
@@ -1152,9 +1121,7 @@ def test_optimize_with_autobatcher_and_reporting(
         convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
         cell_filter=ts.CellFilter.unit,
     )
-    final_states = optimize(
-        triple_state.clone(), trajectory=plan, autobatcher=autobatcher
-    )
+    final_states = optimize(triple_state.clone(), trajectory=plan, batching=autobatcher)
 
     assert_moved_in_order(final_states, ar_fe_ar_states)
     assert torch.all(final_states.forces.abs() < 1e-1)
@@ -1413,11 +1380,7 @@ def test_static_with_autobatcher_and_reporting(
 
     # Atom counts: 4, 8, 8, 4, so systems are batched like [4,4], [8], [8] and the
     # groups of 4, 8 and 12 atoms like [12], [8, 4], a bin that reverses their order
-    autobatcher = BinningAutoBatcher(
-        model=lj_model,
-        memory_scales_with="n_atoms",
-        max_memory_scaler=max_memory_scaler,
-    )
+    autobatcher = ts.Batching(metric="n_atoms", limit=max_memory_scaler)
 
     trajectory_files = [
         tmp_path / f"static_merged_reorder_{idx}.h5md"
@@ -1428,7 +1391,7 @@ def test_static_with_autobatcher_and_reporting(
     returned_props = ts.static(
         system=batched_initial_state,
         model=lj_model,
-        autobatcher=autobatcher,
+        batching=autobatcher,
         trajectory=plan,
     )
 
@@ -1454,7 +1417,7 @@ def test_static_with_autobatcher_and_reporting(
                 err_msg=err_msg,
             )
     # without recording, the same props come back in the same order
-    unreported = ts.static(batched_initial_state, lj_model, autobatcher=autobatcher)
+    unreported = ts.static(batched_initial_state, lj_model, batching=autobatcher)
     for props, reported in zip(unreported, returned_props, strict=True):
         assert torch.equal(props["potential_energy"], reported["potential_energy"])
 
@@ -1464,16 +1427,11 @@ def test_runners_progress_bars(
 ) -> None:
     """Autobatched runners count finished systems; `pbar` kwargs override defaults."""
     n_atoms = si_double_sim_state.n_atoms
-    binning = BinningAutoBatcher(
-        lj_model, memory_scales_with="n_atoms", max_memory_scaler=n_atoms
-    )
-    in_flight = InFlightAutoBatcher(
-        lj_model, memory_scales_with="n_atoms", max_memory_scaler=n_atoms
-    )
+    batching = ts.Batching(max_atoms=n_atoms)
     runs: dict[str, Callable[..., object]] = {
-        "Static": functools.partial(ts.static, autobatcher=binning),
+        "Static": functools.partial(ts.static, batching=batching),
         "Optimize": functools.partial(
-            ts.optimize, optimizer=ts.Optimizer.fire, max_steps=5, autobatcher=in_flight
+            ts.optimize, optimizer=ts.Optimizer.fire, max_steps=5, batching=batching
         ),
     }
     for default_desc, run in runs.items():
@@ -1548,11 +1506,9 @@ def test_failed_runs_close_trajectory_files(
         "static_setup": (  # the state exceeds the memory limit
             functools.partial(
                 ts.static,
-                autobatcher=BinningAutoBatcher(
-                    lj_model, memory_scales_with="n_atoms", max_memory_scaler=1.0
-                ),
+                batching=ts.Batching(max_atoms=1),
             ),
-            "is greater than max_metric",
+            "exceeds all device limits",
             True,
         ),
         "static_forward": (ts.static, "out of memory", False),
@@ -1650,9 +1606,11 @@ def test_stateful_quantities(
     untouched = tmp_path / "untouched.h5"
     rejected = to_file([untouched, tmp_path / "untouched2.h5"], every(1, stateful))
     with pytest.raises(ValueError, match="one fixed batch"):
-        md(ar_double_sim_state, n_steps=1, trajectory=rejected, autobatcher=True)
+        md(ar_double_sim_state, n_steps=1, trajectory=rejected, batching=ts.Batching())
     with pytest.raises(ValueError, match="one fixed batch"):
-        ts.static(ar_double_sim_state, lj_model, trajectory=rejected, autobatcher=True)
+        ts.static(
+            ar_double_sim_state, lj_model, trajectory=rejected, batching=ts.Batching()
+        )
     with pytest.raises(ValueError, match="can't drive stateful"):
         ts.optimize(
             ar_double_sim_state,
@@ -1689,15 +1647,13 @@ def test_optimize_opens_only_batch_files(
         system.rattle(0.05, seed=seed)
     state = ts.initialize_state(systems, DEVICE, DTYPE)
     files = [tmp_path / f"{idx}.h5" for idx in range(6)]
-    batcher = InFlightAutoBatcher(
-        model=lj_model, max_memory_scaler=8, memory_scales_with="n_atoms"
-    )
+    batcher = ts.Batching(max_atoms=8)
     ts.optimize(
         state,
         lj_model,
         optimizer=ts.Optimizer.fire,
         trajectory=to_file(files, frames(every=5)),
-        autobatcher=batcher,
+        batching=batcher,
         max_steps=6,
     )
     assert peak == 2  # batches of two 4-atom systems
@@ -1857,19 +1813,14 @@ def test_in_memory_results_match_files(
     cells = [ar_atoms, ar_atoms.repeat((2, 1, 1)), ar_atoms.copy()]
     for seed, atoms in enumerate(cells):
         atoms.rattle(0.05 * (seed + 1), seed=seed)
-    sizes: dict[str, Any] = {
-        "model": lj_model,
-        "max_memory_scaler": len(cells[1]),
-        "memory_scales_with": "n_atoms",
-    }
-    binning, in_flight = BinningAutoBatcher(**sizes), InFlightAutoBatcher(**sizes)
+    batching = ts.Batching(max_atoms=len(cells[1]))
     fire = ts.Optimizer.fire
     runs: dict[str, Callable[..., object]] = {
-        "integrate": functools.partial(run_nve, n_steps=5, autobatcher=binning),
+        "integrate": functools.partial(run_nve, n_steps=5, batching=batching),
         "optimize": functools.partial(
-            ts.optimize, optimizer=fire, max_steps=7, autobatcher=in_flight
+            ts.optimize, optimizer=fire, max_steps=7, batching=batching
         ),
-        "static": functools.partial(ts.static, autobatcher=binning),
+        "static": functools.partial(ts.static, batching=batching),
     }
     schedules = [every(2, qty.potential_energy, qty.model.forces)]
     if runner != "static":  # which records step 0 only
@@ -2008,12 +1959,7 @@ def test_optimize_resumes_with_partial_batch(
     )
 
     def optimize(max_steps: int, mode: typing.Literal["w", "a"]) -> SimState:
-        autobatcher = InFlightAutoBatcher(  # 2 of 4 systems fit
-            lj_model,
-            memory_scales_with="n_atoms",
-            max_memory_scaler=2 * ar_supercell_sim_state.n_atoms,
-            max_iterations=1,  # cleared: it would retire systems after one swap
-        )
+        autobatcher = ts.Batching(max_atoms=2 * ar_supercell_sim_state.n_atoms)
         match = rf"{unconverged} reached the maximum number of steps \({max_steps}\)"
         with pytest.warns(UserWarning, match=match):
             final_state = ts.optimize(
@@ -2023,10 +1969,10 @@ def test_optimize_resumes_with_partial_batch(
                 convergence_fn=never_converged,
                 max_steps=max_steps,
                 steps_between_swaps=5,
-                autobatcher=autobatcher,
+                batching=autobatcher,
                 trajectory=to_file(filenames, frames(every=1), mode=mode),
             )
-        assert autobatcher.max_iterations is None
+        assert autobatcher == ts.Batching(max_atoms=2 * ar_supercell_sim_state.n_atoms)
         return final_state
 
     def last_steps() -> list[int]:

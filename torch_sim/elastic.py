@@ -28,7 +28,7 @@ import numpy as np
 import torch
 
 import torch_sim as ts
-from torch_sim.autobatching import BinningAutoBatcher
+from torch_sim.autobatching import Batching, BatchPlan
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState, require_full_pbc
 from torch_sim.typing import BravaisType
@@ -544,7 +544,7 @@ def calculate_elastic_tensor(
     max_strain_normal: float = 0.01,
     max_strain_shear: float = 0.06,
     n_deform: int = 5,
-    autobatcher: BinningAutoBatcher | bool = False,
+    batching: Batching | BatchPlan | None = None,
     pbar: bool | dict[str, Any] = False,
 ) -> torch.Tensor:
     """Calculate the elastic tensors of the systems of a state.
@@ -564,10 +564,7 @@ def calculate_elastic_tensor(
         max_strain_normal: Maximum normal strain
         max_strain_shear: Maximum shear strain
         n_deform: Number of deformations
-        autobatcher: Optional autobatcher for batching calculations. If True,
-            automatically determines batch sizes based on available memory.
-            If False (default), processes all deformations in a single batch.
-            If a BinningAutoBatcher instance, uses the provided configuration.
+        batching: Settings or fixed plan for the deformations.
         pbar: Show a progress bar. If True, displays default progress bar.
             If a dict, passed as kwargs to tqdm. Defaults to False.
 
@@ -604,7 +601,7 @@ def calculate_elastic_tensor(
     properties_list = ts.static(
         system=ts.concatenate_states([*systems, *itertools.chain(*deformations)]),
         model=model,
-        autobatcher=autobatcher,
+        batching=batching,
         pbar=pbar,
     )
     # static runs on the model's device and dtype, the fit on the state's

@@ -268,14 +268,14 @@ ts.autobatching.determine_max_batch_size = lambda *args, **kwargs: 10  # ty: ign
 
 # %% [markdown]
 """
-We enable autobatching by simply setting the `autobatcher` argument to `True`.
+Pass `batching=ts.Batching()` to estimate a batch size for a single model.
 """
 
 # %% Run the simulation with autobatching
 final_state = ts.integrate(
     system=systems,
     model=mace_model,
-    autobatcher=True,
+    batching=ts.Batching(),
     **nvt_kwargs,
 )
 
