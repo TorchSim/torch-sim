@@ -1485,14 +1485,14 @@ def test_runners_progress_bars(
 @pytest.mark.parametrize(
     "run", [ts.static, functools.partial(run_nve, n_steps=0)], ids=["static", "integrate"]
 )
-def test_failed_forward_preserves_queued_files(
+def test_failed_forward_leaves_queued_files_empty(
     run: Callable[..., object],
     ar_double_sim_state: SimState,
     lj_model: LennardJonesModel,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Truncate a batch's existing files only after its model call succeeds."""
+    """Mode "w" empties every file up front, so a resume cannot reuse an older run's."""
     state = ar_double_sim_state
     files = [tmp_path / f"{idx}.h5" for idx in range(state.n_systems)]
     for file in files:
@@ -1508,7 +1508,8 @@ def test_failed_forward_preserves_queued_files(
         )
     with TorchSimTrajectory(files[0]) as traj:
         assert traj.get_steps("positions").tolist() == [0]
-    assert files[1].read_bytes() == b"previous run"
+    with TorchSimTrajectory(files[1]) as traj:
+        assert traj.last_written_step is None
 
 
 def test_failed_runs_close_trajectory_files(
@@ -1559,10 +1560,10 @@ def test_failed_runs_close_trajectory_files(
             "steps_between_swaps must be positive, got 0",
             True,
         ),
-        "optimize_init": (  # runs before the first step, during setup
+        "optimize_init": (  # groups initialize as they start, after files open
             functools.partial(ts.optimize, optimizer=(out_of_memory, opt_step)),
             "out of memory",
-            True,
+            False,
         ),
         "optimize_step": (
             functools.partial(ts.optimize, optimizer=(opt_init, out_of_memory)),

@@ -1260,8 +1260,8 @@ def test_survivor_predictions_during_refill() -> None:
 
 
 @pytest.mark.parametrize("max_steps", [0, 2])
-def test_failed_refill_preserves_queued_files(tmp_path: Path, max_steps: int) -> None:
-    """A failed refill leaves completed trajectories final and unstarted files intact."""
+def test_failed_refill_leaves_queued_files_empty(tmp_path: Path, max_steps: int) -> None:
+    """Mode "w" empties every file up front, so a resume cannot reuse an older run's."""
     state = ar_state([(1, 1, 1)] * 3)
     files = [tmp_path / f"queued-{idx}.h5" for idx in range(3)]
     for file in files:
@@ -1288,4 +1288,6 @@ def test_failed_refill_preserves_queued_files(tmp_path: Path, max_steps: int) ->
     with TorchSimTrajectory(files[0]) as traj:
         assert traj.get_steps("positions").tolist() == ([0, 2] if max_steps else [0])
         assert traj.completed_step == max_steps
-    assert all(file.read_bytes() == b"previous run" for file in files[1:])
+    for file in files[1:]:
+        with TorchSimTrajectory(file) as traj:
+            assert traj.last_written_step is None

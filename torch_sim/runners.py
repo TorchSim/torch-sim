@@ -701,9 +701,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         )
 
         record = (
-            stack.enter_context(
-                trajectory.open(initial_state.n_systems, defer_creation=True)
-            )
+            stack.enter_context(trajectory.open(initial_state.n_systems))
             if trajectory
             else None
         )
@@ -1272,12 +1270,9 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             kwargs = _multi_device.to_device(init_for_batch(indices), raw.device)
             return detach_state_graph(init_fn(state=raw, model=replica, **kwargs))
 
-        # Groups start lazily, so guard each output until its initialization succeeds.
         record = None
         if trajectory:
-            record = stack.enter_context(
-                trajectory.open(initial_state.n_systems, defer_creation=True)
-            )
+            record = stack.enter_context(trajectory.open(initial_state.n_systems))
             record.check_resumable()
             if previous := record.steps_at_open:
                 step = torch.tensor([last or 0 for last in previous])
@@ -1512,9 +1507,7 @@ def static(  # noqa: C901
                 predictions.append(qty.model.stress)
             schedule = every(1, qty.potential_energy, *predictions)
             trajectory = Recording(filenames=(), schedules=(schedule,))
-        record = stack.enter_context(
-            trajectory.open(state.n_systems, defer_creation=True)
-        )
+        record = stack.enter_context(trajectory.open(state.n_systems))
 
         tqdm_pbar = (
             _progress_bar(stack, pbar, total=state.n_systems, desc="Static")
