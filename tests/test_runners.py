@@ -1078,6 +1078,39 @@ def test_optimize_reused_energy_buffer(
         )
 
 
+@pytest.mark.parametrize("optimizer", [ts.Optimizer.bfgs, ts.Optimizer.lbfgs])
+def test_optimize_compact_results(
+    optimizer: ts.Optimizer,
+    ar_atoms: Atoms,
+    lj_model: LennardJonesModel,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drop retired optimizer histories before padding while retaining predictions."""
+    state = ts.initialize_state([ar_atoms * (2, 1, 1), ar_atoms], DEVICE, DTYPE)
+    state.system_extras["serial"] = torch.arange(2, device=DEVICE)
+    padding = Mock(side_effect=AssertionError("padded retired optimizer history"))
+    monkeypatch.setattr("torch_sim.state._pad_optimizer_tensors", padding)
+    log = in_memory(every(1, qty.potential_energy, qty.model.forces, qty.model.stress))
+    result = ts.optimize(
+        state,
+        lj_model,
+        optimizer=optimizer,
+        max_steps=1,
+        batching=ts.Batching(max_atoms=8),
+        keep_optimizer_state=False,
+        trajectory=log,
+        convergence_fn=ts.generate_force_convergence_fn(force_tol=100),
+    )
+    assert_type(result, ts.OptimState)
+    assert type(result) is ts.OptimState
+    assert set(result.system_extras) == {"serial"}
+    assert result.serial.tolist() == [0, 1]
+    for single, samples in zip(result.split(), log.results, strict=True):
+        assert torch.equal(single.energy.cpu(), samples["potential_energy"].values[-1])
+        assert torch.equal(single.forces.cpu(), samples["forces"].values[-1])
+        assert torch.equal(single.stress.cpu(), samples["stress"].values[-1])
+
+
 def test_optimize_with_autobatcher(
     ar_fe_ar_states: list[SimState],
     lj_model: LennardJonesModel,
@@ -1449,6 +1482,35 @@ def test_runners_progress_bars(
             assert "2/2" in stream.getvalue()
 
 
+@pytest.mark.parametrize(
+    "run", [ts.static, functools.partial(run_nve, n_steps=0)], ids=["static", "integrate"]
+)
+def test_failed_forward_preserves_queued_files(
+    run: Callable[..., object],
+    ar_double_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Truncate a batch's existing files only after its model call succeeds."""
+    state = ar_double_sim_state
+    files = [tmp_path / f"{idx}.h5" for idx in range(state.n_systems)]
+    for file in files:
+        file.write_bytes(b"previous run")
+    forward = Mock(side_effect=[lj_model(state[0]), RuntimeError("failed forward")])
+    monkeypatch.setattr(lj_model, "forward", forward)
+    with pytest.raises(RuntimeError, match="failed forward"):
+        run(
+            state,
+            lj_model,
+            trajectory=to_file(files, frames(every=1)),
+            batching=ts.Batching(max_atoms=state.n_atoms // 2),
+        )
+    with TorchSimTrajectory(files[0]) as traj:
+        assert traj.get_steps("positions").tolist() == [0]
+    assert files[1].read_bytes() == b"previous run"
+
+
 def test_failed_runs_close_trajectory_files(
     ar_supercell_sim_state: SimState,
     lj_model: LennardJonesModel,
@@ -1515,12 +1577,12 @@ def test_failed_runs_close_trajectory_files(
             "exceeds all device limits",
             True,
         ),
-        "static_forward": (ts.static, "out of memory", False),
+        "static_write": (ts.static, "out of memory", False),
     }
     errors = (RuntimeError, ValueError)
     for name, (run, match, in_setup) in runs.items():
-        if name == "static_forward":
-            monkeypatch.setattr(lj_model, "forward", out_of_memory)
+        if name == "static_write":
+            monkeypatch.setattr(TorchSimTrajectory, "write_state", out_of_memory)
         plan = to_file(tmp_path / f"{name}.h5", frames(every=1))
         opened.clear()
         with pytest.raises(errors, match=match):

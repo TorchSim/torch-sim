@@ -6,7 +6,6 @@ failure stops its peers at the next batch or step and propagates to the caller.
 
 import contextlib
 import threading
-from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
@@ -14,7 +13,12 @@ from typing import Any
 import torch
 from torch.utils._pytree import tree_map  # noqa: PLC2701
 
-from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher, _reserve
+from torch_sim.autobatching import (
+    BinningAutoBatcher,
+    InFlightAutoBatcher,
+    _reserve,
+    _WorkQueue,
+)
 from torch_sim.models.interface import ModelInterface
 from torch_sim.neighbors import torchsim_nl
 from torch_sim.recording._writer import _Recorder
@@ -123,24 +127,21 @@ def _on_device(device: torch.device) -> contextlib.AbstractContextManager:
     )
 
 
-def _warm_up(
-    model: ModelInterface, device: torch.device, batches: Sequence[SimState]
-) -> None:
+def _warm_up(model: ModelInterface, device: torch.device, batch: SimState) -> None:
     """Compile and load what a worker runs, while no other thread does.
 
     Recorded quantities such as a radial distribution function use the default neighbor
     list even if the model doesn't, so it runs here too, with and without periodicity.
     """
-    # Give torch.compile two shapes to specialize on. Always slice private
-    # samples and seed them independently so warm-up cannot consume a run's RNG.
-    largest = max(batches, key=lambda batch: batch.n_systems)
-    samples = (
-        [largest[:1], largest[:2]]
-        if largest.n_systems > 1
-        else [batch[:1] for batch in batches[:2]]
-    )
+    # Give torch.compile up to two shapes, keeping coupled groups intact. Slice
+    # private samples so warm-up cannot change a worker's state or consume its RNG.
     with _on_device(device):
-        for sample in samples:
+        for n_groups in range(1, min(2, batch.n_groups) + 1):
+            sample = (
+                batch[:n_groups]
+                if batch.n_groups == batch.n_systems
+                else batch[batch.group_idx < n_groups]
+            )
             sample.rng = 0
             model(to_device(sample, device))
         if device.type == "mps":  # unsupported by Warp
@@ -223,8 +224,7 @@ def run_workers[R](
         )
     try:
         for idx, (model, device) in enumerate(zip(models, devices, strict=True)):
-            samples = [batches[idx]] if len(batches) == len(models) else batches
-            _warm_up(model, device, samples)
+            _warm_up(model, device, batches[0 if len(batches) == 1 else idx])
         with (
             torch.compiler.set_stance("eager_on_recompile"),
             ThreadPoolExecutor(
@@ -270,14 +270,16 @@ def map_batches[R](
         id(models[idx]): (start, batcher.limits[idx]) for idx, start in first.items()
     }
     reserved = set(first.values())
-    pending = deque(idx for idx in range(len(batcher.batch_costs)) if idx not in reserved)
+    pending = _WorkQueue(
+        costs, batcher.limits, (idx for idx in range(len(costs)) if idx not in reserved)
+    )
     results: dict[int, R] = {}
     lock = threading.Lock()
 
     def work(model: ModelInterface, record: _Recorder | None) -> None:
         device = _normalized_device(model.device)
         index, limit = assignments[id(model)]
-        while True:
+        while index is not None:
             check_stop()
             state, indices = batcher._batch_at(index)  # noqa: SLF001
             if state.device != device:
@@ -285,21 +287,14 @@ def map_batches[R](
             result = run_batch(model, state, indices, record)
             results[index] = result if device == primary else to_device(result, primary)
             with lock:
-                following = next(
-                    (pos for pos, idx in enumerate(pending) if costs[idx] <= limit),
-                    None,
-                )
-                if following is None:
-                    return
-                index = pending[following]
-                del pending[following]
+                index = pending.pop(limit)
 
     if len(active) == 1:
         with _on_device(_normalized_device(active[0].device)):
             work(active[0], record)
     else:
         samples = [
-            batcher._batched[batcher._bin_system_idx[idx][:2]]  # noqa: SLF001
+            batcher._batch_at(idx, max_groups=2)[0]  # noqa: SLF001
             for idx in first.values()
         ]
         run_workers(active, work, samples, record, primary=primary)

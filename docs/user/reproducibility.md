@@ -95,7 +95,9 @@ restored = torch.load("checkpoint.pt", weights_only=False)
 
 This captures positions, momenta, forces, energy, cell, thermostat variables and the `torch.Generator` in a single file.
 
-`ts.integrate` continues the run of a state returned by the same integrator without initializing it again: positions, momenta, the generator, Nosé-Hoover chains, barostat variables and init settings such as `tau_p` carry over, so two calls of n steps end bit-identically where one call of 2n steps does. `temperature`, `timestep` and step settings such as `external_pressure` come from the new call, while init settings raise; change a stored one by writing it where the state keeps it (e.g. `state.tau_p` or `state.chain.tau`), in internal units. Defaults derived from the timestep, such as `tau_p`, keep the first call's timestep. With batching, use `seed_systems` for a stochastic restart.
+Resuming `ts.integrate` with the same integrator preserves positions, momenta, Nosé-Hoover chains, barostat variables and init settings such as `tau_p`. With multiple batches, call `state.seed_systems(seed)` before the first run to continue each system's stochastic draws after a restart. A fixed batch plan alone cannot preserve every batch's generator.
+
+`temperature`, `timestep` and step settings such as `external_pressure` come from the new call. Passing init settings on resume raises an error. To change one, update the stored value in internal units, such as `state.tau_p` or `state.chain.tau`. Defaults derived from the timestep, such as `tau_p`, keep the first call's timestep.
 
 > **Pickle caveat**: The pickled state requires `weights_only=False` and may not unpickle across PyTorch or TorchSim versions. For the default batch generator only, save the RNG state as a plain `uint8` tensor. The example below omits per-system streams. Save the complete state when using `seed_systems`.
 

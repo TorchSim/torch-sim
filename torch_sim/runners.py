@@ -22,6 +22,7 @@ from torch_sim.autobatching import (
     BatchPlan,
     BinningAutoBatcher,
     InFlightAutoBatcher,
+    _require_reorderable_model,
     _sorted_by_index,
 )
 from torch_sim.integrators import INTEGRATOR_REGISTRY, Integrator
@@ -71,15 +72,6 @@ from torch_sim.units import UnitSystem, unit_factor_from_annotation
 
 
 logger = logging.getLogger(__name__)
-
-
-def _require_reorderable_model(model: ModelInterface) -> None:
-    """Reject order-dependent potentials before splitting or retiring systems."""
-    if model.requires_fixed_batch:
-        raise ValueError(
-            f"{type(model).__name__} depends on the original system order. "
-            "Disable autobatching or optimize systems individually."
-        )
 
 
 type _Batching = Literal["auto"] | Batching | BatchPlan | None
@@ -601,17 +593,17 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
     neither takes raises. Settings that take one value per system follow their systems
     into the autobatcher's batches.
 
-    A state returned by an earlier call with the same integrator continues that run
-    without running the init again: its momenta, thermostat and barostat variables,
-    init settings and random stream carry over, so two calls of n steps match one of
-    2n. ``temperature``, ``timestep`` and the step kwargs are those of the new call,
+    Resuming with the same integrator preserves momenta, thermostat and barostat
+    variables and init settings. For reproducible stochastic restarts across batches,
+    call ``state.seed_systems(seed)`` before the first run. By default, batches after
+    the first get new seeds on every call, even with a fixed plan.
+    ``temperature``, ``timestep`` and the step kwargs are those of the new call,
     while init kwargs raise: write a stored setting on the state instead, in internal
     units, e.g. ``state.tau_p = 0.5 * ts.units.MetalUnits.time``. Defaults derived
     from the timestep (e.g. ``tau_p``) keep the first call's timestep, and resuming
     re-evaluates the model, so positions edited between calls take effect.
     Replicas share whole optimizer groups and return results on the first device.
-    Custom callbacks must be thread-safe. By default changing batches changes the
-    random draws. Use per-system streams for reproducible noise across partitions.
+    Custom callbacks must be thread-safe.
 
     Args:
         system (StateLike): Input system to simulate
@@ -709,7 +701,9 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         )
 
         record = (
-            stack.enter_context(trajectory.open(initial_state.n_systems))
+            stack.enter_context(
+                trajectory.open(initial_state.n_systems, defer_creation=True)
+            )
             if trajectory
             else None
         )
@@ -968,6 +962,7 @@ def optimize(
     steps_between_swaps: int = 5,
     trajectory: Recording[CellGradientDescentState] | None = None,
     batching: Literal["auto"] | Batching | None = "auto",
+    keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
 ) -> CellGradientDescentState: ...
@@ -985,6 +980,7 @@ def optimize(
     steps_between_swaps: int = 5,
     trajectory: Recording[GradientDescentState] | None = None,
     batching: Literal["auto"] | Batching | None = "auto",
+    keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
 ) -> GradientDescentState: ...
@@ -1002,6 +998,7 @@ def optimize(
     steps_between_swaps: int = 5,
     trajectory: Recording[CellFireState] | None = None,
     batching: Literal["auto"] | Batching | None = "auto",
+    keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
 ) -> CellFireState: ...
@@ -1018,6 +1015,7 @@ def optimize(
     steps_between_swaps: int = 5,
     trajectory: Recording[FireState] | None = None,
     batching: Literal["auto"] | Batching | None = "auto",
+    keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
 ) -> FireState: ...
@@ -1035,6 +1033,7 @@ def optimize(
     steps_between_swaps: int = 5,
     trajectory: Recording[CellLBFGSState] | None = None,
     batching: Literal["auto"] | Batching | None = "auto",
+    keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
 ) -> CellLBFGSState: ...
@@ -1051,6 +1050,7 @@ def optimize(
     steps_between_swaps: int = 5,
     trajectory: Recording[LBFGSState] | None = None,
     batching: Literal["auto"] | Batching | None = "auto",
+    keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
 ) -> LBFGSState: ...
@@ -1068,6 +1068,7 @@ def optimize(
     steps_between_swaps: int = 5,
     trajectory: Recording[CellBFGSState] | None = None,
     batching: Literal["auto"] | Batching | None = "auto",
+    keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
 ) -> CellBFGSState: ...
@@ -1084,6 +1085,7 @@ def optimize(
     steps_between_swaps: int = 5,
     trajectory: Recording[BFGSState] | None = None,
     batching: Literal["auto"] | Batching | None = "auto",
+    keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
 ) -> BFGSState: ...
@@ -1100,6 +1102,7 @@ def optimize(
     steps_between_swaps: int = 5,
     trajectory: Recording[OptimState] | None = None,
     batching: Literal["auto"] | Batching | None = "auto",
+    keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
 ) -> OptimState: ...
@@ -1116,9 +1119,27 @@ def optimize[T: OptimState](
     steps_between_swaps: int = 5,
     trajectory: Recording[T] | None = None,
     batching: Literal["auto"] | Batching | None = "auto",
+    keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
 ) -> T: ...
+
+
+@typing.overload
+def optimize[T: OptimState](
+    system: StateLike,
+    model: ModelLike,
+    *,
+    optimizer: Optimizer | tuple[Callable[..., T], Callable[..., T]],
+    convergence_fn: Callable[[T, torch.Tensor], torch.Tensor] | None = None,
+    max_steps: int = 10_000,
+    steps_between_swaps: int = 5,
+    trajectory: Recording[T] | None = None,
+    batching: Literal["auto"] | Batching | None = "auto",
+    keep_optimizer_state: bool,
+    pbar: bool | dict[str, Any] = False,
+    **optimizer_kwargs: Any,
+) -> OptimState: ...
 
 
 def optimize[T: OptimState](  # noqa: C901, PLR0915
@@ -1131,9 +1152,10 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     steps_between_swaps: int = 5,
     trajectory: Recording[T] | None = None,
     batching: Literal["auto"] | Batching | None = "auto",
+    keep_optimizer_state: bool = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
-) -> T:
+) -> OptimState:
     """Optimize a system using a model and optimizer.
 
     With one replica per device, workers draw optimizer groups from a shared
@@ -1155,6 +1177,13 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             (one filename per input system) or ``in_memory`` (read its ``results``).
         batching: Settings for dynamic replacement of converged groups.
             Auto enables batching with multiple replicas. None runs one batch.
+            Limits apply to active batches. Returned states accumulate on the
+            first device and may require more memory than a single batch.
+        keep_optimizer_state: Keep the optimizer's settings and history for
+            resuming. Set False to return an ``OptimState`` with the final structure,
+            energy, forces and stress. This drops optimizer-specific fields as
+            each group finishes, avoiding padding all BFGS Hessians and L-BFGS
+            histories to the largest system.
         max_steps (int): Maximum number of total optimization steps per system. The
             last swap is cut short to stop there. When resuming from trajectory
             files, it counts from the first run's start, so systems already at the
@@ -1277,6 +1306,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             convergence_fn=convergence_fn,
             max_steps=max_steps,
             steps_between_swaps=steps_between_swaps,
+            keep_optimizer_state=keep_optimizer_state,
             tqdm_pbar=tqdm_pbar,
         )
         final_states_ordered, n_unconverged = _multi_device.run_in_flight(
@@ -1328,37 +1358,19 @@ def _run_in_flight[T: OptimState](  # noqa: C901
     convergence_fn: Callable[[T, torch.Tensor], torch.Tensor],
     max_steps: int,
     steps_between_swaps: int,
+    keep_optimizer_state: bool,
     tqdm_pbar: tqdm | None,
-) -> tuple[list[T], torch.Tensor | int]:
+) -> tuple[list[OptimState], torch.Tensor | int]:
     """Return retired groups in completion order and the unconverged count.
 
     Workers update disjoint entries of the shared CPU step counters. Checking
     the budget once per swap avoids a host-device synchronization on every step.
     """
     initialize_here = functools.partial(initialize, model)
-    state: T | None = None
-    all_converged_states: list[T] = []
-    convergence_tensor = None
+    state, _ = autobatcher.next_batch(None, None, initialize=initialize_here)
+    all_converged_states: list[OptimState] = []
     n_unconverged: torch.Tensor | int = 0
-    while True:
-        next_state, newly_converged = autobatcher.next_batch(
-            state, convergence_tensor, initialize=initialize_here
-        )
-        if tqdm_pbar:
-            with tqdm_pbar.get_lock():
-                tqdm_pbar.update(sum(group.n_systems for group in newly_converged))
-        if record and newly_converged:
-            # Finish retiring systems before switching to the new batch's files.
-            indices = autobatcher.system_indices(
-                autobatcher.completed_idx_og_order[-len(newly_converged) :]
-            )
-            finished = (system for group in newly_converged for system in group.split())
-            for idx, single in zip(indices, finished, strict=True):
-                record.finish_system(idx, single, int(step[idx]))
-        all_converged_states.extend(newly_converged)
-        if next_state is None:  # all states have converged
-            return all_converged_states, n_unconverged
-        state = next_state
+    while state is not None:
         active_og_sys_idx = autobatcher.system_indices(autobatcher.current_idx)
 
         if record:
@@ -1401,7 +1413,24 @@ def _run_in_flight[T: OptimState](  # noqa: C901
             (exceeded & ~convergence_tensor).long(), state.group_idx, state.n_groups
         )
         n_unconverged = n_unconverged + (unconverged > 0).sum()  # stays on device
-        convergence_tensor = convergence_tensor | exceeded
+        remaining, retired = autobatcher.retire(state, convergence_tensor | exceeded)
+        if tqdm_pbar and retired:
+            with tqdm_pbar.get_lock():
+                tqdm_pbar.update(sum(group.n_systems for group in retired))
+        if record and retired:
+            # Flush final samples even if initializing the next batch fails.
+            indices = autobatcher.system_indices(
+                autobatcher.completed_idx_og_order[-len(retired) :]
+            )
+            finished = (system for group in retired for system in group.split())
+            for idx, single in zip(indices, finished, strict=True):
+                record.finish_system(idx, single, int(step[idx]))
+        if keep_optimizer_state:
+            all_converged_states.extend(retired)
+        else:
+            all_converged_states.extend(OptimState.from_state(group) for group in retired)
+        state = autobatcher.refill(state, remaining, initialize=initialize_here)
+    return all_converged_states, n_unconverged
 
 
 def _add_extra_model_outputs(
@@ -1502,7 +1531,9 @@ def static(  # noqa: C901
                 predictions.append(qty.model.stress)
             schedule = every(1, qty.potential_energy, *predictions)
             trajectory = Recording(filenames=(), schedules=(schedule,))
-        record = stack.enter_context(trajectory.open(state.n_systems))
+        record = stack.enter_context(
+            trajectory.open(state.n_systems, defer_creation=True)
+        )
 
         tqdm_pbar = (
             _progress_bar(stack, pbar, total=state.n_systems, desc="Static")
@@ -1521,9 +1552,6 @@ def static(  # noqa: C901
             system_indices: list[int],
             record: _Recorder[StaticState],
         ) -> tuple[list[int], list[dict[str, torch.Tensor]]]:
-            if batching:
-                record.select(system_indices)
-
             model_outputs = model(sub_state)
             if multiple_bins:
                 # A model may overwrite these buffers on its next call. Copy once
@@ -1546,6 +1574,8 @@ def static(  # noqa: C901
             )
             static_state.store_model_extras(model_outputs)
 
+            if batching:
+                record.select(system_indices)
             props = record(static_state, 0, model_outputs=model_outputs)
             _add_extra_model_outputs(props, model_outputs, static_state)
             if tqdm_pbar:

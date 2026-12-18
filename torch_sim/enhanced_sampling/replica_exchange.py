@@ -217,12 +217,17 @@ def _exchange[T: MDState](
         beta_p = beta * external_pressure.expand(state.n_systems)
         log_ratio += (beta_p - beta_p.roll(-1)) * (state.volume - state.volume.roll(-1))
     if streams := state._streams:  # noqa: SLF001
-        uniform = torch.stack(
-            [
-                torch.rand((), generator=gen, device=state.device, dtype=state.dtype)
-                for gen in streams.generators
-            ]
-        )
+        # Only the lower slot of each proposed pair draws. A neighboring
+        # ladder on a different schedule must not advance this ladder's streams.
+        draws = [
+            torch.rand((), generator=gen, device=state.device, dtype=state.dtype)
+            for gen, propose in zip(streams.generators, lower.tolist(), strict=True)
+            if propose
+        ]
+        if not draws:
+            return state
+        uniform = torch.ones_like(lower, dtype=state.dtype)
+        uniform.masked_scatter_(lower, torch.stack(draws))
     else:
         uniform = torch.rand(
             state.n_systems, generator=state.rng, device=state.device, dtype=state.dtype
@@ -253,9 +258,10 @@ def parallel_tempering(
     between pairs at even and odd ladder positions. The state's extras record the
     walker in each replica (``state.replica_walker``), the steps since
     initialization (``state.replica_step``) and the attempted and accepted swaps of
-    each replica with the next (:func:`exchange_acceptance`). Random numbers come
-    from ``state.rng``. A pair is proposed every second attempt, so in a ladder of
-    two replicas every ``2 * exchange_interval`` steps.
+    each replica with the next (:func:`exchange_acceptance`). Each proposal draws
+    from the lower replica's stream when ``seed_systems`` is enabled, otherwise
+    from ``state.rng``. A pair is proposed every second attempt, so in a ladder
+    of two replicas every ``2 * exchange_interval`` steps.
 
     Build ladders with :func:`replica_ladder`. Under constant pressure a ladder may
     also hold one temperature at several pressures: repeat the temperature and pass
@@ -265,7 +271,8 @@ def parallel_tempering(
     the model. A state returned by a run with the same integrator continues that run,
     like a registered integrator does: its walkers, counters and thermostat carry
     over, and init settings can't be passed. Deciding whether a step exchanges reads
-    one value from the device per step.
+    one value from the device per step. Per-system streams also read the pair
+    mask on exchange steps.
 
     Args:
         integrator: ``nvt_langevin``, ``nvt_vrescale``, ``nvt_nose_hoover`` or
@@ -306,12 +313,7 @@ def parallel_tempering(
         steps = state.system_extras[STEP] + 1
         state.system_extras[STEP] = steps
         due = steps % exchange_interval == 0
-        # A ladder must consume the same random draws whether or not its
-        # neighbors are due for exchange at this step.
         if not bool(due.any()):
-            if streams := state._streams:  # noqa: SLF001
-                for gen in streams.generators:
-                    torch.rand((), generator=gen, device=state.device, dtype=state.dtype)
             return state
         position, _ = _ladder_layout(state)
         parity = (steps // exchange_interval - 1) % 2

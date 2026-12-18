@@ -431,22 +431,24 @@ def test_overlapping_worker_pools() -> None:
     _multi_device.run_workers(replicas, lambda *_: None, samples, None)
 
 
-@pytest.mark.parametrize("n_bins", [1, 2])
-def test_only_active_replicas_warm_up(n_bins: int) -> None:
-    """A single bin runs directly and idle replicas never execute a forward."""
+@pytest.mark.parametrize(("n_bins", "group_size"), [(1, 1), (2, 1), (2, 3)])
+def test_only_active_replicas_warm_up(n_bins: int, group_size: int) -> None:
+    """Only active replicas warm up, and they see whole optimizer groups."""
     calls = []
 
     class Counted(LennardJonesModel):
         def forward(self, state: SimState, **_kwargs: Any) -> dict[str, torch.Tensor]:
+            assert torch.bincount(state.group_idx).eq(group_size).all()
             calls.append(self)
             return {"energy": state.positions[::4, 0]}
 
     replicas = [Counted(compute_forces=False) for _ in range(4)]
-    state = ar_state([(1, 1, 1)] * 2)
+    state = ar_state([(1, 1, 1)] * (2 * group_size))
+    state.group_idx = torch.arange(2).repeat_interleave(group_size)
     ts.static(
         state,
         replicas,
-        batching=ts.Batching(max_atoms=8 // n_bins).plan(
+        batching=ts.Batching(max_atoms=state.n_atoms // n_bins).plan(
             state, replicas, batches=[[0, 1]] if n_bins == 1 else [[0], [1]]
         ),
     )
@@ -594,6 +596,8 @@ def test_as_replicas_checks_replicas(
         return
     with pytest.raises(error, match=match):
         _multi_device.as_replicas(models)
+    with pytest.raises(error, match=match):
+        ts.Batching().plan(ar_state([(1, 1, 1)]), models)
 
 
 @pytest.mark.parametrize("runner", ["integrate", "optimize", "static"])
@@ -668,7 +672,10 @@ def test_single_model_needs_no_model_interface() -> None:
         assert torch.equal(props["potential_energy"], ref["potential_energy"])
 
 
-def test_warm_up_precedes_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("group_size", [1, 3])
+def test_warm_up_precedes_workers(
+    monkeypatch: pytest.MonkeyPatch, group_size: int
+) -> None:
     """The caller's thread runs each replica and the default neighbor list first."""
     events: list[tuple[str, object]] = []
 
@@ -685,7 +692,8 @@ def test_warm_up_precedes_workers(monkeypatch: pytest.MonkeyPatch) -> None:
             return super().forward(state, **kwargs)
 
     monkeypatch.setattr(_multi_device, "torchsim_nl", neighbors)
-    sample = ar_state([(1, 1, 1)] * 3)
+    sample = ar_state([(1, 1, 1)] * (3 * group_size))
+    sample.group_idx = torch.arange(3).repeat_interleave(group_size)
     sample.rng = 123
     before = sample.rng.get_state()
     _multi_device.run_workers(
@@ -695,7 +703,12 @@ def test_warm_up_precedes_workers(monkeypatch: pytest.MonkeyPatch) -> None:
         None,
     )
     assert torch.equal(sample.rng.get_state(), before)
-    warm_up = [("model", 1), ("model", 2), ("neighbors", True), ("neighbors", False)]
+    warm_up = [
+        ("model", group_size),
+        ("model", 2 * group_size),
+        ("neighbors", True),
+        ("neighbors", False),
+    ]
     assert events == [*warm_up, *warm_up, ("work", None), ("work", None)]
 
 
@@ -1057,13 +1070,36 @@ def test_large_worker_uses_its_budget(limits: tuple[int, int]) -> None:
         )
 
 
-@pytest.mark.parametrize("costs", [[1, 0, 0, 0], [0, 0, 0, 0], [1] * 7])
-def test_use_all_workers_when_costs_vary(costs: list[int]) -> None:
+@pytest.mark.parametrize(
+    ("costs", "limit"),
+    [
+        ([1, 0, 0, 0], 3),
+        ([0, 0, 0, 0], 3),
+        ([1] * 7, 3),
+        ([0] * 125, (12, 12, 12, 16)),
+    ],
+)
+def test_use_all_workers_when_costs_vary(
+    costs: list[int], limit: int | tuple[int, ...]
+) -> None:
     """Keep enough work for four replicas even with indivisible or free groups."""
     state = ar_state([(1, 1, 1)] * len(costs))
-    policy = ts.Batching(metric=lambda _: costs, limit=3)
+    policy = ts.Batching(metric=lambda _: costs, limit=limit)
     plan = policy.plan(state, make_replicas(4))
     assert len(plan.batches) == 4
+    if not any(costs):
+        sizes = list(map(len, plan.batches))
+        assert max(sizes) - min(sizes) <= 1
+
+
+def test_unequal_limits_over_many_rounds() -> None:
+    """Later batches must still fit the smaller workers while filling the large one."""
+    state = ar_state([(1, 1, 1)] * 125)
+    plan = ts.Batching(max_atoms=(12, 12, 12, 16)).plan(state, make_replicas(4))
+    sizes = list(map(len, plan.batches))
+    # Nine full rounds of three small batches and one large batch fit in 125 groups.
+    assert sizes.count(3) >= 27
+    assert sizes.count(4) >= 9
 
 
 @pytest.mark.parametrize(("workers", "probe_size"), [(2, 9), (4, 5)])
@@ -1154,8 +1190,9 @@ def test_survivor_predictions_during_refill() -> None:
     assert torch.equal(result.positions, expected)
 
 
-def test_failed_refill_preserves_queued_files(tmp_path: Path) -> None:
-    """A failed lazy initialization must not truncate unstarted trajectory files."""
+@pytest.mark.parametrize("max_steps", [0, 2])
+def test_failed_refill_preserves_queued_files(tmp_path: Path, max_steps: int) -> None:
+    """A failed refill leaves completed trajectories final and unstarted files intact."""
     state = ar_state([(1, 1, 1)] * 3)
     files = [tmp_path / f"queued-{idx}.h5" for idx in range(3)]
     for file in files:
@@ -1174,9 +1211,12 @@ def test_failed_refill_preserves_queued_files(tmp_path: Path) -> None:
             state,
             make_replicas(1)[0],
             optimizer=(initialize, ts.fire_step),
-            max_steps=0,
+            max_steps=max_steps,
+            steps_between_swaps=2,
             batching=ts.Batching(max_atoms=4),
-            trajectory=to_file(files, frames(every=1)),
+            trajectory=to_file(files, frames(every=5)),
         )
-    assert files[0].read_bytes() != b"previous run"
+    with TorchSimTrajectory(files[0]) as traj:
+        assert traj.get_steps("positions").tolist() == ([0, 2] if max_steps else [0])
+        assert traj.completed_step == max_steps
     assert all(file.read_bytes() == b"previous run" for file in files[1:])

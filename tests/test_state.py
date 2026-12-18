@@ -23,6 +23,7 @@ from torch_sim.state import (
     _normalize_system_indices,
     _slice_system_range,
     _split_constraints,
+    _SystemStreams,
     coerce_prng,
     get_attrs_for_scope,
 )
@@ -1190,6 +1191,19 @@ def test_setting_a_sized_attribute_broadcasts_scalars_and_checks_length(
     target = type(state).from_state(state, max_step=state.max_step.to("meta"))
     target.max_step = column.flatten()
     assert target.max_step.device.type == "meta"
+
+
+@pytest.mark.parametrize("reserved", [None, 2**32 + 7])
+def test_generated_stream_keys(reserved: int | None) -> None:
+    """Keep distinct CPU keys, including a parent key, across runs of collisions."""
+    seeds = [7 + idx * 2**32 for idx in range(128)] + [8, 9]
+    unique = _SystemStreams.unique_seeds(seeds.copy(), reserved=reserved)
+    keys = {seed % 2**32 for seed in unique}
+    assert len(keys) == len(seeds)
+    if reserved is not None:
+        assert reserved % 2**32 not in keys
+    assert unique[-2:] == [8, 9]
+    assert unique[::-1] == _SystemStreams.unique_seeds(seeds[::-1], reserved=reserved)
 
 
 def test_streams_follow_system_order_and_clone(ar_double_sim_state: SimState) -> None:

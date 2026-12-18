@@ -107,15 +107,25 @@ class _SystemStreams:
         self.counts = counts
 
     @staticmethod
-    def unique_seeds(seeds: list[int]) -> list[int]:
+    def unique_seeds(seeds: list[int], *, reserved: int | None = None) -> list[int]:
         """Resolve collisions in generated seeds, including CPU's 32-bit keys."""
-        used: set[int] = set()
-        for idx, candidate in enumerate(seeds):
-            seed = candidate
-            while seed % 2**32 in used:
-                seed += 1
-            used.add(seed % 2**32)
-            seeds[idx] = seed
+        keys = {seed % 2**32 for seed in seeds}
+        assigned = set() if reserved is None else {reserved % 2**32}
+        if len(keys) == len(seeds) and keys.isdisjoint(assigned):
+            return seeds
+
+        # A ladder keeps its streams when parents change order. Only collisions
+        # require sorting by full seed. Scan spare keys once, skipping all originals.
+        keys.update(assigned)
+        spare = min(seeds)
+        for idx in sorted(range(len(seeds)), key=seeds.__getitem__):
+            key = seeds[idx] % 2**32
+            if key in assigned:
+                while spare % 2**32 in keys:
+                    spare += 1
+                seeds[idx] = spare
+                spare += 1
+            assigned.add(key)
         return seeds
 
     def select(self, index: slice | torch.Tensor) -> "_SystemStreams":

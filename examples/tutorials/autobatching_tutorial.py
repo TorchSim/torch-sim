@@ -89,9 +89,9 @@ if probe_memory:
 """
 ## One policy for all runners
 
-When you supply replicas, TorchSim splits independent optimizer groups across devices automatically. With one model, pass `batching=ts.Batching()` to enable automatic batching. For equal-cost groups on multiple GPUs, CUDA first checks whether one padded batch per GPU fits. When searching for a batch size, it measures warmed throughput and targets the smallest tested size within 5% of the best observed rate. The estimate covers model forwards. Leave room for optimizer state, especially dense BFGS Hessians.
+When you supply replicas, TorchSim splits independent optimizer groups across devices automatically. With one model, pass `batching=ts.Batching()` to enable automatic batching. For equal-cost groups on multiple GPUs, CUDA first checks whether one padded batch per GPU fits. When searching for a batch size, it measures warmed throughput and targets the smallest tested size within 5% of the best observed rate. The estimate covers model forwards. Leave room for optimizer state, especially dense BFGS Hessians. If you only need the final structures and predictions, pass `keep_optimizer_state=False` to `ts.optimize` to release history as groups finish and avoid padding all Hessians to the largest system. This discards the history required to resume the optimizer.
 
-An explicit limit skips probing. The same policy works for static prediction, MD and optimization. Use `max_atoms` for atom counts or `metric="n_edges", cutoff=6, limit=...` for a neighbor budget. A callable metric receives a state and returns one nonnegative cost per optimizer group.
+An explicit limit skips probing. The same policy works for static prediction, MD and optimization. Use `max_atoms` for atom counts or `metric="n_edges", cutoff=6, limit=...` for a neighbor budget. Automatic edge calibration charges at least one unit per atom to account for isolated atoms. A callable metric receives a state and returns a sequence or 1D tensor with one nonnegative cost per optimizer group.
 """
 
 # %%
