@@ -94,8 +94,12 @@ def _configure_batches_iterator(
     models: list[ModelInterface],
     *,
     batching: Batching | BatchPlan | None,
+    host: SimState | None = None,
 ) -> BinningAutoBatcher[SimState] | list[tuple[SimState, list[int]]]:
-    """Bind the plan to this run without caching states or cursors on the policy."""
+    """Bind the plan to this run without caching states or cursors on the policy.
+
+    Batches are sliced from ``host``, a copy of ``state`` from ``on_host``, if given.
+    """
     if batching is None:
         return [(state, [])]
     _require_reorderable_model(models[0])
@@ -106,6 +110,8 @@ def _configure_batches_iterator(
         batches.load_states(state, plan=batching)
     else:
         batches.load_states(state, budget=batching._budget(state, models))  # noqa: SLF001
+    if host is not None and host is not state:
+        batches._slice_from(host)  # noqa: SLF001
     return batches
 
 
@@ -659,9 +665,10 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             n_steps,
             integrator,
         )
+        source = _multi_device.on_host(initial_state, models)
         # at least one step's temperature, so n_steps=0 can still initialize the state
         kTs = (
-            _normalize_temperature_tensor(temperature, max(n_steps, 1), initial_state)
+            _normalize_temperature_tensor(temperature, max(n_steps, 1), source)
             * unit_system.temperature
         )
 
@@ -671,9 +678,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         if step_func is bxd_langevin_step:
             _check_bxd(model, step_kwargs["window_steps"])
         dt = (
-            torch.as_tensor(
-                timestep, dtype=initial_state.dtype, device=initial_state.device
-            )
+            torch.as_tensor(timestep, dtype=source.dtype, device=source.device)
             * unit_system.time
         )
         if dt.shape not in {(), (1,), (initial_state.n_systems,)}:
@@ -685,19 +690,14 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             for func in (init_func, step_func)
         )
         init_for_batch, step_for_batch = (
-            _integrator_batch_kwargs(
-                func,
-                kwargs,
-                initial_state,
-                batching=bool(batching),
-            )
+            _integrator_batch_kwargs(func, kwargs, source, batching=bool(batching))
             for kwargs, func in ((init_kwargs, init_func), (step_kwargs, step_func))
         )
         if step_func is npt_langevin_step:
             _check_langevin_targets(kTs, step_kwargs["external_pressure"])
             step_func = _npt_langevin_step
         batch_iterator = _configure_batches_iterator(
-            initial_state, models, batching=batching
+            initial_state, models, batching=batching, host=source
         )
 
         record = (
@@ -739,7 +739,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             inputs = {"dt": batch_dt.to(device), "kT": batch_kT[0]}
             batch_init_kwargs = init_for_batch(system_indices)
             batch_step_kwargs = step_for_batch(system_indices)
-            if device != initial_state.device:
+            if device != source.device:
                 batch_init_kwargs = _multi_device.to_device(batch_init_kwargs, device)
                 batch_step_kwargs = _multi_device.to_device(batch_step_kwargs, device)
             state = init_func(
@@ -1253,7 +1253,8 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         else:
             resume = isinstance(initial_state, OptimState) and not optimizer_kwargs
         scopes = _kwarg_scopes(cell_filter_settings) | _kwarg_scopes(init_fn)
-        init_for_batch = _prepare_batch_kwargs(optimizer_kwargs, scopes, initial_state)
+        source = _multi_device.on_host(initial_state, models)
+        init_for_batch = _prepare_batch_kwargs(optimizer_kwargs, scopes, source)
         policy = resolved or Batching(max_atoms=initial_state.n_atoms)
         budget = policy._budget(initial_state, models)  # noqa: SLF001
         autobatcher = InFlightAutoBatcher[Any](model)
@@ -1262,6 +1263,8 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             n_devices=min(len(models), initial_state.n_groups),
             budget=budget,
         )
+        if source is not initial_state:
+            autobatcher._slice_from(source)  # noqa: SLF001
         step = torch.zeros(initial_state.n_systems, dtype=torch.long)  # on the CPU
 
         def initialize(replica: ModelInterface, raw: SimState, indices: list[int]) -> T:
@@ -1497,7 +1500,9 @@ def static(  # noqa: C901
             raise ValueError("static records step 0 only, so every schedule must be due")
         state: SimState = ts.initialize_state(system, model.device, model.dtype)
         logger.info("static: n_systems=%d", state.n_systems)
-        batch_iterator = _configure_batches_iterator(state, models, batching=batching)
+        batch_iterator = _configure_batches_iterator(
+            state, models, batching=batching, host=_multi_device.on_host(state, models)
+        )
 
         if trajectory is None:
             predictions = []

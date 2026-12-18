@@ -114,6 +114,20 @@ def _check_devices(models: list[ModelInterface]) -> None:
             )
 
 
+def on_host[T: SimState](state: T, models: Sequence[ModelInterface]) -> T:
+    """Where several devices slice batches and settings from: a CPU copy of ``state``.
+
+    Copying a slice of the input to a device would otherwise wait for all the work
+    queued on the device that holds the input. The copy draws from the caller's
+    generator, as slices of the input would. One model uses ``state`` as it is.
+    """
+    if len(models) == 1:
+        return state
+    host = state.to(torch.device("cpu"))
+    host._rng = state.rng  # noqa: SLF001 (shared, so neither creates another)
+    return host
+
+
 def to_device(value: Any, device: torch.device) -> Any:
     """Move the states and tensors in dicts, lists and tuples to ``device``."""
 

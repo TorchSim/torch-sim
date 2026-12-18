@@ -30,6 +30,7 @@ import operator
 import random
 import threading
 import time
+import typing
 import weakref
 from bisect import bisect_left
 from collections import deque
@@ -1220,6 +1221,10 @@ class BinningAutoBatcher[T: SimState]:
         self.current_state_bin += 1
         return batch
 
+    def _slice_from(self, host: T) -> None:
+        """Slice batches from ``host``, a copy of the loaded state on the CPU."""
+        self._batched, self._constraints = host, _split_constraints(host)
+
     def _batch_at(self, index: int) -> tuple[T, list[int]]:
         """Materialize a reserved bin without reading or changing the shared cursor."""
         n_bins = len(self.index_bins)
@@ -1629,6 +1634,14 @@ class InFlightAutoBatcher[T: SimState]:
         ):
             new_states[0] = new_states[0].to(self._device)
         return new_states
+
+    def _slice_from(self, host: T) -> None:
+        """Slice groups from ``host``, a copy of the loaded state on the CPU.
+
+        Admitted groups still go to the loaded state's device.
+        """
+        self._device = self._device or typing.cast("T", self._batched).device
+        self._batched, self._system_constraints = host, _split_constraints(host)
 
     def _replica(
         self, device: torch.device, n_devices: int = 1

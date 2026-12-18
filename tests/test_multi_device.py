@@ -884,9 +884,12 @@ def accelerator_pairs() -> list[tuple[str, str]]:
 @pytest.mark.skipif(not accelerator_pairs(), reason="needs two different devices")
 @pytest.mark.parametrize("devices", accelerator_pairs())
 def test_runners_on_real_devices_match_one_device(
-    devices: tuple[str, str], tmp_path: Path
+    devices: tuple[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Batches, settings and random streams reach the right one of two real devices."""
+    """Batches, settings and random streams reach the right one of two real devices.
+
+    Several devices slice batches on the CPU, not on the device holding the input.
+    """
     dtype = torch.float32 if "mps" in devices else torch.float64
     atol = 1e-4 if "mps" in devices else 1e-10
     state = ar_state([(3, 2, 1), (2, 2, 2), (3, 3, 1), (2, 2, 2)], dtype=dtype)
@@ -919,8 +922,17 @@ def test_runners_on_real_devices_match_one_device(
         }
     else:
         md_kwargs = {"integrator": ts.Integrator.nve, "temperature": 0.0}
+    sliced_from: list[torch.device] = []
+    materialize = ts.autobatching._materialize
+
+    def record_slice(source: SimState, *args: Any) -> SimState:
+        sliced_from.append(source.device)
+        return materialize(source, *args)
+
+    monkeypatch.setattr(ts.autobatching, "_materialize", record_slice)
     for model, name in ((replicas[0], "one"), (replicas, "many")):
         files = [tmp_path / f"{name}_{idx}.h5" for idx in range(n_systems)]
+        sliced_from.clear()
         torch.manual_seed(0)
         md = ts.integrate(
             state.clone(),
@@ -956,6 +968,8 @@ def test_runners_on_real_devices_match_one_device(
         if name == "one":
             expected = md, relaxed, props, files, npt
             continue
+        assert sliced_from
+        assert {device.type for device in sliced_from} == {"cpu"}
         assert npt.device == primary
         if replicas[0].device.type == replicas[1].device.type:
             assert_same_states(npt, expected[4], atol=atol)
