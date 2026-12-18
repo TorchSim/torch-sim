@@ -712,8 +712,11 @@ class TorchSimTrajectory:  # noqa: PLR0904
         """Export to a new H5MD file, e.g. for analysis with MDAnalysis.
 
         Positions, cells, velocities, forces, masses and atomic numbers go to the
-        particle group ``all``, in Å, ps, amu and kJ/(mol·Å). All other arrays become
-        observables with their own steps and without units.
+        particle group ``trajectory``, in Å, ps, amu and kJ/(mol·Å). All other arrays
+        become observables with their own steps and without units. Cells are rotated
+        to have a along x and b in the xy plane, as MDAnalysis assumes, together with
+        positions, velocities and forces, while observables such as stresses keep
+        their axes.
 
         Args:
             filename (str | pathlib.Path): Path of the file, which must not exist yet

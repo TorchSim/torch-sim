@@ -7,7 +7,9 @@ import h5py
 import numpy as np
 import pytest
 import torch
+from ase.build import bulk
 
+import torch_sim as ts
 from torch_sim.integrators import MDState
 from torch_sim.trajectory import TorchSimTrajectory
 from torch_sim.units import MetalUnits
@@ -60,7 +62,7 @@ def test_write_and_read_h5md(tmp_path: Path, *, variable: bool) -> None:
     with h5py.File(tmp_path / "run.h5md") as file:
         assert file["h5md"].attrs["version"].tolist() == [1, 1]
         assert file["h5md/author"].attrs["name"] == b"Ada"
-        particles = file["particles/all"]
+        particles = file["particles/trajectory"]
         boundary = particles["box"].attrs["boundary"].tolist()
         assert boundary == [b"periodic", b"none", b"periodic"]
         ps = float(MetalUnits.time)
@@ -101,6 +103,78 @@ def test_write_and_read_h5md(tmp_path: Path, *, variable: bool) -> None:
             np.testing.assert_allclose(imported.get_array(key), values, rtol=rtol, atol=0)
         # an imported trajectory exports again
         imported.write_h5md(tmp_path / "again.h5md", timestep=0.002)
+
+
+@pytest.mark.parametrize("variable", [True, False])
+def test_h5md_rotates_cells_to_standard_orientation(
+    tmp_path: Path, *, variable: bool
+) -> None:
+    """Slanted cells turn lower triangular, with the atoms' vectors turning alongside."""
+    atoms = bulk("NaCl", "rocksalt", a=5.64)  # primitive cell vectors (0, a/2, a/2), ...
+    atoms.rattle(0.1, seed=1)
+    states = []
+    for idx in range(3):  # a cell that keeps rotating for variable cells
+        angle = 0.3 * idx * variable
+        turn = torch.tensor(
+            [
+                [1, 0, 0],
+                [0, np.cos(angle), -np.sin(angle)],
+                [0, np.sin(angle), np.cos(angle)],
+            ]
+        )
+        state = ts.io.atoms_to_state(atoms, torch.device("cpu"), torch.float64)
+        states.append(
+            MDState.from_state(
+                state,
+                positions=state.positions @ turn.mT,
+                cell=turn @ state.cell,
+                momenta=torch.randn(2, 3, dtype=torch.float64),
+                forces=torch.randn(2, 3, dtype=torch.float64),
+                energy=torch.zeros(1, dtype=torch.float64),
+            )
+        )
+    with TorchSimTrajectory(
+        tmp_path / "run.h5", mode="w", coerce_to_float32=False
+    ) as traj:
+        traj.write_state(
+            [*states],
+            [0, 1, 2],
+            save_velocities=True,
+            save_forces=True,
+            variable_cell=variable,
+        )
+        traj.write_h5md(tmp_path / "run.h5md", timestep=0.002)
+    with h5py.File(tmp_path / "run.h5md") as file:
+        particles = file["particles/trajectory"]
+        edges = particles["box/edges/value"][:]
+        positions, velocities, forces = (
+            particles[f"{key}/value"][:] for key in ("position", "velocity", "force")
+        )
+    for frame, state in enumerate(states):
+        # MDAnalysis builds its cell from lengths and angles, with positive diagonal
+        assert not np.triu(edges[frame], 1).any()
+        assert (np.diagonal(edges[frame]) > 0).all()
+        cell = state.cell[0].mT.numpy()  # rows
+        np.testing.assert_allclose(  # same lengths and angles
+            edges[frame] @ edges[frame].T, cell @ cell.T, rtol=0, atol=1e-13
+        )
+        np.testing.assert_allclose(  # same fractional coordinates
+            positions[frame] @ np.linalg.inv(edges[frame]),
+            state.positions.numpy() @ np.linalg.inv(cell),
+            rtol=0,
+            atol=1e-14,
+        )
+        # one rotation turns cell and vectors: dot products with the cell are kept
+        for exported, original, factor in (
+            (velocities, state.velocities, float(MetalUnits.time)),
+            (forces, state.forces, EV_TO_KJ_MOL),
+        ):
+            np.testing.assert_allclose(
+                exported[frame] @ edges[frame].T,
+                factor * original.numpy() @ cell.T,
+                rtol=1e-7,  # EV_TO_KJ_MOL has 7 digits
+                atol=1e-13,
+            )
 
 
 def _external_file(path: Path) -> None:
