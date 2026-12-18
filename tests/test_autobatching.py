@@ -540,17 +540,21 @@ def test_determine_max_batch_size_recognises_oom_variants(
 def test_determine_max_batch_size_releases_cached_memory(
     *,
     si_sim_state: ts.SimState,
-    lj_model: LennardJonesModel,
     monkeypatch: pytest.MonkeyPatch,
     probe_ooms: bool,
 ) -> None:
-    """The probe releases PyTorch's cached memory on every exit path, for Warp."""
-
+    """The probe runs on the model's GPU and releases its cache on every exit path."""
+    caller = torch.cuda.current_device()
+    device = torch.device("cuda", (caller + 1) % torch.cuda.device_count())
+    model = LennardJonesModel(device=device)
+    state = si_sim_state.to(device)
     n_calls = 0
 
-    def mock_measure(*_args: Any, **_kwargs: Any) -> float:
+    def forward(batch: ts.SimState) -> dict[str, torch.Tensor]:
         nonlocal n_calls
         n_calls += 1
+        assert batch.device == device
+        assert torch.cuda.current_device() == device.index
         # Reserve a chunk and release it, so it lands in PyTorch's cache the
         # way a real probe's activations do.
         buffer = torch.empty(256 * 1024**2, dtype=torch.uint8, device="cuda")
@@ -558,18 +562,17 @@ def test_determine_max_batch_size_releases_cached_memory(
         # A single system must fit, so the OOM comes from the second probe on
         if probe_ooms and n_calls > 1:
             raise RuntimeError("CUDA out of memory")
-        return 0.1
+        return {}
 
-    monkeypatch.setattr(
-        "torch_sim.autobatching.measure_model_memory_forward", mock_measure
-    )
-
+    monkeypatch.setattr(model, "forward", forward)
     torch.cuda.empty_cache()
-    baseline = torch.cuda.memory_reserved()
+    baseline = torch.cuda.memory_reserved(device)
 
-    determine_max_batch_size(si_sim_state, lj_model, max_atoms=10_000)
+    determine_max_batch_size(state, model, max_atoms=10_000)
 
-    assert torch.cuda.memory_reserved() <= baseline
+    assert n_calls >= 2
+    assert torch.cuda.current_device() == caller
+    assert torch.cuda.memory_reserved(device) <= baseline
 
 
 OPTIMIZERS: dict[str, tuple[Callable[..., Any], Callable[..., Any]]] = {
