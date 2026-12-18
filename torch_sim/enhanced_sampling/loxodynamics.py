@@ -31,7 +31,7 @@ from torch_sim.integrators.md import MDState
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.runners import _determine_initial_step_for_integrate, _unit_kwargs
-from torch_sim.state import detach_state_graph
+from torch_sim.state import _SystemStreams, detach_state_graph
 from torch_sim.typing import SystemExtras
 from torch_sim.units import UnitSystem
 
@@ -280,6 +280,11 @@ class LoxodynamicsResult:
             raise ValueError("Serializing a constrained trajectory is unsupported")
         attrs = state.attributes
         attrs["_rng"] = state.rng.get_state()
+        if streams := attrs["_streams"]:  # weights-only loading rejects the class
+            attrs["_streams"] = [
+                gen.get_state()
+                for gen in streams._generators  # noqa: SLF001
+            ]
         # Weights-only loading rejects sets and enums like AtomExtras and SystemExtras.
         attrs["_model_output_keys"] = sorted(attrs["_model_output_keys"])
         for key in ("_atom_extras", "_system_extras"):
@@ -308,6 +313,11 @@ class LoxodynamicsResult:
         attrs["_rng"] = torch.Generator(device=attrs["positions"].device).set_state(
             attrs["_rng"]
         )
+        if streams := attrs["_streams"]:
+            attrs["_streams"] = _SystemStreams(
+                [torch.Generator(device=gen.device).set_state(gen) for gen in streams],
+                torch.bincount(attrs["system_idx"]).tolist(),
+            )
         attrs["_model_output_keys"] = frozenset(attrs["_model_output_keys"])
         data["final_state"] = MDState(**attrs)
         data["_protocol"] = _Protocol(**data["_protocol"])

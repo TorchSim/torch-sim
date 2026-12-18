@@ -124,7 +124,14 @@ def _replicas(
             frequencies = omega.repeat(count)
         elif omega.shape not in {(), (1,)}:
             raise ValueError("frequencies must be scalar or one per site of one crystal")
+        streams = system._streams  # noqa: SLF001
         system = concatenate_states([system] * count)
+        if streams:  # copies would share their system's stream
+            seeds = streams.child_seeds(count)
+            # reorder from system by system to copy by copy
+            system.seed_systems(
+                [seed for copy in range(count) for seed in seeds[copy::count]]
+            )
     return system, EinsteinModel(system, frequencies)
 
 

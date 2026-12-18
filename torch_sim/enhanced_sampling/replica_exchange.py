@@ -395,13 +395,7 @@ def replica_ladder(
     replicas = [system for system in state.split() for _ in temps]
     ladder = concatenate_states(replicas)
     if streams := state._streams:  # noqa: SLF001
-        seeds = torch.cat(
-            [
-                torch.randint(2**62, (len(temps),), generator=gen, device=state.device)
-                for gen in streams.generators
-            ]
-        )
-        ladder.seed_systems(streams.unique_seeds(seeds.tolist()))
+        ladder.seed_systems(streams.child_seeds(len(temps)))
     ladder.group_idx = torch.arange(
         state.n_systems, device=state.device
     ).repeat_interleave(len(temps))

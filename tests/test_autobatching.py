@@ -332,24 +332,32 @@ def test_binning_auto_batcher_keeps_the_order_of_each_bin(
     batcher = BinningAutoBatcher(
         model=lj_model,
         memory_scales_with="n_atoms",
-        max_memory_scaler=float(grouped.n_atoms),
+        # one silicon system has to wait for the second batch
+        max_memory_scaler=float(grouped.n_atoms - si_sim_state.n_atoms),
     )
     batcher.load_states(grouped)
     # bins list their largest group first, so here the iron group leads
-    expected_bin = [1, 0] if group_idx else [2, 0, 1]
-    assert batcher.index_bins == [expected_bin]
+    expected_bins = [[1], [0]] if group_idx else [[2, 0], [1]]
+    assert batcher.index_bins == expected_bins
 
-    [(batch, system_indices)] = list(batcher)
-    assert system_indices == [2, 0, 1]
-    assert torch.equal(batch.positions, grouped[system_indices].positions)
-    assert batch.n_groups == len(expected_bin)
-    restored = ts.concatenate_states(batcher.restore_original_order([batch]))
+    batches = list(batcher)
+    assert [indices for _, indices in batches] == (
+        [[2], [0, 1]] if group_idx else expected_bins
+    )
+    for (batch, system_indices), expected_bin in zip(batches, expected_bins, strict=True):
+        assert torch.equal(batch.positions, grouped[system_indices].positions)
+        assert batch.n_groups == len(expected_bin)
+    restored = ts.concatenate_states(
+        batcher.restore_original_order([batch for batch, _ in batches])
+    )
     assert torch.equal(restored.positions, grouped.positions)
     assert torch.equal(restored.group_idx, grouped.group_idx)
     too_small = BinningAutoBatcher(
         model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=1.0
     )
-    with pytest.raises(ValueError, match=f"optimizer group with index {expected_bin[0]}"):
+    with pytest.raises(
+        ValueError, match=f"optimizer group with index {expected_bins[0][0]}"
+    ):
         too_small.load_states(grouped)
 
 
@@ -537,9 +545,7 @@ def test_determine_max_batch_size_recognises_oom_variants(
     assert max_size >= 1
 
 
-@pytest.mark.parametrize(
-    ("max_groups", "expected"), [(10, [9, 1, 2, 3, 5, 8]), (4, [1, 2, 3])]
-)
+@pytest.mark.parametrize(("max_groups", "expected"), [(10, [9, 1, 2, 3]), (4, [1, 2, 3])])
 def test_preferred_size_respects_probe_limit_and_oom(
     si_sim_state: ts.SimState,
     lj_model: LennardJonesModel,
@@ -547,7 +553,9 @@ def test_preferred_size_respects_probe_limit_and_oom(
     max_groups: int,
     expected: list[int],
 ) -> None:
-    """A failed balanced probe searches smaller sizes and honors the atom ceiling."""
+    """A failed balanced probe searches sizes two steps below it, like a failed
+    sweep, and honors the atom ceiling.
+    """
     attempts = []
 
     def measure(state: ts.SimState, _model: Any) -> float:

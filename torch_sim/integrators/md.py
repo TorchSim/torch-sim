@@ -133,7 +133,7 @@ def initialize_momenta(
     if kT.ndim > 0:
         kT = kT[system_idx]
     noise = (
-        generator.normal(positions.shape, positions.dtype)
+        generator.draw(positions.shape, positions.dtype)
         if isinstance(generator, _SystemStreams)
         else torch.randn(
             positions.shape,
@@ -223,7 +223,7 @@ def _randn_for_state(
 ) -> torch.Tensor:
     """Sample standard normal noise on the state's device/dtype using state RNG."""
     if streams := state._streams:  # noqa: SLF001
-        return streams.normal(shape, state.dtype)
+        return streams.draw(shape, state.dtype)
     return torch.randn(shape, device=state.device, dtype=state.dtype, generator=state.rng)
 
 

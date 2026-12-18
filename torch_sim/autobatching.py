@@ -123,21 +123,6 @@ def to_constant_volume_bins(  # noqa: C901
     if len(items) == 0:
         return []
 
-    # With identical costs, best fit always appends to the last bin. Keep the
-    # same repeated additions at fractional boundaries as the general algorithm.
-    if isinstance(items, dict) and lower_bound is None and upper_bound is None:
-        first = next(iter(items.values()))
-        if all(weight == first for weight in items.values()):
-            uniform: list[dict[int, float]] = []
-            filled = 0.0
-            for idx, weight in items.items():
-                if not uniform or filled + weight > max_volume:
-                    uniform.append({})
-                    filled = 0.0
-                uniform[-1][idx] = weight
-                filled += weight
-            return uniform
-
     # Normalize input to (weight, payload) entries. The payload is whatever gets
     # placed in the output bin: the dict key, the original tuple, or the weight.
     is_dict = isinstance(items, dict)
@@ -353,7 +338,8 @@ def determine_max_batch_size(
         ):
             if fits(preferred_size, None):
                 return preferred_size
-            max_atoms = (preferred_size - 1) * state.n_atoms
+            # stay two steps below the failed size, as the sweep does
+            max_atoms = int(preferred_size / scale_factor**2) * state.n_atoms
         sizes = [start_size]
         while (
             next_size := max(round(sizes[-1] * scale_factor), sizes[-1] + 1)
@@ -693,8 +679,6 @@ class _WorkQueue:
 
 def _reserve(costs: Sequence[float], limits: Sequence[float]) -> dict[int, int]:
     """Reserve work for smaller devices first, so larger jobs always have a home."""
-    if len(set(limits)) == 1:
-        return {idx: idx for idx in range(min(len(costs), len(limits)))}
     pending = _WorkQueue(costs, limits, range(len(costs)))
     reserved = {}
     for worker in sorted(range(len(limits)), key=limits.__getitem__):
@@ -782,7 +766,7 @@ class Batching:
         budget = self._budget(state, models, largest=largest)
         bins = budget.pack() if batches is None else batches
         plan = BatchPlan(
-            tuple(tuple(batch) for batch in bins),
+            tuple(tuple(map(operator.index, batch)) for batch in bins),
             tuple(_group_system_offsets(state)),
             budget.limits,
             budget.metric,
@@ -927,8 +911,21 @@ class _Budget:
                     idx * len(self.costs) // n_workers for idx in range(n_workers + 1)
                 ]
                 return [list(range(start, end)) for start, end in pairwise(cuts)]
+        total = functools.reduce(operator.add, self.costs, 0.0)
+        if n_workers == 1 and total <= target:
+            return [list(range(len(self.costs)))]  # packing adds in another order
         if n_workers > 1:
-            target = min(target, sum(self.costs) / n_workers)
+            # One batch per worker if that fits: heaviest groups first, each to the
+            # worker with the least work and then the fewest groups.
+            loads = [(0.0, 0, worker) for worker in range(n_workers)]
+            bins: list[list[int]] = [[] for _ in loads]
+            for idx in sorted(range(len(self.costs)), key=lambda idx: -self.costs[idx]):
+                load, count, worker = heapq.heappop(loads)
+                bins[worker].append(idx)
+                heapq.heappush(loads, (load + self.costs[idx], count + 1, worker))
+            if max(loads)[0] <= target:
+                return bins
+            target = min(target, total / n_workers)
         items = dict(enumerate(self.costs))
         bins = [list(batch) for batch in to_constant_volume_bins(items, target)]
         # Even zero-cost groups need a worker.
@@ -1713,9 +1710,10 @@ class InFlightAutoBatcher[T: SimState]:
         """
         if not self.first_batch_returned:
             self.first_batch_returned = True
-            self.arrivals = self.system_indices(self.current_idx)
             first = self._first_batch
-            return (initialize(first, self.arrivals) if initialize else first), []
+            if initialize:
+                first = initialize(first, self.system_indices(self.current_idx))
+            return first, []
 
         if convergence_tensor is None or updated_state is None:
             raise ValueError(
@@ -1795,7 +1793,6 @@ class InFlightAutoBatcher[T: SimState]:
         """Initialize all new groups on the worker's stream before joining survivors."""
         before = len(self.current_idx)
         new_states = self._admit_groups()
-        self.arrivals = self.system_indices(self.current_idx[before:])
         if not new_states:
             return remaining
         arrivals = (
@@ -1806,7 +1803,9 @@ class InFlightAutoBatcher[T: SimState]:
             if remaining is updated_state:
                 # Initializing arrivals may overwrite the surviving model outputs.
                 _snapshot_predictions(remaining)
-            arrivals = initialize(arrivals, self.arrivals)
+            arrivals = initialize(
+                arrivals, self.system_indices(self.current_idx[before:])
+            )
         if remaining is None:
             return arrivals
         remaining._rng = arrivals._rng  # noqa: SLF001

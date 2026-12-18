@@ -1,5 +1,6 @@
 """Runners spreading autobatched work over several devices."""
 
+import contextlib
 import copy
 import functools
 import io
@@ -309,6 +310,31 @@ def test_convergence_interval_survives_short_swaps(n_devices: int) -> None:
         5,
         5,
     ]
+
+
+def test_resumed_optimization_keeps_its_convergence_checks(tmp_path: Path) -> None:
+    """A run cut at step 7 checks convergence at step 10 like an uninterrupted one."""
+    state, model = ar_state([(2, 1, 1)]), make_replicas(1)[0]
+    files = [tmp_path / "relax.h5"]
+    for max_steps, mode, done in ((7, "w", False), (30, "a", True)):
+        with (
+            contextlib.nullcontext()
+            if done
+            else pytest.warns(UserWarning, match="without")
+        ):
+            state = ts.optimize(
+                state,
+                model,
+                optimizer=ts.Optimizer.fire,
+                max_steps=max_steps,
+                steps_between_swaps=5,
+                convergence_fn=lambda batch, _last, done=done: torch.full(
+                    (batch.n_systems,), done
+                ),
+                trajectory=to_file(files, frames(every=1), mode=mode),
+            )
+    with TorchSimTrajectory(files[0]) as traj:
+        assert traj.get_steps("positions").tolist() == list(range(11))
 
 
 def test_optimize_resumes_like_one_device(tmp_path: Path) -> None:
@@ -823,13 +849,13 @@ def test_moved_state_continues_random_stream() -> None:
     assert torch.equal(drawn.cpu(), expected.cpu())
     state.seed_systems(27)
     assert state._streams
-    state._streams.normal((4, 3), state.dtype)
+    state._streams.draw((4, 3), state.dtype)
     moved = state.to(torch.device("cuda", 1))
     assert moved._streams
     assert moved._streams.generators[0].device == moved.device
     assert torch.equal(
-        moved._streams.normal((4, 3), moved.dtype).cpu(),
-        state._streams.normal((4, 3), state.dtype).cpu(),
+        moved._streams.draw((4, 3), moved.dtype).cpu(),
+        state._streams.draw((4, 3), state.dtype).cpu(),
     )
 
 
@@ -1137,7 +1163,50 @@ def test_probe_target_is_soft(monkeypatch: pytest.MonkeyPatch) -> None:
         (0, 1),
         (2, 3),
     )
-    assert ts.Batching(max_atoms=32).plan(state, models).batches == ((4, 0, 1, 2, 3),)
+    assert ts.Batching(max_atoms=32).plan(state, models).batches == ((0, 1, 2, 3, 4),)
+
+
+@pytest.mark.parametrize("n_devices", [1, 2])
+def test_late_arrivals_record_their_input_at_step_zero(n_devices: int) -> None:
+    """Systems that join survivors of a batch start their recording from their input."""
+    state = ar_state([(2, 2, 1), (1, 1, 1), (2, 1, 1)] * 3)
+    models = make_replicas(n_devices)
+    record = in_memory(every(1000, qty.potential_energy))
+    with pytest.warns(UserWarning, match="without converging"):
+        ts.optimize(
+            state.clone(),
+            models if n_devices > 1 else models[0],
+            optimizer=ts.Optimizer.fire,
+            # the small systems retire at once, the large ones never
+            convergence_fn=lambda batch, _last: batch.n_atoms_per_system <= 8,
+            max_steps=4,
+            steps_between_swaps=1,
+            batching=ts.Batching(max_atoms=24),
+            trajectory=record,
+        )
+    for result, props in zip(record.results, ts.static(state, models[0]), strict=True):
+        energy = result["potential_energy"]
+        assert energy.steps[0] == 0
+        assert float(energy.values[0]) == pytest.approx(float(props["potential_energy"]))
+
+
+@pytest.mark.parametrize(
+    ("costs", "n_models", "expected"),
+    [
+        # adding 0.4 + 0.2 + 0.1 would exceed the limit that 0.1 + 0.4 + 0.2 gives
+        ([0.1, 0.4, 0.2], 1, ((0, 1, 2),)),
+        # unequal costs that fit one batch per replica leave no small batch over
+        ([2.0, *[1.0] * 6], 2, ((0, 3, 5), (1, 2, 4, 6))),
+        ([0.0, 0.0, 0.0], 3, ((0,), (1,), (2,))),
+    ],
+)
+def test_one_batch_per_replica_when_all_fits(
+    costs: list[float], n_models: int, expected: tuple[tuple[int, ...], ...]
+) -> None:
+    """Without a limit on the CPU, every replica gets one batch of about equal work."""
+    state = ar_state([(1, 1, 1)] * len(costs))
+    policy = ts.Batching(metric=lambda _batch: costs, limit=max(sum(costs), 1.0))
+    assert policy.plan(state, make_replicas(n_models)).batches == expected
 
 
 def test_fractional_cost_at_capacity() -> None:

@@ -787,19 +787,13 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
 
     if isinstance(batch_iterator, BinningAutoBatcher):
         order = [idx for batch in batch_iterator.index_bins for idx in batch]
-        if order == list(range(len(order))):
-            return (
-                final_states[0]
-                if len(final_states) == 1
-                else ts.concatenate_states(final_states)
-            )
-        reordered = batch_iterator.restore_original_order(final_states)
-        result = ts.concatenate_states(reordered)
-        logger.info("integrate: complete, %d systems returned", result.n_systems)
-        return result
-
+        if order != sorted(order):
+            restored = batch_iterator.restore_original_order(final_states)
+            final_states = typing.cast("list[T]", restored)
     logger.info("integrate: complete")
-    return final_states[0]
+    if len(final_states) == 1:
+        return final_states[0]
+    return ts.concatenate_states(final_states)
 
 
 def _batch_value(
@@ -1270,10 +1264,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             n_devices=min(len(models), initial_state.n_groups),
             budget=budget,
         )
-        initial_steps = torch.zeros(
-            initial_state.n_systems, device="cpu", dtype=torch.long
-        )
-        step = initial_steps.clone()
+        step = torch.zeros(initial_state.n_systems, dtype=torch.long)  # on the CPU
 
         def initialize(replica: ModelInterface, raw: SimState, indices: list[int]) -> T:
             if resume:
@@ -1289,10 +1280,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             )
             record.check_resumable()
             if previous := record.steps_at_open:
-                initial_steps.copy_(
-                    torch.tensor([last or 0 for last in previous], device="cpu")
-                )
-                step.copy_(initial_steps)
+                step = torch.tensor([last or 0 for last in previous])
 
         tqdm_pbar = _progress_bar(
             stack, pbar, total=initial_state.n_systems, desc="Optimize"
@@ -1300,7 +1288,6 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         run = functools.partial(
             _run_in_flight,
             initialize=initialize,
-            initial_steps=initial_steps,
             step=step,
             step_fn=step_fn,
             convergence_fn=convergence_fn,
@@ -1327,32 +1314,12 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     return result
 
 
-def _record_arrivals[T: OptimState](
-    record: _Recorder[T], state: T, arrivals: list[int]
-) -> None:
-    """Write step zero only for newly initialized systems, never on resume."""
-    previous = record.steps_at_open
-    start = state.n_systems - len(arrivals)
-    fresh = [
-        pos for pos, idx in enumerate(arrivals) if not previous or previous[idx] is None
-    ]
-    if fresh:
-        record.select([arrivals[pos] for pos in fresh])
-        record(
-            state
-            if len(fresh) == state.n_systems
-            else state[[start + pos for pos in fresh]],
-            0,
-        )
-
-
-def _run_in_flight[T: OptimState](  # noqa: C901
+def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
     autobatcher: InFlightAutoBatcher[T],
     model: ModelInterface,
     record: _Recorder[T] | None,
     *,
     initialize: Callable[[ModelInterface, T, list[int]], T],
-    initial_steps: torch.Tensor,
     step: torch.Tensor,
     step_fn: Callable[..., T],
     convergence_fn: Callable[[T, torch.Tensor], torch.Tensor],
@@ -1365,21 +1332,35 @@ def _run_in_flight[T: OptimState](  # noqa: C901
 
     Workers update disjoint entries of the shared CPU step counters. Checking
     the budget once per swap avoids a host-device synchronization on every step.
+    Convergence is checked at multiples of ``steps_between_swaps``, also on resume.
     """
-    initialize_here = functools.partial(initialize, model)
-    state, _ = autobatcher.next_batch(None, None, initialize=initialize_here)
+
+    def start(raw: T, indices: list[int]) -> T:
+        """Initialize arriving systems and write step zero of those with new files."""
+        arrivals = initialize(model, raw, indices)
+        if record:
+            previous = record.steps_at_open
+            fresh = [
+                pos
+                for pos, idx in enumerate(indices)
+                if not previous or previous[idx] is None
+            ]
+            if fresh:
+                record.select([indices[pos] for pos in fresh])
+                record(arrivals if len(fresh) == len(indices) else arrivals[fresh], 0)
+        return arrivals
+
+    state, _ = autobatcher.next_batch(None, None, initialize=start)
     all_converged_states: list[OptimState] = []
     n_unconverged: torch.Tensor | int = 0
     while state is not None:
         active_og_sys_idx = autobatcher.system_indices(autobatcher.current_idx)
 
         if record:
-            _record_arrivals(record, state, autobatcher.arrivals)
             record.select(active_og_sys_idx)
 
         active = step[active_og_sys_idx]
-        elapsed = active - initial_steps[active_og_sys_idx]
-        until_check = steps_between_swaps - elapsed % steps_between_swaps
+        until_check = steps_between_swaps - active % steps_between_swaps
         budget = min(int(until_check.min()), max_steps - int(active.max()))
         last_energy = None
         for offset in range(budget):
@@ -1429,7 +1410,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901
             all_converged_states.extend(retired)
         else:
             all_converged_states.extend(OptimState.from_state(group) for group in retired)
-        state = autobatcher.refill(state, remaining, initialize=initialize_here)
+        state = autobatcher.refill(state, remaining, initialize=start)
     return all_converged_states, n_unconverged
 
 

@@ -330,11 +330,18 @@ def test_unbiased_checkpoint(water_state: ts.SimState) -> None:
         result.state_dict()
 
 
-def test_loxodynamics_checkpoint(
-    water_state: ts.SimState, tmp_path: Path, state_log: StateLog
+@pytest.mark.parametrize("seed_systems", [False, True])
+def test_loxodynamics_checkpoint(  # noqa: PLR0915
+    water_state: ts.SimState,
+    tmp_path: Path,
+    state_log: StateLog,
+    *,
+    seed_systems: bool,
 ) -> None:
     """Split at and between boundaries, then replay each wall after retraining."""
     water_state.rng = 123
+    if seed_systems:
+        water_state.seed_systems()
     water_state.system_extras[SystemExtras.CHARGE] = water_state.positions.new_tensor([1])
     model = HarmonicModel(water_state.positions, k=2)
     descriptor = PairDistanceDescriptor(PAIRS)

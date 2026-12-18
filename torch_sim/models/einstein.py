@@ -202,9 +202,15 @@ class EinsteinModel(ModelInterface):
         sample = SimState.from_state(state)
         widths, probability, axes = self._domain(thermal_energy(temperature))
         # Inverse CDF on the retained interval. Avoid erfinv(-1) on an exact zero draw.
-        uniform = torch.rand(
-            self.sites.shape, device=self.device, dtype=self.dtype, generator=sample.rng
-        )
+        if streams := sample._streams:  # noqa: SLF001
+            uniform = streams.draw(self.sites.shape, self.dtype, torch.rand)
+        else:
+            uniform = torch.rand(
+                self.sites.shape,
+                device=self.device,
+                dtype=self.dtype,
+                generator=sample.rng,
+            )
         centered = (2 * uniform - 1).clamp_min(-1 + torch.finfo(self.dtype).eps)
         displacement = math.sqrt(2) * widths * torch.erfinv(centered * probability)
         sample.positions = self.sites + (

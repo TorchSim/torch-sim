@@ -1236,6 +1236,14 @@ def test_streams_follow_system_order_and_clone(ar_double_sim_state: SimState) ->
         state._streams.generators[0].get_state(),
         torch.Generator(device=state.device).manual_seed(12).get_state(),
     )
+    # copies of a system may be evaluated together but not draw the same noise
+    copies = ts.concatenate_states([second, second])._streams
+    assert copies
+    with pytest.raises(ValueError, match="share a random stream"):
+        copies.draw((2,), state.dtype)
+    seeds = state._streams.child_seeds(3)
+    assert len({seed % 2**32 for seed in seeds}) == 6
+    assert seeds == state._streams.child_seeds(3)  # the streams don't advance
     first.rng = 0
     assert first._streams is None
     with pytest.raises(ValueError, match="Cannot mix"):

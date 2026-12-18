@@ -21,6 +21,7 @@ from torch_sim.steered_md import SteeredMDResult, run_steered_md, switching_path
 from torch_sim.trajectory import TorchSimTrajectory
 from torch_sim.units import MetalUnits
 from torch_sim.workflows.free_energy_prediction import (
+    _replicas,
     compute_einstein_frequencies_from_nvt,
     compute_free_energy_jarzynski,
     run_switching_from_einstein,
@@ -227,6 +228,37 @@ def test_frequency_estimate(crystal: ts.SimState) -> None:
         crystal, target, 300, n_steps=10, n_equilibration_steps=2
     )
     torch.testing.assert_close(actual, expected, rtol=2e-13, atol=0)
+
+
+def test_replicas_of_seeded_crystal_draw_independently(crystal: ts.SimState) -> None:
+    """Copies of a crystal with per-system streams sample reproducibly, each on its
+    own stream, without advancing the crystal's.
+    """
+    crystal.seed_systems(7)
+    batch, model = _replicas(crystal, 1.0, 3)
+    first, again = model.sample(batch, 300), model.sample(batch, 300)
+    assert torch.equal(first.positions, again.positions)
+    displaced = (first.positions - batch.positions).reshape(3, -1)
+    assert torch.cdist(displaced, displaced).fill_diagonal_(1).min() > 1e-3
+    assert batch._streams
+    md = ts.integrate(
+        batch,
+        model,
+        integrator=ts.Integrator.nvt_langevin,
+        n_steps=2,
+        temperature=300,
+        timestep=0.001,
+    )
+    momenta = md.momenta.reshape(3, -1)
+    assert torch.cdist(momenta, momenta).fill_diagonal_(1).min() > 1e-3
+    reference = crystal.clone()
+    reference.seed_systems(7)
+    assert crystal._streams
+    assert reference._streams
+    for stream, expected in zip(
+        crystal._streams._generators, reference._streams._generators, strict=True
+    ):
+        assert torch.equal(stream.get_state(), expected.get_state())
 
 
 def test_resume_single_site_window(crystal: ts.SimState) -> None:

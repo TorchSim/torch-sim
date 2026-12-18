@@ -103,8 +103,35 @@ class _SystemStreams:
     """Independent generators, with host-side atom counts to avoid a sync per draw."""
 
     def __init__(self, generators: list[torch.Generator], counts: list[int]) -> None:
-        self.generators = generators
+        self._generators = generators
         self.counts = counts
+        seeds = {gen.initial_seed() for gen in generators}
+        self._shared = len(seeds) < len(generators)
+
+    @property
+    def generators(self) -> list[torch.Generator]:
+        """The generators to draw from. Copies of a seeded system would draw the same."""
+        if self._shared:
+            raise ValueError(
+                "Systems share a random stream, as copies of one seeded system do. "
+                "Call seed_systems on the combined state."
+            )
+        return self._generators
+
+    def child_seeds(self, count: int) -> list[int]:
+        """Seeds for ``count`` copies of every system, system by system.
+
+        The streams don't advance.
+        """
+        seeds = torch.cat(
+            [
+                torch.randint(
+                    2**62, (count,), generator=gen.clone_state(), device=gen.device
+                )
+                for gen in self._generators
+            ]
+        )
+        return self.unique_seeds(seeds.tolist())
 
     @staticmethod
     def unique_seeds(seeds: list[int], *, reserved: int | None = None) -> list[int]:
@@ -133,17 +160,21 @@ class _SystemStreams:
             range(len(self.counts))[index] if isinstance(index, slice) else index.tolist()
         )
         return _SystemStreams(
-            [self.generators[idx].clone_state() for idx in indices],
+            [self._generators[idx].clone_state() for idx in indices],
             [self.counts[idx] for idx in indices],
         )
 
-    def normal(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    def draw(
+        self,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        sampler: Callable[..., torch.Tensor] = torch.randn,
+    ) -> torch.Tensor:
+        """Sample one row per system if ``shape`` has that many, else one per atom."""
         sizes = self.counts if shape[0] != len(self.counts) else [1] * len(self.counts)
         return torch.cat(
             [
-                torch.randn(
-                    (size, *shape[1:]), generator=gen, device=gen.device, dtype=dtype
-                )
+                sampler((size, *shape[1:]), generator=gen, device=gen.device, dtype=dtype)
                 for gen, size in zip(self.generators, sizes, strict=True)
             ]
         )
@@ -1221,7 +1252,10 @@ def _state_to_device[T: SimState](
             if torch.device(device).type != state.device.type:
                 raise ValueError("Per-system streams require the same device type")
             attrs[attr_name] = _SystemStreams(
-                [coerce_prng(gen, device).clone_state() for gen in attr_value.generators],
+                [
+                    coerce_prng(gen, device).clone_state()
+                    for gen in attr_value._generators  # noqa: SLF001
+                ],
                 attr_value.counts,
             )
         elif isinstance(attr_value, torch.Generator):
@@ -1782,7 +1816,7 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
                     [
                         gen.clone_state()
                         for streams in tensors
-                        for gen in streams.generators
+                        for gen in streams._generators  # noqa: SLF001
                     ],
                     [count for streams in tensors for count in streams.counts],
                 )
