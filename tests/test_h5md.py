@@ -12,11 +12,11 @@ from ase.build import bulk
 import torch_sim as ts
 from torch_sim.integrators import MDState
 from torch_sim.trajectory import TorchSimTrajectory
-from torch_sim.units import MetalUnits
+from torch_sim.units import BaseConstant, MetalUnits
 
 
 CELL = np.array([[3.0, 0.2, 0.3], [0, 4, 0.4], [0, 0, 5]])  # vectors as columns
-EV_TO_KJ_MOL = 96.48533
+EV_TO_KJ_MOL = float(BaseConstant.e * BaseConstant.n_av / 1000)
 
 
 def _write_run(path: Path, *, variable: bool) -> list[MDState]:
@@ -78,8 +78,7 @@ def test_write_and_read_h5md(tmp_path: Path, *, variable: bool) -> None:
         ):
             value = particles[key]["value"]
             assert value.attrs["unit"] == unit  # a str, as MDAnalysis needs
-            # 96.48533 has 7 digits
-            np.testing.assert_allclose(value, torch.stack(expected), rtol=1e-7)
+            np.testing.assert_allclose(value, torch.stack(expected), rtol=1e-15)
             assert particles[key]["step"][:].tolist() == [0, 10, 20]
             np.testing.assert_allclose(particles[key]["time"], [0, 0.02, 0.04])
             assert particles[key]["time"].attrs["unit"] == "ps"
@@ -105,13 +104,16 @@ def test_write_and_read_h5md(tmp_path: Path, *, variable: bool) -> None:
         imported.write_h5md(tmp_path / "again.h5md", timestep=0.002)
 
 
-@pytest.mark.parametrize("variable", [True, False])
+@pytest.mark.parametrize(
+    ("variable", "flat"), [(True, False), (False, False), (False, True)]
+)
 def test_h5md_rotates_cells_to_standard_orientation(
-    tmp_path: Path, *, variable: bool
+    tmp_path: Path, *, variable: bool, flat: bool
 ) -> None:
     """Slanted cells turn lower triangular, with the atoms' vectors turning alongside."""
     atoms = bulk("NaCl", "rocksalt", a=5.64)  # primitive cell vectors (0, a/2, a/2), ...
     atoms.rattle(0.1, seed=1)
+    atoms.cell[2] *= not flat  # a slab without a third cell vector
     states = []
     for idx in range(3):  # a cell that keeps rotating for variable cells
         angle = 0.3 * idx * variable
@@ -153,26 +155,27 @@ def test_h5md_rotates_cells_to_standard_orientation(
     for frame, state in enumerate(states):
         # MDAnalysis builds its cell from lengths and angles, with positive diagonal
         assert not np.triu(edges[frame], 1).any()
-        assert (np.diagonal(edges[frame]) > 0).all()
+        assert (np.diagonal(edges[frame])[: 3 - flat] > 0).all()
         cell = state.cell[0].mT.numpy()  # rows
         np.testing.assert_allclose(  # same lengths and angles
             edges[frame] @ edges[frame].T, cell @ cell.T, rtol=0, atol=1e-13
         )
-        np.testing.assert_allclose(  # same fractional coordinates
-            positions[frame] @ np.linalg.inv(edges[frame]),
-            state.positions.numpy() @ np.linalg.inv(cell),
+        np.testing.assert_allclose(  # same distances, also along absent cell vectors
+            positions[frame] @ positions[frame].T,
+            state.positions.numpy() @ state.positions.numpy().T,
             rtol=0,
-            atol=1e-14,
+            atol=1e-13,
         )
         # one rotation turns cell and vectors: dot products with the cell are kept
         for exported, original, factor in (
+            (positions, state.positions, 1),
             (velocities, state.velocities, float(MetalUnits.time)),
             (forces, state.forces, EV_TO_KJ_MOL),
         ):
             np.testing.assert_allclose(
                 exported[frame] @ edges[frame].T,
                 factor * original.numpy() @ cell.T,
-                rtol=1e-7,  # EV_TO_KJ_MOL has 7 digits
+                rtol=1e-13,
                 atol=1e-13,
             )
 
@@ -237,6 +240,7 @@ def _replace(group: h5py.Group, key: str, value: Any) -> None:
         (lambda group: _replace(group, "velocity/step", [10, 15]), "one increasing"),
         (lambda group: _replace(group, "velocity/value", np.ones((3, 2, 3))), "shape"),
         (lambda group: group["box"].pop("edges"), "no edges"),
+        (lambda group: _replace(group["box"], "edges", [1.0, 2.0]), "shape"),
         (lambda group: group.pop("position"), "no positions"),
         (lambda group: group.create_dataset("id/value", data=[[0], [0]]), "order"),
         (lambda group: group.parent.create_group("ions"), "one particle group"),
@@ -262,12 +266,8 @@ def test_h5md_never_overwrites(tmp_path: Path) -> None:
     target = tmp_path / "out.h5md"
     target.write_bytes(b"earlier run")
     _external_file(tmp_path / "external.h5md")
-    with TorchSimTrajectory(tmp_path / "run.h5") as traj:
-        with pytest.raises(FileExistsError):
-            traj.write_h5md(target, timestep=0.002)
-        for timestep in (0, -1, float("nan")):
-            with pytest.raises(ValueError, match="positive and finite"):
-                traj.write_h5md(tmp_path / "new.h5md", timestep=timestep)
+    with TorchSimTrajectory(tmp_path / "run.h5") as traj, pytest.raises(FileExistsError):
+        traj.write_h5md(target, timestep=0.002)
     with pytest.raises(FileExistsError):
         TorchSimTrajectory.from_h5md(tmp_path / "external.h5md", target)
     assert target.read_bytes() == b"earlier run"

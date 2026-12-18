@@ -6,7 +6,6 @@ the cell carry units that MDAnalysis reads too. Species are atomic numbers.
 """
 
 import math
-from collections.abc import Iterator
 from importlib.metadata import version
 from typing import TYPE_CHECKING
 
@@ -30,10 +29,9 @@ _ELEMENTS = {
 }
 # Factors from H5MD to native units. The first unit of each array is the exported one.
 _UNITS: dict[str, dict[str, float]] = {
-    "positions": {"Angstrom": 1, "nm": 10, "pm": 0.01},
+    "positions": {"Angstrom": 1, "nm": 10},
     "velocities": {
         "Angstrom ps-1": MetalUnits.velocity,
-        "Angstrom fs-1": 1000 * MetalUnits.velocity,
         "nm ps-1": 10 * MetalUnits.velocity,
     },
     # MDAnalysis doesn't know eV Angstrom-1
@@ -42,21 +40,16 @@ _UNITS: dict[str, dict[str, float]] = {
         "kJ mol-1 nm-1": 0.1 / _EV_TO_KJ_MOL,
         "eV Angstrom-1": 1,
     },
-    "masses": {"u": 1, "amu": 1, "Da": 1, "g mol-1": 1},
+    "masses": {"u": 1},
 }
 _UNITS["cell"] = _UNITS["positions"]
 
 
-def _chunks(data: h5py.Dataset) -> Iterator[slice]:
-    """Slices of at most 8 MiB, or one frame, so long trajectories fit in memory.
-
-    Yields:
-        slice: Consecutive frames
-    """
+def _chunks(data: h5py.Dataset) -> list[slice]:
+    """Slices of at most 8 MiB, or one frame, so long trajectories fit in memory."""
     frame_bytes = math.prod(data.shape[1:]) * data.dtype.itemsize
     n_frames = max(1, (8 << 20) // max(1, frame_bytes))
-    for start in range(0, len(data), n_frames):
-        yield slice(start, start + n_frames)
+    return [slice(start, start + n_frames) for start in range(0, len(data), n_frames)]
 
 
 def _unit_factor(name: str, data: h5py.Dataset) -> float:
@@ -71,32 +64,26 @@ def _unit_factor(name: str, data: h5py.Dataset) -> float:
     return _UNITS[name][unit]
 
 
-def _standard_rotations(cells: np.ndarray) -> np.ndarray | None:
-    """Rotations that turn cells (vectors as rows) lower triangular, None if all are.
+def _standard_rotations(cells: np.ndarray) -> np.ndarray:
+    """Rotations that turn cells (vectors as rows) lower triangular, diagonal >= 0.
 
     MDAnalysis keeps only the lengths and angles of a cell and assumes this
     orientation, with a along x and b in the xy plane, so other cells would give wrong
-    periodic distances there.
+    periodic distances there. Cells that have it already get the identity.
     """
-    if not np.triu(cells, 1).any():
-        return None
     rotation, triangle = np.linalg.qr(cells.swapaxes(-1, -2))
-    # positive cell lengths, so the rotation is improper only for left-handed cells
-    return rotation * np.sign(np.diagonal(triangle, axis1=-2, axis2=-1))[..., None, :]
+    # not np.sign, which would zero the axes that absent cell vectors leave open
+    flips = np.where(np.diagonal(triangle, axis1=-2, axis2=-1) < 0, -1, 1)
+    return rotation * flips[..., None, :]
 
 
-def _frame_rotations(
-    rotations: np.ndarray | None, cell_steps: np.ndarray, steps: np.ndarray
-) -> np.ndarray | None:
-    """The rotation of the cell at each step, which a variable cell must have."""
-    if rotations is None:
-        return None
-    if len(rotations) == 1:
-        return np.broadcast_to(rotations, (len(steps), 3, 3))
-    frames = np.searchsorted(cell_steps, steps).clip(max=len(cell_steps) - 1)
-    if not np.array_equal(cell_steps[frames], steps):
+def _cell_frames(cell_steps: np.ndarray, steps: np.ndarray) -> np.ndarray:
+    """The frame of the cell at each step, which a variable cell must have."""
+    if len(cell_steps) == 1:
+        return np.zeros(len(steps), dtype=int)
+    if not np.isin(steps, cell_steps).all():
         raise ValueError("H5MD needs the cell at the steps of all atom vectors")
-    return rotations[frames]
+    return np.searchsorted(cell_steps, steps)
 
 
 def _write_series(
@@ -143,9 +130,6 @@ def write_h5md(
     file.create_group("h5md/modules/units").attrs["version"] = [1, 0]
 
     cells, cell_steps = source["data/cell"][:].swapaxes(-1, -2), source["steps/cell"][:]
-    position_steps = source["steps/positions"][:]
-    if len(cells) > 1 and not np.array_equal(cell_steps, position_steps):
-        raise ValueError("H5MD needs the cell at the same steps as the positions")
     rotations = _standard_rotations(cells)
     # named as by MDAnalysis, which only finds atoms in this group without a topology
     particles = file.create_group("particles/trajectory")
@@ -161,8 +145,9 @@ def write_h5md(
         elif len(steps) < len(data):
             parent[key] = data[:]
         else:
-            vectors = name in {"positions", "velocities", "forces"}
-            turns = _frame_rotations(rotations, cell_steps, steps) if vectors else None
+            turns = None
+            if name in {"positions", "velocities", "forces"}:
+                turns = rotations[_cell_frames(cell_steps, steps)]
             element = parent.create_group(key)
             element["step"] = steps
             units = _UNITS.get(name, {"": 1})
@@ -173,13 +158,11 @@ def write_h5md(
     box.attrs["boundary"] = np.where(
         source["data/pbc"][:].reshape(3), b"periodic", b"none"
     )
+    edges, position = box.create_group("edges"), particles["position"]
     # MDAnalysis needs one cell per frame, also if it is constant. Rows are the vectors.
-    if rotations is not None:
-        cells = np.tril(cells @ rotations)
-    edges = box.create_group("edges")
-    edges["value"] = np.broadcast_to(cells, (len(position_steps), 3, 3))
+    frames = _cell_frames(cell_steps, position["step"][:])
+    edges["value"] = np.tril(cells @ rotations)[frames]
     edges["value"].attrs["unit"] = "Angstrom"
-    position = particles["position"]
     edges["step"], edges["time"] = position["step"], position["time"]  # hard links
 
 
@@ -236,11 +219,11 @@ def _read_box(trajectory: "TorchSimTrajectory", box: h5py.Group) -> None:
 
 
 def _check_shapes(trajectory: "TorchSimTrajectory") -> None:
-    """Check that all particle arrays hold the same atoms in three dimensions."""
+    """Check that all arrays hold the same atoms and a cell in three dimensions."""
     n_atoms = trajectory.array_registry["positions"][0][0]
+    shapes = {"masses": (n_atoms,), "atomic_numbers": (n_atoms,), "cell": (3, 3)}
     for name, (shape, _) in trajectory.array_registry.items():
-        per_atom = () if name in {"masses", "atomic_numbers"} else (3,)
-        if shape != (n_atoms, *per_atom):
+        if shape != shapes.get(name, (n_atoms, 3) if name != "pbc" else ()):
             raise ValueError(f"Unexpected shape {shape} of one frame of H5MD {name}")
 
 
@@ -250,15 +233,15 @@ def read_h5md(file: h5py.File, trajectory: "TorchSimTrajectory") -> None:
     if "h5md" not in file or len(groups) != 1:
         raise ValueError(f"Expected an H5MD file with one particle group, got {groups}")
     particles = file["particles"][groups[0]]
-    if "value" in particles.get("id", ()):
+    if particles.get("id", getclass=True) is h5py.Group:
         raise ValueError("H5MD particles that change their order are not supported")
     if "position" not in particles:
         raise ValueError(f"H5MD {particles.name} has no positions")
     for name, key in _ELEMENTS.items():
         if key in particles:
             _read_element(trajectory, name, particles[key])
-    _check_shapes(trajectory)
     _read_box(trajectory, particles["box"])
+    _check_shapes(trajectory)
     for name, element in file.get("observables", {}).items():
         if isinstance(element, h5py.Dataset) or "value" in element:
             _read_element(trajectory, name, element)

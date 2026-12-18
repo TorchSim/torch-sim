@@ -1,9 +1,11 @@
 """Read and write HDF5 trajectory files. See torch_sim.recording for schedules."""
 
+import contextlib
 import json
 import math
 import os
 import pathlib
+from collections.abc import Generator
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import h5py
@@ -82,11 +84,16 @@ def _chunk_shape(frame_shape: tuple[int, ...], itemsize: int) -> tuple[int, ...]
     return (chunk_frames, *frame_shape)
 
 
-def _new_file(filename: str | pathlib.Path) -> str | pathlib.Path:
-    """Check that a conversion doesn't overwrite an earlier file."""
+@contextlib.contextmanager
+def _new_file(filename: str | pathlib.Path) -> Generator[None]:
+    """Refuse to overwrite a file and remove it again if its conversion fails."""
     if os.path.lexists(filename):
         raise FileExistsError(f"{filename} already exists")
-    return filename
+    try:
+        yield
+    except BaseException:
+        pathlib.Path(filename).unlink(missing_ok=True)
+        raise
 
 
 class TorchSimTrajectory:  # noqa: PLR0904
@@ -716,7 +723,8 @@ class TorchSimTrajectory:  # noqa: PLR0904
         become observables with their own steps and without units. Cells are rotated
         to have a along x and b in the xy plane, as MDAnalysis assumes, together with
         positions, velocities and forces, while observables such as stresses keep
-        their axes.
+        their axes. Left-handed cells come out mirrored. MDAnalysis reads velocities
+        and forces only at the steps of the positions.
 
         Args:
             filename (str | pathlib.Path): Path of the file, which must not exist yet
@@ -727,14 +735,8 @@ class TorchSimTrajectory:  # noqa: PLR0904
             FileExistsError: If the file exists
             ValueError: If the trajectory holds no states
         """
-        if not (math.isfinite(timestep) and timestep > 0):
-            raise ValueError(f"{timestep=} must be positive and finite")
-        with h5py.File(_new_file(filename), "x") as file:
-            try:
-                h5md.write_h5md(self, file, timestep=timestep, author=author)
-            except BaseException:
-                os.remove(filename)
-                raise
+        with _new_file(filename), h5py.File(filename, "x") as file:
+            h5md.write_h5md(self, file, timestep=timestep, author=author)
 
     @classmethod
     def from_h5md(
@@ -757,14 +759,12 @@ class TorchSimTrajectory:  # noqa: PLR0904
             FileExistsError: If the destination exists
             ValueError: If the file has several particle groups or unknown units
         """
-        with h5py.File(filename, "r") as file:
-            destination = _new_file(destination)
-            try:
-                with cls(destination, mode="w", coerce_to_float32=False) as trajectory:
-                    h5md.read_h5md(file, trajectory)
-            except BaseException:
-                os.remove(destination)
-                raise
+        with (
+            h5py.File(filename, "r") as file,
+            _new_file(destination),
+            cls(destination, mode="w", coerce_to_float32=False) as trajectory,
+        ):
+            h5md.read_h5md(file, trajectory)
         return cls(destination)
 
     def truncate_to_step(self, step: int) -> None:
