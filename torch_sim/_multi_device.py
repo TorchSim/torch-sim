@@ -127,6 +127,11 @@ def _on_device(device: torch.device) -> contextlib.AbstractContextManager:
     )
 
 
+def _in_stream(stream: torch.cuda.Stream | None) -> contextlib.AbstractContextManager:
+    """Select a CUDA stream. torch.cuda.stream(None) raises on machines with MPS."""
+    return contextlib.nullcontext() if stream is None else torch.cuda.stream(stream)
+
+
 def _warm_up(model: ModelInterface, device: torch.device, batch: SimState) -> None:
     """Compile and load what a worker runs, while no other thread does.
 
@@ -199,8 +204,8 @@ def run_workers[R](
         enabled, dtype = autocast_modes[device.type]
         try:
             with (
-                torch.cuda.stream(streams.get(primary)),
-                torch.cuda.stream(streams.get(device)),
+                _in_stream(streams.get(primary)),
+                _in_stream(streams.get(device)),
                 _on_device(device),
                 torch.inference_mode(inference_mode),
                 torch.set_grad_enabled(grad_enabled),
