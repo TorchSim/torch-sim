@@ -68,11 +68,12 @@ def coerce_prng(rng: PRNGLike, device: DeviceLikeType | None) -> torch.Generator
         A ``torch.Generator`` on *device*.
     """
     device = torch.device("cpu" if device is None else device)
-    if isinstance(rng, torch.Generator) and rng.device == device:
-        return rng
     # "cuda" means the current GPU, which a generator created on it wouldn't report, and
     # "cpu:0" denotes the same device as "cpu"
-    device = torch.empty(0, device=device).device
+    if device.type == "cpu":
+        device = torch.device("cpu")
+    elif device.index is None:
+        device = torch.empty(0, device=device).device
     if isinstance(rng, torch.Generator):
         if rng.device == device:
             return rng
@@ -369,15 +370,15 @@ class SimState:
         old = self.__dict__.get(name)
         if not isinstance(old, torch.Tensor):
             if is_dataclass(value):  # e.g. a NoseHooverChain
-                for field in fields(value):
-                    tensor = getattr(value, field.name)
+                for attr in fields(value):
+                    tensor = getattr(value, attr.name)
                     if (
                         isinstance(tensor, torch.Tensor)
                         and tensor.ndim
                         and len(tensor) != n_values
                     ):
                         raise ValueError(
-                            f"{name}.{field.name} must have {n_values} entries"
+                            f"{name}.{attr.name} must have {n_values} entries"
                         )
             return value
         if isinstance(value, torch.Tensor):

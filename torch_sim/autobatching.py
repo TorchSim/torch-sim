@@ -198,15 +198,13 @@ def measure_model_memory_forward(state: SimState, model: ModelInterface) -> floa
         f"{state.n_atoms} atoms and {state.n_systems} systems.",
     )
     # Clear GPU memory, measuring on the model's GPU rather than the current one
-    device = model.device
-    torch.cuda.synchronize(device)
-    torch.cuda.empty_cache()
-    torch.cuda.ipc_collect()
-    torch.cuda.reset_peak_memory_stats(device)
-
-    model(state)
-
-    return torch.cuda.max_memory_allocated(device) / 1024**3  # Convert to GB
+    with torch.cuda.device(model.device):
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
+        torch.cuda.reset_peak_memory_stats()
+        model(state)
+        return torch.cuda.max_memory_allocated() / 1024**3
 
 
 def determine_max_batch_size(
@@ -305,8 +303,8 @@ def determine_max_batch_size(
         return sizes[-1]
     finally:
         # release the memory the probe left cached on every exit path (see Notes)
-        if torch.cuda.is_available():  # pragma: no cover
-            torch.cuda.synchronize()
+        if torch.device(model.device).type == "cuda":  # pragma: no cover
+            torch.cuda.synchronize(model.device)
             torch.cuda.empty_cache()
 
 
@@ -534,7 +532,10 @@ def estimate_max_memory_scaler(
     else:
         min_state, max_state = states[min_idx], states[max_idx]
     # probe on the model's device, which may differ from the states' (several devices)
-    min_state, max_state = min_state.to(model.device), max_state.to(model.device)
+    if min_state.device != model.device:
+        min_state = min_state.to(model.device)
+    if max_state.device != model.device:
+        max_state = max_state.to(model.device)
 
     print(  # noqa: T201
         "Model Memory Estimation: Estimating memory from worst case of "
@@ -751,21 +752,26 @@ class BinningAutoBatcher[T: SimState]:
             tuple[T | None, list[int]]: The next batch, or None if no batches are
                 left, and the indices of its systems in the loaded states.
         """
-        n_bins = len(self._bin_system_idx)
-        if self.current_state_bin >= n_bins:
+        if self.current_state_bin >= len(self.index_bins):
             return None, []
-        system_indices = self._bin_system_idx[self.current_state_bin]
-        state = self._batched[system_indices]
-        if (bin_seed := self._bin_seeds[self.current_state_bin]) is not None:
-            state.rng = bin_seed
+        batch = self._batch_at(self.current_state_bin)
         self.current_state_bin += 1
+        return batch
+
+    def _batch_at(self, index: int) -> tuple[T, list[int]]:
+        """Materialize a reserved bin without reading or changing the shared cursor."""
+        n_bins = len(self.index_bins)
+        system_indices = self._bin_system_idx[index]
+        state = self._batched[system_indices]
+        if (bin_seed := self._bin_seeds[index]) is not None:
+            state.rng = bin_seed
         logger.info(
             "BinningAutoBatcher: returning batch %d/%d with %d system(s), "
             "%d batch(es) remaining",
-            self.current_state_bin,
+            index + 1,
             n_bins,
             state.n_systems,
-            n_bins - self.current_state_bin,
+            n_bins - index - 1,
         )
         return state, system_indices
 
@@ -960,6 +966,8 @@ class InFlightAutoBatcher[T: SimState]:
             This method resets the current state indices and completed state tracking,
             so any ongoing processing will be restarted when this method is called.
         """
+        if n_devices < 1:
+            raise ValueError("n_devices must be positive")
         self._batched: T | None = None
         self.states_iterator: Iterator[T] | None = None
         # Replicas on other devices share the pending groups under this lock, and move
@@ -1002,8 +1010,7 @@ class InFlightAutoBatcher[T: SimState]:
                 )
             # fail before any work is done, not when the largest group's turn comes
             self._check_fits(max(self.memory_scalers))
-        # a device's share of the groups, which a batch matches to the nearest group
-        self._share = sum(self.memory_scalers) / n_devices if n_devices > 1 else math.inf
+        self._remaining_scaler = sum(self.memory_scalers) if n_devices > 1 else 0
         self.iteration_count = [0] * len(self.memory_scalers)
 
         self.current_scalers = []
@@ -1012,7 +1019,7 @@ class InFlightAutoBatcher[T: SimState]:
         self.completed_idx_og_order = []
 
         self.first_batch_returned = False
-        self._first_batch = self._get_first_batch()
+        self._first_batch = self._get_first_batch(n_devices)
         return self.max_memory_scaler
 
     def system_indices(self, group_ids: Sequence[int]) -> list[int]:
@@ -1055,17 +1062,24 @@ class InFlightAutoBatcher[T: SimState]:
                 ", please set a larger max_metric or run smaller systems metric."
             )
 
-    def _admit_groups(self) -> list[T]:
+    def _admit_groups(self, n_devices: int = 1) -> list[T]:
         """Add pending groups to the batch while they fit, returning their states."""
         total_scaler = sum(self.current_scalers)
         new_idx: list[int] = []
         new_states: list[T] = []
+        # Only the initial partition needs a quota. Later swaps fill available room.
+        share = self._remaining_scaler / n_devices if n_devices > 1 else math.inf
+        limit = len(self._pending) - n_devices + 1
+        if not share:  # no edges, balance by group count
+            limit = math.ceil(len(self._pending) / n_devices)
         with self._lock:  # replicas pop the shared pending groups one batch at a time
             while (pending := self._peek_group()) is not None:
                 group_id, scaler, group_state = pending
                 self._check_fits(scaler)
                 if total_scaler + scaler > self.max_memory_scaler or (
-                    total_scaler and total_scaler + scaler / 2 > self._share
+                    n_devices > 1
+                    and new_idx
+                    and (len(new_idx) >= limit or total_scaler + scaler / 2 > share)
                 ):
                     break
                 self._pending.popleft()
@@ -1087,8 +1101,14 @@ class InFlightAutoBatcher[T: SimState]:
                     self._system_constraints,
                 )
             ]
-        if self._device is not None:
-            new_states = [state.to(self._device) for state in new_states]
+        if n_devices > 1:
+            self._remaining_scaler -= total_scaler
+        if (
+            self._device is not None
+            and new_states
+            and new_states[0].device != self._device
+        ):
+            new_states[0] = new_states[0].to(self._device)
         return new_states
 
     def _replica(
@@ -1105,21 +1125,22 @@ class InFlightAutoBatcher[T: SimState]:
             InFlightAutoBatcher | None: The replica with its first batch admitted, or
                 None if no groups are left.
         """
+        if not self._pending:
+            return None
         replica = copy.copy(self)
         replica._device = device  # noqa: SLF001
-        pending = sum(scaler for _, scaler, _ in self._pending)
-        replica._share = pending / n_devices  # noqa: SLF001
         replica.current_scalers, replica.current_idx = [], []
         replica.completed_idx_og_order = []
-        replica.iteration_count = [0] * len(self.memory_scalers)
-        replica.first_batch_returned = False
-        states = replica._admit_groups()  # noqa: SLF001
-        if not states:
-            return None
-        replica._first_batch = ts.concatenate_states(states)  # noqa: SLF001
+        # Each group belongs to one worker, so iteration_count can stay shared.
+        (replica._first_batch,) = replica._admit_groups(n_devices)  # noqa: SLF001
+        self._remaining_scaler = replica._remaining_scaler  # noqa: SLF001
+        # Start each device on a distinct stream without advancing the primary.
+        replica._first_batch.rng = (  # noqa: SLF001
+            self._first_batch.rng.initial_seed() + replica.current_idx[0]
+        ) % 2**64
         return replica
 
-    def _get_first_batch(self) -> T:
+    def _get_first_batch(self, n_devices: int) -> T:
         """The first batch, estimating the memory limit first if it isn't set."""
         pending = self._peek_group()
         if pending is None:
@@ -1143,13 +1164,13 @@ class InFlightAutoBatcher[T: SimState]:
                 self.max_memory_scaler,
             )
         else:
-            states = self._admit_groups()
+            states = self._admit_groups(n_devices)
 
         logger.info(
             "InFlightAutoBatcher: starting with %d group(s) in first batch",
             len(self.current_idx),
         )
-        return ts.concatenate_states(states)
+        return states[0] if self._batched is not None else ts.concatenate_states(states)
 
     def next_batch(  # noqa: C901
         self, updated_state: T | None, convergence_tensor: torch.Tensor | None
@@ -1258,6 +1279,10 @@ class InFlightAutoBatcher[T: SimState]:
             return None, completed_states
         if remaining is not None and not new_states:
             return remaining, completed_states
+        if remaining is None and self._batched is not None:
+            # A complete refill continues this worker's stream.
+            new_states[0].rng = updated_state._rng  # noqa: SLF001
+            return new_states[0], completed_states
         next_states = [remaining, *new_states] if remaining is not None else new_states
         return ts.concatenate_states(next_states), completed_states
 

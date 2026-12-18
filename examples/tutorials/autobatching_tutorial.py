@@ -29,36 +29,26 @@ atoms exceeds available GPU memory. The `ts.autobatching` module solves this by:
 2. Providing two complementary strategies: binning and in-flight
 3. Efficiently managing memory resources during large-scale simulations
 
-Let's explore how to use these powerful features!
+The memory probe requires CUDA. On CPU this tutorial sets an explicit atom budget for each batch.
 
-
-This next cell can be ignored, it only exists to allow the tutorial to run
-in CI on a CPU. Using the AutoBatcher is generally not supported on CPUs.
-"""
-
-# %%
-import torch_sim as ts
-
-
-# skip the GPU memory probe so the tutorial runs on CPU
-ts.autobatching.determine_max_batch_size = lambda *args, **kwargs: 3  # ty: ignore[invalid-assignment]
-
-
-# %% [markdown]
-"""
 ## Understanding Memory Requirements
 
 Before diving into autobatching, let's understand how memory usage is estimated:
 """
 
 # %%
+import copy
+import os
+
 import torch
+import torch_sim as ts
 from torch_sim.autobatching import calculate_memory_scalers
 from ase.build import bulk
 from torch_sim.units import MetalUnits
 
 
 torch.manual_seed(0)  # for reproducible random displacements and momenta
+SMOKE_TEST = os.getenv("CI") is not None
 
 # batch five 16-atom fcc Cu supercells, we choose a small number for fast testing but
 # this can be as large as you want
@@ -66,7 +56,7 @@ cu_atoms = bulk("Cu", "fcc", a=3.61, cubic=True).repeat((2, 2, 1))
 many_cu_atoms = [cu_atoms] * 5
 
 # Can be replaced with any SimState object
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 state = ts.initialize_state(many_cu_atoms, device=device, dtype=torch.float64)
 
 # Calculate memory scaling factor based on atom count
@@ -101,20 +91,21 @@ from torch_sim.autobatching import estimate_max_memory_scaler
 from mace.calculators.foundations_models import mace_mp
 from torch_sim.models.mace import MaceModel
 
-# Initialize your model
-mace = mace_mp(model="small", return_raw_model=True)
-mace_model = MaceModel(model=mace, device=device)
+# Keep the original weights on CPU for the multi-device example below.
+mace = mace_mp(model="small", device="cpu", return_raw_model=True)
+mace_model = MaceModel(model=copy.deepcopy(mace), device=device)
 
-max_memory_metric = estimate_max_memory_scaler(
-    state, mace_model, metric_values=atom_metric
-)
-print(f"Max memory metric: {max_memory_metric}")
+probe_memory = device.type == "cuda" and not SMOKE_TEST
+if probe_memory:
+    max_memory_metric = estimate_max_memory_scaler(
+        state, mace_model, metric_values=atom_metric
+    )
+    print(f"Max memory metric: {max_memory_metric}")
 
 
 # %% [markdown]
 """
-This is a verbose way to determine the max memory metric, we'll see a simpler way
-shortly.
+On CUDA the batcher can also run the probe automatically.
 
 ## BinningAutoBatcher: Fixed Batching Strategy
 
@@ -127,8 +118,12 @@ batched integration.
 ### Basic Usage
 """
 
-# %% Initialize the batcher, the max memory scaler will be computed automatically
-batcher = ts.BinningAutoBatcher(model=mace_model, memory_scales_with="n_atoms")
+# %% Initialize the batcher
+batcher = ts.BinningAutoBatcher(
+    model=mace_model,
+    memory_scales_with="n_atoms",
+    max_memory_scaler=None if probe_memory else 32,
+)
 
 # Load a single batched state or a list of states, it returns the max memory scaler
 max_memory_scaler = batcher.load_states(state)
@@ -268,33 +263,20 @@ for _batch, indices in batcher:
 """
 ## Multiple Devices
 
-`integrate`, `optimize` and `static` spread their batches over several devices when
-they get a list of model replicas, one per device. A worker thread per device takes
-the next batch whenever it finishes one, so faster devices take more, and in
-`optimize` all devices share the queue of systems still to relax. The batches are
-those a single device would run, so a run needs at least as many batches as devices
-to keep them all busy. The results come back in input order on the first replica's
-device, equal to a single-device run, and each batch keeps its random seed and
-per-system settings wherever it runs.
+Pass a list of identical model replicas to distribute work across devices. In `integrate` and `static`, each worker takes another batch as soon as it finishes one. A device needs at least one batch to do useful work. In `optimize`, each device draws new optimizer groups from a shared queue as groups converge.
 
-Build every replica with its own copy of the weights: `MaceModel` moves the module
-it gets to its device in place, so replicas built from one module would share it.
-This cell uses all GPUs if there are several and lets the CPU stand in for two
-devices otherwise.
+Results return in input order on the first device. Integration seeds follow the batches, so changing the batch size can change the noise. Different device types can also draw different random numbers from the same seed. Optimizer batch composition depends on which systems converge first.
+
+`MaceModel` moves its module in place. Reuse the first replica and copy the CPU weights for each additional GPU. Without CUDA, two CPU replicas exercise the same scheduling code. Here each batch holds one of the five 16-atom systems so even a small example can use several workers.
 """
 
 # %%
-import copy
-import os
-
-SMOKE_TEST = os.getenv("CI") is not None  # shortens the runs in CI
-n_gpus = torch.cuda.device_count()
-devices = (
-    [torch.device("cuda", idx) for idx in range(n_gpus)]
-    if n_gpus > 1
-    else [torch.device("cpu")] * 2
-)
-replicas = [MaceModel(model=copy.deepcopy(mace), device=device) for device in devices]
+devices = [torch.device("cuda", idx) for idx in range(torch.cuda.device_count())]
+if not devices:
+    devices = [torch.device("cpu")] * 2
+replicas = [mace_model]
+for extra_device in devices[1 : state.n_systems]:
+    replicas.append(MaceModel(model=copy.deepcopy(mace), device=extra_device))
 
 md_state = ts.integrate(
     state,
@@ -303,27 +285,25 @@ md_state = ts.integrate(
     n_steps=5 if SMOKE_TEST else 100,
     temperature=300,
     timestep=0.002,
-    autobatcher=True,
+    autobatcher=ts.BinningAutoBatcher(
+        mace_model, memory_scales_with="n_atoms", max_memory_scaler=16
+    ),
 )
 relaxed_state = ts.optimize(
     state,
     replicas,
     optimizer=ts.Optimizer.fire,
     max_steps=10 if SMOKE_TEST else 1_000,
-    autobatcher=True,
+    autobatcher=ts.InFlightAutoBatcher(
+        mace_model, memory_scales_with="n_atoms", max_memory_scaler=16
+    ),
 )
-print(f"Relaxed {relaxed_state.n_systems} systems on {len(devices)} devices")
+print(f"Relaxed {relaxed_state.n_systems} systems with {len(replicas)} replicas")
 
 
 # %% [markdown]
 """
-Each device runs its own thread, and PyTorch releases Python's global interpreter
-lock while it runs operations, so the devices work at the same time when the batches
-are large enough for the GPU work to outweigh the Python code driving it. A
-recording passed as `trajectory` works as on one device, with one file per system.
-Quantities declared `stateful` and `stop_when` need one fixed batch, so they run on a
-single model only. To use several nodes, give each node its share of the systems, e.g.
-`state[rank::world_size]`.
+For larger runs, increase the batch limit to keep each GPU busy. A recording passed as `trajectory` uses one file per system. Quantities declared `stateful` and `stop_when` need one fixed batch on a single model. Custom callbacks must be safe to run concurrently. Run one multi-device pool at a time per process because PyTorch's compiler settings are process-wide.
 
 ## Conclusion
 

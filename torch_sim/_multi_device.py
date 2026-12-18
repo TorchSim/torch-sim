@@ -1,28 +1,20 @@
-"""Run the batches of the high level runners on several devices.
+"""Run independent batches on one thread per model replica.
 
-``ts.integrate``, ``ts.optimize`` and ``ts.static`` take a list of models, one replica per
-device, and run one worker thread per replica. PyTorch releases the GIL while it
-dispatches and runs operations, so each thread keeps its device busy while the others
-queue work on theirs. Workers pull batches from the autobatcher as they finish one, so
-fast devices take more batches. No worker waits on another: when one fails, the others
-stop at their next batch or step and the failure is raised in the caller.
+Workers pull work as they finish, so faster devices take more batches. A worker
+failure stops its peers at the next batch or step and propagates to the caller.
 """
 
 import contextlib
-import operator
+import heapq
 import threading
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
 import torch
 from torch.utils._pytree import tree_map  # noqa: PLC2701
 
-from torch_sim.autobatching import (
-    BinningAutoBatcher,
-    InFlightAutoBatcher,
-    _sorted_by_index,
-)
+from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
 from torch_sim.models.interface import ModelInterface
 from torch_sim.neighbors import torchsim_nl
 from torch_sim.recording._writer import _Recorder
@@ -35,6 +27,7 @@ class _Stopped(Exception):  # noqa: N818
 
 
 _worker = threading.local()
+_pool_lock = threading.Lock()  # torch.compiler.set_stance affects the entire process
 
 
 def check_stop() -> None:
@@ -57,24 +50,7 @@ def _normalized_device(device: torch.device | str) -> torch.device:
 
 
 def as_replicas(model: ModelLike, *, autobatcher: object) -> list[ModelInterface]:
-    """Check the model replicas a runner gets, one per device.
-
-    Args:
-        model: A model, or a sequence of replicas of one model on different devices,
-            each built with its own weights (e.g. from a ``copy.deepcopy`` of
-            the underlying module).
-        autobatcher: The runner's autobatcher, which several replicas need, as they
-            share its batches.
-
-    Returns:
-        list[ModelInterface]: The replicas, the first one being the primary device's.
-
-    Raises:
-        TypeError: If ``model`` is an empty sequence or holds anything but models.
-        ValueError: If the replicas share an object or an accelerator, hold weights on
-            another device, or differ in type, dtype, outputs or memory scaling, or if
-            several replicas get no autobatcher.
-    """
+    """Validate replicas before running a probe or opening trajectory files."""
     if not isinstance(model, Sequence):
         return [model]  # as it is, so that a wrapper needn't be a ModelInterface
     if not model:
@@ -86,7 +62,6 @@ def as_replicas(model: ModelLike, *, autobatcher: object) -> list[ModelInterface
         return models
     if autobatcher is False:
         raise ValueError("Several model replicas need an autobatcher")
-    first = models[0]
     for attr in (
         "dtype",
         "compute_forces",
@@ -97,15 +72,20 @@ def as_replicas(model: ModelLike, *, autobatcher: object) -> list[ModelInterface
         if len({getattr(replica, attr) for replica in models}) > 1:
             raise ValueError(f"Model replicas must share their {attr}")
     if len({type(replica) for replica in models}) > 1:
-        raise ValueError(f"Model replicas must all be {type(first).__name__}")
-    if len({id(replica) for replica in models}) < len(models):
-        raise ValueError("Each device needs its own model object")
+        raise ValueError(f"Model replicas must all be {type(models[0]).__name__}")
+    if torch._C._len_torch_function_stack() > 0:  # noqa: SLF001
+        raise RuntimeError(
+            "Several devices run in worker threads, which don't inherit the active "
+            "torch function modes (e.g. torch.set_default_device)"
+        )
     _check_devices(models)
     return models
 
 
 def _check_devices(models: list[ModelInterface]) -> None:
     """Raise unless each replica holds its weights on an accelerator of its own."""
+    if len({id(replica) for replica in models}) < len(models):
+        raise ValueError("Each device needs its own model object")
     devices = [_normalized_device(replica.device) for replica in models]
     accelerators = [device for device in devices if device.type != "cpu"]
     if len(set(accelerators)) < len(accelerators):
@@ -131,7 +111,7 @@ def _check_devices(models: list[ModelInterface]) -> None:
 def probe_model(models: Sequence[ModelInterface]) -> ModelInterface:
     """The replica to estimate the memory limit on: the GPU with the least free memory.
 
-    The limit sized on it fits every device. Off CUDA, the primary replica.
+    This is an estimate. Off CUDA, use the primary replica.
     """
     devices = [_normalized_device(model.device) for model in models]
     if len(models) == 1 or any(device.type != "cuda" for device in devices):
@@ -165,12 +145,17 @@ def _warm_up(
     Recorded quantities such as a radial distribution function use the default neighbor
     list even if the model doesn't, so it runs here too, with and without periodicity.
     """
-    # torch.compile only reuses code for other sizes after it has seen two, so run one
-    # and two systems, or two batches if each holds a single system
+    # Give torch.compile two shapes to specialize on. Always slice private
+    # samples and seed them independently so warm-up cannot consume a run's RNG.
     largest = max(batches, key=lambda batch: batch.n_systems)
-    samples = [largest[:1], largest[:2]] if largest.n_systems > 1 else batches[:2]
+    samples = (
+        [largest[:1], largest[:2]]
+        if largest.n_systems > 1
+        else [batch[:1] for batch in batches[:2]]
+    )
     with _on_device(device):
         for sample in samples:
+            sample.rng = 0
             model(to_device(sample, device))
         if device.type == "mps":  # unsupported by Warp
             return
@@ -188,45 +173,22 @@ def run_workers[R](
     batches: Sequence[SimState],
     record: _Recorder | None,
 ) -> list[R]:
-    """Run ``work(model, record)`` for every replica, each in its own thread.
+    """Run work in replica order, propagating the first failure after all threads exit.
 
-    First, each replica evaluates systems of ``batches`` and the default neighbor list
-    in the caller's thread, one after the other: libraries that compile or load kernels
-    on first use, such as Warp, which that neighbor list runs on, fail when several
-    threads do so at once. A recorded quantity with other Warp kernels must have run
-    once on each device before.
-    Workers then compile nothing: they run code ``torch.compile`` compiled for the
-    warm-up or earlier, and run code that would need a new compilation eagerly
-    (``torch.compiler.set_stance("eager_on_recompile")``, which applies to the whole
-    process until the workers are done). While Dynamo compiles in one thread, it
-    flags the process as compiling, which makes host-only code running in another
-    thread fail, such as the default neighbor list's shift count.
-    Workers run on their replica's device, in the caller's grad, inference and
-    autocast modes, which are thread-local. Once one fails, the others stop at their
-    next :func:`check_stop`. This returns after all workers have stopped.
-
-    The caller's recorder has created its files and closes them here. Each worker gets
-    a recorder of its own for the systems of its batches (see ``_Recorder.worker``).
-    Scheduled quantities run in all workers at once, so one that accumulates has to be
-    declared ``stateful``, which runners reject with an autobatcher.
-
-    Returns:
-        list[R]: The workers' results, in the order of ``models``.
-
-    Raises:
-        RuntimeError: If a torch function mode such as ``torch.set_default_device``
-            is active, which wouldn't apply in the workers.
-        BaseException: The failure that came first, with later ones as notes.
+    Compile serially because Warp cannot load kernels concurrently. A custom recorded
+    quantity using other Warp kernels must warm them on each device before the run.
+    Dynamo compilation on one thread can disrupt Python code on another. Keep the
+    process-wide compiler stance scoped to a single pool and run new shapes eagerly.
     """
-    if torch._C._len_torch_function_stack() > 0:  # noqa: SLF001
-        raise RuntimeError(
-            "Several devices run in worker threads, which don't inherit the active "
-            "torch function modes (e.g. torch.set_default_device)"
-        )
     # resolved here, as the current GPU that "cuda" stands for is thread-local
     devices = [_normalized_device(model.device) for model in models]
-    for model, device in zip(models, devices, strict=True):
-        _warm_up(model, device, batches)
+    # Workers read the primary state and operate on their own GPU. Both streams
+    # must match the caller's so that input, warm-up and result copies are ordered.
+    streams = {
+        device: torch.cuda.current_stream(device)
+        for device in devices
+        if device.type == "cuda"
+    }
     stop = threading.Event()
     errors: list[BaseException] = []  # in the order they were raised
     grad_enabled = torch.is_grad_enabled()
@@ -247,6 +209,8 @@ def run_workers[R](
         enabled, dtype = autocast_modes[device.type]
         try:
             with (
+                torch.cuda.stream(streams.get(devices[0])),
+                torch.cuda.stream(streams.get(device)),
                 _on_device(device),
                 torch.inference_mode(inference_mode),
                 torch.set_grad_enabled(grad_enabled),
@@ -258,21 +222,34 @@ def run_workers[R](
             raise
         except BaseException as error:
             errors.append(error)
+            stop.set()
             raise
         finally:
             _worker.stop = None
 
-    pool = ThreadPoolExecutor(len(models), thread_name_prefix="torch_sim_device")
-    with torch.compiler.set_stance("eager_on_recompile"):
-        try:
-            futures = [
-                pool.submit(run, *args) for args in zip(models, devices, strict=True)
-            ]
-            wait(futures, return_when=FIRST_EXCEPTION)
-        finally:
-            # after a failure, or when the caller is interrupted while waiting
-            stop.set()
-            pool.shutdown(wait=True)
+    if not _pool_lock.acquire(blocking=False):
+        raise RuntimeError(
+            "Multi-device runs cannot overlap or nest because PyTorch's compiler "
+            "stance is process-wide"
+        )
+    try:
+        for model, device in zip(models, devices, strict=True):
+            _warm_up(model, device, batches)
+        with (
+            torch.compiler.set_stance("eager_on_recompile"),
+            ThreadPoolExecutor(
+                len(models), thread_name_prefix="torch_sim_device"
+            ) as pool,
+        ):
+            try:
+                futures = [
+                    pool.submit(run, *args) for args in zip(models, devices, strict=True)
+                ]
+                wait(futures)
+            finally:
+                stop.set()  # also stop workers if the caller was interrupted
+    finally:
+        _pool_lock.release()
     if errors:
         for other in errors[1:]:
             errors[0].add_note(f"Another device also failed: {other!r}")
@@ -283,99 +260,78 @@ def run_workers[R](
 def map_batches[R](
     models: Sequence[ModelInterface],
     batcher: BinningAutoBatcher | Iterable[tuple[SimState, list[int]]],
-    run_batches: Callable[
-        [ModelInterface, Iterator[tuple[SimState, list[int]]], Any], list[R]
-    ],
+    run_batch: Callable[[ModelInterface, SimState, list[int], Any], R],
     record: _Recorder | None,
 ) -> list[R]:
-    """Run the batches of a loaded ``BinningAutoBatcher`` on the replicas' devices.
-
-    Each worker calls ``run_batches(model, batches, record)``, which returns one
-    result per batch it draws. A worker draws the next batch when it is done with the
-    last, sliced from the batcher only then and copied to its device. A single model
-    runs all batches of any iterable in the caller's thread.
-
-    Returns:
-        list[R]: One result per batch in the batcher's order, as
-            ``restore_original_order`` expects, moved to the first replica's device.
-
-    Raises:
-        TypeError: If several replicas get batches other than a ``BinningAutoBatcher``.
-    """
+    """Run each bin once, returning results in bin order on the primary device."""
+    if isinstance(batcher, BinningAutoBatcher):
+        models = models[: len(batcher.index_bins)]
     if len(models) == 1:
-        return run_batches(models[0], iter(batcher), record)
+        return [
+            run_batch(models[0], state, indices, record) for state, indices in batcher
+        ]
     if not isinstance(batcher, BinningAutoBatcher):
         raise TypeError("Several devices share the batches of a BinningAutoBatcher")
+
+    primary = _normalized_device(models[0].device)
+    results: dict[int, R] = {}
     lock = threading.Lock()
 
-    def work(model: ModelInterface, record: _Recorder | None) -> list[tuple[int, R]]:
+    def work(model: ModelInterface, record: _Recorder | None) -> None:
         device = _normalized_device(model.device)
-        drawn: list[int] = []
-
-        def batches() -> Iterator[tuple[SimState, list[int]]]:
-            while True:
-                check_stop()
-                with lock:
-                    batch_idx = batcher.current_state_bin
-                    state, system_indices = batcher.next_batch()
-                if state is None:
+        while True:
+            check_stop()
+            # Reserve just the index under the lock. Slicing and transferring the
+            # batch can overlap with other workers, even for expensive constraints.
+            with lock:
+                index = batcher.current_state_bin
+                if index == len(batcher.index_bins):
                     return
-                drawn.append(batch_idx)
-                yield to_device(state, device), system_indices
+                batcher.current_state_bin += 1
+            state, indices = batcher._batch_at(index)  # noqa: SLF001
+            if state.device != device:
+                state = state.to(device)
+            result = run_batch(model, state, indices, record)
+            results[index] = result if device == primary else to_device(result, primary)
 
-        return list(zip(drawn, run_batches(model, batches(), record), strict=True))
-
-    largest = sorted(batcher._bin_system_idx, key=len, reverse=True)[:2]  # noqa: SLF001
+    largest = heapq.nlargest(2, batcher._bin_system_idx, key=len)  # noqa: SLF001
     samples = [batcher._batched[indices[:2]] for indices in largest]  # noqa: SLF001
-    workers = run_workers(models, work, samples, record)
-    pairs = sorted(
-        (pair for worker in workers for pair in worker), key=operator.itemgetter(0)
-    )
-    return [to_device(result, models[0].device) for _, result in pairs]
+    run_workers(models, work, samples, record)
+    return [results[index] for index in range(len(batcher.index_bins))]
 
 
 def run_in_flight[T: SimState](
     models: Sequence[ModelInterface],
     autobatcher: InFlightAutoBatcher[T],
-    step: torch.Tensor,
     record: _Recorder[T] | None,
     run: Callable[..., tuple[list[T], torch.Tensor | int]],
 ) -> tuple[list[T], int]:
-    """Share the groups of a loaded in-flight batcher among the replicas' devices.
-
-    The batcher steps on the first replica's device, and replicas of it on the others
-    admit groups from the same queue as their own retire. Each worker calls
-    ``run(batcher, model, step, record)`` with the per-system steps on its device.
-    A single model runs the batcher in the caller's thread. Replicas on the CPU
-    share ``step``, of which each advances the entries of its own groups.
-
-    Returns:
-        tuple[list[T], int]: The retired groups' states in their original order, on
-            the first replica's device, and the number that retired unconverged.
-    """
+    """Share one queue and restore retired groups in the original input order."""
     if len(models) == 1:
-        states, n_unconverged = run(autobatcher, models[0], step, record)
+        states, n_unconverged = run(autobatcher, models[0], record)
         return autobatcher.restore_original_order(states), int(n_unconverged)
+
     batchers = {id(models[0]): autobatcher}
-    for idx, replica in enumerate(models[1:], start=1):
-        batcher = autobatcher._replica(replica.device, len(models) - idx)  # noqa: SLF001
-        if batcher is not None:  # devices left without groups sit out
-            batchers[id(replica)] = batcher
 
-    def work(
-        model: ModelInterface, record: _Recorder[T] | None
-    ) -> tuple[list[T], list[int], int]:
-        batcher = batchers[id(model)]
-        states, n_unconverged = run(batcher, model, step.to(model.device), record)
-        return states, batcher.completed_idx_og_order, int(n_unconverged)
+    def work(model: ModelInterface, record: _Recorder[T] | None) -> tuple[list[T], int]:
+        states, n_unconverged = run(batchers[id(model)], model, record)
+        return states, int(n_unconverged)
 
-    workers = [model for model in models if id(model) in batchers]
-    firsts = [batcher._first_batch for batcher in batchers.values()]  # noqa: SLF001
     try:
-        results = run_workers(workers, work, firsts, record)
+        for idx, replica in enumerate(models[1:], start=1):
+            batcher = autobatcher._replica(replica.device, len(models) - idx)  # noqa: SLF001
+            if batcher is None:
+                raise RuntimeError("No groups reserved for a device")
+            batchers[id(replica)] = batcher
+        firsts = [batcher._first_batch for batcher in batchers.values()]  # noqa: SLF001
+        results = run_workers(models, work, firsts, record)
     finally:
         autobatcher._lock = contextlib.nullcontext()  # noqa: SLF001 (locks don't pickle)
-    group_ids = [group_id for _, ids, _ in results for group_id in ids]
-    states = [state for group_states, _, _ in results for state in group_states]
-    states = to_device(states, models[0].device)
-    return _sorted_by_index(group_ids, states), sum(n for *_, n in results)
+
+    states = results[0][0]
+    for model, (retired, _) in zip(models[1:], results[1:], strict=True):
+        autobatcher.completed_idx_og_order.extend(
+            batchers[id(model)].completed_idx_og_order
+        )
+        states.extend(to_device(retired, models[0].device))
+    return autobatcher.restore_original_order(states), sum(count for _, count in results)

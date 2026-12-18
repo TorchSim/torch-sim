@@ -3,6 +3,7 @@ import itertools
 import operator
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
 
@@ -1238,6 +1239,7 @@ def test_in_flight_auto_batcher_replicas_share_pending_groups(
         ([5, 5, 5], 2, [0, 1]),  # 20 + 20 / 2 reaches the share of 30 exactly: rounds up
         ([5, 6, 4], 2, [0]),  # 20 + 24 / 2 exceeds it: rounds down
         ([10, 1, 1], 3, [0]),  # a group above the share still gets a batch
+        ([1, 1, 10], 3, [0]),  # leave work for both remaining devices
     ],
 )
 def test_in_flight_auto_batcher_rounds_its_share_to_the_nearest_group(
@@ -1249,6 +1251,39 @@ def test_in_flight_auto_batcher_rounds_its_share_to_the_nearest_group(
     )
     batcher.load_states(ar_supercells(sizes), n_devices=n_devices)
     assert batcher.current_idx == expected
+
+
+def test_in_flight_zero_edge_groups_and_rng(lj_model: LennardJonesModel) -> None:
+    """Isolated systems share devices evenly and refills never replay the first draw."""
+    state = ar_supercells([1] * 8)
+    state.rng = 123
+    batcher = InFlightAutoBatcher(
+        lj_model, memory_scales_with="n_edges", cutoff=1, max_memory_scaler=100
+    )
+    batcher.load_states(state, n_devices=4)
+    workers = [batcher, *(batcher._replica(DEVICE, left) for left in (3, 2, 1))]
+    assert [worker.current_idx for worker in workers if worker] == [
+        [0, 1],
+        [2, 3],
+        [4, 5],
+        [6, 7],
+    ]
+
+    batcher = InFlightAutoBatcher(
+        lj_model, memory_scales_with="n_atoms", max_memory_scaler=8
+    )
+    batcher.load_states(state, n_devices=2)
+    replica = batcher._replica(DEVICE)
+    assert replica is not None
+    draws = []
+    for worker in (batcher, replica):
+        first, _ = worker.next_batch(None, None)
+        assert first is not None
+        draws.append(torch.rand(8, generator=first.rng, device=DEVICE))
+        second, _ = worker.next_batch(first, torch.ones(2, dtype=torch.bool))
+        assert second is not None
+        draws.append(torch.rand(8, generator=second.rng, device=DEVICE))
+    assert torch.stack(draws).unique(dim=0).shape[0] == 4
 
 
 def test_in_flight_auto_batcher_replicas_admit_one_at_a_time(
@@ -1276,14 +1311,13 @@ def test_in_flight_auto_batcher_replicas_admit_one_at_a_time(
     def retire_all(shared: InFlightAutoBatcher) -> None:
         first, _ = shared.next_batch(None, None)
         assert first is not None
-        shared.next_batch(first, torch.ones(first.n_systems, dtype=torch.bool))
+        second, _ = shared.next_batch(
+            first, torch.ones(first.n_systems, dtype=torch.bool)
+        )
+        assert second is not None
+        assert second.n_systems == 2
 
-    threads = [
-        threading.Thread(target=retire_all, args=(shared,))
-        for shared in (batcher, replica)
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(retire_all, (batcher, replica)))
     assert sorted(batcher.current_idx + replica.current_idx) == [4, 5, 6, 7]
+    assert batcher.iteration_count == [1] * 4 + [0] * 4

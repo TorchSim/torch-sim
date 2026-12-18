@@ -2,6 +2,7 @@
 
 import copy
 import functools
+import io
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -52,11 +53,11 @@ class ReplicaLJ(LennardJonesModel):
         """Count a worker call, fail or wait for the other replicas, then evaluate LJ."""
         if threading.current_thread().name.startswith("torch_sim_device"):
             self.n_calls += 1
-            if self.n_calls == self.fail_on_call:
-                raise RuntimeError("device failure")
             if self.barrier is not None:
                 barrier, self.barrier = self.barrier, None
                 barrier.wait()
+            if self.n_calls == self.fail_on_call:
+                raise RuntimeError("device failure")
         return super().forward(state, **kwargs)
 
 
@@ -269,10 +270,42 @@ def test_optimize_matches_one_device(tmp_path: Path) -> None:
         )
         filenames.append(files)
     copy.deepcopy(batcher)  # fails if the run leaves a lock on it
+    assert sorted(batcher.completed_idx_og_order) == list(range(state.n_groups))
+    assert all(batcher.iteration_count)
     # each replica initialized one of three batches, then stepped in-flight batches
     assert all(replica.n_calls > 2 for replica in replicas)
     assert_same_states(results[1], results[0], atol=1e-12)
     assert_same_files(filenames[1], filenames[0], atol=1e-12)
+
+
+@pytest.mark.parametrize("n_devices", [1, 2])
+def test_convergence_interval_survives_short_swaps(n_devices: int) -> None:
+    """One system hitting max_steps cannot trigger an early check for its neighbor."""
+    state = ar_state([(1, 1, 1)] * 6)
+    state.system_extras["index"] = torch.arange(6)
+    replicas = make_replicas(n_devices)
+    log = in_memory(every(1, qty.potential_energy))
+    with pytest.warns(UserWarning, match="1 of 6"):
+        ts.optimize(
+            state,
+            replicas,
+            optimizer=ts.Optimizer.fire,
+            max_steps=6,
+            steps_between_swaps=5,
+            convergence_fn=lambda state, _: state.index != 1,
+            autobatcher=InFlightAutoBatcher(
+                replicas[0], memory_scales_with="n_atoms", max_memory_scaler=8
+            ),
+            trajectory=log,
+        )
+    assert [int(series["potential_energy"].steps[-1]) for series in log.results] == [
+        5,
+        6,
+        5,
+        5,
+        5,
+        5,
+    ]
 
 
 def test_optimize_resumes_like_one_device(tmp_path: Path) -> None:
@@ -298,8 +331,8 @@ def test_optimize_resumes_like_one_device(tmp_path: Path) -> None:
                 )
         results.append(opt_state)
         filenames.append(files)
-    # two systems each for 5 + 5 steps, plus the init batch on one replica
-    assert sorted(replica.n_calls for replica in replicas) == [10, 10, 11]
+    # A single init bin runs directly. Each worker then takes 5 + 5 steps.
+    assert [replica.n_calls for replica in replicas] == [10, 10, 10]
     assert_same_states(results[1], results[0], atol=1e-12)
     assert_same_files(filenames[1], filenames[0], atol=1e-12)
     with TorchSimTrajectory(filenames[1][0]) as traj:
@@ -329,7 +362,7 @@ def test_device_failure_surfaces(runner: str, tmp_path: Path) -> None:
     """A replica's error reaches the caller, the others stop and all files are closed."""
     state = ar_state([(2, 2, 1)] * 6)
     replicas = share_barrier(make_replicas())
-    replicas[1].fail_on_call = 2  # its second batch or step, in a worker
+    replicas[1].fail_on_call = 1 if runner == "static" else 2
     n_steps = 200
     runs: dict[str, Callable[..., object]] = {
         "integrate": functools.partial(
@@ -387,6 +420,117 @@ def test_first_failure_is_raised_with_later_ones_as_notes() -> None:
     with pytest.raises(ValueError, match="first") as error:
         _multi_device.run_workers(replicas, work, [ar_state([(1, 1, 1)])], None)
     assert error.value.__notes__ == ["Another device also failed: RuntimeError('later')"]
+
+
+def test_overlapping_worker_pools() -> None:
+    """Nested pools cannot overwrite the process-wide compiler stance."""
+    replicas = make_replicas(2)
+    samples = [ar_state([(1, 1, 1)])]
+
+    def nested(model: object, _record: None) -> None:
+        if model is replicas[0]:
+            with pytest.raises(RuntimeError, match="overlap"):
+                _multi_device.run_workers(replicas, lambda *_: None, samples, None)
+
+    _multi_device.run_workers(replicas, nested, samples, None)
+    _multi_device.run_workers(replicas, lambda *_: None, samples, None)
+
+
+@pytest.mark.parametrize("n_bins", [1, 2])
+def test_only_active_replicas_warm_up(n_bins: int) -> None:
+    """A single bin runs directly and idle replicas never execute a forward."""
+    calls = []
+
+    class Counted(LennardJonesModel):
+        def forward(self, state: SimState, **_kwargs: Any) -> dict[str, torch.Tensor]:
+            calls.append(self)
+            return {"energy": state.positions[::4, 0]}
+
+    replicas = [Counted(compute_forces=False) for _ in range(4)]
+    state = ar_state([(1, 1, 1)] * 2)
+    ts.static(
+        state,
+        replicas,
+        autobatcher=BinningAutoBatcher(
+            replicas[0], memory_scales_with="n_atoms", max_memory_scaler=8 // n_bins
+        ),
+    )
+    assert set(calls) == set(replicas[:n_bins])
+    if n_bins == 1:
+        assert calls == replicas[:1]
+
+
+@pytest.mark.parametrize("n_devices", [1, 2])
+@pytest.mark.parametrize("runner", ["static", "integrate", "optimize"])
+def test_reused_output_buffers(n_devices: int, runner: str) -> None:
+    """Later model calls must not overwrite the predictions of earlier batches."""
+
+    class Reusing(LennardJonesModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.buffer = torch.empty(1, dtype=self.dtype)
+
+        def forward(self, state: SimState, **_kwargs: Any) -> dict[str, torch.Tensor]:
+            self.buffer.copy_(state.positions[:1, 0])
+            return {
+                "energy": self.buffer,
+                "forces": torch.zeros_like(state.positions),
+                "extra": self.buffer,
+            }
+
+    replicas = [Reusing() for _ in range(n_devices)]
+    state = ar_state([(1, 1, 1)] * 6)
+    expected = state.positions[::4, 0]
+    cls = InFlightAutoBatcher if runner == "optimize" else BinningAutoBatcher
+    batcher: Any = cls(replicas[0], memory_scales_with="n_atoms", max_memory_scaler=4)
+    if runner == "static":
+        props = ts.static(state, replicas, autobatcher=batcher)
+        for key in ("potential_energy", "extra"):
+            assert torch.equal(
+                torch.stack([system[key] for system in props]).flatten(), expected
+            )
+        return
+    if runner == "integrate":
+        result = ts.integrate(
+            state,
+            replicas,
+            integrator=ts.Integrator.nve,
+            n_steps=0,
+            temperature=0,
+            timestep=0.001,
+            autobatcher=batcher,
+        )
+    else:
+        with pytest.warns(UserWarning, match="6 of 6"):
+            result = ts.optimize(
+                state,
+                replicas,
+                optimizer=ts.Optimizer.fire,
+                max_steps=0,
+                autobatcher=batcher,
+            )
+    assert torch.equal(result.energy, expected)
+    assert torch.equal(result.system_extras["extra"], expected)
+
+
+def test_multi_device_progress() -> None:
+    """A shared progress bar closes on return without printing worker bars."""
+    replicas = make_replicas(2)
+    stream = io.StringIO()
+    ts.integrate(
+        ar_state([(1, 1, 1)] * 4),
+        replicas,
+        integrator=ts.Integrator.nve,
+        n_steps=1,
+        temperature=0,
+        timestep=0.001,
+        autobatcher=BinningAutoBatcher(
+            replicas[0], memory_scales_with="n_atoms", max_memory_scaler=4
+        ),
+        pbar={"disable": False, "file": stream},
+    )
+    assert "Batch systems" not in stream.getvalue()
+    assert "4/4" in stream.getvalue()
 
 
 def test_workers_get_recorders_of_their_own(tmp_path: Path) -> None:
@@ -547,16 +691,21 @@ def test_warm_up_precedes_workers(monkeypatch: pytest.MonkeyPatch) -> None:
     class Logged(LennardJonesModel):
         def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
             assert threading.current_thread() is threading.main_thread()
+            torch.rand(1, generator=state.rng)
             events.append(("model", state.n_systems))
             return super().forward(state, **kwargs)
 
     monkeypatch.setattr(_multi_device, "torchsim_nl", neighbors)
+    sample = ar_state([(1, 1, 1)] * 3)
+    sample.rng = 123
+    before = sample.rng.get_state()
     _multi_device.run_workers(
         [Logged(), Logged()],
         lambda _model, _record: events.append(("work", None)),
-        [ar_state([(1, 1, 1)] * 3)],
+        [sample],
         None,
     )
+    assert torch.equal(sample.rng.get_state(), before)
     warm_up = [("model", 1), ("model", 2), ("neighbors", True), ("neighbors", False)]
     assert events == [*warm_up, *warm_up, ("work", None), ("work", None)]
 
@@ -647,6 +796,23 @@ def test_to_device_moves_only_what_is_elsewhere() -> None:
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_workers_inherit_cuda_streams() -> None:
+    """Workers slice the primary state and run their model on the caller's streams."""
+    devices = [torch.device("cuda", idx) for idx in range(2)]
+    streams = [torch.cuda.Stream(device=device) for device in devices]
+    replicas = [lj(device=device) for device in devices]
+
+    def check_streams(model: Any, _record: None) -> None:
+        assert torch.cuda.current_device() == model.device.index
+        for idx in {0, model.device.index}:
+            assert torch.cuda.current_stream(devices[idx]) == streams[idx]
+
+    with torch.cuda.stream(streams[0]), torch.cuda.stream(streams[1]):
+        samples = [ar_state([(1, 1, 1)]).to(devices[0])]
+        _multi_device.run_workers(replicas, check_streams, samples, None)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
 def test_moved_state_continues_random_stream() -> None:
     """A state moved to another GPU draws the noise it would draw on the first."""
     state = ar_state([(1, 1, 1)]).to(torch.device("cuda", 0))
@@ -691,6 +857,9 @@ def test_runners_on_real_devices_match_one_device(
     def batcher(cls: type) -> Any:
         return cls(replicas[0], memory_scales_with="n_atoms", max_memory_scaler=36)
 
+    def prepare(model: ReplicaLJ | list[ReplicaLJ]) -> ReplicaLJ | list[ReplicaLJ]:
+        return share_barrier(model) if isinstance(model, list) else model
+
     # Generators of different device types draw different streams from one seed, so
     # those compare deterministic MD (NVE from rest), and GPUs compare Langevin MD.
     md_kwargs: dict[str, Any]
@@ -707,17 +876,18 @@ def test_runners_on_real_devices_match_one_device(
         torch.manual_seed(0)
         md = ts.integrate(
             state.clone(),
-            model,
+            prepare(model),
             **md_kwargs,
             n_steps=6,
             timestep=torch.linspace(0.001, 0.004, n_systems),
             autobatcher=batcher(BinningAutoBatcher),
             trajectory=to_file(files, frames(every=2, velocities=True)),
         )
+        assert name == "one" or all(replica.n_calls for replica in replicas)
         # its step adds the per-system pressure to the stress on the batch's device
         npt = ts.integrate(
             state.clone(),
-            model,
+            prepare(model),
             integrator=ts.Integrator.npt_langevin,
             n_steps=3,
             temperature=torch.linspace(100, 400, n_systems),
@@ -725,14 +895,18 @@ def test_runners_on_real_devices_match_one_device(
             external_pressure=torch.linspace(0, 1e-4, n_systems),
             autobatcher=batcher(BinningAutoBatcher),
         )
+        assert name == "one" or all(replica.n_calls for replica in replicas)
         relaxed = ts.optimize(
             state.clone(),
-            model,
+            prepare(model),
             optimizer=ts.Optimizer.fire,
             max_step=torch.linspace(0.05, 0.2, n_systems),
             autobatcher=batcher(InFlightAutoBatcher),
         )
-        props = ts.static(state.clone(), model, autobatcher=batcher(BinningAutoBatcher))
+        assert name == "one" or all(replica.n_calls > 1 for replica in replicas)
+        props = ts.static(
+            state.clone(), prepare(model), autobatcher=batcher(BinningAutoBatcher)
+        )
         if name == "one":
             expected = md, relaxed, props, files, npt
             continue

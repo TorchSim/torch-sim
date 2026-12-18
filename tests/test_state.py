@@ -981,11 +981,17 @@ def test_coerce_prng_none() -> None:
 def test_coerce_prng_current_cuda_device() -> None:
     """An unindexed CUDA target follows the current GPU without advancing the source."""
     source = torch.Generator(device="cuda:0").manual_seed(7)
+    torch.rand(8, device=source.device, generator=source)
     before = source.get_state()
     with torch.cuda.device(1):
         target = coerce_prng(source, "cuda")
         assert target.device == torch.device("cuda:1")
+        assert torch.equal(target.get_state(), before)
         assert coerce_prng(target, "cuda") is target
+        unindexed = torch.Generator(device="cuda").manual_seed(11)
+        resolved = coerce_prng(unindexed, "cuda")
+        assert resolved.device == target.device
+        assert torch.equal(resolved.get_state(), unindexed.get_state())
     assert torch.equal(source.get_state(), before)
 
 

@@ -180,6 +180,30 @@ def test_integrate_converts_step_kwarg(
     assert received["gamma"] == gamma / ts.units.MetalUnits.time
 
 
+def test_custom_runner_kwargs_keep_identity(
+    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel
+) -> None:
+    """Single-device callbacks share the caller's mutable settings."""
+    events: list[str] = []
+
+    def callback(
+        state: SimState, model: LennardJonesModel, *, log: list[str]
+    ) -> SimState:
+        log.append(type(model).__name__)
+        return state
+
+    ts.integrate(
+        ar_supercell_sim_state,
+        lj_model,
+        integrator=(callback, callback),
+        n_steps=1,
+        temperature=0,
+        timestep=0.001,
+        log=events,
+    )
+    assert events == [type(lj_model).__name__] * 2
+
+
 def test_integrate_double_nvt_multiple_temperatures(
     ar_double_sim_state: SimState,
     mixed_double_sim_state: SimState,
@@ -2020,6 +2044,11 @@ def test_optimize_resumes_with_partial_batch(
         if max_steps == 0:
             assert torch.equal(final_state.positions, systems.positions)
         assert last_steps() == [max_steps] * n_systems
+
+    # Mix new files with resumed files. Every new file still needs step zero.
+    filenames[2:] = [tmp_path / f"new_{idx}.h5" for idx in (2, 3)]
+    optimize(20, "a")
+    assert last_steps() == [20] * n_systems
 
     # one system falls behind its batch mate, which is at the limit and must not step.
     # On its own it catches up, but in a group, which steps as one, it can't
