@@ -5,7 +5,7 @@ from dataclasses import asdict
 import numpy as np
 import pytest
 import torch
-from ase.build import graphene
+from ase.build import graphene, molecule
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE, make_left_handed
@@ -1118,6 +1118,17 @@ def test_volume_is_positive_for_left_handed_cell(si_sim_state: SimState) -> None
     assert torch.det(left.cell).item() < 0
     assert (left.volume > 0).all()
     torch.testing.assert_close(left.volume, si_sim_state.volume)
+
+
+def test_cell_handedness(si_sim_state: SimState) -> None:
+    """Each cell of a batch is right-handed (1), left-handed (-1) or has no volume (0)."""
+    no_volume = ts.initialize_state([graphene(), molecule("H2O")], DEVICE, DTYPE)
+
+    state = ts.concatenate_states(
+        [si_sim_state, make_left_handed(si_sim_state), no_volume]
+    )
+
+    assert state.cell_handedness.tolist() == [1, -1, 0, 0]
 
 
 @pytest.mark.parametrize(

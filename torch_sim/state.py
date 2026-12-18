@@ -627,6 +627,15 @@ class SimState:
         return ts.quantities.cell_volume(self.cell)
 
     @property
+    def cell_handedness(self) -> torch.Tensor:
+        """Handedness of every system's cell, shape (n_systems,).
+
+        1 for right-handed cells, -1 for left-handed ones, and 0 for zero-volume cells,
+        such as those of molecules.
+        """
+        return torch.linalg.det(self.cell).sign().long()
+
+    @property
     def attributes(self) -> dict[str, Any]:
         """All public attributes of the state."""
         return {attr: getattr(self, attr) for attr in self._get_all_attributes()}
