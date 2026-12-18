@@ -378,7 +378,19 @@ def _vrescale_update[T: MDState](
 
     r1 = _randn_for_state(state, (state.n_systems,))
     # Sample Gamma((dof - 1)/2, 1/2) via _standard_gamma so we can seed it
-    r2 = torch._standard_gamma((dof - 1) / 2, generator=state.rng) * 2  # noqa: SLF001
+    concentration = (dof - 1) / 2
+    if streams := state._streams:  # noqa: SLF001
+        r2 = (
+            torch.stack(
+                [
+                    torch._standard_gamma(value, generator=gen)  # noqa: SLF001
+                    for value, gen in zip(concentration, streams.generators, strict=True)
+                ]
+            )
+            * 2
+        )
+    else:
+        r2 = torch._standard_gamma(concentration, generator=state.rng) * 2  # noqa: SLF001
 
     c1 = torch.exp(-dt / tau)
     c2 = (1 - c1) * KE_new / KE_old / dof

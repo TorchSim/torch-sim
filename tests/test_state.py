@@ -51,7 +51,7 @@ def test_get_attrs_for_scope(si_sim_state: SimState) -> None:
     per_atom_attrs = dict(get_attrs_for_scope(si_sim_state, "per-atom"))
     assert set(per_atom_attrs) == {"positions", "masses", "atomic_numbers", "system_idx"}
     per_system_attrs = dict(get_attrs_for_scope(si_sim_state, "per-system"))
-    assert set(per_system_attrs) == {"cell", "pbc", "group_idx"}
+    assert set(per_system_attrs) == {"cell", "pbc", "group_idx", "_streams"}
     per_group_attrs = dict(get_attrs_for_scope(si_sim_state, "per-group"))
     assert set(per_group_attrs) == set()
     global_attrs = dict(get_attrs_for_scope(si_sim_state, "global"))
@@ -1190,3 +1190,39 @@ def test_setting_a_sized_attribute_broadcasts_scalars_and_checks_length(
     target = type(state).from_state(state, max_step=state.max_step.to("meta"))
     target.max_step = column.flatten()
     assert target.max_step.device.type == "meta"
+
+
+def test_streams_follow_system_order_and_clone(ar_double_sim_state: SimState) -> None:
+    """Streams follow systems through splitting, concatenation and reseeding."""
+    state = ar_double_sim_state.clone()
+    state.seed_systems([12, 23])
+    with pytest.raises(ValueError, match="distinct"):
+        state.seed_systems([12, 12])
+    if state.device.type == "cpu":
+        with pytest.raises(ValueError, match="distinct"):
+            state.seed_systems([12, 12 + 2**32])
+    with pytest.raises(ValueError, match="atom partition"):
+        state.system_idx = torch.zeros_like(state.system_idx)
+    first, second = state.split()
+    reversed_state = ts.concatenate_states([second, first])
+    for candidate in (
+        state.clone()[[1, 0]],
+        reversed_state,
+        state.to(state.device)[[1, 0]],
+    ):
+        assert candidate._streams
+        for gen, seed in zip(candidate._streams.generators, [23, 12], strict=True):
+            expected = torch.Generator(device=state.device).manual_seed(seed)
+            assert torch.equal(
+                torch.randn(5, generator=gen, device=state.device),
+                torch.randn(5, generator=expected, device=state.device),
+            )
+    assert state._streams
+    assert torch.equal(
+        state._streams.generators[0].get_state(),
+        torch.Generator(device=state.device).manual_seed(12).get_state(),
+    )
+    first.rng = 0
+    assert first._streams is None
+    with pytest.raises(ValueError, match="Cannot mix"):
+        ts.concatenate_states([first, second])

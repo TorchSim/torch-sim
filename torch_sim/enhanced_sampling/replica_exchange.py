@@ -164,7 +164,7 @@ def _swap_systems(state: SimState, partner: torch.Tensor, keep: frozenset[str]) 
     The exchange counters always stay with their replica.
     """
     atom_partner = _atom_partners(state, partner)
-    keep |= frozenset(_COUNTERS)
+    keep |= frozenset(_COUNTERS) | {"_streams"}
     for scope, index in (("per-atom", atom_partner), ("per-system", partner)):
         for name, value in _declared_attrs(state, scope):
             if name not in keep:
@@ -216,9 +216,17 @@ def _exchange[T: MDState](
     if external_pressure is not None:
         beta_p = beta * external_pressure.expand(state.n_systems)
         log_ratio += (beta_p - beta_p.roll(-1)) * (state.volume - state.volume.roll(-1))
-    uniform = torch.rand(
-        state.n_systems, generator=state.rng, device=state.device, dtype=state.dtype
-    )
+    if streams := state._streams:  # noqa: SLF001
+        uniform = torch.stack(
+            [
+                torch.rand((), generator=gen, device=state.device, dtype=state.dtype)
+                for gen in streams.generators
+            ]
+        )
+    else:
+        uniform = torch.rand(
+            state.n_systems, generator=state.rng, device=state.device, dtype=state.dtype
+        )
     accepted = lower & (torch.log(uniform) < log_ratio)
     systems = torch.arange(state.n_systems, device=state.device)
     partner = torch.where(
@@ -298,7 +306,12 @@ def parallel_tempering(
         steps = state.system_extras[STEP] + 1
         state.system_extras[STEP] = steps
         due = steps % exchange_interval == 0
+        # A ladder must consume the same random draws whether or not its
+        # neighbors are due for exchange at this step.
         if not bool(due.any()):
+            if streams := state._streams:  # noqa: SLF001
+                for gen in streams.generators:
+                    torch.rand((), generator=gen, device=state.device, dtype=state.dtype)
             return state
         position, _ = _ladder_layout(state)
         parity = (steps // exchange_interval - 1) % 2
@@ -379,6 +392,14 @@ def replica_ladder(
         state.system_extras.pop(key, None)
     replicas = [system for system in state.split() for _ in temps]
     ladder = concatenate_states(replicas)
+    if streams := state._streams:  # noqa: SLF001
+        seeds = torch.cat(
+            [
+                torch.randint(2**62, (len(temps),), generator=gen, device=state.device)
+                for gen in streams.generators
+            ]
+        )
+        ladder.seed_systems(streams.unique_seeds(seeds.tolist()))
     ladder.group_idx = torch.arange(
         state.n_systems, device=state.device
     ).repeat_interleave(len(temps))
