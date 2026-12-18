@@ -145,7 +145,7 @@ assert relaxed.n_systems == state.n_systems
 
 Create independent weights for each replica. `MaceModel` moves its module in place, so copy the CPU weights for each additional GPU. Without CUDA, two CPU replicas exercise the same scheduling code. Results return in input order on the first device.
 
-Use a tuple such as `ts.Batching(max_atoms=(512, 1024))` to specify different limits in replica order. Workers only claim batches that fit. The limit is a ceiling, and the planner can choose smaller batches to distribute work.
+Use a tuple such as `ts.Batching(max_atoms=(512, 1024))` to specify different limits in replica order. Workers only claim batches that fit. The limit is a ceiling, and the planner can choose smaller batches to distribute work. Each replica warms up on the cheapest group before the run, one at a time, so `static` and short `integrate` runs leave replicas idle when warming them up would take longer than the work they save.
 
 By default, stochastic integrators sample one vector of noise per batch. Call `state.seed_systems(42)` before partitioning to keep independent random streams through regrouping and restarts. This costs one generator and separate draws per system. Identical noise does not guarantee identical model outputs or trajectories.
 """

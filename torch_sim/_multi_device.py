@@ -5,7 +5,9 @@ failure stops its peers at the next batch or step and propagates to the caller.
 """
 
 import contextlib
+import heapq
 import threading
+import typing
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
@@ -13,10 +15,12 @@ from typing import Any
 import torch
 from torch.utils._pytree import tree_map  # noqa: PLC2701
 
+import torch_sim as ts
 from torch_sim.autobatching import (
     BinningAutoBatcher,
     InFlightAutoBatcher,
     _reserve,
+    _systems_of_groups,
     _WorkQueue,
 )
 from torch_sim.models.interface import ModelInterface
@@ -253,13 +257,54 @@ def run_workers[R](
     return [future.result() for future in futures]
 
 
+def _warm_up_sample(
+    batcher: BinningAutoBatcher | InFlightAutoBatcher, limit: float
+) -> tuple[SimState, float]:
+    """The run's cheapest group, twice if that fits, and the cost of warming up on it.
+
+    Warm-up runs one group, then two, so a compiler sees two shapes.
+    """
+    costs = batcher.memory_scalers
+    group = costs.index(min(costs))
+    systems = _systems_of_groups([group], batcher._group_offsets)  # noqa: SLF001
+    # several devices need a loaded state, not a stream of them
+    sample = typing.cast("SimState", batcher._batched)[systems]  # noqa: SLF001
+    if 2 * costs[group] > limit:
+        return sample, costs[group]
+    return ts.concatenate_states([sample, sample]), 3 * costs[group]
+
+
+def _n_replicas(
+    bin_costs: Sequence[float], forwards: int, warm_up: float, most: int
+) -> int:
+    """How many replicas finish soonest, as each warms up in turn before working.
+
+    One replica runs without a warm-up. Each bin goes to the least loaded replica.
+    """
+
+    def finish(n: int) -> float:
+        loads = [0.0] * n
+        for cost in sorted(bin_costs, reverse=True):
+            heapq.heapreplace(loads, loads[0] + cost)
+        return max(loads) * forwards + (n * warm_up if n > 1 else 0)
+
+    return min(range(1, most + 1), key=finish)
+
+
 def map_batches[R](
     models: Sequence[ModelInterface],
     batcher: BinningAutoBatcher | Iterable[tuple[SimState, list[int]]],
     run_batch: Callable[[ModelInterface, SimState, list[int], Any], R],
     record: _Recorder | None,
+    *,
+    forwards: int = 1,
 ) -> list[R]:
-    """Run each bin once, returning results in bin order on the primary device."""
+    """Run each bin once, returning results in bin order on the primary device.
+
+    ``forwards`` is the number of model calls per bin. Replicas that would spend
+    longer warming up than they save stay idle, keeping those with the largest
+    limits, which every bin fits.
+    """
     if len(models) == 1:
         return [
             run_batch(models[0], state, indices, record) for state, indices in batcher
@@ -268,8 +313,12 @@ def map_batches[R](
         raise TypeError("Several devices need a batch plan")
 
     primary = _normalized_device(models[0].device)
-    costs = batcher.batch_costs
-    first = _reserve(costs, batcher.limits)
+    costs, limits = batcher.batch_costs, batcher.limits
+    first = _reserve(costs, limits)
+    sample, warm_up = _warm_up_sample(batcher, min(limits[idx] for idx in first))
+    n_replicas = _n_replicas(costs, forwards, warm_up, len(first))
+    kept = sorted(first, key=lambda idx: (-limits[idx], idx))[:n_replicas]
+    first = {idx: start for idx, start in first.items() if idx in kept}
     active = [models[idx] for idx in first]
     assignments = {
         id(models[idx]): (start, batcher.limits[idx]) for idx, start in first.items()
@@ -298,11 +347,7 @@ def map_batches[R](
         with _on_device(_normalized_device(active[0].device)):
             work(active[0], record)
     else:
-        samples = [
-            batcher._batch_at(idx, max_groups=2)[0]  # noqa: SLF001
-            for idx in first.values()
-        ]
-        run_workers(active, work, samples, record, primary=primary)
+        run_workers(active, work, [sample], record, primary=primary)
     return [results[index] for index in range(len(batcher.index_bins))]
 
 
@@ -334,8 +379,11 @@ def run_in_flight[T: SimState](
             with _on_device(_normalized_device(active[0].device)):
                 results = [work(active[0], record)]
         else:
-            firsts = [batcher._first_batch for batcher in batchers.values()]  # noqa: SLF001
-            results = run_workers(active, work, firsts, record, primary=primary)
+            # the budget sets the limit of each device, or the one they share
+            shared = typing.cast("float", autobatcher.max_memory_scaler)
+            limits = autobatcher._limits or (shared,)  # noqa: SLF001
+            sample, _ = _warm_up_sample(autobatcher, min(limits))
+            results = run_workers(active, work, [sample], record, primary=primary)
     finally:
         autobatcher._lock = contextlib.nullcontext()  # noqa: SLF001 (locks don't pickle)
 

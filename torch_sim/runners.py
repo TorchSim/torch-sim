@@ -780,7 +780,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             return state
 
         final_states = _multi_device.map_batches(
-            models, batch_iterator, run_batch, record
+            models, batch_iterator, run_batch, record, forwards=n_steps + 1
         )
 
     if isinstance(batch_iterator, BinningAutoBatcher):

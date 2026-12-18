@@ -135,13 +135,14 @@ md_settings: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {  # init, step 
 @pytest.mark.parametrize("integrator", md_settings)
 def test_integrate_matches_one_device(integrator: str, tmp_path: Path) -> None:
     """Langevin MD on three replicas equals one device, also when it resumes."""
-    # several systems per batch, batched and seeded as on a single device
+    # several systems per batch, batched and seeded as on a single device, and
+    # enough steps to be worth warming up all three replicas
     state = ar_state([(3, 2, 1), (2, 2, 2), (3, 3, 1), (2, 2, 2)] * 2)
     n_systems = state.n_systems
     init_kwargs, step_kwargs = md_settings[integrator]
     kwargs: dict[str, Any] = {
         "integrator": ts.Integrator[integrator],
-        "n_steps": 3,
+        "n_steps": 5,
         "temperature": torch.linspace(100, 400, n_systems),
         "timestep": torch.linspace(0.001, 0.004, n_systems),
         **step_kwargs,
@@ -172,7 +173,7 @@ def test_integrate_matches_one_device(integrator: str, tmp_path: Path) -> None:
     )
     assert_same_files(filenames[1], filenames[0], atol=0)
     with TorchSimTrajectory(filenames[1][0]) as traj:
-        assert traj.get_steps("positions").tolist() == [0, 2, 3, 4, 6]
+        assert traj.get_steps("positions").tolist() == [0, 2, 4, 5, 6, 8, 10]
 
 
 def test_parallel_tempering_matches_one_device() -> None:
@@ -387,7 +388,8 @@ def run_with_timeout(run: Callable[[], object], timeout: float = 120) -> BaseExc
 @pytest.mark.parametrize("runner", ["integrate", "optimize", "static"])
 def test_device_failure_surfaces(runner: str, tmp_path: Path) -> None:
     """A replica's error reaches the caller, the others stop and all files are closed."""
-    state = ar_state([(2, 2, 1)] * 6)
+    # static needs this much work to be worth warming up every replica
+    state = ar_state([(2, 2, 1)] * (24 if runner == "static" else 6))
     replicas = share_barrier(make_replicas())
     replicas[1].fail_on_call = 1 if runner == "static" else 2
     n_steps = 200
@@ -469,13 +471,15 @@ def test_only_active_replicas_warm_up(n_bins: int, group_size: int) -> None:
             return {"energy": state.positions[::4, 0]}
 
     replicas = [Counted(compute_forces=False) for _ in range(4)]
-    state = ar_state([(1, 1, 1)] * (2 * group_size))
-    state.group_idx = torch.arange(2).repeat_interleave(group_size)
+    # each bin needs more work than a warm-up on a group and on two
+    state = ar_state([(1, 1, 1)] * (16 * group_size))
+    state.group_idx = torch.arange(16).repeat_interleave(group_size)
+    batches = [list(range(16))] if n_bins == 1 else [list(range(8)), list(range(8, 16))]
     ts.static(
         state,
         replicas,
         batching=ts.Batching(max_atoms=state.n_atoms // n_bins).plan(
-            state, replicas, batches=[[0, 1]] if n_bins == 1 else [[0], [1]]
+            state, replicas, batches=batches
         ),
     )
     assert set(calls) == set(replicas[:n_bins])
@@ -696,6 +700,18 @@ def test_single_model_needs_no_model_interface() -> None:
     expected = ts.static(state, model)
     for props, ref in zip(ts.static(state, wrapped), expected, strict=True):
         assert torch.equal(props["potential_energy"], ref["potential_energy"])
+
+
+@pytest.mark.parametrize(("limit", "copies", "cost"), [(8, 2, 12), (7, 1, 4)])
+def test_warm_up_runs_on_the_cheapest_group(limit: int, copies: int, cost: int) -> None:
+    """Warm-up uses the cheapest group, twice only if two copies fit every replica."""
+    state = ar_state([(2, 1, 1), (1, 1, 1), (3, 1, 1)])
+    batcher = ts.BinningAutoBatcher(lj())
+    batcher.load_states(state, budget=ts.Batching(max_atoms=12)._budget(state, [lj()]))
+    sample, warm_up = _multi_device._warm_up_sample(batcher, limit)
+    assert sample.n_atoms_per_system.tolist() == [4] * copies
+    assert sample.group_idx.tolist() == list(range(copies))
+    assert warm_up == cost
 
 
 @pytest.mark.parametrize("group_size", [1, 3])
@@ -959,13 +975,18 @@ def test_runners_on_real_devices_match_one_device(
         assert_same_files(files, expected[3], atol=atol)
 
 
+@pytest.mark.parametrize("n_systems", [8, 32])
 @pytest.mark.parametrize("runner", ["integrate", "static", "optimize"])
-def test_auto_balances_when_all_groups_fit(runner: str) -> None:
-    """All four workers get useful work even if one could take the full input."""
-    state = ar_state([(1, 1, 1)] * 8)
+def test_auto_balances_when_all_groups_fit(runner: str, n_systems: int) -> None:
+    """All four workers get useful work even if one could take the full input.
+
+    For a single forward, 8 systems are too little work to warm up other replicas,
+    so the first one runs them in the caller's thread. Optimizing takes many steps.
+    """
+    state = ar_state([(1, 1, 1)] * n_systems)
     replicas = share_barrier(make_replicas(4))
     if runner == "static":
-        assert len(ts.static(state, replicas)) == 8
+        assert len(ts.static(state, replicas)) == n_systems
     elif runner == "integrate":
         ts.integrate(
             state,
@@ -976,9 +997,10 @@ def test_auto_balances_when_all_groups_fit(runner: str) -> None:
             timestep=0.001,
         )
     else:
-        with pytest.warns(UserWarning, match="8 of 8"):
+        with pytest.warns(UserWarning, match=f"{n_systems} of {n_systems}"):
             ts.optimize(state, replicas, optimizer=ts.Optimizer.fire, max_steps=0)
-    assert [replica.n_calls for replica in replicas] == [1] * 4
+    idle = n_systems == 8 and runner != "optimize"
+    assert [replica.n_calls for replica in replicas] == [0 if idle else 1] * 4
 
 
 @pytest.mark.parametrize("limits", [(4, 32), (32, 4)])

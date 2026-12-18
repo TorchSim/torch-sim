@@ -1191,18 +1191,10 @@ class BinningAutoBatcher[T: SimState]:
         self.current_state_bin += 1
         return batch
 
-    def _batch_at(
-        self, index: int, *, max_groups: int | None = None
-    ) -> tuple[T, list[int]]:
+    def _batch_at(self, index: int) -> tuple[T, list[int]]:
         """Materialize a reserved bin without reading or changing the shared cursor."""
         n_bins = len(self.index_bins)
-        system_indices = (
-            self._bin_system_idx[index]
-            if max_groups is None
-            else _systems_of_groups(
-                self.index_bins[index][:max_groups], self._group_offsets
-            )
-        )
+        system_indices = self._bin_system_idx[index]
         state = _materialize(
             self._batched, system_indices, self._atom_offsets, self._constraints
         )
