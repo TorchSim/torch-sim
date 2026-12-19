@@ -909,6 +909,14 @@ def accelerator_pairs() -> list[tuple[str, str]]:
     return []
 
 
+def check_slices(sliced_from: list[SimState], name: str) -> None:
+    """Several devices slice every batch of a run from one copy on the CPU."""
+    if name == "many":
+        assert len({id(source) for source in sliced_from}) == 1
+        assert sliced_from[0].device.type == "cpu"
+    sliced_from.clear()
+
+
 @pytest.mark.skipif(not accelerator_pairs(), reason="needs two different devices")
 @pytest.mark.parametrize("devices", accelerator_pairs())
 def test_runners_on_real_devices_match_one_device(
@@ -951,17 +959,16 @@ def test_runners_on_real_devices_match_one_device(
         }
     else:
         md_kwargs = {"integrator": ts.Integrator.nve, "temperature": 0.0}
-    sliced_from: list[torch.device] = []
+    sliced_from: list[SimState] = []
     materialize = ts.autobatching._materialize
 
     def record_slice(source: SimState, *args: Any) -> SimState:
-        sliced_from.append(source.device)
+        sliced_from.append(source)
         return materialize(source, *args)
 
     monkeypatch.setattr(ts.autobatching, "_materialize", record_slice)
     for model, name in ((replicas[0], "one"), (replicas, "many")):
         files = [tmp_path / f"{name}_{idx}.h5" for idx in range(n_systems)]
-        sliced_from.clear()
         md = ts.integrate(
             state.clone(),
             prepare(model),
@@ -971,6 +978,7 @@ def test_runners_on_real_devices_match_one_device(
             batching=batcher,
             trajectory=to_file(files, frames(every=2, velocities=True)),
         )
+        check_slices(sliced_from, name)
         assert name == "one" or all(replica.n_calls for replica in replicas)
         # its step adds the per-system pressure to the stress on the batch's device
         npt = ts.integrate(
@@ -983,6 +991,7 @@ def test_runners_on_real_devices_match_one_device(
             external_pressure=torch.linspace(0, 1e-4, n_systems),
             batching=batcher,
         )
+        check_slices(sliced_from, name)
         assert name == "one" or all(replica.n_calls for replica in replicas)
         relaxed = ts.optimize(
             state.clone(),
@@ -991,13 +1000,13 @@ def test_runners_on_real_devices_match_one_device(
             max_step=torch.linspace(0.05, 0.2, n_systems),
             batching=batcher,
         )
+        check_slices(sliced_from, name)
         assert name == "one" or all(replica.n_calls > 1 for replica in replicas)
         props = ts.static(state.clone(), prepare(model), batching=batcher)
+        check_slices(sliced_from, name)
         if name == "one":
             expected = md, relaxed, props, files, npt
             continue
-        assert sliced_from
-        assert {device.type for device in sliced_from} == {"cpu"}
         assert npt.device == primary
         if replicas[0].device.type == replicas[1].device.type:
             assert_same_states(npt, expected[4], atol=atol)

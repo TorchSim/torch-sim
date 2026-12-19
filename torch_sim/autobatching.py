@@ -935,7 +935,9 @@ class _InFlightBatches[T: SimState]:
         retired_idx (list[int]): Retired groups, in retirement order.
     """
 
-    def __init__(self, state: T, budget: _Budget, *, n_devices: int = 1) -> None:
+    def __init__(
+        self, state: T, budget: _Budget, *, n_devices: int = 1, host: T | None = None
+    ) -> None:
         """Admit the first batch of ``state``'s groups.
 
         Args:
@@ -944,22 +946,24 @@ class _InFlightBatches[T: SimState]:
             n_devices: Number of devices that share the groups, through replicas of
                 this object. A batch then holds about ``1 / n_devices`` of the total
                 cost, so that every device gets groups.
+            host: A copy of ``state`` on the CPU to slice all groups from. They still
+                go to the state's device.
         """
         self._queue: _WorkQueue | None = None
         self.workers = list(range(n_devices))
         self._limits: tuple[float, ...] = ()
         self._target = budget.target
-        self._batched = state
+        self._batched = state if host is None else host
         # Replicas on other devices share the pending groups under this lock, and move
-        # the groups they admit to their own device (None: the state's). A lock
-        # can't be pickled, so a single device holds none.
+        # the groups they admit to their own device (None: that of the state they
+        # are sliced from). A lock can't be pickled, so a single device holds none.
         self._lock = threading.Lock() if n_devices > 1 else contextlib.nullcontext()
-        self._device: torch.device | None = None
+        self._device: torch.device | None = None if host is None else state.device
         self.costs = budget.costs
         self.limit = max(budget.limits)
         self._group_offsets = _group_system_offsets(state)
         self._system_atom_offsets = [0, *accumulate(state.n_atoms_per_system.tolist())]
-        self._system_constraints = _split_constraints(state)
+        self._system_constraints = _split_constraints(self._batched)
         # Groups waiting for a batch
         self._pending: deque[int] = deque(range(len(self.costs)))
         if len(set(budget.limits)) > 1:
@@ -1036,14 +1040,6 @@ class _InFlightBatches[T: SimState]:
         if self._device is not None and arrivals.device != self._device:
             arrivals = arrivals.to(self._device)
         return [arrivals]
-
-    def _slice_from(self, host: T) -> None:
-        """Slice groups from ``host``, a copy of the bound state on the CPU.
-
-        Admitted groups still go to the bound state's device.
-        """
-        self._device = self._device or self._batched.device
-        self._batched, self._system_constraints = host, _split_constraints(host)
 
     def _replica(
         self, device: torch.device, n_devices: int = 1

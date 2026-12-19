@@ -1262,10 +1262,11 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         policy = resolved or Batching(max_atoms=initial_state.n_atoms)
         budget = policy._budget(initial_state, models)  # noqa: SLF001
         batches = _InFlightBatches[Any](
-            initial_state, budget, n_devices=min(len(models), initial_state.n_groups)
+            initial_state,
+            budget,
+            n_devices=min(len(models), initial_state.n_groups),
+            host=None if source is initial_state else source,
         )
-        if source is not initial_state:
-            batches._slice_from(source)  # noqa: SLF001
         step = torch.zeros(initial_state.n_systems, dtype=torch.long)  # on the CPU
 
         def initialize(replica: ModelInterface, raw: SimState, indices: list[int]) -> T:
