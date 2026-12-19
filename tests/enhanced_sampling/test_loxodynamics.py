@@ -576,6 +576,7 @@ def test_run_loxodynamics_float32_is_reproducible(
 def test_run_loxodynamics_moves_the_state_to_the_model() -> None:
     """A state on another device than the model and descriptor runs on theirs."""
     state = ts.io.atoms_to_state([molecule("H2O")], DEVICE, torch.float32)
+    state.seed(0)  # about one unseeded run in six trains a wall too stiff to integrate
     assert OTHER_DEVICE is not None
     model = HarmonicModel(state.positions, device=OTHER_DEVICE, dtype=torch.float32)
     result = _run(state, model, n_steps=10)

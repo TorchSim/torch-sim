@@ -91,7 +91,7 @@ def interpolate_path(initial: SimState, final: SimState, n_images: int) -> SimSt
     Args:
         initial (SimState): Initial endpoints, one system per band. Only the
             :class:`SimState` attributes are kept, so the output of
-            :func:`torch_sim.optimize` can be passed as is.
+            :func:`torch_sim.optimize` can be passed as is. Bands are unseeded.
         final (SimState): Final endpoints, matching ``initial`` system by system.
         n_images (int): Number of movable images per band.
 
@@ -101,9 +101,10 @@ def interpolate_path(initial: SimState, final: SimState, n_images: int) -> SimSt
             between the endpoints, so in periodic cells the final endpoint is stored
             as the periodic image of ``final`` closest to ``initial``.
     """
-    # Drop optimizer variables, forces and optimizer groups of relaxed endpoints
-    initial = SimState.from_state(initial, group_idx=None)
-    final = SimState.from_state(final, group_idx=None)
+    # Drop optimizer variables, forces and optimizer groups of relaxed endpoints, and
+    # their random streams, which the images of a band would share
+    initial = SimState.from_state(initial, group_idx=None, _rng_streams=None)
+    final = SimState.from_state(final, group_idx=None, _rng_streams=None)
     _validate_endpoints(initial, final)
     if isinstance(n_images, bool) or not isinstance(n_images, int) or n_images < 1:
         raise ValueError(f"n_images must be a positive integer, got {n_images!r}")
