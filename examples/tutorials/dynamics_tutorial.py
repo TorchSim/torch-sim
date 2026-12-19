@@ -61,7 +61,7 @@ def kinetic_energy(state):
 
 NVE dynamics conserves the total energy, which makes it a good check of the integrator
 and timestep. `nve_init` draws initial momenta from a Maxwell-Boltzmann distribution at
-`kT`, seeded by `state.rng`. Here we start solid FCC Argon at 80 K with a 1 fs timestep.
+`kT`, seeded by `state.seed`. Here we start solid FCC Argon at 80 K with a 1 fs timestep.
 Since the atoms start on their lattice sites, half the kinetic energy flows into
 potential energy and the system settles near 40 K. The Lennard-Jones cutoff sits between
 the fourth and fifth neighbor shells (7.44 and 8.32 A), so few pairs cross it. Each
@@ -86,7 +86,7 @@ lj_model = LennardJonesModel(
 kT = torch.tensor(80 * Units.temperature, device=device, dtype=dtype)
 dt = torch.tensor(0.001 * Units.time, device=device, dtype=dtype)
 
-state.rng = 1
+state.seed(1)
 state = ts.nve_init(state=state, model=lj_model, kT=kT)
 
 for step in range(N_steps):
@@ -136,7 +136,7 @@ state = ts.io.atoms_to_state(si_dc, device=device, dtype=dtype)
 kT = torch.tensor(1000 * Units.temperature, device=device, dtype=dtype)  # 1000 K
 dt = torch.tensor(0.002 * Units.time, device=device, dtype=dtype)  # 2 fs
 
-state.rng = 1
+state.seed(1)
 state = ts.nve_init(state=state, model=mace_model, kT=kT)
 
 start_time = time.perf_counter()
@@ -164,7 +164,7 @@ to the heat bath. `state.calc_temperature()` returns the instantaneous temperatu
 state = ts.io.atoms_to_state(si_dc, device=device, dtype=dtype)
 gamma = torch.tensor(10 / Units.time, device=device, dtype=dtype)  # 10 ps^-1
 
-state.rng = 1
+state.seed(1)
 state = ts.nvt_langevin_init(model=mace_model, state=state, kT=kT)
 
 for step in range(N_steps):

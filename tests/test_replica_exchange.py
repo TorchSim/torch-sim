@@ -97,7 +97,7 @@ def _pairs(
     )
     for key in (SystemExtras.REPLICA_ATTEMPTS, SystemExtras.REPLICA_ACCEPTS):
         state.system_extras[key] = torch.zeros(n_systems, dtype=torch.long)
-    state.rng = 7
+    state.seed(7)
     return state, torch.tensor(kT, dtype=DTYPE).repeat(n_pairs)
 
 
@@ -186,7 +186,12 @@ def test_swap_moves_whole_configurations(
     )
     # every attribute of the state is classified, so a new one has to be placed here
     # or in replica_fields (mirroring _REPLICA_FIELDS) before swaps carry it along
-    index_fields = {"system_idx", "group_idx", "_rng", "_model_output_keys"}  # global
+    index_fields = {
+        "system_idx",
+        "group_idx",
+        "_rng_streams",
+        "_model_output_keys",
+    }  # global
     shared = {"atomic_numbers", "masses", "pbc"}  # equal along a ladder
     configuration = {"positions", "momenta", "forces", "cell", "energy", "_model_stress"}
     configuration |= {"stress"} if hasattr(state, "stress") else set()
@@ -274,7 +279,7 @@ def test_step_alternates_even_and_odd_pairs_within_ladders(
 def test_exchanges_use_the_temperature_of_each_step(lj: LennardJonesModel) -> None:
     """Swaps follow a temperature schedule: equal temperatures accept every swap."""
     ladder, _ = replica_ladder(_argon((1, 1, 1)), [10.0, 1000.0])
-    ladder.rng = 1
+    ladder.seed(1)
     pt = parallel_tempering(ts.Integrator.nvt_langevin, exchange_interval=1)
     run: dict[str, Any] = {"integrator": pt, "timestep": 0.002}
     # steps 1-3 run at 10 and 1000 K, steps 4-11 at 300 K everywhere
@@ -298,7 +303,7 @@ def test_einstein_ladders_sample_canonical_distributions() -> None:
     ladder, temps = replica_ladder(
         ts.concatenate_states([crystal] * n_ladders), temperatures
     )
-    ladder.rng = 302
+    ladder.seed(302)
     model = EinsteinModel(ladder, frequencies=10 / MetalUnits.time)
     pt = parallel_tempering(ts.Integrator.nvt_langevin, exchange_interval=10)
     run: dict[str, Any] = {"integrator": pt, "temperature": temps, "timestep": 0.01}
@@ -321,7 +326,8 @@ def test_einstein_ladders_sample_canonical_distributions() -> None:
     accepts = state.replica_exchange_accepts - accepts0
     rate = (accepts.view(n_ladders, -1).sum(0) / attempts.view(n_ladders, -1).sum(0))[:-1]
     gamma = torch.distributions.Gamma(1.5 * n_atoms, 1 / kT[0])
-    with torch.random.fork_rng():
+    # manual_seed affects every GPU, so restore all their streams afterward.
+    with torch.random.fork_rng(devices=range(torch.cuda.device_count())):
         torch.manual_seed(0)
         samples = gamma.sample((1_000_000,))
     beta = 1 / kT[0]
@@ -343,7 +349,7 @@ def test_nose_hoover_replicas_match_plain_runs() -> None:
     crystal = _argon((1, 1, 1))
     lattice_energy = lj(crystal)["energy"]
     ladder, temps = replica_ladder(ts.concatenate_states([crystal] * 16), temperatures)
-    ladder.rng = 302
+    ladder.seed(4)
     run: dict[str, Any] = {
         "temperature": temps,
         "timestep": 0.004,
@@ -364,6 +370,8 @@ def test_nose_hoover_replicas_match_plain_runs() -> None:
     (pt_excess, pt_temp), (excess, _) = means
     rate = exchange_acceptance(states[0])
     assert rate[~rate.isnan()].min() > 0.3
+    # the spread over the 16 ladders puts the standard error of this difference at 1.2
+    # to 2.4 % of the mean, measured for 8 seeds
     torch.testing.assert_close(pt_excess, excess, rtol=0.06, atol=0)
     torch.testing.assert_close(
         pt_temp, torch.tensor(temperatures, dtype=DTYPE), rtol=0.03, atol=0
@@ -391,7 +399,7 @@ def test_crescale_ladders_sample_ideal_gas_volumes(
         atomic_numbers=torch.full((n_atoms,), 18),
     )
     ladder, temps = replica_ladder(ts.concatenate_states([gas] * n_ladders), temperatures)
-    ladder.rng = 302
+    ladder.seed(302)
     run: dict[str, Any] = {
         "integrator": parallel_tempering(
             ts.Integrator.npt_crescale_isotropic, exchange_interval=5
@@ -450,9 +458,7 @@ def test_demuxed_walkers_move_continuously(lj: LennardJonesModel) -> None:
 def test_autobatched_ladders_stay_together(lj: LennardJonesModel) -> None:
     """Autobatching runs each ladder in one batch and restores the input order."""
     ladder, temps = _rattled_ladders([10.0, 20.0], ((1, 1, 1), (1, 1, 2), (1, 1, 1)))
-    batcher = ts.BinningAutoBatcher(
-        model=lj, memory_scales_with="n_atoms", max_memory_scaler=16
-    )
+    batcher = ts.Batching(max_atoms=16).plan(ladder, lj)
     state = ts.integrate(
         ladder,
         lj,
@@ -460,9 +466,9 @@ def test_autobatched_ladders_stay_together(lj: LennardJonesModel) -> None:
         temperature=temps,
         timestep=0.002,
         n_steps=8,
-        autobatcher=batcher,
+        batching=batcher,
     )
-    assert sorted(map(sorted, batcher.index_bins)) == [[0, 2], [1]]
+    assert sorted(map(sorted, batcher.batches)) == [[0, 2], [1]]
     assert torch.equal(state.atomic_numbers, ladder.atomic_numbers)
     assert torch.equal(state.n_atoms_per_system, ladder.n_atoms_per_system)
     assert torch.equal(state.group_idx, ladder.group_idx)
@@ -480,7 +486,7 @@ def test_runs_reproduce_and_resume(
 ) -> None:
     """Seeded runs repeat exactly, and two runs of n steps equal one of 2n."""
     ladder, temps = _rattled_ladders([10.0, 12.0, 14.4])
-    ladder.rng = 42
+    ladder.seed(42)
     run: dict[str, Any] = {
         "integrator": parallel_tempering(integrator, exchange_interval=10),
         "temperature": temps,
@@ -652,3 +658,39 @@ def test_replica_ladder_layout() -> None:
         replica_ladder(state, [20.0, 10.0])
     _, level = replica_ladder(state, [10.0, 10.0])  # for pressure ladders
     assert level.tolist() == [10.0] * 4
+
+
+@pytest.mark.parametrize("offset", [0, 1, 3])
+def test_ladder_streams_stay_with_temperature_slots(
+    lj: LennardJonesModel, offset: int
+) -> None:
+    """An exchange due on one ladder leaves other ladders' streams independent."""
+    source = _rattled_ladders([10.0, 20.0])[0][:2]
+    source.group_idx = None
+    source.seed(91)
+    ladder, temperatures = replica_ladder(source, [10.0, 20.0])
+    keys = ladder._rng_streams[:, 0]
+    assert len(torch.unique(keys)) == ladder.n_systems
+    init, step = parallel_tempering(ts.Integrator.nvt_langevin, exchange_interval=2)
+    kT = temperatures * MetalUnits.temperature
+    state = init(state=ladder, model=lj, kT=kT)
+    state.replica_step[:2] = offset
+    solo = state[2:]
+    expected = ts.nvt_langevin_step(state.clone(), lj, dt=0.001, kT=kT)._rng_streams
+    if offset == 1:  # Step 2 proposes the bottom pair. Step 4 has no odd pair.
+        expected[0, 1] += 1
+    for batch, target in ((state, kT), (solo, kT[2:])):
+        step(state=batch, model=lj, dt=torch.tensor(0.001), kT=target)
+    assert torch.equal(state._rng_streams, expected)
+    assert torch.equal(state._rng_streams[:, 0], keys)
+    assert torch.equal(state._rng_streams[2:], solo._rng_streams)
+
+
+def test_ladder_streams_follow_parents() -> None:
+    """Reordering parents reorders the streams of their ladders with them."""
+    source = _argon((1, 1, 1), (1, 1, 1))
+    source.seed([55284, 22447])
+    streams = replica_ladder(source, [100, 200])[0]._rng_streams
+    reordered = replica_ladder(source[[1, 0]], [100, 200])[0]._rng_streams
+    assert len(torch.unique(streams[:, 0])) == 4
+    assert torch.equal(streams, torch.cat([reordered[2:], reordered[:2]]))

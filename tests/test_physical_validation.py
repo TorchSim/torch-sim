@@ -327,7 +327,7 @@ def _run_nvt(
     dt = _to_dt(timestep_ps)
     init_fn, step_fn = _nvt_integrator(integrator_name, model, _to_kt(temperature), dt)
     sim_state = sim_state.clone()
-    sim_state.rng = seed
+    sim_state.seed(seed)
     samples = _sample(
         init_fn(state=sim_state), step_fn, n_steps, n_equilibration, log_every
     )
@@ -364,7 +364,7 @@ def _run_npt(
         integrator_name, model, _to_kt(temperature), dt, ext_p
     )
     sim_state = sim_state.clone()
-    sim_state.rng = seed
+    sim_state.seed(seed)
     samples = _sample(
         init_fn(state=sim_state), step_fn, n_steps, n_equilibration, log_every
     )

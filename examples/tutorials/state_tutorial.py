@@ -70,14 +70,14 @@ SimState attributes fall into three categories: atomwise, systemwise, and global
 * Systemwise attributes are tensors with shape (n_systems, ...): `cell`, `pbc` (one
   (3,) row of periodic axes per system) and `group_idx` for the base SimState. Names are
   singular.
-* Global attributes have any other shape or type, just the private `_rng` here.
+* Global attributes have any other shape or type. The base SimState has none that you set.
 
 For TorchSim to know which attributes are atomwise, systemwise, and global, each attribute's
 name is explicitly defined in the `_atom_attributes`, `_system_attributes`, and `_global_attributes`:
 
 _atom_attributes = {"positions", "masses", "atomic_numbers", "system_idx"}
 _system_attributes = {"cell", "pbc", "group_idx"}
-_global_attributes = {"_rng"}
+_global_attributes = {"_model_output_keys"}
 
 A subclass lists only the attributes it adds; `SimState.__init_subclass__` merges in the
 scope sets of all its parent classes.

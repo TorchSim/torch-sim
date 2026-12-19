@@ -41,18 +41,25 @@ One of the main reasons for seeding the global states is to control the determin
 
 ## Seeding TorchSim SimStates
 
-In PyTorch, `torch.manual_seed()` only seeds the default global generator, i.e. the generator used in `torch.rand(..., generator=None)` if the generator isn't specified. TorchSim internally uses a `torch.Generator()` in the form of `SimState.rng` for all algorithmic randomness in core code. An unseeded state seeds it from the global generator when `rng` is first used. After `torch.manual_seed()` a fixed script is therefore reproducible, but its random streams shift whenever other code draws from the global generator first, for example a model initializing its weights. **You must explicitly seed your SimStates to ensure determinism**.
+TorchSim draws all its algorithmic randomness through the state: initial momenta, thermostat and barostat noise, replica exchange, Monte Carlo swaps and Einstein crystal samples call `state.randn` or `state.rand`. A state is either unseeded or seeded:
+
+- An **unseeded** state draws from PyTorch's global generator, like `torch.randn`. After `torch.manual_seed()` a fixed script is reproducible, but its numbers shift whenever other code draws from the global generator first, for example a model initializing its weights, and they depend on how the systems are batched.
+- A **seeded** state gives each system a random stream of its own that is stored on the state. A system then draws the same numbers in any batch, on any device and after a restart, whatever else uses the global generator.
+
+**Seed your SimStates explicitly when you need repeatable trajectories**.
 
 ```python
 sim_state = ts.initialize_state(atoms, device, dtype)
-sim_state.rng = 42  # fixes the stream, whatever else uses the global generator
+sim_state.seed(42)
 ```
+
+An integer seeds the systems in their current order. One distinct integer per system, as in `sim_state.seed([3, 1, 4])`, gives each system a stream that doesn't depend on that order. Methods you write yourself are covered by the same seed if they draw with `state.randn(shape)` and `state.rand(shape)`, where `shape[0]` is the number of atoms or of systems.
 
 ### Deterministic vs stochastic integrators in TorchSim
 
-- `ts.Integrator.nvt_langevin` and `ts.Integrator.npt_langevin` include stochastic terms by design. The `rng` generator controls **both** the initial momenta sampling **and** all per-step stochastic noise (Langevin OU noise, V-Rescale draws, C-Rescale barostat noise, etc.). It is stored on the state and automatically advances on every step, so running the same seed twice produces identical trajectories.
+- `ts.Integrator.nvt_langevin` and `ts.Integrator.npt_langevin` include stochastic terms by design. The seed controls **both** the initial momenta sampling **and** all per-step stochastic noise (Langevin OU noise, V-Rescale draws, C-Rescale barostat noise, etc.). The streams are stored on the state and advance on every step, so running the same seed twice produces identical trajectories.
 - `ts.Integrator.nvt_nose_hoover` and `ts.Integrator.nve` are deterministic at the
-  algorithmic level, but they still draw their starting momenta from `state.rng`.
+  algorithmic level, but they still draw their starting momenta from the state.
 
 For the simplest path to reproducibility, seed the state and use a deterministic integrator such as Nosé-Hoover:
 
@@ -60,7 +67,7 @@ For the simplest path to reproducibility, seed the state and use a deterministic
 import torch_sim as ts
 
 state = ts.initialize_state(atoms, device, dtype)
-state.rng = 42
+state.seed(42)
 state = ts.integrate(
     system=state,
     model=model,
@@ -73,39 +80,34 @@ state = ts.integrate(
 
 In practice, exact reproducibility also depends on hardware, driver/library versions, and precision choices.
 
-### Batching and reproducibility
+### Batching, devices and reproducibility
 
-Because TorchSim runs batched simulations, all systems in a batch share a single `torch.Generator`. Random numbers are drawn in a fixed order each step, so **identical batch composition** is required for exact reproducibility. Changing which systems are in a batch (or their order) will consume random numbers differently and cause trajectories to diverge.
+Batches of an unseeded state take their noise from the global generator one after another, so changing batch membership or order changes the draws. Devices can't share that generator reproducibly, and after `torch.manual_seed()` all GPUs hold the same generator state, so `ts.integrate` on several devices runs an unseeded state on streams seeded from the global generator. Your state and the one it returns stay unseeded.
 
-A `BinningAutoBatcher` gives each batch after the first its own seed drawn from the state's generator, so replicas in different batches get independent noise.
+A seeded state holds one Philox4x32-10 stream per system, a key and a counter stored as integers. The streams follow their systems through slicing, reordering, batching, restarts and device changes, so a system draws the same numbers in any batch and on any device, up to float32 rounding of a few ulp between devices. Copies of a seeded system would draw identical noise, so combining them raises: seed the combined state instead.
+
+Streams cost more per draw than the global generator. One normal number per coordinate took about 0.2 ms for up to a few hundred atoms and 1.6 ms for 16,000 atoms on a CPU, against 0.002 ms and 0.4 ms from the global generator, and 0.6 to 1 ms on an Apple GPU, against about 0.01 ms. On an A100 a draw took 1.4 to 1.5 ms for 32 to 16,000 atoms, against 0.01 ms, which added 37% to a Lennard-Jones Langevin step of 64 systems of 32 atoms and nothing measurable to a MACE step. The cost only shows for cheap classical potentials, where an unseeded state after `torch.manual_seed()` is the faster way to a repeatable single-device script.
+
+Identical random numbers give identical trajectories only if the model's results don't depend on the batch. Model reductions, hardware differences and user-defined callbacks can still change numerical results.
 
 ### Serialising state for reproducible restarts
 
-To resume a simulation and ensure determinism you need to persist and reload the complete state, including the `torch.Generator` RNG state. The simplest approach is to pickle the whole state with `torch.save()`, which keeps its class and the fields specific to its integrator, such as the Nosé-Hoover `chain`:
+To resume a simulation and ensure determinism you need to persist and reload the complete state. A seeded state stores its random streams as tensors, so they are saved with it. The simplest approach is to pickle the whole state with `torch.save()`, which keeps its class and the fields specific to its integrator, such as the Nosé-Hoover `chain`:
 
 ```python
 # save
 torch.save(state, "checkpoint.pt")
 
-# restore (weights_only=False needed to unpickle the state and its torch.Generator)
+# restore (weights_only=False needed to unpickle the state)
 restored = torch.load("checkpoint.pt", weights_only=False)
 ```
 
-This captures positions, momenta, forces, energy, cell, thermostat variables and the `torch.Generator` in a single file.
+This captures positions, momenta, forces, energy, cell, thermostat variables and the random streams in a single file. An unseeded state can't continue its noise after a restart, as the global generator is not part of it.
 
-`ts.integrate` continues the run of a state returned by the same integrator without initializing it again: positions, momenta, the generator, Nosé-Hoover chains, barostat variables and init settings such as `tau_p` carry over, so two calls of n steps end bit-identically where one call of 2n steps does. `temperature`, `timestep` and step settings such as `external_pressure` come from the new call, while init settings raise; change a stored one by writing it where the state keeps it (e.g. `state.tau_p` or `state.chain.tau`), in internal units. Defaults derived from the timestep, such as `tau_p`, keep the first call's timestep. With an autobatcher, batches after the first get new seeds on each call, so a stochastic integrator continues with different noise.
+Resuming `ts.integrate` with the same integrator preserves positions, momenta, Nosé-Hoover chains, barostat variables and init settings such as `tau_p`.
 
-> **Pickle caveat**: The pickled state requires `weights_only=False` and may not unpickle across PyTorch or TorchSim versions. For portable checkpoints, save the tensors normally and extract the RNG state as a plain `uint8` tensor via `get_state()` — this loads with `weights_only=True` and is version-safe:
+`temperature`, `timestep` and step settings such as `external_pressure` come from the new call. Passing init settings on resume raises an error. To change one, update the stored value in internal units, such as `state.tau_p` or `state.chain.tau`. Defaults derived from the timestep, such as `tau_p`, keep the first call's timestep.
 
-```python
-# save RNG state as a plain uint8 tensor (no pickle needed)
-rng_state = state.rng.get_state()
-torch.save(rng_state, "rng_state.pt")
-
-# restore
-gen = torch.Generator(device=state.device)
-gen.set_state(torch.load("rng_state.pt", weights_only=True))
-state.rng = gen
-```
+> **Pickle caveat**: The pickled state requires `weights_only=False` and may not unpickle across PyTorch or TorchSim versions.
 
 See the [reproducible restart tutorial](../tutorials/reproducible_restart_tutorial.ipynb) for a complete worked example.

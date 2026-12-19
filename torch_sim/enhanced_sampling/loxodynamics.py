@@ -31,7 +31,7 @@ from torch_sim.integrators.md import MDState
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.runners import _determine_initial_step_for_integrate, _unit_kwargs
-from torch_sim.state import detach_state_graph
+from torch_sim.state import _child_streams, detach_state_graph
 from torch_sim.typing import SystemExtras
 from torch_sim.units import UnitSystem
 
@@ -279,7 +279,6 @@ class LoxodynamicsResult:
         if state.constraints:
             raise ValueError("Serializing a constrained trajectory is unsupported")
         attrs = state.attributes
-        attrs["_rng"] = state.rng.get_state()
         # Weights-only loading rejects sets and enums like AtomExtras and SystemExtras.
         attrs["_model_output_keys"] = sorted(attrs["_model_output_keys"])
         for key in ("_atom_extras", "_system_extras"):
@@ -305,9 +304,6 @@ class LoxodynamicsResult:
         """Restore a checkpoint from `torch.load(path, weights_only=True)`."""
         data = deepcopy(checkpoint)
         attrs = data["final_state"]
-        attrs["_rng"] = torch.Generator(device=attrs["positions"].device).set_state(
-            attrs["_rng"]
-        )
         attrs["_model_output_keys"] = frozenset(attrs["_model_output_keys"])
         data["final_state"] = MDState(**attrs)
         data["_protocol"] = _Protocol(**data["_protocol"])
@@ -363,9 +359,12 @@ def _seeded_skewencoder(
     config: SkewencoderConfig,
     state: MDState,
 ) -> tuple[Skewencoder, torch.Generator]:
-    """Draw a common training seed without advancing the thermostat RNG."""
-    rng = state.rng.clone_state()
-    seed = int(torch.randint(2**62, (1,), generator=rng, device=rng.device))
+    """Draw a common training seed, leaving the streams of a seeded state in place."""
+    streams = state._rng_streams  # noqa: SLF001
+    if streams is None:
+        seed = int(torch.randint(2**62, (1,)))
+    else:  # a child of the stream at its current position, which it keeps
+        seed = int(_child_streams(streams[:1], 1)[0, 0]) % 2**62
     with torch.random.fork_rng(devices=[]), torch.device("cpu"):
         torch.random.default_generator.manual_seed(seed)
         encoder = Skewencoder(config)
@@ -473,8 +472,8 @@ def run_loxodynamics(
     """Run Loxodynamics Langevin dynamics on a single system.
 
     The first segment is unbiased. Later segments use a new wall trained on
-    retained samples. Set ``state.rng`` for reproducible MD and training. A
-    copy of that generator seeds training after the first segment. MD steps
+    retained samples. Call ``state.seed`` for reproducible MD and training. The
+    state's stream seeds training after the first segment. MD steps
     retain no autograd graph.
 
     Args:

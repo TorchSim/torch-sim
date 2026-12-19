@@ -197,14 +197,12 @@ class EinsteinModel(ModelInterface):
         )
 
     def sample(self, state: SimState, temperature: float) -> SimState:
-        """Draw equilibrium positions at T in K using a copy of the input RNG."""
+        """Draw equilibrium positions at T in K without advancing the input's streams."""
         self._check_layout(state)
         sample = SimState.from_state(state)
         widths, probability, axes = self._domain(thermal_energy(temperature))
         # Inverse CDF on the retained interval. Avoid erfinv(-1) on an exact zero draw.
-        uniform = torch.rand(
-            self.sites.shape, device=self.device, dtype=self.dtype, generator=sample.rng
-        )
+        uniform = sample.rand(self.sites.shape)
         centered = (2 * uniform - 1).clamp_min(-1 + torch.finfo(self.dtype).eps)
         displacement = math.sqrt(2) * widths * torch.erfinv(centered * probability)
         sample.positions = self.sites + (

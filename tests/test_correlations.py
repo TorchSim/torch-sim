@@ -502,7 +502,7 @@ def test_heat_flux_is_energy_moment_derivative() -> None:
         per_atom_stresses=True,
     )
     sim_state = ts.io.atoms_to_state(atoms, torch.device("cpu"), torch.float64)
-    sim_state.rng = 0
+    sim_state.seed(0)
     state = ts.nve_init(sim_state, model, kT=0.02)
     hfacf_calc = HeatFluxAutoCorrelation(
         model=model, window_size=4, device=torch.device("cpu")

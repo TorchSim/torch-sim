@@ -91,9 +91,12 @@ def test_interpolate_path_builds_one_group_per_band() -> None:
     final = ts.concatenate_states(
         [make_state([[1.0, 0.0, 0.0]]), make_state([[0.0, 1.0, 3.0], [2.0, 0, 6.0]])]
     )
+    for end in (initial, final):  # images are copies, which can't share a stream
+        end.seed(0)
 
     bands = interpolate_path(initial, final, n_images=2)
 
+    assert bands._rng_streams is None
     assert bands.group_idx.tolist() == [0] * 4 + [1] * 4
     assert bands.n_atoms_per_system.tolist() == [1] * 4 + [2] * 4
     # fractions of 1/3 are inexact, so this also checks they are taken in float64
@@ -477,22 +480,22 @@ def test_run_neb_starts_from_relaxed_endpoints(optimizer: ts.Optimizer) -> None:
     assert torch.equal(result.positions, expected.positions)
 
 
-def test_run_neb_batches_bands_one_after_another() -> None:
+@pytest.mark.parametrize("n_devices", [1, 2])
+def test_run_neb_batches_bands_one_after_another(n_devices: int) -> None:
     """With room for two bands per batch, each band of five with different barriers
-    ends exactly as when run alone, the progress bar counts each system once and the
-    result feeds ts.static."""
+    ends exactly as when run alone, also on two replicas, the progress bar counts each
+    system once and the result feeds ts.static."""
     model = DoubleWellModel()
+    replicas = [model, DoubleWellModel()][:n_devices]
     atomic_numbers = (5, 8, 11, 13, 15)
     kwargs: dict[str, Any] = {"n_images": 4, "climb": True, "fmax": 1e-3}
     progress = io.StringIO()
-    two_bands_at_a_time = ts.InFlightAutoBatcher(
-        model, memory_scales_with="n_atoms", max_memory_scaler=12
-    )
+    two_bands_at_a_time = ts.Batching(max_atoms=12)
 
     in_turn = run_neb(
         *endpoints(*atomic_numbers),
-        model,
-        autobatcher=two_bands_at_a_time,
+        replicas if n_devices > 1 else model,
+        batching=two_bands_at_a_time,
         pbar={"file": progress, "disable": False},
         **kwargs,
     )
@@ -504,12 +507,9 @@ def test_run_neb_batches_bands_one_after_another() -> None:
         assert torch.equal(band.positions, alone.positions), atomic_number
     # counts each of the 30 systems once, not every step a band's endpoints converge
     assert " 30/30 " in progress.getvalue().split("\r")[-1]
-    binning = ts.BinningAutoBatcher(
-        model, memory_scales_with="n_atoms", max_memory_scaler=6
-    )
+    binning = ts.Batching(max_atoms=6)
     energies = [
-        props["potential_energy"]
-        for props in ts.static(in_turn, model, autobatcher=binning)
+        props["potential_energy"] for props in ts.static(in_turn, model, batching=binning)
     ]
     assert torch.equal(torch.cat(energies), in_turn.energy)
 
@@ -600,9 +600,7 @@ def test_optimize_counts_groups_and_systems_that_ran_out_of_steps() -> None:
                 max_steps=max_steps,
                 steps_between_swaps=steps_between_swaps,
                 convergence_fn=ts.generate_force_convergence_fn(1e-6),
-                autobatcher=ts.InFlightAutoBatcher(
-                    model, memory_scales_with="n_atoms", max_memory_scaler=per_batch
-                ),
+                batching=ts.Batching(max_atoms=per_batch),
             )
         assert n_batches_stepped == n_steps, (max_steps, steps_between_swaps)
 

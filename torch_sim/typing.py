@@ -1,5 +1,6 @@
 """Types used across TorchSim."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, Union, get_args, overload
@@ -12,6 +13,7 @@ if TYPE_CHECKING:
     from phonopy.structure.atoms import PhonopyAtoms
     from pymatgen.core import Structure
 
+    from torch_sim.models.interface import ModelInterface
     from torch_sim.state import SimState
 
 
@@ -144,7 +146,8 @@ StateLike = Union[
     list["SimState"],
 ]
 
-# Type alias accepted by coerce_prng
-PRNGLike = int | torch.Generator | None
+# A model, or a sequence of its replicas, one per device
+ModelLike = Union["ModelInterface", Sequence["ModelInterface"]]
+
 
 MemoryScaling = Literal["n_atoms_x_density", "n_atoms", "n_edges"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -257,6 +258,19 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
                     )
                     for idx in indices
                 ]
+
+    @contextmanager
+    def worker(self) -> Generator[_Recorder[State_contra], None, None]:
+        """Yield a recorder for a thread that records other systems of this run.
+
+        It opens files of its own and keeps its samples with this recorder's, which
+        threads can share since each writes to different systems.
+        """
+        with ExitStack() as stack:
+            worker = copy.copy(self)
+            worker._stack, worker._indices = stack, {}  # noqa: SLF001
+            worker.files = []
+            yield worker
 
     def finish_system(self, index: int, state: State_contra, step: int) -> None:
         """Flush off-grid quantities for a system retiring from an optimizer batch."""

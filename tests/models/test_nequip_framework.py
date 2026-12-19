@@ -8,6 +8,7 @@ import pytest
 
 from tests.conftest import DEVICE
 from tests.models.conftest import (
+    download_with_retry,
     make_model_calculator_consistency_test,
     make_validate_model_outputs_test,
 )
@@ -49,7 +50,11 @@ def _compile_nequip_model(target: str) -> Path:
     if not output_path.exists():
         zip_path = NEQUIP_CACHE_DIR / NEQUIP_OAM_S_ZIP_NAME
         if not zip_path.exists():
-            urllib.request.urlretrieve(NEQUIP_OAM_S_ZENODO_URL, zip_path)
+            download_with_retry(
+                urllib.request.urlretrieve,  # noqa: S310 - fixed Zenodo HTTPS URL
+                url=NEQUIP_OAM_S_ZENODO_URL,
+                filename=zip_path,
+            )
         main(
             args=[
                 str(zip_path),
