@@ -1,5 +1,7 @@
 import contextlib
+import copy
 import threading
+import weakref
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -16,11 +18,13 @@ import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
 from torch_sim.autobatching import (
     _Budget,
+    _cuts,
     _determine_max_batch_size,
     _FixedBatches,
     _InFlightBatches,
     _n_edges_scalers,
     _pack_bins,
+    _split_on_oom,
     _WorkQueue,
     calculate_memory_scalers,
     estimate_max_memory_scaler,
@@ -1296,3 +1300,146 @@ def test_mixed_best_fit_matches_exhaustive_search(cap: float) -> None:
         bins[pos].append(idx)
         filled[pos] += costs[idx]
     assert _pack_bins(costs, cap) == bins
+
+
+class CrampedLJ(LennardJonesModel):
+    """LJ that runs out of memory above a number of atoms and adds outputs of all kinds.
+
+    It reuses its output buffers.
+    """
+
+    def __init__(self, capacity: float, error: Callable[[], Exception]) -> None:
+        super().__init__(
+            sigma=3.405, epsilon=0.0104, cutoff=2.5 * 3.405, compute_stress=True
+        )
+        self.capacity, self.error = capacity, error
+        self.bias = torch.nn.Parameter(torch.zeros((), dtype=DTYPE))
+        self.served: list[list[int]] = []  # the groups of every call that fit
+        self.failed: list[weakref.ref] = []  # the memory of every call that didn't
+        self.leaked = False
+        self.returned: list[torch.Tensor] = []
+
+    def forward(self, state: ts.SimState, **kwargs: Any) -> dict[str, Any]:
+        """Fail above the capacity, else return LJ outputs and others to join or drop."""
+        self.leaked |= any(scratch() is not None for scratch in self.failed)
+        scratch = torch.zeros(state.n_atoms)
+        if state.n_atoms > self.capacity:
+            self.failed.append(weakref.ref(scratch))
+            raise self.error()
+        self.served.append(state.group_idx.tolist())
+        for buffer in self.returned:  # as a model that reuses its output buffers
+            buffer.detach().zero_()
+        output = super().forward(state)
+        output |= {
+            "energy": output["energy"] + self.bias,  # carries a graph
+            "shift": 2 * state.system_extras["shift"],
+            "tag": state.atom_extras["tag"] + kwargs.get("offset", 1),
+            "weight": state.masses * state.atomic_numbers,
+            "total": output["energy"].sum(),
+            "pair": torch.arange(2),  # as long as a chunk of two systems
+        }
+        self.returned = list(output.values())
+        return output | {"note": "not a tensor"}
+
+
+@pytest.mark.parametrize(
+    ("error", "device"),
+    [
+        (lambda: torch.cuda.OutOfMemoryError("CUDA out of memory"), "cuda:0"),
+        (lambda: RuntimeError("Failed to allocate 64 bytes"), "cpu"),  # by its message
+    ],
+)
+def test_split_on_oom(  # noqa: PLR0915
+    error: Callable[[], Exception], device: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model call that runs out of memory is repeated in chunks of whole groups."""
+    cubic, primitive = bulk("Ar", "fcc", a=5.26, cubic=True), bulk("Ar", "fcc", a=5.26)
+    cluster = cubic.copy()
+    cluster.pbc = False
+    # 1 to 16 atoms, a triclinic cell and a cluster, in groups of 5, 12, 16, 5 and 8
+    systems = [primitive, cubic, cubic * (2, 1, 1), cluster, cubic * (2, 2, 1)]
+    systems += [primitive.copy(), cubic.copy(), cubic * (2, 1, 1)]
+    for seed, atoms in enumerate(systems):
+        atoms.rattle(0.05, seed=seed)
+    state = ts.io.atoms_to_state(systems, torch.device("cpu"), DTYPE)
+    state.group_idx = torch.tensor([0, 0, 1, 1, 2, 3, 3, 4])
+    state.system_extras["shift"] = torch.arange(state.n_systems, dtype=DTYPE)
+    state.atom_extras["tag"] = torch.arange(state.n_atoms, dtype=DTYPE)
+    state.masses = 1 + state.atom_extras["tag"]  # LJ reads neither
+    state.atomic_numbers = 1 + torch.arange(state.n_atoms).flip(0)
+    synced, released = [], []
+    monkeypatch.setattr(torch.cuda, "synchronize", synced.append)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: released.append(1))
+
+    # the model claims to run on the device, where memory is released
+    monkeypatch.setattr(CrampedLJ, "device", torch.device(device))
+    model = CrampedLJ(capacity=25, error=error)
+    expected = CrampedLJ(capacity=torch.inf, error=error)(state, offset=3)
+    splitter: Any = _split_on_oom(model)
+    assert isinstance(splitter, CrampedLJ)
+    assert splitter.cutoff == copy.copy(splitter).cutoff == model.cutoff
+    # All 46 atoms fail, then the 29 of the last three groups. The next call splits
+    # up front, at the cost of the 16 atoms that ran alone.
+    for served in ([[0, 0, 1, 1], [0], [0, 0, 1]], [[0, 0], [0, 0], [0], [0, 0, 1]]):
+        n_served = len(model.served)
+        output = splitter(state, offset=3)
+        assert model.served[n_served:] == served
+        assert len(model.failed) == splitter.n_failed == 2
+    assert synced == [model.device] * len(released)
+    assert len(released) == (2 if device == "cuda:0" else 0)
+    # Joined: one entry per atom or system. Dropped: what describes a single chunk,
+    # which only some chunks may mistake for per-system values.
+    assert output.keys() == {"energy", "forces", "stress", "shift", "tag", "weight"}
+    for key, value in output.items():
+        assert not value.requires_grad
+        torch.testing.assert_close(value, expected[key].detach(), rtol=0, atol=1e-12)
+    splitter.retain_graph = True  # set on the model
+    assert model.retain_graph
+    assert splitter(state, offset=3)["energy"].requires_grad
+
+    # the last two groups cost less than the ceiling but have 13 atoms
+    ceiling, model.capacity = splitter.ceiling, 12
+    splitter(state[[5, 6, 7]])
+    assert splitter.ceiling < ceiling < torch.inf
+    assert splitter.n_failed == 3
+    n_tries = 1 + (device == "cuda:0")  # one group is tried again on an emptied cache
+    n_calls = len(model.failed)
+    with pytest.raises(type(error()), match=r"allocate|out of memory"):
+        splitter(state)  # 16 atoms in one group can't be split
+    assert len(model.failed) == n_calls + n_tries
+    with monkeypatch.context() as patch:  # which may be all the room it needed
+        patch.setattr(torch.cuda, "empty_cache", lambda: setattr(model, "capacity", 16))
+        if device == "cuda:0":
+            assert splitter(state[[4]])["forces"].shape == (16, 3)
+        assert model.capacity == (16 if device == "cuda:0" else 12)
+    assert len(model.failed) == n_calls + n_tries + (device == "cuda:0")
+    model.capacity = 12
+    model.capacity, model.error = 4, lambda: ValueError("broken")
+    with pytest.raises(ValueError, match="broken"):
+        splitter(state)
+    assert splitter.n_failed == 3
+    assert not model.leaked
+
+    # every half of eight equal groups fails once, its other half is split up front
+    model.capacity, model.error, n_served = 1, error, len(model.served)
+    halving: Any = _split_on_oom(model)
+    halving(ts.concatenate_states([state[[0]]] * 8))
+    assert halving.n_failed == 3
+    assert model.served[n_served:] == [[0]] * 8
+    assert _cuts([0.3, 0.1, 0.2], ceiling=0.3) == [0, 1, 3]  # 0.1 + 0.2 > 0.3
+
+    # edges are costed by density, and a collapsed cell has no finite cost to cut at
+    monkeypatch.setattr(model, "_memory_scales_with", "n_edges", raising=False)
+    model.capacity = 20
+    by_density: Any = _split_on_oom(model)
+    forces = by_density(state)["forces"]
+    torch.testing.assert_close(forces, expected["forces"], rtol=0, atol=1e-12)
+    assert by_density.n_failed > 0
+    collapsed = state[[0, 5]]
+    collapsed.cell[0] *= 1e-104  # a volume of 4e-311 A^3
+    model.capacity = 1
+    with pytest.raises(RuntimeError, match="can't be split"):
+        _split_on_oom(model)(collapsed)
+
+    model.requires_fixed_batch = True
+    assert _split_on_oom(model) is model

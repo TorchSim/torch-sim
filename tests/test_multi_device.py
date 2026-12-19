@@ -3,6 +3,7 @@
 import contextlib
 import copy
 import functools
+import gc
 import io
 import threading
 from collections.abc import Callable, Iterator
@@ -174,6 +175,96 @@ def test_integrate_matches_one_device(integrator: str, tmp_path: Path) -> None:
     assert_same_files(filenames[1], filenames[0], atol=0)
     with TorchSimTrajectory(filenames[1][0]) as traj:
         assert traj.get_steps("positions").tolist() == [0, 2, 4, 5, 6, 8, 10]
+
+
+class CrampedReplica(ReplicaLJ):
+    """LJ replica that runs out of memory above a load. By default it grows faster
+    with a system's size than the cost the model reports for batching, and with a
+    power of 0 it is the number of systems."""
+
+    def __init__(self, capacity: float, power: float = 1.5) -> None:
+        super().__init__(None, device=torch.device("cpu"), dtype=DTYPE)
+        self.capacity, self.power, self.n_failed = capacity, power, 0
+
+    def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+        """Fail like a full GPU above the capacity."""
+        if (state.n_atoms_per_system**self.power).sum() > self.capacity:
+            self.n_failed += 1
+            raise RuntimeError("CUDA error: out of memory")
+        return super().forward(state, **kwargs)
+
+
+# one and three devices that fit a large system each, and two that fit any one system,
+# so that the warm-up call on two systems fails too
+@pytest.mark.parametrize(("n_devices", "power"), [(1, 1.5), (3, 1.5), (2, 0)])
+@pytest.mark.parametrize("runner", ["static", "npt_langevin", "optimize"])
+def test_out_of_memory_model_calls_run_again_in_chunks(
+    runner: str, n_devices: int, power: float, tmp_path: Path
+) -> None:
+    """Runs whose batches don't fit a device equal runs on roomy devices."""
+    # a 32-atom system alone has a load of 181, batches of 72 atoms up to 385
+    state = ar_state([(2, 2, 2), (1, 1, 1), (2, 2, 1), (2, 1, 1)] * 4)
+    state.seed(0)
+    n_steps = 12
+
+    def run(models: list[ReplicaLJ], name: str) -> tuple[Any, list[Path]]:
+        files = [tmp_path / f"{name}_{idx}.h5" for idx in range(state.n_systems)]
+        batching = ts.Batching(max_atoms=72)
+        if runner == "static":
+            trajectory = to_file(files, every(1, qty.potential_energy, qty.max_force))
+            result = ts.static(
+                state.clone(), models, batching=batching, trajectory=trajectory
+            )
+            return result, files
+        trajectory = to_file(files, frames(every=5))
+        if runner == "optimize":
+            result = ts.optimize(
+                state.clone(),
+                models,
+                optimizer=ts.Optimizer.fire,
+                cell_filter=ts.CellFilter.frechet,
+                convergence_fn=ts.generate_force_convergence_fn(1e-3),
+                batching=batching,
+                trajectory=trajectory,
+            )
+            return result, files
+        result = ts.integrate(
+            state.clone(),
+            models,
+            integrator=ts.Integrator[runner],
+            n_steps=n_steps,
+            temperature=300,
+            timestep=0.002,
+            external_pressure=1e-4,
+            batching=batching,
+            trajectory=trajectory,
+        )
+        return result, files
+
+    expected, expected_files = run(share_barrier(make_replicas(n_devices)), "roomy")
+    capacities = (200, 260, 190) if power else (1, 1)
+    cramped = [CrampedReplica(capacity, power) for capacity in capacities[:n_devices]]
+    with pytest.warns(UserWarning, match="ran out of memory on cpu") as caught:
+        result, files = run(share_barrier([*cramped]), "cramped")
+    if runner == "static":
+        for props, ref in zip(result, expected, strict=True):
+            assert props.keys() == ref.keys()
+            for key in ref:
+                torch.testing.assert_close(props[key], ref[key], rtol=0, atol=1e-12)
+    else:
+        assert_same_states(result, expected, atol=1e-12)
+    assert_same_files(files, expected_files, atol=1e-12)
+    # A failed call is not repeated as it was. Each MD batch finds its own split,
+    # static and optimize keep what a replica learned from its earlier batches.
+    n_failed = [replica.n_failed for replica in cramped]
+    assert all(n_failed), n_failed
+    warned = [(str(entry.message).split(" model")[0], entry.filename) for entry in caught]
+    assert warned == [(str(sum(n_failed)), __file__)]
+    n_batches = len(ts.Batching(max_atoms=72).plan(state, cramped[:1]).batches)
+    if n_devices == 1:  # several devices take their batches in any order
+        assert n_failed == [{"static": 2, "npt_langevin": 5, "optimize": 1}[runner]]
+    most = 3 * n_batches if runner == "npt_langevin" else 4 * n_devices
+    assert sum(n_failed) <= most < n_steps * n_batches, n_failed
 
 
 def test_several_devices_seed_an_unseeded_state(
@@ -393,8 +484,9 @@ def test_optimize_resumes_like_one_device(tmp_path: Path) -> None:
                 )
         results.append(opt_state)
         filenames.append(files)
-    # Each worker initializes its own groups once and then takes 5 + 5 steps.
-    assert [replica.n_calls for replica in replicas] == [11, 11, 11]
+    # Each worker initializes its groups, takes 5 steps, reads the resumed state's
+    # energies and forces again and takes 5 more.
+    assert [replica.n_calls for replica in replicas] == [12, 12, 12]
     assert_same_states(results[1], results[0], atol=1e-12)
     assert_same_files(filenames[1], filenames[0], atol=1e-12)
     with TorchSimTrajectory(filenames[1][0]) as traj:
@@ -721,15 +813,15 @@ def test_npt_constraint_warning_names_the_caller_of_integrate() -> None:
 
 def test_single_model_needs_no_model_interface() -> None:
     """A single model that only duck-types ModelInterface runs, e.g. a wrapper."""
+    model, state = lj(), ar_state([(1, 1, 1)] * 2)
 
-    class Wrapper:
-        def __getattr__(self, name: str) -> Any:
-            return getattr(model, name)
+    class Wrapper:  # the least a runner reads
+        device, dtype = model.device, model.dtype
+        compute_forces, compute_stress = True, False
 
         def __call__(self, state: SimState) -> dict[str, torch.Tensor]:
             return model(state)
 
-    model, state = lj(), ar_state([(1, 1, 1)] * 2)
     wrapped: Any = Wrapper()
     expected = ts.static(state, model)
     for props, ref in zip(ts.static(state, wrapped), expected, strict=True):
@@ -900,13 +992,147 @@ def test_moved_state_continues_random_stream() -> None:
     )
 
 
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+@pytest.mark.parametrize("free_gb", [None, 1], ids=["idle", "nearly_full"])
+def test_probed_budget_on_gpus_matches_one_gpu(
+    dtype: torch.dtype, free_gb: int | None
+) -> None:
+    """With the budget probed on real GPUs, the last of them nearly full or not, seeded
+    runs on all GPUs match one GPU and release the memory they took."""
+    devices = [torch.device("cuda", idx) for idx in range(torch.cuda.device_count())]
+    replicas = [ReplicaLJ(None, device=device, dtype=dtype) for device in devices]
+    sizes = [(3, 2, 1), (2, 2, 2), (1, 1, 1), (3, 3, 2), (2, 1, 1), (4, 2, 2)]
+    state = ar_state(sizes * 2, dtype=dtype)
+    state.seed(0)
+    if free_gb:  # the probe then runs on this GPU and stops at its memory
+        free, _total = torch.cuda.mem_get_info(devices[-1])
+        hog = torch.empty(free - free_gb * 2**30, dtype=torch.uint8, device=devices[-1])
+    atol = 1e-10 if dtype == torch.float64 else 1e-4
+
+    def run(model: Any, batching: ts.Batching) -> tuple[Any, ...]:
+        md = ts.integrate(
+            state.clone(),
+            model,
+            integrator=ts.Integrator.npt_langevin,
+            n_steps=5,
+            temperature=100,
+            timestep=0.002,
+            external_pressure=1e-4,
+            batching=batching,
+        )
+        with pytest.warns(UserWarning, match="maximum number of steps"):
+            relaxed = ts.optimize(
+                state.clone(),
+                model,
+                optimizer=ts.Optimizer.fire,
+                cell_filter="frechet",
+                convergence_fn=ts.generate_force_convergence_fn(force_tol=0),
+                max_steps=12,
+                batching=batching,
+            )
+        return md, relaxed, ts.static(state.clone(), model, batching=batching)
+
+    def capacity(batching: ts.Batching) -> float:
+        probes = batching._probes.values()
+        return max(probe[1] for by_key in probes for probe in by_key.values())
+
+    one, many = ts.Batching(), ts.Batching()
+    expected = run(replicas[0], one)
+    allocated = []
+    for _round in range(2):
+        md, relaxed, props = run(replicas, many)
+        assert all(replica.n_calls for replica in replicas)
+        assert_same_states(md, expected[0], atol=atol)
+        assert_same_states(relaxed, expected[1], atol=atol)
+        for sys_props, ref in zip(props, expected[2], strict=True):
+            for key in ref:
+                torch.testing.assert_close(sys_props[key], ref[key], rtol=0, atol=atol)
+        del md, relaxed, props, sys_props
+        gc.collect()
+        allocated.append([torch.cuda.memory_allocated(device) for device in devices])
+    assert allocated[1] == allocated[0]
+    if free_gb:
+        assert capacity(many) < capacity(one)
+        del hog
+
+
 def accelerator_pairs() -> list[tuple[str, str]]:
-    """Pairs of different devices on this machine: two GPUs, or the CPU and MPS."""
+    """Pairs of different devices on this machine: two GPUs, a GPU and the CPU with
+    either holding the input, or the CPU and MPS, which can't come first."""
+    pairs = []
     if torch.cuda.device_count() >= 2:
-        return [("cuda:0", "cuda:1")]
-    if torch.backends.mps.is_available():
-        return [("cpu", "mps")]
-    return []
+        pairs.append(("cuda:0", "cuda:1"))
+    if torch.cuda.is_available():
+        pairs += [("cuda:0", "cpu"), ("cpu", "cuda:0")]
+    elif torch.backends.mps.is_available():
+        pairs.append(("cpu", "mps"))
+    return pairs
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("devices", [("cuda:0",), *accelerator_pairs()])
+def test_gpu_out_of_memory_runs_again_in_chunks(devices: tuple[str, ...]) -> None:
+    """Batches above a GPU memory cap fail for real and match uncapped ones, also
+    while another device works."""
+    replicas = [
+        lj(device=torch.device(name), dtype=DTYPE, compute_stress=True)
+        for name in devices
+    ]
+    model: Any = replicas[0] if len(replicas) == 1 else replicas
+    gpus = [replica.device for replica in replicas if replica.device.type == "cuda"]
+    state = ar_state([(5, 5, 5)] * 48).to(replicas[0].device)
+    state.seed(0)
+
+    def run() -> tuple[SimState, SimState, list[dict[str, torch.Tensor]]]:
+        batching = ts.Batching(max_atoms=state.n_atoms)
+        md = ts.integrate(
+            state.clone(),
+            model,
+            integrator=ts.Integrator.nvt_langevin,
+            n_steps=5,
+            temperature=80,
+            timestep=0.002,
+            batching=batching,
+        )
+        with pytest.warns(UserWarning, match="maximum number of steps"):
+            relaxed = ts.optimize(
+                state.clone(),
+                model,
+                optimizer=ts.Optimizer.fire,
+                cell_filter="frechet",
+                convergence_fn=ts.generate_force_convergence_fn(force_tol=0),
+                max_steps=6,
+                batching=batching,
+            )
+        return md, relaxed, ts.static(state.clone(), model, batching=batching)
+
+    torch.cuda.init()  # the replicas allocate nothing before their first call
+    for gpu in gpus:
+        torch.cuda.reset_peak_memory_stats(gpu)
+    held = [torch.cuda.memory_allocated(gpu) for gpu in gpus]
+    expected = run()
+    torch.cuda.empty_cache()
+    for gpu, before in zip(gpus, held, strict=True):
+        # room for a third of what its largest batch takes, so halves fail too
+        peak = torch.cuda.max_memory_allocated(gpu) - before
+        cap = torch.cuda.memory_reserved(gpu) + peak / 3
+        torch.cuda.set_per_process_memory_fraction(
+            cap / torch.cuda.mem_get_info(gpu)[1], gpu
+        )
+    try:
+        with pytest.warns(UserWarning, match="ran out of memory on cuda:0") as caught:
+            md, relaxed, props = run()
+    finally:
+        for gpu in gpus:
+            torch.cuda.set_per_process_memory_fraction(1.0, gpu)
+    # every runner failed and said so: MD, optimize after its step warning, static
+    assert sum("ran out of memory" in str(warning.message) for warning in caught) == 3
+    assert_same_states(md, expected[0], atol=1e-10)
+    assert_same_states(relaxed, expected[1], atol=1e-10)
+    for sys_props, ref in zip(props, expected[2], strict=True):
+        for key in ref:
+            torch.testing.assert_close(sys_props[key], ref[key], rtol=0, atol=1e-10)
 
 
 def check_slices(sliced_from: list[SimState], name: str) -> None:

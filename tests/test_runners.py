@@ -189,7 +189,9 @@ def test_custom_runner_kwargs_keep_identity(
     def callback(
         state: SimState, model: LennardJonesModel, *, log: list[str]
     ) -> SimState:
-        log.append(type(model).__name__)
+        # the runner's stand-in for the model passes for it in type checks
+        assert isinstance(model, LennardJonesModel)
+        log.append(model.__class__.__name__)
         return state
 
     ts.integrate(
@@ -1660,8 +1662,8 @@ def test_optimizer_final_sample(
     samples.clear()
     path = tmp_path / "retire.h5"
     final = run(ar_supercell_sim_state.clone(), trajectory=to_file(path, schedule))
-    with pytest.warns(UserWarning, match="maximum number of steps"):
-        run(final, trajectory=to_file(path, schedule, mode="a"))
+    # it had converged, so it takes no step and doesn't warn of running out of them
+    run(final, trajectory=to_file(path, schedule, mode="a"))
     assert len(samples) == expected
 
 
@@ -2175,6 +2177,62 @@ def test_optimize_from_optimizer_state(
     if isinstance(second, ts.optimizers.CellOptimState):  # the filter it was run with
         kwargs = second_kwargs or first_kwargs or {}
         assert second.cell_filter.tolist() == [kwargs["cell_filter"]]
+
+
+@pytest.mark.parametrize(
+    "convergence_fn",
+    [None, ts.generate_force_convergence_fn(force_tol=1e-3)],
+    ids=["energy", "force"],
+)
+def test_optimize_resume_steps_only_unconverged_systems(
+    ar_supercell_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    convergence_fn: Callable | None,
+) -> None:
+    """A resumed system that had converged takes no step, unlike one that ran out of
+    steps, or any system under a criterion, model or optimizer new to it."""
+    n_atoms = ar_supercell_sim_state.n_atoms
+    systems = ts.concatenate_states([ar_supercell_sim_state] * 3)
+    generator = torch.Generator(device=systems.device).manual_seed(0)
+    noise = torch.randn(
+        systems.positions.shape,
+        generator=generator,
+        dtype=systems.dtype,
+        device=systems.device,
+    )
+    # The second system starts far from its minimum, the others near it. The third
+    # joins the batch of two when the first retires.
+    scale = torch.tensor([1e-4, 0.3, 1e-4], device=systems.device)
+    systems.positions += scale[systems.system_idx, None] * noise
+    run = functools.partial(
+        ts.optimize,
+        model=lj_model,
+        optimizer=FIRE_OPT,
+        max_steps=10,
+        convergence_fn=convergence_fn,
+        batching=ts.Batching(max_atoms=2 * n_atoms),
+    )
+    out_of_steps = "systems reached the maximum number of steps"
+    with pytest.warns(UserWarning, match=f"1 of 3 {out_of_steps}"):
+        first = run(systems)
+    never_converged = lambda state, _energy: torch.zeros(  # noqa: E731
+        state.n_systems, dtype=torch.bool, device=state.device
+    )
+    shaken = first.clone()  # its energies and forces are older than its positions
+    shaken.positions += 0.05 * noise
+    cases: list[tuple[SimState, dict[str, Any], str]] = [
+        (first, {}, "1 of 3"),
+        (first, {"convergence_fn": never_converged}, "3 of 3"),
+        (shaken, {}, ""),
+        (first, {"optimizer": ts.Optimizer.gradient_descent}, ""),
+    ]
+    for start, changed, n_left in cases:
+        with pytest.warns(UserWarning, match=f"{n_left}.* {out_of_steps}"):
+            later = run(start, **changed)
+        moved = (later.positions != start.positions).any(dim=1).view(3, n_atoms)
+        steps_converged = start is shaken or bool(changed)
+        assert moved[[0, 2]].any(dim=1).tolist() == [steps_converged] * 2, changed
+        assert moved[1].all()
 
 
 @pytest.mark.parametrize(

@@ -21,9 +21,12 @@ from torch_sim.autobatching import (
     Batching,
     BatchPlan,
     _FixedBatches,
+    _forget_split,
     _InFlightBatches,
     _require_reorderable_model,
     _sorted_by_index,
+    _split_on_oom,
+    _warn_of_splits,
 )
 from torch_sim.integrators import INTEGRATOR_REGISTRY, Integrator
 from torch_sim.integrators.bxd import BoxedMDState, _check_bxd, bxd_langevin_step
@@ -57,6 +60,9 @@ from torch_sim.optimizers import (
     OptimState,
 )
 from torch_sim.optimizers.cell_filters import CellFilterArg, cell_filter_settings
+from torch_sim.optimizers.cell_filters import (
+    _update_from_model as _update_optimizer_state,
+)
 from torch_sim.recording import Recording, every
 from torch_sim.recording import quantities as qty
 from torch_sim.recording._writer import _Recorder, _splitter
@@ -729,6 +735,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             record: _Recorder[T] | None,
         ) -> T:
             """Integrate one batch with its own settings and recorder."""
+            _forget_split(model)  # this batch calls the model on other systems
             device = batch_state.device
             batch_kT = kTs
             if system_indices and kTs.ndim == 2 and kTs.shape[1] > 1:
@@ -780,9 +787,11 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
                     tqdm_pbar.update(state.n_systems)
             return state
 
+        splitters = [_split_on_oom(replica) for replica in models]
         final_states = _multi_device.map_batches(
-            models, batch_iterator, run_batch, record, forwards=n_steps + 1
+            splitters, batch_iterator, run_batch, record, forwards=n_steps + 1
         )
+        _warn_of_splits(splitters)
 
     if isinstance(batch_iterator, _FixedBatches):
         order = [idx for batch in batch_iterator.batches for idx in batch]
@@ -1168,7 +1177,10 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         optimizer (Optimizer | tuple): Optimization algorithm function
         convergence_fn (Callable | None): Condition for convergence, should return a
             boolean tensor of length n_systems. Defaults to an energy convergence
-            with ``energy_tol=1e-3``.
+            with ``energy_tol=1e-3``. It gets the state and the energies before the
+            last step. The systems of a resumed state are also checked before they
+            step, on energies and forces from this model, so those that converged in
+            the earlier run take no further step.
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
             (one filename per input system) or ``in_memory`` (read its ``results``).
         batching: Settings for dynamic replacement of converged groups.
@@ -1271,9 +1283,16 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
 
         def initialize(replica: ModelInterface, raw: SimState, indices: list[int]) -> T:
             if resume:
-                return typing.cast("T", raw)  # validated by _resumes_optimizer_state
+                state = typing.cast("T", raw)  # validated by _resumes_optimizer_state
+                # Its energies and forces may be another model's or older than its
+                # positions, and decide whether it steps at all.
+                _update_optimizer_state(state, replica)
+                return state
             kwargs = _multi_device.to_device(init_for_batch(indices), raw.device)
-            return detach_state_graph(init_fn(state=raw, model=replica, **kwargs))
+            state = detach_state_graph(init_fn(state=raw, model=replica, **kwargs))
+            # a new optimization has taken no step, whatever the input state had
+            state._last_energy = torch.full_like(state.energy, torch.inf)  # noqa: SLF001
+            return state
 
         record = None
         if trajectory:
@@ -1296,9 +1315,11 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             keep_optimizer_state=keep_optimizer_state,
             tqdm_pbar=tqdm_pbar,
         )
+        splitters = [_split_on_oom(replica) for replica in models]
         final_states_ordered, n_unconverged = _multi_device.run_in_flight(
-            models, batches, record, run
+            splitters, batches, record, run
         )
+        _warn_of_splits(splitters)
     if n_unconverged:
         grouped = initial_state.n_groups < initial_state.n_systems
         msg = (
@@ -1332,7 +1353,8 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
 
     Workers update disjoint entries of the shared CPU step counters. Checking
     the budget once per swap avoids a host-device synchronization on every step.
-    Convergence is checked at multiples of ``steps_between_swaps``, also on resume.
+    Convergence is checked at multiples of ``steps_between_swaps``, also on resume,
+    where groups that join the batch at such a step are checked before they step.
     """
 
     def start(raw: T, indices: list[int]) -> T:
@@ -1353,6 +1375,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
     state: T | None = batches.start(start)
     all_converged_states: list[OptimState] = []
     n_unconverged: torch.Tensor | int = 0
+    n_checked = 0  # systems at the front of the batch, which were checked on arrival
     while state is not None:
         active_og_sys_idx = batches.system_indices(batches.current_idx)
 
@@ -1361,7 +1384,19 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
 
         active = step[active_og_sys_idx]
         until_check = steps_between_swaps - active % steps_between_swaps
-        budget = min(int(until_check.min()), max_steps - int(active.max()))
+        # Arrivals that stepped in an earlier run are checked before they step again,
+        # if they are at their check interval. The batch waits for that, so the
+        # converged systems of a resumed state retire as they are.
+        due = None
+        if n_checked < state.n_systems:
+            waiting = torch.arange(state.n_systems) >= n_checked
+            waiting &= until_check == steps_between_swaps
+            resumed = waiting.to(state.device) & state._last_energy.isfinite()  # noqa: SLF001
+            if resumed.any():
+                due = resumed
+        budget = 0
+        if due is None:
+            budget = min(int(until_check.min()), max_steps - int(active.max()))
         last_energy = None
         for offset in range(budget):
             _multi_device.check_stop()
@@ -1373,6 +1408,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
         if last_energy is not None:
             active += budget
             step[active_og_sys_idx] = active
+            state._last_energy = last_energy  # noqa: SLF001
 
         # A group steps as one and retires when any member runs out of steps.
         out_of_steps = _sum_per_system(
@@ -1381,13 +1417,14 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
             state.n_groups,
         )
         exceeded = (out_of_steps > 0)[state.group_idx]
-        if last_energy is None:
-            convergence_tensor = torch.zeros_like(exceeded)
-        else:
+        if last_energy is not None:
             # A neighbor's step limit may have cut this swap short. Only test
             # systems that reached their own check interval or step limit.
             due = (until_check == budget).to(state.device) | exceeded
-            convergence_tensor = convergence_fn(state, last_energy) & due
+        if due is None:
+            convergence_tensor = torch.zeros_like(exceeded)
+        else:
+            convergence_tensor = convergence_fn(state, state._last_energy) & due  # noqa: SLF001
         # Retire systems that exceeded max steps from the batch, counting the
         # groups that retire unconverged
         unconverged = _sum_per_system(
@@ -1409,6 +1446,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
         else:
             all_converged_states.extend(OptimState.from_state(group) for group in retired)
         state = batches.refill(state, remaining, initialize=start)
+        n_checked = 0 if remaining is None else remaining.n_systems
     return all_converged_states, n_unconverged
 
 
@@ -1561,7 +1599,9 @@ def static(  # noqa: C901
                     tqdm_pbar.update(static_state.n_systems)
             return system_indices, props
 
-        results = _multi_device.map_batches(models, batch_iterator, run_batch, record)
+        splitters = [_split_on_oom(replica) for replica in models]
+        results = _multi_device.map_batches(splitters, batch_iterator, run_batch, record)
+        _warn_of_splits(splitters)
         original_indices = [idx for indices, _ in results for idx in indices]
         all_props = [props for _, batch_props in results for props in batch_props]
 

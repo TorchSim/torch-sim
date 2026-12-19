@@ -18,13 +18,14 @@ import math
 import operator
 import threading
 import time
+import warnings
 import weakref
 from bisect import bisect_left
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, fields
 from itertools import accumulate, chain, pairwise, starmap
-from typing import get_args
+from typing import Any, get_args
 
 import torch
 
@@ -125,6 +126,13 @@ def _forward_seconds(sample: SimState, model: ModelInterface) -> float:
         return time.perf_counter() - start
 
 
+def _is_oom(error: Exception) -> bool:
+    """Whether an error reports exhausted device memory, by its type or its message."""
+    return isinstance(error, torch.cuda.OutOfMemoryError) or any(
+        msg in str(error) for msg in _OOM_ERROR_MESSAGES
+    )
+
+
 def _probe_fits(
     state: SimState,
     model: ModelInterface,
@@ -141,9 +149,7 @@ def _probe_fits(
             cost = group_cost * count
             timings.append((cost, cost / _forward_seconds(sample, model)))
     except Exception as exc:
-        if not isinstance(exc, torch.cuda.OutOfMemoryError) and not any(
-            msg in str(exc) for msg in _OOM_ERROR_MESSAGES
-        ):
+        if not _is_oom(exc):
             raise
         if count == 1:
             raise RuntimeError(
@@ -378,6 +384,174 @@ def _systems_of_groups(group_ids: Sequence[int], offsets: Sequence[int]) -> list
     ]
 
 
+def _cuts(costs: Sequence[float], ceiling: float) -> list[int]:
+    """Boundaries of consecutive runs of groups that cost at most ``ceiling`` each.
+
+    A group above the ceiling gets a run of its own.
+    """
+    cuts, filled = [0], 0.0
+    for idx, cost in enumerate(costs):
+        # sums of the same costs in another order may differ by round-off
+        if idx > cuts[-1] and filled + cost > ceiling * (1 + 1e-9):
+            cuts.append(idx)
+            filled = 0.0
+        filled += cost
+    return [*cuts, len(costs)]
+
+
+class _SplitOnOOM:
+    """Stands in for a model and evaluates in chunks what runs out of memory in one call.
+
+    A step function moves atoms before it calls the model, so a failed step cannot be
+    repeated, but a failed model call can. It is repeated on the two parts of the most
+    even cut between optimizer groups, and later calls that cost more than the larger
+    part are split up front. Costs are in the model's memory metric, with atoms times
+    density standing in for edges, which are slow to count on every call.
+
+    Chunks hold what models read: the base state's tensors, groups and extras. Outputs
+    are joined if their first dimension is a chunk's number of atoms or systems in
+    every chunk, which an output of another kind may match by chance. The others are
+    dropped. A single group is tried once more on a GPU, where earlier calls may have
+    left the cache in pieces, and raises if it runs out of memory again. So does a
+    model whose memory doesn't shrink with the state, such as one that pads every call
+    to the largest it has seen.
+    """
+
+    __slots__ = ("_model", "ceiling", "n_failed")
+
+    def __init__(self, model: ModelInterface) -> None:
+        self._model = model
+        self.ceiling = math.inf  # calls that cost more are split up front
+        self.n_failed = 0
+
+    # type checks in step functions see the model
+    __class__ = property(lambda self: type(self._model))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_model"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _SplitOnOOM.__slots__:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._model, name, value)
+
+    def __call__(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+        if self.ceiling < math.inf and state.n_groups > 1:
+            cuts = _cuts(self._costs(state), self.ceiling)
+            if len(cuts) > 2:
+                return self._in_chunks(state, cuts, kwargs)
+        try:
+            return self._model(state, **kwargs)
+        except Exception as error:
+            device = torch.device(self._model.device)
+            # one group can only be tried again, which helps where a cache is emptied
+            if not _is_oom(error) or (state.n_groups == 1 and device.type != "cuda"):
+                raise
+        # Past the handler nothing refers to the failed call's tensors any more.
+        if device.type == "cuda":  # cached blocks may be too small for what comes next
+            torch.cuda.synchronize(device)
+            torch.cuda.empty_cache()
+        if state.n_groups == 1:
+            return self._model(state, **kwargs)
+        self.n_failed += 1
+        costs = self._costs(state)
+        # The larger part of the most even cut between two groups. It lowers the
+        # ceiling, which this call was below.
+        ceiling = min(max(part, sum(costs) - part) for part in accumulate(costs[:-1]))
+        cuts = _cuts(costs, ceiling)
+        if len(cuts) == 2:
+            raise RuntimeError(
+                "A model call ran out of memory and can't be split, as the memory "
+                f"costs of its {len(costs)} groups aren't all finite"
+            )
+        self.ceiling = ceiling
+        logger.info(
+            "A model call on %d systems ran out of memory on %s, evaluating in chunks",
+            state.n_systems,
+            device,
+        )
+        return self._in_chunks(state, cuts, kwargs)
+
+    def _costs(self, state: SimState) -> list[float]:
+        metric = getattr(self._model, "memory_scales_with", "n_atoms_x_density")
+        if metric == "n_edges":
+            metric = "n_atoms_x_density"
+        return _group_memory_scalers(state, metric, cutoff=0)  # only edges need a cutoff
+
+    def _in_chunks(
+        self, state: SimState, cuts: list[int], kwargs: dict[str, Any]
+    ) -> dict[str, torch.Tensor]:
+        system_offsets = _group_system_offsets(state)
+        atom_offsets = [0, *accumulate(state.n_atoms_per_system.tolist())]
+        retain_graph = getattr(self._model, "retain_graph", False)
+        outputs = []
+        for first, last in pairwise(cuts):
+            start, stop = system_offsets[first], system_offsets[last]
+            atoms = slice(atom_offsets[start], atom_offsets[stop])
+            chunk = SimState(
+                positions=state.positions[atoms],
+                masses=state.masses[atoms],
+                cell=state.cell[start:stop],
+                pbc=state.pbc[start:stop],
+                atomic_numbers=state.atomic_numbers[atoms],
+                system_idx=state.system_idx[atoms] - start,
+                group_idx=state.group_idx[start:stop] - first,
+                _system_extras={
+                    key: val[start:stop] for key, val in state.system_extras.items()
+                },
+                _atom_extras={key: val[atoms] for key, val in state.atom_extras.items()},
+            )
+            sizes = (chunk.n_atoms, chunk.n_systems)
+            # Copy, as the next call may reuse the model's buffers, and drop a graph
+            # the model doesn't mean to keep, which would hold every chunk's memory.
+            # An earlier chunk may have lowered the ceiling below this one's cost.
+            outputs.append(
+                {
+                    key: (val if retain_graph else val.detach()).clone()
+                    for key, val in self(chunk, **kwargs).items()
+                    if isinstance(val, torch.Tensor)
+                    and val.ndim
+                    and val.shape[0] in sizes
+                }
+            )
+        shared = set(outputs[0]).intersection(*outputs[1:])
+        return {
+            key: torch.cat([output[key] for output in outputs])
+            for key in outputs[0]
+            if key in shared
+        }
+
+
+def _split_on_oom(model: ModelInterface) -> ModelInterface:
+    """A stand-in that splits calls which run out of memory, unless order matters."""
+    if getattr(model, "requires_fixed_batch", False):
+        return model
+    return _SplitOnOOM(model)  # ty: ignore[invalid-explicit-return]
+
+
+def _forget_split(model: ModelInterface) -> None:
+    """Let a stand-in find its split anew, as each batch of an MD run does."""
+    if isinstance(model, _SplitOnOOM):
+        model.ceiling = math.inf
+
+
+def _warn_of_splits(models: Iterable[ModelInterface]) -> None:
+    """Tell the caller of a runner that model calls ran out of memory and were split."""
+    failed = [model for model in models if type(model) is _SplitOnOOM and model.n_failed]
+    if not failed:
+        return
+    n_failed = sum(model.n_failed for model in failed)
+    devices = ", ".join(sorted({str(model.device) for model in failed}))
+    msg = (
+        f"{n_failed} model call{'s' * (n_failed > 1)} ran out of memory on {devices}. "
+        "Their systems, and those of later calls that large, were evaluated in "
+        "chunks. Smaller batches avoid the failed calls."
+    )
+    warnings.warn(msg, stacklevel=3)
+    logger.warning(msg)
+
+
 def _sorted_by_index[V](indices: Sequence[int], items: Sequence[V]) -> list[V]:
     """Order ``items`` by their original ``indices``."""
     pairs = sorted(zip(indices, items, strict=True), key=operator.itemgetter(0))
@@ -547,7 +721,8 @@ class Batching:
     per optimizer group. Automatic edge calibration charges at least one unit
     per atom, so even isolated atoms consume capacity. With no
     limit CUDA probes the model, while CPU splits by estimated work. Explicit
-    limits skip calibration. A group is never split. A probe's result is kept
+    limits skip calibration. A group is never split. A model call that still runs
+    out of memory is evaluated in chunks, and the runner warns. A probe's result is kept
     for later runs with this object and the same model, unless an input has more
     atoms than were probed. Create a new object to probe again.
     """
