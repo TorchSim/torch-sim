@@ -718,6 +718,58 @@ def _cell_deformation_optimizer(
     return init, step
 
 
+def _validate_params(  # noqa: C901
+    model: ModelInterface,
+    *,
+    spring_constant: float,
+    cell_deformation: bool,
+    fmax: float,
+    optimizer: Optimizer,
+    cell_filter: CellFilter | None,
+    **optimize_kwargs: Any,
+) -> None:
+    """Check if the NEB parameters are valid."""
+    if optimizer not in {Optimizer.fire, Optimizer.gradient_descent}:
+        raise ValueError(f"NEB supports FIRE and gradient descent, got {optimizer!r}.")
+
+    if cell_filter is not None:
+        raise ValueError(
+            "NEB does not support cell filters, use cell_deformation=True to deform the "
+            "cell along the band."
+        )
+
+    if cell_deformation:
+        # The cell moves with a unit cell filter that _cell_deformation_optimizer sets up,
+        # so the settings of that filter can't be chosen
+        for setting in (
+            "cell_factor",
+            "cell_strain",
+            "scalar_pressure",
+            "frechet_method",
+        ):
+            if setting in optimize_kwargs:
+                raise ValueError(f"cell_deformation=True does not support {setting}.")
+
+        # vv_fire computes cell forces in the middle of a step, when the reference cell of
+        # that filter is still the one before the step
+        if optimize_kwargs.get("fire_flavor") == "vv_fire":
+            raise ValueError("cell_deformation=True needs the ase_fire flavor of FIRE.")
+
+        if not model.compute_stress:
+            raise ValueError("cell_deformation=True needs a model that computes stress.")
+
+    if not (math.isfinite(spring_constant) and spring_constant >= 0):
+        raise ValueError(
+            f"spring_constant must be finite and >= 0, got {spring_constant}"
+        )
+
+    if not (math.isfinite(fmax) and fmax > 0):
+        raise ValueError(f"fmax must be finite and positive, got {fmax}")
+
+    if "convergence_fn" in optimize_kwargs:
+        raise ValueError("NEB converges on the NEB forces, set fmax instead.")
+
+
 def run_neb(
     initial: StateLike,
     final: StateLike,
@@ -764,45 +816,15 @@ def run_neb(
             the cell too, and the systems are oriented as described by
             :func:`interpolate_path`.
     """
-    if optimizer not in {Optimizer.fire, Optimizer.gradient_descent}:
-        raise ValueError(f"NEB supports FIRE and gradient descent, got {optimizer!r}.")
-
-    if optimize_kwargs.pop("cell_filter", None) is not None:
-        raise ValueError(
-            "NEB does not support cell filters, use cell_deformation=True to deform the "
-            "cell along the band."
-        )
-
-    if cell_deformation:
-        # The cell moves with a unit cell filter that _cell_deformation_optimizer sets up,
-        # so the settings of that filter can't be chosen
-        for setting in (
-            "cell_factor",
-            "cell_strain",
-            "scalar_pressure",
-            "frechet_method",
-        ):
-            if setting in optimize_kwargs:
-                raise ValueError(f"cell_deformation=True does not support {setting}.")
-
-        # vv_fire computes cell forces in the middle of a step, when the reference cell of
-        # that filter is still the one before the step
-        if optimize_kwargs.get("fire_flavor") == "vv_fire":
-            raise ValueError("cell_deformation=True needs the ase_fire flavor of FIRE.")
-
-        if not model.compute_stress:
-            raise ValueError("cell_deformation=True needs a model that computes stress.")
-
-    if not (math.isfinite(spring_constant) and spring_constant >= 0):
-        raise ValueError(
-            f"spring_constant must be finite and >= 0, got {spring_constant}"
-        )
-
-    if not (math.isfinite(fmax) and fmax > 0):
-        raise ValueError(f"fmax must be finite and positive, got {fmax}")
-
-    if "convergence_fn" in optimize_kwargs:
-        raise ValueError("NEB converges on the NEB forces, set fmax instead.")
+    _validate_params(
+        model=model,
+        spring_constant=spring_constant,
+        cell_deformation=cell_deformation,
+        fmax=fmax,
+        optimizer=optimizer,
+        cell_filter=optimize_kwargs.pop("cell_filter", None),
+        **optimize_kwargs,
+    )
 
     initial_state = initialize_state(initial, model.device, model.dtype)
     final_state = initialize_state(final, model.device, model.dtype)
