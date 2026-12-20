@@ -298,7 +298,9 @@ def test_rmsd_restart_on_another_device() -> None:
     torch.save(bias.state_dict(), buffer)
     buffer.seek(0)
     restored = _bias(dtype=dtype)
-    restored.load_state_dict(torch.load(buffer, map_location=OTHER_DEVICE))
+    # weights_only is passed, as torch.load warns if an import has set its override
+    saved = torch.load(buffer, map_location=OTHER_DEVICE, weights_only=True)
+    restored.load_state_dict(saved)
     probe = _perturbed(base, 9).to(dtype=dtype)
     assert_close(restored(probe), bias(probe), rtol=0, atol=0)
 

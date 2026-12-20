@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import math
 import threading
 import weakref
 from collections import deque
@@ -21,6 +22,7 @@ from torch_sim.autobatching import (
     _cuts,
     _determine_max_batch_size,
     _FixedBatches,
+    _forget_split,
     _InFlightBatches,
     _n_edges_scalers,
     _pack_bins,
@@ -1378,9 +1380,12 @@ def test_split_on_oom(  # noqa: PLR0915
     splitter: Any = _split_on_oom(model)
     assert isinstance(splitter, CrampedLJ)
     assert splitter.cutoff == copy.copy(splitter).cutoff == model.cutoff
-    # All 46 atoms fail, then the 29 of the last three groups. The next call splits
-    # up front, at the cost of the 16 atoms that ran alone.
-    for served in ([[0, 0, 1, 1], [0], [0, 0, 1]], [[0, 0], [0, 0], [0], [0, 0, 1]]):
+    # All 46 atoms fail, then the 29 of the last three groups, so the 16 that ran alone
+    # set the ceiling. It would take four chunks, so the next call reaches halfway to
+    # the 29, where three will do. Their 21 atoms fit and become the ceiling, which
+    # reaches no further as that would save no chunk.
+    in_three = [[0, 0, 1, 1], [0, 1, 1], [0]]
+    for served in ([[0, 0, 1, 1], [0], [0, 0, 1]], in_three, in_three):
         n_served = len(model.served)
         output = splitter(state, offset=3)
         assert model.served[n_served:] == served
@@ -1413,7 +1418,6 @@ def test_split_on_oom(  # noqa: PLR0915
             assert splitter(state[[4]])["forces"].shape == (16, 3)
         assert model.capacity == (16 if device == "cuda:0" else 12)
     assert len(model.failed) == n_calls + n_tries + (device == "cuda:0")
-    model.capacity = 12
     model.capacity, model.error = 4, lambda: ValueError("broken")
     with pytest.raises(ValueError, match="broken"):
         splitter(state)
@@ -1426,6 +1430,33 @@ def test_split_on_oom(  # noqa: PLR0915
     halving(ts.concatenate_states([state[[0]]] * 8))
     assert halving.n_failed == 3
     assert model.served[n_served:] == [[0]] * 8
+    # Nine atoms with room for eight fail and run as five and four. Ten stay in fives,
+    # as halfway to the nine takes two chunks too. Fourteen and sixteen are cut halfway
+    # from the cost that ran to the one that failed, which saves a chunk.
+    model.capacity, n_served = 8, len(model.served)
+    halfway: Any = _split_on_oom(model)
+    for n_groups in (9, 10, 14, 16):
+        halfway(ts.concatenate_states([state[[0]]] * n_groups))
+    n_atoms = [len(groups) for groups in model.served[n_served:]]
+    assert n_atoms == [5, 4, 5, 5, 7, 7, 8, 8]
+    assert halfway.n_failed == 1
+    # With room for 20 atoms the chunk of 21 fails when reached for, once. The 17 atoms
+    # that ran are the ceiling then, and halfway to the 21 saves no chunk.
+    model.capacity, n_served = 20, len(model.served)
+    reaching: Any = _split_on_oom(model)
+    for n_failed in (2, 3, 3):
+        reaching(state)
+        assert reaching.n_failed == n_failed
+    evenly = [[0, 0, 1, 1], [0], [0, 0, 1]]
+    assert model.served[n_served:] == [*evenly, [0, 0, 1, 1], [0], [0, 0], [0], *evenly]
+    assert reaching.ceiling < reaching.failed_cost < torch.inf
+    # A chunk's cost is summed anew and can exceed the ceiling it was cut at by
+    # rounding. It is split as a call at the ceiling is.
+    half, above = reaching.ceiling / 2, math.nextafter(reaching.ceiling, math.inf)
+    assert reaching._cuts_of_failed([half, above - half]) == [0, 1, 2]
+    assert reaching.ceiling == above - half
+    _forget_split(reaching)  # as an MD run does for each batch
+    assert reaching.ceiling == reaching.failed_cost == torch.inf
     assert _cuts([0.3, 0.1, 0.2], ceiling=0.3) == [0, 1, 3]  # 0.1 + 0.2 > 0.3
 
     # edges are costed by density, and a collapsed cell has no finite cost to cut at

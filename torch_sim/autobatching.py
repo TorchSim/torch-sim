@@ -403,10 +403,14 @@ class _SplitOnOOM:
     """Stands in for a model and evaluates in chunks what runs out of memory in one call.
 
     A step function moves atoms before it calls the model, so a failed step cannot be
-    repeated, but a failed model call can. It is repeated on the two parts of the most
-    even cut between optimizer groups, and later calls that cost more than the larger
-    part are split up front. Costs are in the model's memory metric, with atoms times
-    density standing in for edges, which are slow to count on every call.
+    repeated, but a failed model call can. The first is repeated on the two parts of
+    the most even cut between optimizer groups, and later calls that cost more than
+    the larger part, the ceiling, are split up front. That may be half of what fits, so
+    a later call is cut halfway from the ceiling to the cost that failed if that takes
+    fewer chunks. A chunk that runs raises the ceiling. One that fails is cut at the
+    ceiling, or lowers it to its own even cut if it cost no more. Costs are in the
+    model's memory metric, with atoms times density standing in for edges, which are
+    slow to count on every call.
 
     Chunks hold what models read: the base state's tensors, groups and extras. Outputs
     are joined if their first dimension is a chunk's number of atoms or systems in
@@ -417,11 +421,12 @@ class _SplitOnOOM:
     to the largest it has seen.
     """
 
-    __slots__ = ("_model", "ceiling", "n_failed")
+    __slots__ = ("_model", "ceiling", "failed_cost", "n_failed")
 
     def __init__(self, model: ModelInterface) -> None:
         self._model = model
         self.ceiling = math.inf  # calls that cost more are split up front
+        self.failed_cost = math.inf  # of the last call that ran out of memory
         self.n_failed = 0
 
     # type checks in step functions see the model
@@ -437,41 +442,54 @@ class _SplitOnOOM:
             setattr(self._model, name, value)
 
     def __call__(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+        costs = None
         if self.ceiling < math.inf and state.n_groups > 1:
-            cuts = _cuts(self._costs(state), self.ceiling)
+            costs = self._costs(state)
+            # A larger chunk may fail, which wastes a call, so it has to save one.
+            halfway = _cuts(costs, (self.ceiling + self.failed_cost) / 2)
+            cuts = min(_cuts(costs, self.ceiling), halfway, key=len)
             if len(cuts) > 2:
                 return self._in_chunks(state, cuts, kwargs)
         try:
-            return self._model(state, **kwargs)
+            output = self._model(state, **kwargs)
         except Exception as error:
             device = torch.device(self._model.device)
             # one group can only be tried again, which helps where a cache is emptied
             if not _is_oom(error) or (state.n_groups == 1 and device.type != "cuda"):
                 raise
+        else:
+            if costs:
+                self.ceiling = max(self.ceiling, sum(costs))
+            return output
         # Past the handler nothing refers to the failed call's tensors any more.
         if device.type == "cuda":  # cached blocks may be too small for what comes next
             torch.cuda.synchronize(device)
             torch.cuda.empty_cache()
         if state.n_groups == 1:
             return self._model(state, **kwargs)
-        self.n_failed += 1
-        costs = self._costs(state)
-        # The larger part of the most even cut between two groups. It lowers the
-        # ceiling, which this call was below.
-        ceiling = min(max(part, sum(costs) - part) for part in accumulate(costs[:-1]))
-        cuts = _cuts(costs, ceiling)
-        if len(cuts) == 2:
-            raise RuntimeError(
-                "A model call ran out of memory and can't be split, as the memory "
-                f"costs of its {len(costs)} groups aren't all finite"
-            )
-        self.ceiling = ceiling
+        cuts = self._cuts_of_failed(costs or self._costs(state))
         logger.info(
             "A model call on %d systems ran out of memory on %s, evaluating in chunks",
             state.n_systems,
             device,
         )
         return self._in_chunks(state, cuts, kwargs)
+
+    def _cuts_of_failed(self, costs: list[float]) -> list[int]:
+        self.n_failed += 1
+        # the smallest so far, as a call that cost more was split up front
+        total = self.failed_cost = sum(costs)
+        cuts = _cuts(costs, self.ceiling)
+        if len(cuts) == 2:  # at the ceiling, so nothing this large is known to fit
+            # the larger part of the most even cut between two groups
+            self.ceiling = min(max(part, total - part) for part in accumulate(costs[:-1]))
+            cuts = _cuts(costs, self.ceiling)
+            if len(cuts) == 2:
+                raise RuntimeError(
+                    "A model call ran out of memory and can't be split, as the memory "
+                    f"costs of its {len(costs)} groups aren't all finite"
+                )
+        return cuts
 
     def _costs(self, state: SimState) -> list[float]:
         metric = getattr(self._model, "memory_scales_with", "n_atoms_x_density")
@@ -505,7 +523,7 @@ class _SplitOnOOM:
             sizes = (chunk.n_atoms, chunk.n_systems)
             # Copy, as the next call may reuse the model's buffers, and drop a graph
             # the model doesn't mean to keep, which would hold every chunk's memory.
-            # An earlier chunk may have lowered the ceiling below this one's cost.
+            # An earlier chunk may have moved the ceiling, which can split this one.
             outputs.append(
                 {
                     key: (val if retain_graph else val.detach()).clone()
@@ -533,7 +551,7 @@ def _split_on_oom(model: ModelInterface) -> ModelInterface:
 def _forget_split(model: ModelInterface) -> None:
     """Let a stand-in find its split anew, as each batch of an MD run does."""
     if isinstance(model, _SplitOnOOM):
-        model.ceiling = math.inf
+        model.ceiling = model.failed_cost = math.inf
 
 
 def _warn_of_splits(models: Iterable[ModelInterface]) -> None:

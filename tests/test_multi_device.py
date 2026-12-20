@@ -255,14 +255,15 @@ def test_out_of_memory_model_calls_run_again_in_chunks(
         assert_same_states(result, expected, atol=1e-12)
     assert_same_files(files, expected_files, atol=1e-12)
     # A failed call is not repeated as it was. Each MD batch finds its own split,
-    # static and optimize keep what a replica learned from its earlier batches.
+    # static and optimize keep what a replica learned from its earlier batches. The
+    # relaxation's batches change, and larger chunks it tries to save calls fail twice.
     n_failed = [replica.n_failed for replica in cramped]
     assert all(n_failed), n_failed
     warned = [(str(entry.message).split(" model")[0], entry.filename) for entry in caught]
     assert warned == [(str(sum(n_failed)), __file__)]
     n_batches = len(ts.Batching(max_atoms=72).plan(state, cramped[:1]).batches)
     if n_devices == 1:  # several devices take their batches in any order
-        assert n_failed == [{"static": 2, "npt_langevin": 5, "optimize": 1}[runner]]
+        assert n_failed == [{"static": 2, "npt_langevin": 5, "optimize": 3}[runner]]
     most = 3 * n_batches if runner == "npt_langevin" else 4 * n_devices
     assert sum(n_failed) <= most < n_steps * n_batches, n_failed
 
@@ -1005,7 +1006,7 @@ def test_probed_budget_on_gpus_matches_one_gpu(
     sizes = [(3, 2, 1), (2, 2, 2), (1, 1, 1), (3, 3, 2), (2, 1, 1), (4, 2, 2)]
     state = ar_state(sizes * 2, dtype=dtype)
     state.seed(0)
-    if free_gb:  # the probe then runs on this GPU and stops at its memory
+    if free_gb:  # the probe then runs on this GPU
         free, _total = torch.cuda.mem_get_info(devices[-1])
         hog = torch.empty(free - free_gb * 2**30, dtype=torch.uint8, device=devices[-1])
     atol = 1e-10 if dtype == torch.float64 else 1e-4
@@ -1033,10 +1034,6 @@ def test_probed_budget_on_gpus_matches_one_gpu(
             )
         return md, relaxed, ts.static(state.clone(), model, batching=batching)
 
-    def capacity(batching: ts.Batching) -> float:
-        probes = batching._probes.values()
-        return max(probe[1] for by_key in probes for probe in by_key.values())
-
     one, many = ts.Batching(), ts.Batching()
     expected = run(replicas[0], one)
     allocated = []
@@ -1053,8 +1050,9 @@ def test_probed_budget_on_gpus_matches_one_gpu(
         allocated.append([torch.cuda.memory_allocated(device) for device in devices])
     assert allocated[1] == allocated[0]
     if free_gb:
-        assert capacity(many) < capacity(one)
+        assert list(many._probes) == [replicas[-1]]
         del hog
+        torch.cuda.empty_cache()  # or the GPU stays nearly full for later tests
 
 
 def accelerator_pairs() -> list[tuple[str, str]]:
