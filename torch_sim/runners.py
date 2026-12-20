@@ -23,6 +23,7 @@ from torch_sim.autobatching import (
     _FixedBatches,
     _forget_split,
     _InFlightBatches,
+    _is_oom,
     _require_reorderable_model,
     _sorted_by_index,
     _split_on_oom,
@@ -72,6 +73,7 @@ from torch_sim.state import (
     SimState,
     _atom_indices,
     _snapshot_predictions,
+    concatenate_states,
     detach_state_graph,
 )
 from torch_sim.typing import ModelLike, ScopeAnnotation, StateLike, scope_from_annotation
@@ -94,6 +96,26 @@ def _resolve_batching(batching: _Batching, replicas: int) -> Batching | BatchPla
     if not isinstance(batching, Batching | BatchPlan):
         raise TypeError("Expected batching='auto', None, Batching or BatchPlan")
     return batching
+
+
+def _join[T: SimState](states: list[T]) -> T:
+    """Concatenate the final states of a run, on the CPU if their device is full.
+
+    Concatenating holds the parts and the whole at once, and padded optimizer
+    histories twice. With the parts on the CPU, the device only has to fit the whole.
+    """
+    try:
+        return concatenate_states(states)
+    except Exception as error:
+        if not _is_oom(error) or states[0].device.type == "cpu":
+            raise
+    device = states[0].device
+    logger.info("Final states ran out of memory on %s, joining them on the CPU", device)
+    on_host = [state.to(torch.device("cpu")) for state in states]
+    states.clear()  # the device keeps no part
+    if device.type == "cuda":  # cached blocks may be too small for the whole
+        torch.cuda.empty_cache()
+    return concatenate_states(on_host).to(device)
 
 
 def _configure_batches_iterator(
@@ -799,9 +821,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             restored = batch_iterator.restore_original_order(final_states)
             final_states = typing.cast("list[T]", restored)
     logger.info("integrate: complete")
-    final = (
-        final_states[0] if len(final_states) == 1 else ts.concatenate_states(final_states)
-    )
+    final = final_states[0] if len(final_states) == 1 else _join(final_states)
     if unseeded:  # drop the streams several devices ran on
         final._rng_streams = DEFERRED  # noqa: SLF001
     return final
@@ -1330,7 +1350,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         warnings.warn(msg, stacklevel=2)
         logger.warning(msg)
 
-    result = ts.concatenate_states(final_states_ordered)
+    result = _join(final_states_ordered)
     logger.info("optimize: complete, %d systems returned", result.n_systems)
     return result
 

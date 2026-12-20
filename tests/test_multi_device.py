@@ -1133,6 +1133,59 @@ def test_gpu_out_of_memory_runs_again_in_chunks(devices: tuple[str, ...]) -> Non
             torch.testing.assert_close(sys_props[key], ref[key], rtol=0, atol=1e-10)
 
 
+@pytest.mark.skipif(not accelerator_pairs(), reason="needs a GPU or MPS")
+def test_final_states_join_on_cpu_when_device_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Final states that run out of device memory when joined are joined on the CPU."""
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "mps")
+    dtype, atol = (torch.float32, 1e-4) if device.type == "mps" else (DTYPE, 1e-10)
+    # Warp, which the default neighbor list runs on, doesn't support MPS
+    model = lj(device=device, dtype=dtype, neighbor_list_fn=torch_nl_linked_cell)
+    state = ar_state([(2, 1, 1), (1, 1, 1), (2, 2, 1)], dtype=dtype).to(device)
+    state.seed(0)
+
+    def run() -> tuple[SimState, SimState]:
+        md = ts.integrate(
+            state.clone(),
+            model,
+            integrator=ts.Integrator.nvt_langevin,
+            n_steps=3,
+            temperature=80,
+            timestep=0.002,
+            batching=ts.Batching(max_atoms=16),
+        )
+        with pytest.warns(UserWarning, match="maximum number of steps"):
+            relaxed = ts.optimize(
+                state.clone(),
+                model,
+                optimizer=ts.Optimizer.lbfgs,
+                convergence_fn=ts.generate_force_convergence_fn(force_tol=0),
+                max_steps=4,
+            )
+        return md, relaxed
+
+    expected = run()
+    joined_on: list[set[str]] = []
+    error: Exception = torch.cuda.OutOfMemoryError("CUDA out of memory")
+
+    def full_device(states: list[SimState]) -> SimState:
+        joined_on.append({part.device.type for part in states})
+        if joined_on[-1] != {"cpu"}:
+            raise error
+        return ts.concatenate_states(states)
+
+    monkeypatch.setattr(ts.runners, "concatenate_states", full_device)
+    for result, ref in zip(run(), expected, strict=True):
+        assert result.device == ref.device == state.device
+        assert type(result) is type(ref)
+        assert_same_states(result, ref, atol=atol)
+    assert joined_on == [{device.type}, {"cpu"}] * 2
+    error = ValueError("broken")  # other errors are not the device's
+    with pytest.raises(ValueError, match="broken"):
+        run()
+
+
 def check_slices(sliced_from: list[SimState], name: str) -> None:
     """Several devices slice every batch of a run from one copy on the CPU."""
     if name == "many":
