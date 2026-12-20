@@ -16,6 +16,8 @@ from torch_sim.units import BaseConstant, MetalUnits
 
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Iterator
+
     from torch_sim.trajectory import TorchSimTrajectory
 
 _EV_TO_KJ_MOL = BaseConstant.e * BaseConstant.n_av / 1000
@@ -117,6 +119,8 @@ def _write_series(
         maxshape=data.maxshape,
         chunks=data.chunks,
         compression="gzip",
+        compression_opts=1,
+        shuffle=True,
     )
     factor = 1 if unit is None else unit[1]
     for frames in _chunks(data):
@@ -126,13 +130,26 @@ def _write_series(
         value.attrs["unit"] = unit[0]
 
 
+def _allowed(
+    allow_other_steps: "bool | Collection[str]", names: "Collection[str]"
+) -> set[str]:
+    """The names of arrays that ``allow_other_steps`` allows, which must exist."""
+    if isinstance(allow_other_steps, bool):
+        return set(names) if allow_other_steps else set()
+    if isinstance(allow_other_steps, (str, bytes)):  # collections of letters
+        raise TypeError(f"Pass array names as a set, not {allow_other_steps!r}")
+    if unknown := set(allow_other_steps) - set(names):
+        raise ValueError(f"allow_other_steps names unknown arrays {sorted(unknown)}")
+    return set(allow_other_steps)
+
+
 def write_h5md(
     trajectory: "TorchSimTrajectory",
     file: h5py.File,
     *,
     timestep: float,
     author: str,
-    allow_other_steps: bool,
+    allow_other_steps: "bool | Collection[str]",
 ) -> None:
     """Fill an empty H5MD file, see ``TorchSimTrajectory.write_h5md``."""
     names = trajectory.array_registry.keys()
@@ -140,43 +157,65 @@ def write_h5md(
         raise ValueError(
             f"H5MD needs trajectories with states, missing {sorted(missing)}"
         )
+    allowed = _allowed(allow_other_steps, names)
     source = trajectory._file  # noqa: SLF001
+    steps = {name: source[f"steps/{name}"][:] for name in names - {"cell", "pbc"}}
+    position_steps = steps["positions"]
+    lengths = {name: len(source[f"data/{name}"]) for name in steps}
+    # Global arrays, and single frames at step 0 such as constant custom arrays, which
+    # TorchSim stores alike. MDAnalysis ignores parameters.
+    parameters = {
+        name
+        for name, values in steps.items()
+        if len(values) < lengths[name]
+        or (
+            name not in _ELEMENTS
+            and values.tolist() == [0]
+            and not np.array_equal(values, position_steps)
+        )
+    }
+    constants = {
+        name for name in ("masses", "atomic_numbers") if lengths.get(name) == 1
+    } - parameters
+    series = sorted(steps.keys() - parameters - constants)
+    others = [name for name in series if not np.array_equal(steps[name], position_steps)]
+    if misplaced := sorted({"masses", "atomic_numbers"} & {*others}):
+        raise ValueError(f"H5MD {misplaced} must be constant or at the position steps")
+    if disallowed := [name for name in others if name not in allowed]:
+        raise ValueError(
+            f"{disallowed} have other steps than the positions, which MDAnalysis pairs "
+            "with them by frame index. Add them to allow_other_steps to export them at "
+            "their own steps anyway"
+        )
+    cells, cell_steps = source["data/cell"][:].swapaxes(-1, -2), source["steps/cell"][:]
+    rotations = _standard_rotations(cells)
+    cell_frames = {  # vectors turn with the cell at their step, which must exist
+        name: _cell_frames(cell_steps, steps[name])
+        for name in {"positions", "velocities", "forces"} & {*series}
+    }
+
     file.create_group("h5md").attrs["version"] = [1, 1]
     file.create_group("h5md/author").attrs["name"] = np.bytes_(author.encode())
     file.create_group("h5md/creator").attrs.update(
         name=np.bytes_("TorchSim"), version=np.bytes_(version("torch-sim-atomistic"))
     )
     file.create_group("h5md/modules/units").attrs["version"] = [1, 0]
-
-    cells, cell_steps = source["data/cell"][:].swapaxes(-1, -2), source["steps/cell"][:]
-    rotations = _standard_rotations(cells)
-    position_steps = source["steps/positions"][:]
     # named as by MDAnalysis, which only finds atoms in this group without a topology
     particles = file.create_group("particles/trajectory")
-    for name in sorted(names - {"cell", "pbc"}):
-        data, steps = source[f"data/{name}"], source[f"steps/{name}"][:]
-        key = _ELEMENTS.get(name, name)
-        if len(steps) < len(data):  # global arrays, which MDAnalysis ignores here
-            file.require_group("parameters")[name] = data[:]
-        elif name in {"masses", "atomic_numbers"} and len(data) == 1:
-            particles[key] = data[0]  # constant, so without steps
-            if name == "masses":
-                particles[key].attrs["unit"] = "u"
-        else:
-            if not (allow_other_steps or np.array_equal(steps, position_steps)):
-                raise ValueError(
-                    f"{name} has other steps than the positions, which MDAnalysis "
-                    "pairs with them by frame index. Pass allow_other_steps=True to "
-                    "export it at its own steps anyway"
-                )
-            turns = None
-            if name in {"positions", "velocities", "forces"}:
-                turns = rotations[_cell_frames(cell_steps, steps)]
-            parent = particles if name in _ELEMENTS else file.require_group("observables")
-            element = parent.create_group(key)
-            element["step"] = steps
-            unit = next(iter(_UNITS[name].items())) if name in _UNITS else None
-            _write_series(element, data, steps * timestep, unit, turns)
+    for name in sorted(parameters):
+        file.require_group("parameters")[name] = source[f"data/{name}"][:]
+    for name in sorted(constants):
+        particles[_ELEMENTS[name]] = source[f"data/{name}"][0]
+        if name == "masses":
+            particles["mass"].attrs["unit"] = "u"
+    for name in series:
+        parent = particles if name in _ELEMENTS else file.require_group("observables")
+        element = parent.create_group(_ELEMENTS.get(name, name))
+        element["step"] = steps[name]
+        unit = next(iter(_UNITS[name].items())) if name in _UNITS else None
+        data = source[f"data/{name}"]
+        turns = rotations[cell_frames[name]] if name in cell_frames else None
+        _write_series(element, data, steps[name] * timestep, unit, turns)
 
     box = particles.create_group("box")
     box.attrs["dimension"] = 3
@@ -185,18 +224,18 @@ def write_h5md(
     )
     edges, position = box.create_group("edges"), particles["position"]
     # MDAnalysis needs one cell per frame, also if it is constant. Rows are the vectors.
-    frames = _cell_frames(cell_steps, position_steps)
-    edges["value"] = np.tril(cells @ rotations)[frames]
+    edges["value"] = np.tril(cells @ rotations)[cell_frames["positions"]]
     edges["value"].attrs["unit"] = "Angstrom"
     edges["step"], edges["time"] = position["step"], position["time"]  # hard links
 
 
 def _axis(data: h5py.Dataset, n_frames: int) -> np.ndarray:
     """Steps of all frames, stored one by one or as an interval and offset."""
-    if data.dtype.kind not in "iu":
-        raise ValueError(f"H5MD {data.name} needs integer steps, got {data.dtype}")
+    offset = np.asarray(data.attrs.get("offset", 0))
+    if data.dtype.kind not in "iu" or offset.dtype.kind not in "iu":
+        raise ValueError(f"H5MD {data.name} needs integer steps and offset")
     if data.ndim == 0:
-        return data.attrs.get("offset", 0) + np.arange(n_frames) * data[()]
+        return offset + np.arange(n_frames) * data[()]
     return data[:]
 
 
@@ -212,9 +251,9 @@ def _read_element(
     Constant elements of atoms become a frame at step 0, other constant arrays global
     arrays.
     """
-    if name in trajectory.array_registry:
-        raise ValueError(f"H5MD {element.name} clashes with the array {name!r}")
     data = element if isinstance(element, h5py.Dataset) else element["value"]
+    if data.dtype.kind not in "biuf":
+        raise ValueError(f"H5MD {data.name} has unsupported dtype {data.dtype}")
     factor = _unit_factor(name, data) if name in _UNITS else 1
 
     def convert(values: np.ndarray) -> np.ndarray:
@@ -284,11 +323,29 @@ def _check_atoms(trajectory: "TorchSimTrajectory") -> None:
             raise ValueError(f"H5MD {name} must be constant or at the position steps")
 
 
-def _custom_name(name: str, element: h5py.Group | h5py.Dataset) -> str:
+def _custom_name(
+    trajectory: "TorchSimTrajectory", name: str, element: h5py.Group | h5py.Dataset
+) -> str:
     """Name of an array that H5MD data other than state elements fill."""
-    if name in _STATE_ARRAYS:
+    if name in _STATE_ARRAYS or name in trajectory.array_registry:
         raise ValueError(f"H5MD {element.name} clashes with the array {name!r}")
     return name
+
+
+def _flatten(
+    group: h5py.Group | dict, prefix: str = ""
+) -> "Iterator[tuple[str, h5py.Group | h5py.Dataset]]":
+    """Elements in a group and its subgroups, such as the observables of particles.
+
+    Yields:
+        tuple[str, h5py.Group | h5py.Dataset]: Each element, named after it and the
+            subgroups it is in, joined by underscores
+    """
+    for key, node in group.items():
+        if isinstance(node, h5py.Dataset) or "value" in node:
+            yield f"{prefix}{key}", node
+        else:
+            yield from _flatten(node, f"{prefix}{key}_")
 
 
 def read_h5md(file: h5py.File, trajectory: "TorchSimTrajectory") -> None:
@@ -303,15 +360,14 @@ def read_h5md(file: h5py.File, trajectory: "TorchSimTrajectory") -> None:
         raise ValueError(f"H5MD {particles.name} has no {' or '.join(sorted(missing))}")
     for key, element in particles.items():
         if key not in {"box", "id"}:
-            name = _NAMES.get(key) or _custom_name(key, element)
+            name = _NAMES.get(key) or _custom_name(trajectory, key, element)
             _read_element(trajectory, name, element, per_atom=True)
     _read_box(trajectory, particles["box"])
     _check_atoms(trajectory)
-    custom = list(file.get("parameters", {}).items())
-    for name, element in file.get("observables", {}).items():
-        if isinstance(element, h5py.Dataset) or "value" in element:
-            custom.append((name, element))
-        else:  # observables of one particle group
-            custom += [(f"{name}_{key}", nested) for key, nested in element.items()]
-    for name, element in custom:
-        _read_element(trajectory, _custom_name(name, element), element, per_atom=False)
+    custom = [
+        *_flatten(file.get("parameters", {})),
+        *_flatten(file.get("observables", {})),
+    ]
+    for key, element in custom:
+        name = _custom_name(trajectory, key, element)
+        _read_element(trajectory, name, element, per_atom=False)

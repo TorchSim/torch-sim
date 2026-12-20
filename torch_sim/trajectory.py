@@ -6,7 +6,7 @@ import json
 import math
 import os
 import pathlib
-from collections.abc import Generator
+from collections.abc import Collection, Generator
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import h5py
@@ -682,31 +682,35 @@ class TorchSimTrajectory:  # noqa: PLR0904
         *,
         timestep: float,
         author: str = "unknown",
-        allow_other_steps: bool = False,
+        allow_other_steps: bool | Collection[str] = False,
     ) -> None:
         """Export to a new H5MD file, e.g. for analysis with MDAnalysis.
 
         Positions, cells, velocities, forces, masses and atomic numbers go to the
         particle group ``trajectory``, in Å, ps, amu and kJ/(mol·Å). Other arrays
-        become observables with their own steps and without units, global arrays
-        parameters. Cells are rotated to have a along x and b in the xy plane, as
-        MDAnalysis assumes, together with positions, velocities and forces, while
+        become observables without units, and global arrays and single frames at
+        step 0 parameters. Cells are rotated to have a along x and b in the xy plane,
+        as MDAnalysis assumes, together with positions, velocities and forces, while
         observables such as stresses keep their axes. Left-handed cells come out
-        mirrored.
+        mirrored. MDAnalysis reads no box for cells with fewer than three vectors.
 
         Args:
             filename (str | pathlib.Path): Path of the file, which must not exist yet
             timestep (float): Duration of one step in ps
             author (str): Name stored as the file's author
-            allow_other_steps (bool): Export arrays saved at other steps than the
-                positions, e.g. energies recorded more often than frames. This is valid
-                H5MD, but MDAnalysis pairs velocities, forces and observables with
-                the positions by frame index, so it misreads them or fails.
+            allow_other_steps (bool | Collection[str]): Names of arrays to export
+                although they are saved at other steps than the positions, e.g.
+                energies recorded more often than frames, or True for all. This is
+                valid H5MD, but MDAnalysis pairs velocities, forces and observables
+                with the positions by frame index, so it misreads them or fails.
 
         Raises:
             FileExistsError: If the file exists
-            ValueError: If the trajectory holds no states, or arrays at other steps
-                than the positions without ``allow_other_steps``
+            TypeError: If ``allow_other_steps`` is a single name
+            ValueError: If the trajectory holds no states, has arrays at other steps
+                than the positions that ``allow_other_steps`` doesn't allow, has no
+                cell at the steps of velocities or forces, or ``allow_other_steps``
+                names arrays it doesn't have
         """
         with _new_file(filename), h5py.File(filename, "a") as file:
             h5md.write_h5md(
@@ -725,7 +729,8 @@ class TorchSimTrajectory:  # noqa: PLR0904
 
         Species must be atomic numbers, and states can only be read back if the file
         has species and masses. Other elements of the particles, parameters and
-        observables become arrays of the same names. Only steps are kept, not times.
+        observables become arrays of their names, with the names of their subgroups
+        and an underscore in front. Only steps are kept, not times.
 
         Args:
             filename (str | pathlib.Path): Path of the H5MD file
