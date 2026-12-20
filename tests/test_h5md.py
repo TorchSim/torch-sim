@@ -87,7 +87,7 @@ def test_write_and_read_h5md(tmp_path: Path, *, variable: bool) -> None:
         species = particles["species/value"][2] if variable else particles["species"][:]
         assert species.tolist() == [1, 8]
         np.testing.assert_allclose(file["observables/dipole/time"], [0, 0.03])
-        assert file["observables/labels"][:].tolist() == [0, 1, 2, 3]
+        assert file["parameters/labels"][:].tolist() == [0, 1, 2, 3]
 
     if not variable:  # exports repeat a constant cell for every frame
         arrays["cell"], steps["cell"] = arrays["cell"].repeat(3, 0), steps["positions"]
@@ -166,6 +166,13 @@ def test_h5md_rotates_cells_to_standard_orientation(
             rtol=0,
             atol=1e-13,
         )
+        # a turn, not a mirror, which would move atoms to the other side of slabs
+        np.testing.assert_allclose(
+            np.linalg.det([*edges[frame][:2], positions[frame][0]]),
+            np.linalg.det([*cell[:2], state.positions[0].numpy()]),
+            rtol=0,
+            atol=1e-12,
+        )
         # one rotation turns cell and vectors: dot products with the cell are kept
         for exported, original, factor in (
             (positions, state.positions, 1),
@@ -197,6 +204,11 @@ def _external_file(path: Path) -> None:
         velocity = particles.create_group("velocity")
         velocity["value"], velocity["step"] = np.ones((3, 1, 3)), [10, 12, 15]
         velocity["value"].attrs["unit"] = "nm ps-1"
+        force = particles.create_group("force")
+        force["value"], force["step"] = np.ones((2, 1, 3)), [10, 15]
+        force["value"].attrs["unit"] = "kJ mol-1 nm-1"
+        particles["charge"] = [-1.0]
+        file["parameters/seed"] = [7, 8]
         particles["mass"], particles["species"] = [4.0], np.array([2], dtype=np.uint8)
         particles["mass"].attrs["unit"] = "u"
         file["observables/density"] = 0.4
@@ -214,6 +226,10 @@ def test_read_external_h5md(tmp_path: Path) -> None:
         assert traj.get_steps("velocities").tolist() == [10, 12, 15]
         velocities = traj.get_array("velocities") * float(MetalUnits.time)
         np.testing.assert_allclose(velocities, 10, rtol=1e-15)
+        forces = traj.get_array("forces") * EV_TO_KJ_MOL
+        np.testing.assert_allclose(forces, 0.1, rtol=1e-15)
+        assert traj.get_array("charge").tolist() == [[-1]]
+        assert traj.get_array("seed").tolist() == [7, 8]
         assert traj.get_array("density").tolist() == [0.4]
         assert traj.get_array("water_energy").tolist() == [1, 2]
         state = traj.get_state(1, device=torch.device("cpu"))
@@ -231,6 +247,15 @@ def _replace(group: h5py.Group, key: str, value: Any) -> None:
     group[key].attrs.update(attrs)
 
 
+def _moved(group: h5py.Group, key: str, steps: list[int]) -> None:
+    """Turn a constant dataset into an element with a frame at each step."""
+    attrs, value = dict(group[key].attrs), group[key][()]
+    del group[key]
+    element = group.create_group(key)
+    element["value"], element["step"] = np.stack([value] * len(steps)), steps
+    element["value"].attrs.update(attrs)
+
+
 @pytest.mark.parametrize(
     ("change", "match"),
     [
@@ -238,19 +263,39 @@ def _replace(group: h5py.Group, key: str, value: Any) -> None:
         (lambda group: group["velocity/value"].attrs.pop("unit"), "unit None"),
         (lambda group: _replace(group, "velocity/step", [10, 15, 15]), "increasing"),
         (lambda group: _replace(group, "velocity/step", [10, 15]), "one increasing"),
+        (lambda group: _replace(group, "velocity/step", [10.0, 12.5, 15.0]), "integer"),
+        (
+            lambda group: (
+                _replace(group, "velocity/value", np.ones((0, 1, 3)))
+                or _replace(group, "velocity/step", np.zeros(0, dtype=int))
+            ),
+            "step per frame",
+        ),
+        (lambda group: group["velocity/value"].attrs.update(unit=["nm ps-1"]), "unit"),
+        (lambda group: _replace(group, "charge", [1.0, 2.0]), "shape"),
         (lambda group: _replace(group, "velocity/value", np.ones((3, 2, 3))), "shape"),
         (lambda group: group["box"].pop("edges"), "no edges"),
         (lambda group: _replace(group["box"], "edges", [1.0, 2.0]), "shape"),
+        (lambda group: _moved(group["box"], "edges", [10, 12]), "position steps"),
+        (lambda group: _moved(group, "mass", [10, 12]), "position steps"),
         (lambda group: group["box"].attrs.update(boundary=["none"] * 2), "boundary"),
         (
             lambda group: group["box"].attrs.update(boundary=["none", "none", "open"]),
             "boundary",
         ),
-        (lambda group: group.pop("position"), "no positions"),
+        (lambda group: group.pop("position"), "no position"),
+        (lambda group: group.pop("box"), "no box"),
         (lambda group: group.create_dataset("id/value", data=[[0], [0]]), "order"),
         (lambda group: group.parent.create_group("ions"), "one particle group"),
         (
             lambda group: group.file.create_dataset("observables/positions", data=1),
+            "clashes",
+        ),
+        (
+            lambda group: (
+                group.move("force", "unused")
+                or group.file.create_dataset("parameters/forces", data=1)
+            ),
             "clashes",
         ),
     ],
@@ -266,8 +311,11 @@ def test_invalid_h5md_leaves_no_file(tmp_path: Path, change: Any, match: str) ->
 
 
 def test_h5md_never_overwrites(tmp_path: Path) -> None:
-    """Invalid or repeated conversions keep existing files and leave no partial ones."""
-    _write_run(tmp_path / "run.h5", variable=True)
+    """Invalid or repeated conversions keep existing files and leave no partial ones.
+
+    Float32 trajectories also export and import as float32.
+    """
+    states = _write_run(tmp_path / "run.h5", variable=True)
     target = tmp_path / "out.h5md"
     target.write_bytes(b"earlier run")
     _external_file(tmp_path / "external.h5md")
@@ -280,7 +328,20 @@ def test_h5md_never_overwrites(tmp_path: Path) -> None:
         traj.write_arrays({"energy": np.ones(1)}, 0)
         with pytest.raises(ValueError, match="missing"):
             traj.write_h5md(tmp_path / "new.h5md", timestep=0.002)
+    with TorchSimTrajectory(tmp_path / "float32.h5", mode="w") as traj:
+        traj.write_state([*states[:2]], [0, 10], save_velocities=True, variable_cell=True)
+        traj.write_h5md(tmp_path / "float32.h5md", timestep=0.002)
+        traj.write_arrays({"forces": np.zeros((2, 3))}, 5)  # no cell at step 5
+        with pytest.raises(ValueError, match="cell at the steps"):
+            traj.write_h5md(tmp_path / "new.h5md", timestep=0.002)
     assert not (tmp_path / "new.h5md").is_file()
+    # float32 trajectories stay float32 through rotations and unit factors
+    with h5py.File(tmp_path / "float32.h5md") as file:
+        assert file["particles/trajectory/box/edges/value"].dtype == np.float32
+    with TorchSimTrajectory.from_h5md(
+        tmp_path / "float32.h5md", tmp_path / "float32_again.h5"
+    ) as traj:
+        assert traj.get_array("velocities").dtype == np.float32
 
 
 def test_long_h5md(tmp_path: Path) -> None:

@@ -86,13 +86,12 @@ def _chunk_shape(frame_shape: tuple[int, ...], itemsize: int) -> tuple[int, ...]
 
 @contextlib.contextmanager
 def _new_file(filename: str | pathlib.Path) -> Generator[None]:
-    """Refuse to overwrite a file and remove it again if its conversion fails."""
-    if os.path.lexists(filename):
-        raise FileExistsError(f"{filename} already exists")
+    """Create an empty HDF5 file, never an existing one, and remove it on failure."""
+    h5py.File(filename, "x").close()  # atomic, so it can't remove another's file
     try:
         yield
     except BaseException:
-        pathlib.Path(filename).unlink(missing_ok=True)
+        os.remove(filename)
         raise
 
 
@@ -683,12 +682,13 @@ class TorchSimTrajectory:  # noqa: PLR0904
         """Export to a new H5MD file, e.g. for analysis with MDAnalysis.
 
         Positions, cells, velocities, forces, masses and atomic numbers go to the
-        particle group ``trajectory``, in Å, ps, amu and kJ/(mol·Å). All other arrays
-        become observables with their own steps and without units. Cells are rotated
-        to have a along x and b in the xy plane, as MDAnalysis assumes, together with
-        positions, velocities and forces, while observables such as stresses keep
-        their axes. Left-handed cells come out mirrored. MDAnalysis reads velocities
-        and forces only at the steps of the positions.
+        particle group ``trajectory``, in Å, ps, amu and kJ/(mol·Å). Other arrays
+        become observables with their own steps and without units, global arrays
+        parameters. Cells are rotated to have a along x and b in the xy plane, as
+        MDAnalysis assumes, together with positions, velocities and forces, while
+        observables such as stresses keep their axes. Left-handed cells come out
+        mirrored. MDAnalysis pairs velocities, forces and observables with the
+        positions by frame index, so it misreads those saved at other steps.
 
         Args:
             filename (str | pathlib.Path): Path of the file, which must not exist yet
@@ -699,7 +699,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
             FileExistsError: If the file exists
             ValueError: If the trajectory holds no states
         """
-        with _new_file(filename), h5py.File(filename, "x") as file:
+        with _new_file(filename), h5py.File(filename, "a") as file:
             h5md.write_h5md(self, file, timestep=timestep, author=author)
 
     @classmethod
@@ -709,7 +709,8 @@ class TorchSimTrajectory:  # noqa: PLR0904
         """Import an H5MD file with one particle group into a new trajectory file.
 
         Species must be atomic numbers, and states can only be read back if the file
-        has species and masses. Only steps are kept, not times.
+        has species and masses. Other elements of the particles, parameters and
+        observables become arrays of the same names. Only steps are kept, not times.
 
         Args:
             filename (str | pathlib.Path): Path of the H5MD file
@@ -721,12 +722,14 @@ class TorchSimTrajectory:  # noqa: PLR0904
 
         Raises:
             FileExistsError: If the destination exists
-            ValueError: If the file has several particle groups or unknown units
+            ValueError: If the file can't be converted faithfully, e.g. with several
+                particle groups, unknown units, or a cell at other steps than the
+                positions
         """
         with (
             h5py.File(filename, "r") as file,
             _new_file(destination),
-            cls(destination, mode="w", coerce_to_float32=False) as trajectory,
+            cls(destination, mode="a", coerce_to_float32=False) as trajectory,
         ):
             h5md.read_h5md(file, trajectory)
         return cls(destination)
