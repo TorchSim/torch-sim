@@ -29,6 +29,7 @@ arrays of data. This is the operation that all other functionality is built on.
 """
 
 # %%
+import ase.io
 import torch
 import torch_sim as ts
 
@@ -110,11 +111,11 @@ with ts.TorchSimTrajectory("random_state.h5", mode="r") as traj:
     # Get ase atoms from the third frame
     atoms = traj.get_atoms(2)
 
-    # get pymatgen structure from the last frame
-    structure = traj.get_structure(-1)
+    # Get a pymatgen structure from the last frame
+    structure = traj.get_state(-1).to_structures()[0]
 
-    # write ase trajectory
-    traj.write_ase_trajectory("random_state.traj")
+    # Write an ASE trajectory, with momenta from any saved velocities
+    ase.io.write("random_state.traj", [traj.get_atoms(idx) for idx in range(len(traj))])
 
 
 # %% [markdown]

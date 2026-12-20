@@ -423,21 +423,6 @@ def test_invalid_dtype_handling(
         trajectory.write_arrays({"array": array}, steps=0)
 
 
-def test_get_structure(trajectory: TorchSimTrajectory, random_state: MDState) -> None:
-    """Test retrieving a pymatgen Structure from trajectory."""
-    from pymatgen.core import Structure
-
-    trajectory.write_state(random_state, steps=0)
-    structure = trajectory.get_structure(frame=0)
-
-    assert isinstance(structure, Structure)
-    assert len(structure) == len(random_state.atomic_numbers)
-    np.testing.assert_allclose(random_state.cell.numpy()[0], structure.lattice.matrix.T)
-    np.testing.assert_allclose(structure.cart_coords, random_state.positions.numpy())
-    expected_species = [int(num) for num in random_state.atomic_numbers]
-    assert [int(site.specie.Z) for site in structure] == expected_species
-
-
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_get_state(
     trajectory: TorchSimTrajectory, random_state: MDState, dtype: torch.dtype
@@ -479,22 +464,23 @@ def test_get_state(
             trajectory.get_state(frame=bad_frame)
 
 
-def test_write_ase_trajectory(
-    tmp_path: Path, trajectory: TorchSimTrajectory, random_state: MDState
-) -> None:
-    """get_atoms and write_ase_trajectory convert frames to ASE Atoms."""
-    from ase.io.trajectory import TrajectoryReader
-
-    trajectory.write_state(random_state, steps=0)
+def test_get_atoms(trajectory: TorchSimTrajectory, random_state: MDState) -> None:
+    """get_atoms converts frames to ASE Atoms with momenta where velocities are saved."""
+    random_state.masses = torch.linspace(1, 4, 10)  # tells momenta from velocities
+    momenta = random_state.momenta.numpy().copy()
+    trajectory.write_state(random_state, steps=0, save_velocities=True)
     trajectory.write_state(random_state, steps=1)
-    ase_traj = trajectory.write_ase_trajectory(tmp_path / "temp.traj")
+    random_state.momenta = 2 * random_state.momenta
+    trajectory.write_state(random_state, steps=2, save_velocities=True)
 
-    assert isinstance(ase_traj, TrajectoryReader)
-    assert len(ase_traj) == 2
-    for atoms in (*ase_traj, trajectory.get_atoms()):
+    frame_momenta = {0: momenta, 1: None, 2: 2 * momenta, -1: 2 * momenta}
+    for frame, expected in frame_momenta.items():
+        atoms = trajectory.get_atoms(frame)
         assert isinstance(atoms, Atoms)
         assert_atoms_match(atoms, random_state)
-    ase_traj.close()
+        assert atoms.has("momenta") == (expected is not None)
+        if expected is not None:  # float32 velocities times float64 masses
+            np.testing.assert_allclose(atoms.get_momenta(), expected, rtol=1e-6)
 
 
 @per_system
@@ -848,37 +834,16 @@ def test_recording_with_model(
         np.testing.assert_allclose(system_props["energy"], file_energy)
 
 
-@pytest.mark.parametrize(
-    ("modules", "convert", "match"),
-    [
-        (
-            ["ase"],
-            lambda traj, _tmp_path: traj.get_atoms(0),
-            "ASE is required for state_to_atoms conversion",
-        ),
-        (
-            ["ase", "ase.io", "ase.io.trajectory"],
-            lambda traj, tmp_path: traj.write_ase_trajectory(tmp_path / "dummy.traj"),
-            "ASE is required to convert to ASE trajectory",
-        ),
-    ],
-    ids=["get_atoms", "write_ase_trajectory"],
-)
-def test_ase_conversion_importerror(
+def test_get_atoms_importerror(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
     trajectory: TorchSimTrajectory,
     random_state: MDState,
-    modules: list[str],
-    convert: Callable[[TorchSimTrajectory, Path], object],
-    match: str,
 ) -> None:
-    """ASE conversions raise ImportError when ASE is missing."""
-    for module in modules:
-        monkeypatch.setitem(sys.modules, module, None)
+    """get_atoms raises ImportError when ASE is missing."""
+    monkeypatch.setitem(sys.modules, "ase", None)
     trajectory.write_state(random_state, steps=0)
-    with pytest.raises(ImportError, match=match):
-        convert(trajectory, tmp_path)
+    with pytest.raises(ImportError, match="ASE is required for state_to_atoms"):
+        trajectory.get_atoms(0)
 
 
 def _integrate(

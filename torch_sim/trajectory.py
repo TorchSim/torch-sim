@@ -1,14 +1,19 @@
 """Read and write HDF5 trajectory files. See torch_sim.recording for schedules."""
 
+import bisect
+import contextlib
 import json
 import math
+import os
 import pathlib
+from collections.abc import Collection, Generator
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import h5py
 import numpy as np
 import torch
 
+from torch_sim import h5md
 from torch_sim.state import SimState
 
 
@@ -16,7 +21,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from ase import Atoms
-    from ase.io.trajectory import TrajectoryReader
 
 _DTYPE_NAMES = ("float32", "float64", "int32", "int64", "bool")
 # numpy and torch dtypes, and bool, mapped to the numpy dtype they are stored as
@@ -80,6 +84,17 @@ def _chunk_shape(frame_shape: tuple[int, ...], itemsize: int) -> tuple[int, ...]
     return (chunk_frames, *frame_shape)
 
 
+@contextlib.contextmanager
+def _new_file(filename: str | pathlib.Path) -> Generator[None]:
+    """Create an empty HDF5 file, never an existing one, and remove it on failure."""
+    h5py.File(filename, "x").close()  # atomic, so it can't remove another's file
+    try:
+        yield
+    except BaseException:
+        os.remove(filename)
+        raise
+
+
 class TorchSimTrajectory:  # noqa: PLR0904
     """Trajectory storage and retrieval for molecular dynamics simulations.
 
@@ -102,7 +117,10 @@ class TorchSimTrajectory:  # noqa: PLR0904
         # Reading a trajectory
         with TorchSimTrajectory("output.hdf5", mode="r") as traj:
             state = traj.get_state(frame=10)
-            structure = traj.get_structure(frame=-1)  # Last frame
+            atoms = traj.get_atoms(frame=-1)  # Last frame, with momenta if saved
+            structure = traj.get_state(frame=-1).to_structures()[0]  # pymatgen
+            # ASE trajectory file of all frames
+            ase.io.write("output.traj", [traj.get_atoms(idx) for idx in range(len(traj))])
     """
 
     def __init__(
@@ -556,33 +574,12 @@ class TorchSimTrajectory:  # noqa: PLR0904
             "pbc": self.get_array("pbc", start=0, stop=3),
         }
 
-    def get_structure(self, frame: int = -1, **kwargs: Any) -> Any:
-        """Get a pymatgen Structure object for a given frame.
-
-        Converts the state at the specified frame to a pymatgen Structure object
-        for analysis and visualization.
-
-        Args:
-            frame (int, optional): Frame index to retrieve. Defaults to -1 for last frame.
-            **kwargs: Additional keyword arguments to pass to ``state_to_structures``.
-
-        Returns:
-            Structure: Pymatgen Structure object for the specified frame
-
-        Raises:
-            ImportError: If pymatgen is not installed
-        """
-        from torch_sim.io import state_to_structures
-
-        return state_to_structures(
-            self.get_state(frame, device=torch.device("cpu")), **kwargs
-        )[0]
-
     def get_atoms(self, frame: int = -1, **kwargs: Any) -> "Atoms":
         """Get an ASE Atoms object for a given frame.
 
         Converts the state at the specified frame to an ASE Atoms object
-        for analysis and visualization.
+        for analysis and visualization. Velocities saved at the frame's step
+        become the momenta of the atoms.
 
         Args:
             frame (int): Frame index to retrieve (-1 for last frame)
@@ -596,9 +593,18 @@ class TorchSimTrajectory:  # noqa: PLR0904
         """
         from torch_sim.io import state_to_atoms
 
-        return state_to_atoms(
+        atoms = state_to_atoms(
             self.get_state(frame, device=torch.device("cpu")), **kwargs
         )[0]
+        if "velocities" in self.array_registry:
+            # velocities may be saved at fewer steps than positions, so match by step
+            step = self._dataset("/steps/positions")[frame]
+            velocity_steps = self._dataset("/steps/velocities")
+            idx = bisect.bisect_left(velocity_steps, step)
+            if idx < len(velocity_steps) and velocity_steps[idx] == step:
+                velocities = self.get_array("velocities", start=idx, stop=idx + 1)[0]
+                atoms.set_velocities(velocities)
+        return atoms
 
     def get_state(
         self,
@@ -670,32 +676,82 @@ class TorchSimTrajectory:  # noqa: PLR0904
             return 0
         return int(self._dataset("/data/positions").shape[0])
 
-    def write_ase_trajectory(self, filename: str | pathlib.Path) -> "TrajectoryReader":
-        """Convert trajectory to ASE Trajectory format.
+    def write_h5md(
+        self,
+        filename: str | pathlib.Path,
+        *,
+        timestep: float,
+        author: str = "unknown",
+        allow_other_steps: bool | Collection[str] = False,
+    ) -> None:
+        """Export to a new H5MD file, e.g. for analysis with MDAnalysis.
 
-        Writes the entire trajectory to a new file in ASE format for compatibility
-        with ASE analysis tools.
+        Positions, cells, velocities, forces, masses and atomic numbers go to the
+        particle group ``trajectory``, in Å, ps, amu and kJ/(mol·Å). Other arrays
+        become observables without units, and global arrays and single frames at
+        step 0 parameters. Cells are rotated to have a along x and b in the xy plane,
+        as MDAnalysis assumes, together with positions, velocities and forces, while
+        observables such as stresses keep their axes. Left-handed cells come out
+        mirrored. MDAnalysis reads no box for cells with fewer than three vectors.
 
         Args:
-            filename (str | pathlib.Path): Path to the output ASE trajectory file
-
-        Returns:
-            ase.io.trajectory.TrajectoryReader: ASE trajectory object
+            filename (str | pathlib.Path): Path of the file, which must not exist yet
+            timestep (float): Duration of one step in ps
+            author (str): Name stored as the file's author
+            allow_other_steps (bool | Collection[str]): Names of arrays to export
+                although they are saved at other steps than the positions, e.g.
+                energies recorded more often than frames, or True for all. This is
+                valid H5MD, but MDAnalysis pairs velocities, forces and observables
+                with the positions by frame index, so it misreads them or fails.
 
         Raises:
-            ImportError: If ASE is not installed
+            FileExistsError: If the file exists
+            ValueError: If the trajectory holds no states or saves them globally, has
+                arrays at other steps than the positions that ``allow_other_steps``
+                doesn't allow, has no cell at the steps of velocities or forces, or
+                ``allow_other_steps`` names arrays it doesn't have
         """
-        try:
-            from ase.io.trajectory import Trajectory
-        except ImportError:
-            raise ImportError(
-                "ASE is required to convert to ASE trajectory. Run `uv pip install ase`"
-            ) from None
+        with _new_file(filename), h5py.File(filename, "a") as file:
+            h5md.write_h5md(
+                self,
+                file,
+                timestep=timestep,
+                author=author,
+                allow_other_steps=allow_other_steps,
+            )
 
-        with Trajectory(filename, mode="w") as traj:
-            for frame in range(len(self)):
-                traj.write(self.get_atoms(frame))
-        return Trajectory(filename, mode="r")
+    @classmethod
+    def from_h5md(
+        cls, filename: str | pathlib.Path, destination: str | pathlib.Path
+    ) -> Self:
+        """Import an H5MD file with one particle group into a new trajectory file.
+
+        Species must be atomic numbers, and states can only be read back if the file
+        has species and masses. Other elements of the particles, parameters and
+        observables become arrays of their names, with the names of their subgroups
+        and an underscore in front. Only steps are kept, not times.
+
+        Args:
+            filename (str | pathlib.Path): Path of the H5MD file
+            destination (str | pathlib.Path): Path of the trajectory file to create,
+                which must not exist yet
+
+        Returns:
+            TorchSimTrajectory: The new trajectory, opened for reading
+
+        Raises:
+            FileExistsError: If the destination exists
+            ValueError: If the file can't be converted faithfully, e.g. with several
+                particle groups, unknown units, or a cell at other steps than the
+                positions
+        """
+        with (
+            h5py.File(filename, "r") as file,
+            _new_file(destination),
+            cls(destination, mode="a", coerce_to_float32=False) as trajectory,
+        ):
+            h5md.read_h5md(file, trajectory)
+        return cls(destination)
 
     def truncate_to_step(self, step: int) -> None:
         """Truncate the trajectory to a specified step.
