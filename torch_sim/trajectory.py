@@ -706,11 +706,10 @@ class TorchSimTrajectory:  # noqa: PLR0904
 
         Raises:
             FileExistsError: If the file exists
-            TypeError: If ``allow_other_steps`` is a single name
-            ValueError: If the trajectory holds no states, has arrays at other steps
-                than the positions that ``allow_other_steps`` doesn't allow, has no
-                cell at the steps of velocities or forces, or ``allow_other_steps``
-                names arrays it doesn't have
+            ValueError: If the trajectory holds no states or saves them globally, has
+                arrays at other steps than the positions that ``allow_other_steps``
+                doesn't allow, has no cell at the steps of velocities or forces, or
+                ``allow_other_steps`` names arrays it doesn't have
         """
         with _new_file(filename), h5py.File(filename, "a") as file:
             h5md.write_h5md(

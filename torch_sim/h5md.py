@@ -90,12 +90,14 @@ def _standard_rotations(cells: np.ndarray) -> np.ndarray:
     return rotation
 
 
-def _cell_frames(cell_steps: np.ndarray, steps: np.ndarray) -> np.ndarray:
-    """The frame of the cell at each step, which a variable cell must have."""
+def _cell_frames(name: str, cell_steps: np.ndarray, steps: np.ndarray) -> np.ndarray:
+    """The frame of the cell at each step of ``name``, which a variable cell must have."""
     if len(cell_steps) == 1:
         return np.zeros(len(steps), dtype=int)
-    if not np.isin(steps, cell_steps).all():
-        raise ValueError("H5MD needs the cell at the steps of all atom vectors")
+    if len(missing := np.setdiff1d(steps, cell_steps)):
+        raise ValueError(
+            f"H5MD needs the cell at the steps of {name}, missing {missing[:5].tolist()}"
+        )
     return np.searchsorted(cell_steps, steps)
 
 
@@ -136,11 +138,9 @@ def _allowed(
     """The names of arrays that ``allow_other_steps`` allows, which must exist."""
     if isinstance(allow_other_steps, bool):
         return set(names) if allow_other_steps else set()
-    if isinstance(allow_other_steps, (str, bytes)):  # collections of letters
-        raise TypeError(f"Pass array names as a set, not {allow_other_steps!r}")
-    if unknown := set(allow_other_steps) - set(names):
+    if unknown := (allowed := set(allow_other_steps)) - set(names):
         raise ValueError(f"allow_other_steps names unknown arrays {sorted(unknown)}")
-    return set(allow_other_steps)
+    return allowed
 
 
 def write_h5md(
@@ -174,9 +174,9 @@ def write_h5md(
             and not np.array_equal(values, position_steps)
         )
     }
-    constants = {
-        name for name in ("masses", "atomic_numbers") if lengths.get(name) == 1
-    } - parameters
+    if global_states := sorted(parameters & _ELEMENTS.keys()):
+        raise ValueError(f"H5MD needs {global_states} saved per frame, not globally")
+    constants = {name for name in ("masses", "atomic_numbers") if lengths.get(name) == 1}
     series = sorted(steps.keys() - parameters - constants)
     others = [name for name in series if not np.array_equal(steps[name], position_steps)]
     if misplaced := sorted({"masses", "atomic_numbers"} & {*others}):
@@ -190,7 +190,7 @@ def write_h5md(
     cells, cell_steps = source["data/cell"][:].swapaxes(-1, -2), source["steps/cell"][:]
     rotations = _standard_rotations(cells)
     cell_frames = {  # vectors turn with the cell at their step, which must exist
-        name: _cell_frames(cell_steps, steps[name])
+        name: _cell_frames(name, cell_steps, steps[name])
         for name in {"positions", "velocities", "forces"} & {*series}
     }
 
@@ -239,6 +239,16 @@ def _axis(data: h5py.Dataset, n_frames: int) -> np.ndarray:
     return data[:]
 
 
+def _native(values: np.ndarray, data: h5py.Dataset) -> np.ndarray:
+    """Values of ``data`` in native byte order, with integers as int64."""
+    values = values.astype(values.dtype.newbyteorder("="))
+    if values.dtype.kind in "iu":
+        if values.size and values.max() > np.iinfo(np.int64).max:
+            raise ValueError(f"H5MD {data.name} has integers above the int64 range")
+        values = values.astype(np.int64)
+    return values
+
+
 def _read_element(
     trajectory: "TorchSimTrajectory",
     name: str,
@@ -252,14 +262,13 @@ def _read_element(
     arrays.
     """
     data = element if isinstance(element, h5py.Dataset) else element["value"]
-    if data.dtype.kind not in "biuf":
+    if data.dtype.kind not in ("iuf" if name in _UNITS else "biuf"):
         raise ValueError(f"H5MD {data.name} has unsupported dtype {data.dtype}")
     factor = _unit_factor(name, data) if name in _UNITS else 1
 
     def convert(values: np.ndarray) -> np.ndarray:
         """Convert frames [n_frames, ...] to native types, units and cells."""
-        if values.dtype.kind in "iu":
-            values = values.astype(np.int64)
+        values = _native(values, data)
         if name == "cell":  # the lengths of an orthogonal cell, or vectors as rows
             if values.shape[1:] == (3,):
                 values = values[:, None] * np.eye(3)
@@ -333,7 +342,7 @@ def _custom_name(
 
 
 def _flatten(
-    group: h5py.Group | dict, prefix: str = ""
+    group: h5py.Group, prefix: str = ""
 ) -> "Iterator[tuple[str, h5py.Group | h5py.Dataset]]":
     """Elements in a group and its subgroups, such as the observables of particles.
 
@@ -342,7 +351,12 @@ def _flatten(
             subgroups it is in, joined by underscores
     """
     for key, node in group.items():
-        if isinstance(node, h5py.Dataset) or "value" in node:
+        if isinstance(node, h5py.Dataset):
+            yield f"{prefix}{key}", node
+        elif "value" in node or "step" in node:  # an element, which holds datasets
+            groups = [child for child in node.values() if isinstance(child, h5py.Group)]
+            if "value" not in node or groups:
+                raise ValueError(f"H5MD {node.name} needs a value and no subgroups")
             yield f"{prefix}{key}", node
         else:
             yield from _flatten(node, f"{prefix}{key}_")
@@ -364,10 +378,10 @@ def read_h5md(file: h5py.File, trajectory: "TorchSimTrajectory") -> None:
             _read_element(trajectory, name, element, per_atom=True)
     _read_box(trajectory, particles["box"])
     _check_atoms(trajectory)
-    custom = [
-        *_flatten(file.get("parameters", {})),
-        *_flatten(file.get("observables", {})),
-    ]
+    roots = [root for root in ("parameters", "observables") if root in file]
+    if h5py.Dataset in {file.get(root, getclass=True) for root in roots}:
+        raise ValueError("H5MD /parameters and /observables must be groups")
+    custom = [item for root in roots for item in _flatten(file[root])]
     for key, element in custom:
         name = _custom_name(trajectory, key, element)
         _read_element(trajectory, name, element, per_atom=False)

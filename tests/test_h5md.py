@@ -235,7 +235,8 @@ def _external_file(path: Path) -> None:
         particles["mass"].attrs["unit"] = "u"
         file["observables/density"] = 0.4
         energy = file.create_group("observables/water/energy")
-        energy["value"], energy["step"] = [1.0, 2.0], [10, 15]
+        energy["value"] = np.array([1.0, 2.0], dtype=">f8")  # big-endian
+        energy["step"] = [10, 15]
 
 
 def test_read_external_h5md(tmp_path: Path) -> None:
@@ -307,6 +308,33 @@ def _moved(group: h5py.Group, key: str, steps: list[int]) -> None:
             "unsupported dtype",
         ),
         (
+            lambda group: _replace(group, "position/value", np.ones((2, 1, 3), bool)),
+            "unsupported dtype",
+        ),
+        (
+            lambda group: group.file.create_dataset(
+                "parameters/big", data=np.array([2**63 + 5], dtype=np.uint64)
+            ),
+            "int64 range",
+        ),
+        (
+            lambda group: group.file.create_dataset("observables/temp/step", data=[10]),
+            "needs a value",
+        ),
+        (
+            lambda group: group.file.create_dataset(
+                "observables/water/energy/kinetic/value", data=[1]
+            ),
+            "no subgroups",
+        ),
+        (
+            lambda group: (
+                group.file.move("parameters", "unused")
+                or group.file.create_dataset("parameters", data=1)
+            ),
+            "must be groups",
+        ),
+        (
             lambda group: (
                 _replace(group, "velocity/value", np.ones((0, 1, 3)))
                 or _replace(group, "velocity/step", np.zeros(0, dtype=int))
@@ -357,35 +385,31 @@ def test_invalid_h5md_leaves_no_file(tmp_path: Path, change: Any, match: str) ->
 
 
 @pytest.mark.parametrize(
-    ("change", "allowed", "error", "match"),
+    ("change", "allowed", "match"),
     [
-        (None, False, ValueError, r"\['dipole'\] have other steps than the positions"),
-        (None, {"velocities"}, ValueError, r"\['dipole'\] have other steps"),
+        (None, False, r"\['dipole'\] have other steps than the positions"),
+        (None, {"velocities"}, r"\['dipole'\] have other steps"),
         (
             lambda traj: traj.write_arrays({"energy": np.ones(2)}, [1, 2]),
             False,
-            ValueError,
             r"\['dipole', 'energy'\] have other steps",  # all at once
         ),
-        (None, {"dipole", "dipol"}, ValueError, r"unknown arrays \['dipol'\]"),
-        (None, "dipole", TypeError, "as a set"),
-        (None, b"dipole", TypeError, "as a set"),
+        (None, {"dipole", "dipol"}, r"unknown arrays \['dipol'\]"),
+        (None, "dipole", r"unknown arrays \['d', 'e', 'i', 'l', 'o', 'p'\]"),
         (  # from_h5md couldn't read these back, whatever MDAnalysis does
             lambda traj: traj.write_arrays({"masses": np.ones(2)}, 25),
             True,
-            ValueError,
             r"\['masses'\] must be constant",
         ),
         (
             lambda traj: traj.write_arrays({"velocities": np.zeros((2, 3))}, 25),
             True,
-            ValueError,
-            "cell at the steps",
+            r"cell at the steps of velocities, missing \[25\]",
         ),
     ],
 )
 def test_invalid_h5md_export_leaves_no_file(
-    tmp_path: Path, change: Any, allowed: Any, error: type[Exception], match: str
+    tmp_path: Path, change: Any, allowed: Any, match: str
 ) -> None:
     """Exports MDAnalysis would misread or bad arguments raise and leave no file."""
     _write_run(tmp_path / "run.h5", variable=True)  # the dipole has steps of its own
@@ -394,7 +418,7 @@ def test_invalid_h5md_export_leaves_no_file(
     ) as traj:
         if change is not None:
             change(traj)
-        with pytest.raises(error, match=match):
+        with pytest.raises(ValueError, match=match):
             traj.write_h5md(
                 tmp_path / "new.h5md", timestep=0.002, allow_other_steps=allowed
             )
@@ -402,8 +426,8 @@ def test_invalid_h5md_export_leaves_no_file(
 
 
 def test_h5md_never_overwrites(tmp_path: Path) -> None:
-    """Conversions keep existing files, and exports without states leave no file."""
-    _write_run(tmp_path / "run.h5", variable=True)
+    """Conversions keep existing files, exports of missing states leave no file."""
+    states = _write_run(tmp_path / "run.h5", variable=True)
     target = tmp_path / "out.h5md"
     target.write_bytes(b"earlier run")
     _external_file(tmp_path / "external.h5md")
@@ -416,7 +440,27 @@ def test_h5md_never_overwrites(tmp_path: Path) -> None:
         traj.write_arrays({"energy": np.ones(1)}, 0)
         with pytest.raises(ValueError, match="missing"):
             traj.write_h5md(tmp_path / "new.h5md", timestep=0.002)
+    with TorchSimTrajectory(tmp_path / "global.h5", mode="w") as traj:
+        traj.write_state(states[0], 0)
+        traj.write_global_array("velocities", np.zeros((2, 3)))
+        with pytest.raises(ValueError, match=r"\['velocities'\] saved per frame"):
+            traj.write_h5md(tmp_path / "new.h5md", timestep=0.002)
     assert not (tmp_path / "new.h5md").is_file()
+
+
+def test_single_frame_h5md(tmp_path: Path) -> None:
+    """In one frame at step 0, single frames are observables MDAnalysis reads."""
+    state = _write_run(tmp_path / "run.h5", variable=False)[0]
+    with TorchSimTrajectory(tmp_path / "frame.h5", mode="w") as traj:
+        traj.write_state(state, 0)
+        traj.write_global_array("labels", np.arange(4))
+        traj.write_global_array("seed", np.array([7]))
+        traj.write_arrays({"charges": np.array([0.4, -0.8])}, 0)
+        traj.write_h5md(tmp_path / "frame.h5md", timestep=0.002)
+    with h5py.File(tmp_path / "frame.h5md") as file:
+        assert sorted(file["parameters"]) == ["labels"]
+        assert sorted(file["observables"]) == ["charges", "seed"]
+        assert file["observables/seed/step"][:].tolist() == [0]
 
 
 def test_float32_h5md(tmp_path: Path) -> None:
