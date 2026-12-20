@@ -1,5 +1,6 @@
 """Read and write HDF5 trajectory files. See torch_sim.recording for schedules."""
 
+import bisect
 import json
 import math
 import pathlib
@@ -16,7 +17,6 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from ase import Atoms
-    from ase.io.trajectory import TrajectoryReader
 
 _DTYPE_NAMES = ("float32", "float64", "int32", "int64", "bool")
 # numpy and torch dtypes, and bool, mapped to the numpy dtype they are stored as
@@ -102,7 +102,10 @@ class TorchSimTrajectory:  # noqa: PLR0904
         # Reading a trajectory
         with TorchSimTrajectory("output.hdf5", mode="r") as traj:
             state = traj.get_state(frame=10)
-            structure = traj.get_structure(frame=-1)  # Last frame
+            atoms = traj.get_atoms(frame=-1)  # Last frame, with momenta if saved
+            structure = traj.get_state(frame=-1).to_structures()[0]  # pymatgen
+            # ASE trajectory file of all frames
+            ase.io.write("output.traj", [traj.get_atoms(idx) for idx in range(len(traj))])
     """
 
     def __init__(
@@ -556,33 +559,12 @@ class TorchSimTrajectory:  # noqa: PLR0904
             "pbc": self.get_array("pbc", start=0, stop=3),
         }
 
-    def get_structure(self, frame: int = -1, **kwargs: Any) -> Any:
-        """Get a pymatgen Structure object for a given frame.
-
-        Converts the state at the specified frame to a pymatgen Structure object
-        for analysis and visualization.
-
-        Args:
-            frame (int, optional): Frame index to retrieve. Defaults to -1 for last frame.
-            **kwargs: Additional keyword arguments to pass to ``state_to_structures``.
-
-        Returns:
-            Structure: Pymatgen Structure object for the specified frame
-
-        Raises:
-            ImportError: If pymatgen is not installed
-        """
-        from torch_sim.io import state_to_structures
-
-        return state_to_structures(
-            self.get_state(frame, device=torch.device("cpu")), **kwargs
-        )[0]
-
     def get_atoms(self, frame: int = -1, **kwargs: Any) -> "Atoms":
         """Get an ASE Atoms object for a given frame.
 
         Converts the state at the specified frame to an ASE Atoms object
-        for analysis and visualization.
+        for analysis and visualization. Velocities saved at the frame's step
+        become the momenta of the atoms.
 
         Args:
             frame (int): Frame index to retrieve (-1 for last frame)
@@ -596,9 +578,18 @@ class TorchSimTrajectory:  # noqa: PLR0904
         """
         from torch_sim.io import state_to_atoms
 
-        return state_to_atoms(
+        atoms = state_to_atoms(
             self.get_state(frame, device=torch.device("cpu")), **kwargs
         )[0]
+        if "velocities" in self.array_registry:
+            # velocities may be saved at fewer steps than positions, so match by step
+            step = self._dataset("/steps/positions")[frame]
+            velocity_steps = self._dataset("/steps/velocities")
+            idx = bisect.bisect_left(velocity_steps, step)
+            if idx < len(velocity_steps) and velocity_steps[idx] == step:
+                velocities = self.get_array("velocities", start=idx, stop=idx + 1)[0]
+                atoms.set_velocities(velocities)
+        return atoms
 
     def get_state(
         self,
@@ -669,33 +660,6 @@ class TorchSimTrajectory:  # noqa: PLR0904
         if "positions" not in self.array_registry:
             return 0
         return int(self._dataset("/data/positions").shape[0])
-
-    def write_ase_trajectory(self, filename: str | pathlib.Path) -> "TrajectoryReader":
-        """Convert trajectory to ASE Trajectory format.
-
-        Writes the entire trajectory to a new file in ASE format for compatibility
-        with ASE analysis tools.
-
-        Args:
-            filename (str | pathlib.Path): Path to the output ASE trajectory file
-
-        Returns:
-            ase.io.trajectory.TrajectoryReader: ASE trajectory object
-
-        Raises:
-            ImportError: If ASE is not installed
-        """
-        try:
-            from ase.io.trajectory import Trajectory
-        except ImportError:
-            raise ImportError(
-                "ASE is required to convert to ASE trajectory. Run `uv pip install ase`"
-            ) from None
-
-        with Trajectory(filename, mode="w") as traj:
-            for frame in range(len(self)):
-                traj.write(self.get_atoms(frame))
-        return Trajectory(filename, mode="r")
 
     def truncate_to_step(self, step: int) -> None:
         """Truncate the trajectory to a specified step.
