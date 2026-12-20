@@ -677,7 +677,12 @@ class TorchSimTrajectory:  # noqa: PLR0904
         return int(self._dataset("/data/positions").shape[0])
 
     def write_h5md(
-        self, filename: str | pathlib.Path, *, timestep: float, author: str = "unknown"
+        self,
+        filename: str | pathlib.Path,
+        *,
+        timestep: float,
+        author: str = "unknown",
+        allow_other_steps: bool = False,
     ) -> None:
         """Export to a new H5MD file, e.g. for analysis with MDAnalysis.
 
@@ -687,20 +692,30 @@ class TorchSimTrajectory:  # noqa: PLR0904
         parameters. Cells are rotated to have a along x and b in the xy plane, as
         MDAnalysis assumes, together with positions, velocities and forces, while
         observables such as stresses keep their axes. Left-handed cells come out
-        mirrored. MDAnalysis pairs velocities, forces and observables with the
-        positions by frame index, so it misreads those saved at other steps.
+        mirrored.
 
         Args:
             filename (str | pathlib.Path): Path of the file, which must not exist yet
             timestep (float): Duration of one step in ps
             author (str): Name stored as the file's author
+            allow_other_steps (bool): Export arrays saved at other steps than the
+                positions, e.g. energies recorded more often than frames. This is valid
+                H5MD, but MDAnalysis pairs velocities, forces and observables with
+                the positions by frame index, so it misreads them or fails.
 
         Raises:
             FileExistsError: If the file exists
-            ValueError: If the trajectory holds no states
+            ValueError: If the trajectory holds no states, or arrays at other steps
+                than the positions without ``allow_other_steps``
         """
         with _new_file(filename), h5py.File(filename, "a") as file:
-            h5md.write_h5md(self, file, timestep=timestep, author=author)
+            h5md.write_h5md(
+                self,
+                file,
+                timestep=timestep,
+                author=author,
+                allow_other_steps=allow_other_steps,
+            )
 
     @classmethod
     def from_h5md(

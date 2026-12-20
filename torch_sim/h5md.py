@@ -127,7 +127,12 @@ def _write_series(
 
 
 def write_h5md(
-    trajectory: "TorchSimTrajectory", file: h5py.File, *, timestep: float, author: str
+    trajectory: "TorchSimTrajectory",
+    file: h5py.File,
+    *,
+    timestep: float,
+    author: str,
+    allow_other_steps: bool,
 ) -> None:
     """Fill an empty H5MD file, see ``TorchSimTrajectory.write_h5md``."""
     names = trajectory.array_registry.keys()
@@ -145,9 +150,10 @@ def write_h5md(
 
     cells, cell_steps = source["data/cell"][:].swapaxes(-1, -2), source["steps/cell"][:]
     rotations = _standard_rotations(cells)
+    position_steps = source["steps/positions"][:]
     # named as by MDAnalysis, which only finds atoms in this group without a topology
     particles = file.create_group("particles/trajectory")
-    for name in names - {"cell", "pbc"}:
+    for name in sorted(names - {"cell", "pbc"}):
         data, steps = source[f"data/{name}"], source[f"steps/{name}"][:]
         key = _ELEMENTS.get(name, name)
         if len(steps) < len(data):  # global arrays, which MDAnalysis ignores here
@@ -157,6 +163,12 @@ def write_h5md(
             if name == "masses":
                 particles[key].attrs["unit"] = "u"
         else:
+            if not (allow_other_steps or np.array_equal(steps, position_steps)):
+                raise ValueError(
+                    f"{name} has other steps than the positions, which MDAnalysis "
+                    "pairs with them by frame index. Pass allow_other_steps=True to "
+                    "export it at its own steps anyway"
+                )
             turns = None
             if name in {"positions", "velocities", "forces"}:
                 turns = rotations[_cell_frames(cell_steps, steps)]
@@ -173,7 +185,7 @@ def write_h5md(
     )
     edges, position = box.create_group("edges"), particles["position"]
     # MDAnalysis needs one cell per frame, also if it is constant. Rows are the vectors.
-    frames = _cell_frames(cell_steps, position["step"][:])
+    frames = _cell_frames(cell_steps, position_steps)
     edges["value"] = np.tril(cells @ rotations)[frames]
     edges["value"].attrs["unit"] = "Angstrom"
     edges["step"], edges["time"] = position["step"], position["time"]  # hard links

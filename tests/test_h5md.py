@@ -55,7 +55,9 @@ def test_write_and_read_h5md(tmp_path: Path, *, variable: bool) -> None:
     """Exports follow the H5MD layout in their units and re-import without loss."""
     states = _write_run(tmp_path / "run.h5", variable=variable)
     with TorchSimTrajectory(tmp_path / "run.h5") as traj:
-        traj.write_h5md(tmp_path / "run.h5md", timestep=0.002, author="Ada")
+        traj.write_h5md(  # the dipole has steps of its own
+            tmp_path / "run.h5md", timestep=0.002, author="Ada", allow_other_steps=True
+        )
         arrays = {key: traj.get_array(key) for key in traj.array_registry}
         steps = {key: traj.get_steps(key) for key in traj.array_registry}
 
@@ -101,7 +103,9 @@ def test_write_and_read_h5md(tmp_path: Path, *, variable: bool) -> None:
             rtol = 4e-16 if key in {"velocities", "forces"} else 0
             np.testing.assert_allclose(imported.get_array(key), values, rtol=rtol, atol=0)
         # an imported trajectory exports again
-        imported.write_h5md(tmp_path / "again.h5md", timestep=0.002)
+        imported.write_h5md(
+            tmp_path / "again.h5md", timestep=0.002, allow_other_steps=True
+        )
 
 
 @pytest.mark.parametrize(
@@ -319,8 +323,12 @@ def test_h5md_never_overwrites(tmp_path: Path) -> None:
     target = tmp_path / "out.h5md"
     target.write_bytes(b"earlier run")
     _external_file(tmp_path / "external.h5md")
-    with TorchSimTrajectory(tmp_path / "run.h5") as traj, pytest.raises(FileExistsError):
-        traj.write_h5md(target, timestep=0.002)
+    with TorchSimTrajectory(tmp_path / "run.h5") as traj:
+        with pytest.raises(FileExistsError):
+            traj.write_h5md(target, timestep=0.002, allow_other_steps=True)
+        # MDAnalysis would misread the dipole, saved at other steps than positions
+        with pytest.raises(ValueError, match="dipole has other steps than the posi"):
+            traj.write_h5md(tmp_path / "new.h5md", timestep=0.002)
     with pytest.raises(FileExistsError):
         TorchSimTrajectory.from_h5md(tmp_path / "external.h5md", target)
     assert target.read_bytes() == b"earlier run"
@@ -333,7 +341,7 @@ def test_h5md_never_overwrites(tmp_path: Path) -> None:
         traj.write_h5md(tmp_path / "float32.h5md", timestep=0.002)
         traj.write_arrays({"forces": np.zeros((2, 3))}, 5)  # no cell at step 5
         with pytest.raises(ValueError, match="cell at the steps"):
-            traj.write_h5md(tmp_path / "new.h5md", timestep=0.002)
+            traj.write_h5md(tmp_path / "new.h5md", timestep=0.002, allow_other_steps=True)
     assert not (tmp_path / "new.h5md").is_file()
     # float32 trajectories stay float32 through rotations and unit factors
     with h5py.File(tmp_path / "float32.h5md") as file:
@@ -360,7 +368,7 @@ def test_long_h5md(tmp_path: Path) -> None:
     ) as traj:
         np.testing.assert_array_equal(traj.get_array("energy"), values)
         np.testing.assert_array_equal(traj.get_steps("energy"), 2 * values)
-        traj.write_h5md(tmp_path / "again.h5md", timestep=0.5)
+        traj.write_h5md(tmp_path / "again.h5md", timestep=0.5, allow_other_steps=True)
     with h5py.File(tmp_path / "again.h5md") as file:
         np.testing.assert_array_equal(file["observables/energy/value"], values)
         np.testing.assert_array_equal(file["observables/energy/time"], values)
