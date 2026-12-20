@@ -241,6 +241,11 @@ def _replace(group: h5py.Group, key: str, value: Any) -> None:
         (lambda group: _replace(group, "velocity/value", np.ones((3, 2, 3))), "shape"),
         (lambda group: group["box"].pop("edges"), "no edges"),
         (lambda group: _replace(group["box"], "edges", [1.0, 2.0]), "shape"),
+        (lambda group: group["box"].attrs.update(boundary=["none"] * 2), "boundary"),
+        (
+            lambda group: group["box"].attrs.update(boundary=["none", "none", "open"]),
+            "boundary",
+        ),
         (lambda group: group.pop("position"), "no positions"),
         (lambda group: group.create_dataset("id/value", data=[[0], [0]]), "order"),
         (lambda group: group.parent.create_group("ions"), "one particle group"),

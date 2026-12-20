@@ -208,7 +208,13 @@ def _read_element(
 
 def _read_box(trajectory: "TorchSimTrajectory", box: h5py.Group) -> None:
     """Copy the periodicity and the cell, which is zero if the file has none."""
-    pbc = np.asarray(box.attrs["boundary"], dtype="S") == b"periodic"
+    boundary = np.asarray(box.attrs["boundary"], dtype="S")
+    if boundary.shape != (3,) or not np.isin(boundary, (b"periodic", b"none")).all():
+        raise ValueError(
+            "H5MD box boundary must be 'periodic' or 'none' along each of 3 axes, got "
+            f"{boundary.tolist()}"
+        )
+    pbc = boundary == b"periodic"
     trajectory.write_global_array("pbc", pbc)
     if "edges" in box:
         _read_element(trajectory, "cell", box["edges"])
