@@ -790,6 +790,9 @@ def run_neb(
         if optimize_kwargs.get("fire_flavor") == "vv_fire":
             raise ValueError("cell_deformation=True needs the ase_fire flavor of FIRE.")
 
+        if not model.compute_stress:
+            raise ValueError("cell_deformation=True needs a model that computes stress.")
+
     if not (math.isfinite(spring_constant) and spring_constant >= 0):
         raise ValueError(
             f"spring_constant must be finite and >= 0, got {spring_constant}"
