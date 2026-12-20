@@ -265,8 +265,7 @@ def parallel_tempering(
     the model. A state returned by a run with the same integrator continues that run,
     like a registered integrator does: its walkers, counters and thermostat carry
     over, and init settings can't be passed. Deciding whether a step exchanges reads
-    one value from the device per step. Per-system streams also read the pair
-    mask on exchange steps.
+    one value from the device per step.
 
     Args:
         integrator: ``nvt_langevin``, ``nvt_vrescale``, ``nvt_nose_hoover`` or

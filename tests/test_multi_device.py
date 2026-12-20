@@ -303,6 +303,32 @@ def test_several_devices_seed_an_unseeded_state(
     relaxed = ts.optimize(state, replicas, optimizer=ts.Optimizer.fire, max_steps=2)
     assert relaxed._rng_streams is None
     assert torch.equal(torch.get_rng_state(), before)
+    # a pair of your own may draw, so optimize seeds a copy like integrate does
+    kT = 100 * ts.units.MetalUnits.temperature
+    pair = (
+        functools.partial(ts.nvt_langevin_init, kT=kT),
+        functools.partial(
+            ts.nvt_langevin_step, dt=0.002 * ts.units.MetalUnits.time, kT=kT
+        ),
+    )
+    stochastic = []
+    for _ in range(2):
+        torch.manual_seed(3)
+        with pytest.warns(UserWarning, match="4 of 4 systems"):
+            stochastic.append(
+                ts.optimize(
+                    state,
+                    replicas,
+                    optimizer=pair,
+                    max_steps=2,
+                    convergence_fn=lambda batch, _last: torch.zeros(
+                        batch.n_systems, dtype=torch.bool
+                    ),
+                )
+            )
+    assert [run._rng_streams for run in stochastic] == [None] * 2
+    assert_same_states(stochastic[1], stochastic[0], atol=0)
+    assert len(torch.unique(stochastic[0].momenta.view(4, -1), dim=0)) == 4
 
 
 def test_parallel_tempering_matches_one_device() -> None:
@@ -440,10 +466,18 @@ def test_convergence_interval_survives_short_swaps(n_devices: int) -> None:
 
 
 def test_resumed_optimization_keeps_its_convergence_checks(tmp_path: Path) -> None:
-    """A run cut at step 7 checks convergence at step 10 like an uninterrupted one."""
+    """A run cut at step 7 checks convergence at step 10 like an uninterrupted one,
+    and a resume at its step limit checks before it retires.
+    """
     state, model = ar_state([(2, 1, 1)]), make_replicas(1)[0]
     files = [tmp_path / "relax.h5"]
-    for max_steps, mode, done in ((7, "w", False), (30, "a", True)):
+    checked: list[bool] = []
+
+    def converged(batch: SimState, _last: torch.Tensor, *, done: bool) -> torch.Tensor:
+        checked.append(done)
+        return torch.full((batch.n_systems,), done)
+
+    for max_steps, mode, done in ((7, "w", False), (7, "a", True), (30, "a", True)):
         with (
             contextlib.nullcontext()
             if done
@@ -455,11 +489,11 @@ def test_resumed_optimization_keeps_its_convergence_checks(tmp_path: Path) -> No
                 optimizer=ts.Optimizer.fire,
                 max_steps=max_steps,
                 steps_between_swaps=5,
-                convergence_fn=lambda batch, _last, done=done: torch.full(
-                    (batch.n_systems,), done
-                ),
+                convergence_fn=functools.partial(converged, done=done),
                 trajectory=to_file(files, frames(every=1), mode=mode),
             )
+    # steps 5 and 7, then 7 again before retiring, then 10
+    assert checked == [False, False, True, True]
     with TorchSimTrajectory(files[0]) as traj:
         assert traj.get_steps("positions").tolist() == list(range(11))
 

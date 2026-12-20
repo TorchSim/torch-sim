@@ -1256,6 +1256,9 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                 "stateful quantities"
             )
         initial_state = ts.initialize_state(system, model.device, model.dtype)
+        unseeded = initial_state._rng_streams is None  # noqa: SLF001
+        if not isinstance(optimizer, Optimizer):  # built-in optimizers draw nothing
+            initial_state = _multi_device.seeded(initial_state, models)
         logger.info(
             "optimize: n_systems=%d, max_steps=%d, optimizer=%s",
             initial_state.n_systems,
@@ -1351,6 +1354,8 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         logger.warning(msg)
 
     result = _join(final_states_ordered)
+    if unseeded:  # drop the streams several devices ran on
+        result._rng_streams = DEFERRED  # noqa: SLF001
     logger.info("optimize: complete, %d systems returned", result.n_systems)
     return result
 
@@ -1405,12 +1410,12 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
         active = step[active_og_sys_idx]
         until_check = steps_between_swaps - active % steps_between_swaps
         # Arrivals that stepped in an earlier run are checked before they step again,
-        # if they are at their check interval. The batch waits for that, so the
-        # converged systems of a resumed state retire as they are.
+        # if they are at their check interval or step limit. The batch waits for
+        # that, so the converged systems of a resumed state retire as they are.
         due = None
         if n_checked < state.n_systems:
             waiting = torch.arange(state.n_systems) >= n_checked
-            waiting &= until_check == steps_between_swaps
+            waiting &= (until_check == steps_between_swaps) | (active >= max_steps)
             resumed = waiting.to(state.device) & state._last_energy.isfinite()  # noqa: SLF001
             if resumed.any():
                 due = resumed

@@ -82,7 +82,7 @@ In practice, exact reproducibility also depends on hardware, driver/library vers
 
 ### Batching, devices and reproducibility
 
-Batches of an unseeded state take their noise from the global generator one after another, so changing batch membership or order changes the draws. Devices can't share that generator reproducibly, and after `torch.manual_seed()` all GPUs hold the same generator state, so `ts.integrate` on several devices runs an unseeded state on streams seeded from the global generator. Your state and the one it returns stay unseeded.
+Batches of an unseeded state take their noise from the global generator one after another, so changing batch membership or order changes the draws. Devices can't share that generator reproducibly, and after `torch.manual_seed()` all GPUs hold the same generator state, so `ts.integrate` on several devices, and `ts.optimize` with your own `(init, step)` pair, run an unseeded state on streams seeded from the global generator. Your state and the one it returns stay unseeded.
 
 A seeded state holds one Philox4x32-10 stream per system, a key and a counter stored as integers. The streams follow their systems through slicing, reordering, batching, restarts and device changes, so a system draws the same numbers in any batch and on any device, up to float32 rounding of a few ulp between devices. Copies of a seeded system would draw identical noise, so combining them raises: seed the combined state instead.
 

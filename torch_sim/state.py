@@ -91,7 +91,7 @@ def _philox(
 def _uniform(high: torch.Tensor, low: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """Uniforms (k + 1/2) 2^-b strictly inside (0, 1) from the top b bits of two words.
 
-    b is 52 for float64 and 23 otherwise, since one more bit rounds the largest to 1.
+    b is 52 for float64 and 23 for float32, since one more bit rounds the largest to 1.
     """
     if dtype == torch.float64:
         return (((high << 20) | (low >> 12)).to(dtype) + 0.5) * 2.0**-52
@@ -143,6 +143,8 @@ def _draw(
     if (streams := state._rng_streams) is None:  # noqa: SLF001
         sample = torch.rand if uniform else torch.randn
         return sample(shape, device=device, dtype=state.dtype)
+    if state.dtype not in {torch.float32, torch.float64}:  # see _uniform
+        raise TypeError(f"Seeded states draw in float32 or float64, not {state.dtype}")
     key, counter = streams.unbind(1)
     if shape[0] == state.n_atoms:
         rows, counts = state.system_idx, state.n_atoms_per_system
@@ -363,8 +365,9 @@ class SimState:
         a restart from a saved state. An integer seeds the systems in their current
         order. One seed per system makes each stream independent of the order. Without
         a seed, one is drawn from torch's global generator. An unseeded state draws
-        from that generator directly, which is faster for small systems but depends
-        on the batches and devices of a run.
+        from that generator directly, which is faster, noticeably so for cheap
+        potentials, but depends on the batches and devices of a run. Seeded states
+        draw in float32 or float64.
         """
         # integers of any type, such as numpy's or a tensor's
         given: Any = int(torch.randint(2**62, (1,))) if seed is None else seed

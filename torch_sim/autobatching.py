@@ -173,8 +173,8 @@ def _determine_max_batch_size(
     """The largest number of copies of ``state`` that fit in GPU memory.
 
     Tries 1 copy, then ``scale_factor`` times more each time, until one runs out of
-    memory or exceeds ``max_atoms``, and returns the size two steps below the failure
-    as a safety margin.
+    memory or exceeds ``max_atoms``. After a failure it returns the size two steps
+    below it as a safety margin, otherwise the largest size tried.
 
     Args:
         state: Group to replicate.
@@ -184,11 +184,12 @@ def _determine_max_batch_size(
         timings: Collects (cost, cost per second) of the warmed CUDA forwards.
         group_cost: Cost of one copy of ``state``.
         preferred_size: Tried first, for a single batch per device that could cover
-            the input. If it fits, the sweep is skipped.
+            the input. If it fits, the sweep is skipped, otherwise the sweep stops
+            below it and counts it as its failure.
 
     Raises:
-        RuntimeError: If a single copy runs out of memory, or the model raises
-            anything but an out-of-memory error.
+        RuntimeError: If a single copy runs out of memory. Other errors of the model
+            propagate unchanged.
 
     Notes:
         On CUDA devices the caching allocator is released before returning, so that
@@ -197,6 +198,7 @@ def _determine_max_batch_size(
         cached.
     """
     fits = functools.partial(_probe_fits, state, model, group_cost=group_cost)
+    failed = None
     try:
         # A balanced run that fits in one pass needs no search for a larger bin.
         if (
@@ -206,15 +208,16 @@ def _determine_max_batch_size(
         ):
             if fits(preferred_size, None):
                 return preferred_size
-            # stay two steps below the failed size, as the sweep does
-            max_atoms = int(preferred_size / scale_factor**2) * state.n_atoms
+            failed, max_atoms = preferred_size, (preferred_size - 1) * state.n_atoms
         sizes = [1]
         while (
             next_size := max(round(sizes[-1] * scale_factor), sizes[-1] + 1)
         ) * state.n_atoms <= max_atoms:
             sizes.append(next_size)
+        if failed is not None:  # stay two steps below it, as after any failure
+            sizes.append(failed)
         for idx, size in enumerate(sizes):
-            if not fits(size, timings):
+            if size == failed or not fits(size, timings):
                 safe_size = sizes[max(0, idx - 2)]
                 logger.debug(
                     "OOM at %d systems (%d atoms), returning safe batch size %d",
@@ -487,7 +490,7 @@ class _SplitOnOOM:
             if len(cuts) == 2:
                 raise RuntimeError(
                     "A model call ran out of memory and can't be split, as the memory "
-                    f"costs of its {len(costs)} groups aren't all finite"
+                    f"costs of its {len(costs)} groups aren't all finite and positive"
                 )
         return cuts
 
@@ -604,7 +607,8 @@ def estimate_max_memory_scaler(
             aren't tried.
 
     Returns:
-        float: Largest metric total found to fit, with a safety margin of two tries.
+        float: Largest metric total found to fit, two tries below an out-of-memory
+            error if one occurred.
 
     Example::
 
@@ -738,7 +742,8 @@ class Batching:
     A custom metric returns a sequence or 1D tensor of nonnegative costs, one
     per optimizer group. Automatic edge calibration charges at least one unit
     per atom, so even isolated atoms consume capacity. With no
-    limit CUDA probes the model, while CPU splits by estimated work. Explicit
+    limit CUDA probes the model, while other devices take one batch per replica,
+    split by estimated work. Explicit
     limits skip calibration. A group is never split. A model call that still runs
     out of memory is evaluated in chunks, and the runner warns. A probe's result is kept
     for later runs with this object and the same model, unless an input has more
@@ -847,12 +852,12 @@ class Batching:
             model = _probe_model(models)
             if _can_probe(model):
                 preferred_size = None
-                if (largest or len(models) > 1) and min(costs) == max(costs):
+                if min(costs) == max(costs):  # try one padded batch per replica
                     per_worker = largest or math.ceil(len(costs) / len(models))
                     preferred_size = math.ceil(per_worker / self.padding)
                 probe_atoms = (
                     self.max_probe_atoms
-                    if largest and preferred_size
+                    if preferred_size
                     else min(self.max_probe_atoms, state.n_atoms)
                 )
                 probes = self._probes.setdefault(model, {})
@@ -871,7 +876,8 @@ class Batching:
                     probes[key] = (probe_atoms, capacity, timings)
                 _, capacity, timings = probes[key]
                 limit = max(capacity * self.padding, *costs)
-                eligible = [(size, rate) for size, rate in timings if size <= limit]
+                # the padded limit, which packing applies, may cut the target
+                eligible = [(size, rate) for size, rate in timings if size <= capacity]
                 if eligible:
                     best = max(rate for _, rate in eligible)
                     target = min(size for size, rate in eligible if rate >= best * 0.95)
@@ -1262,9 +1268,11 @@ class _InFlightBatches[T: SimState]:
 
     def start(self, initialize: Callable[[T, list[int]], T] | None = None) -> T:
         """The first batch, with its groups initialized."""
+        batch = self._first_batch
+        del self._first_batch  # the run holds it now
         if initialize is None:
-            return self._first_batch
-        return initialize(self._first_batch, self.system_indices(self.current_idx))
+            return batch
+        return initialize(batch, self.system_indices(self.current_idx))
 
     def retire(
         self, updated_state: T, convergence_tensor: torch.Tensor

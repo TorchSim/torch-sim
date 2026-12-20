@@ -383,6 +383,7 @@ def test_in_flight_batches(
 
     first_batch = batcher.start()
     assert isinstance(first_batch, ts.SimState)
+    assert not hasattr(batcher, "_first_batch")  # the run holds the only reference
 
     # flags are rejected unless boolean: ~1 == -2 would never complete a group
     for dtype in (torch.long, torch.float32):
@@ -526,16 +527,19 @@ def test_determine_max_batch_size_recognises_oom_variants(
     assert max_size >= 1
 
 
-@pytest.mark.parametrize(("max_groups", "expected"), [(10, [9, 1, 2, 3]), (4, [1, 2, 3])])
+@pytest.mark.parametrize(
+    ("max_groups", "expected", "size"), [(10, [9, 1, 2, 3, 5, 8], 5), (4, [1, 2, 3], 3)]
+)
 def test_preferred_size_respects_probe_limit_and_oom(
     si_sim_state: ts.SimState,
     lj_model: LennardJonesModel,
     monkeypatch: pytest.MonkeyPatch,
     max_groups: int,
     expected: list[int],
+    size: int,
 ) -> None:
-    """A failed balanced probe searches sizes two steps below it, like a failed
-    sweep, and honors the atom ceiling.
+    """A failed balanced probe ends the sweep below it as its failure, which returns
+    the size two steps below, and the atom ceiling holds.
     """
     attempts = []
 
@@ -548,7 +552,7 @@ def test_preferred_size_respects_probe_limit_and_oom(
     monkeypatch.setattr(ts.autobatching, "_measure_model_memory_forward", measure)
     monkeypatch.setattr(ts.autobatching, "_forward_seconds", lambda *_args: 0.5)
     timings: list[tuple[float, float]] = []
-    size = _determine_max_batch_size(
+    found = _determine_max_batch_size(
         si_sim_state,
         lj_model,
         max_atoms=max_groups * si_sim_state.n_atoms,
@@ -557,8 +561,49 @@ def test_preferred_size_respects_probe_limit_and_oom(
         group_cost=4,
     )
     assert attempts == expected
-    assert size == expected[-1]
+    assert found == size
     assert timings == [(4 * count, 8 * count) for count in expected if count < 9]
+
+
+@pytest.mark.parametrize(
+    ("n_systems", "n_replicas", "fails_at", "tried", "batches"),
+    [
+        # fastest at the capacity of 54, padded to 48.6 copies
+        (400, 1, 100, [445, 1, 2, 3, 5, 8, 13, 21, 34, 54, 86, 138], [48] * 8 + [16]),
+        # 6 fails, 5 fits: two steps below the failure, padded
+        (10, 2, 6, [6, 1, 2, 3, 5], [2] * 5),
+        (10, 1, math.inf, [12], [10]),  # the whole input fits with room to spare
+    ],
+)
+def test_probed_plans_use_batches_as_large_as_fit(
+    lj_model: LennardJonesModel,
+    monkeypatch: pytest.MonkeyPatch,
+    n_systems: int,
+    n_replicas: int,
+    fails_at: float,
+    tried: list[int],
+    batches: list[int],
+) -> None:
+    """Plans of equal systems take the fastest probed size up to the padded limit."""
+    attempts: list[int] = []
+
+    def measure(sample: ts.SimState, _model: Any) -> float:
+        attempts.append(sample.n_systems)
+        if attempts[-1] >= fails_at:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        return 0.0
+
+    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _model: True)
+    monkeypatch.setattr(ts.autobatching, "_measure_model_memory_forward", measure)
+    # every call takes as long, so larger batches are faster
+    monkeypatch.setattr(ts.autobatching, "_forward_seconds", lambda *_args: 0.01)
+    state = ts.io.atoms_to_state(
+        [bulk("Ar", "fcc", a=5.26, cubic=True)] * n_systems, DEVICE, DTYPE
+    )
+    replicas = [lj_model] + [copy.deepcopy(lj_model) for _ in range(n_replicas - 1)]
+    plan = ts.Batching(metric="n_atoms").plan(state, replicas)
+    assert attempts == tried
+    assert [len(batch) for batch in plan.batches] == batches
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

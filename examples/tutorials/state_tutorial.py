@@ -76,7 +76,7 @@ For TorchSim to know which attributes are atomwise, systemwise, and global, each
 name is explicitly defined in the `_atom_attributes`, `_system_attributes`, and `_global_attributes`:
 
 _atom_attributes = {"positions", "masses", "atomic_numbers", "system_idx"}
-_system_attributes = {"cell", "pbc", "group_idx"}
+_system_attributes = {"cell", "pbc", "group_idx", "_rng_streams"}
 _global_attributes = {"_model_output_keys"}
 
 A subclass lists only the attributes it adds; `SimState.__init_subclass__` merges in the

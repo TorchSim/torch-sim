@@ -987,6 +987,23 @@ def test_seed_rejects_wrong_seeds(
     assert ar_double_sim_state._rng_streams is None
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_seeded_draws_need_float32_or_float64(
+    ar_double_sim_state: SimState, dtype: torch.dtype
+) -> None:
+    """Seeded half-precision uniforms would overflow or round to 1, so they raise."""
+    state, unseeded = (
+        ar_double_sim_state.to(dtype=dtype),
+        ar_double_sim_state.to(dtype=dtype),
+    )
+    state.seed(0)
+    for draw in (state.rand, state.randn):
+        with pytest.raises(TypeError, match="float32 or float64"):
+            draw((state.n_atoms, 3))
+    # torch's generator draws in any dtype
+    assert 0 <= float(unseeded.rand((state.n_atoms, 3)).max()) < 1
+
+
 def test_seed_follows_clones_and_derived_states(si_sim_state: SimState) -> None:
     """Clones and states built from a seeded state continue its stream on their own."""
     state = si_sim_state.clone()
