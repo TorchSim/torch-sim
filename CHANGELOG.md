@@ -1,6 +1,15 @@
 <!-- markdownlint-disable -->
 # Changelog
 
+## Unreleased
+
+### 💥 Breaking Changes
+* Remove `TorchSimTrajectory.get_structure` and `write_ase_trajectory`. Use `traj.get_state(frame).to_structures()[0]` and `ase.io.write(path, [traj.get_atoms(idx) for idx in range(len(traj))])` instead. (@janosh in [#689](https://github.com/TorchSim/torch-sim/pull/689))
+
+### 🐛 Bug Fixes
+* `state.to_atoms()` and `ts.io.state_to_atoms` keep the momenta of MD states, so ASE no longer reports zero kinetic energy by @jstaveteig in [#689](https://github.com/TorchSim/torch-sim/pull/689)
+* `TorchSimTrajectory.get_atoms` sets the momenta of frames saved with velocities by @janosh in [#689](https://github.com/TorchSim/torch-sim/pull/689)
+
 ## v0.8.0
 
 This release removes the PyTables dependency and with it the critical vulnerability CVE-2026-134019. It adds typed trajectory recording, parallel tempering, metadynamics, crystal free energies, structure and diffusion analysis, and Nosé-Hoover NPT for anisotropic and triclinic cells. It also contains many breaking changes: `TrajectoryReporter` is replaced by recording plans, optimizer settings move to the init functions, and `integrate` and `optimize` no longer take `init_kwargs`. See Breaking Changes below for migration notes.

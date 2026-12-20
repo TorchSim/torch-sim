@@ -105,6 +105,18 @@ def test_state_export_preserves_custom_masses(
     torch.testing.assert_close(round_trip_state.masses, state.masses)
 
 
+def test_state_to_atoms_preserves_md_momenta(
+    mixed_double_sim_state: SimState, lj_model: LennardJonesModel
+) -> None:
+    """Export each system's MD momenta while leaving FIRE velocities out of ASE."""
+    md = ts.nve_init(mixed_double_sim_state, lj_model, kT=0.025)
+    for atoms, system in zip(md.to_atoms(), md.split(), strict=True):
+        np.testing.assert_array_equal(atoms.get_momenta(), system.momenta.cpu().numpy())
+
+    fire = ts.fire_init(mixed_double_sim_state, lj_model)
+    assert all(not atoms.has("momenta") for atoms in fire.to_atoms())
+
+
 # (to_state, from_state) converters of each backend that supports extras maps
 EXTRAS_BACKENDS: dict[str, tuple[Callable[..., SimState], Callable[..., list]]] = {
     "ase": (ts.io.atoms_to_state, ts.io.state_to_atoms),
