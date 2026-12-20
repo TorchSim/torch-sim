@@ -687,8 +687,8 @@ BCT_BASIS = [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]
 
 @pytest.mark.parametrize("translation", [0.1, 0.45])
 def test_interpolate_path_deforms_cells(translation: float) -> None:
-    """Cells and positions are interpolated linearly along the shortest displacement,
-    which has no net translation unless atoms are fixed."""
+    """Cells and fractional coordinates are interpolated linearly along the shortest
+    displacement, which has no net translation unless atoms are fixed."""
     cells = [np.diag([4.0, 5.0, 6.0]), np.array([[5.0, 0, 0], [1.0, 5.0, 0], [0, 0, 7]])]
     start = np.array([[0.1, 0.1, 0.1], [0.9, 0.5, 0.5], [0.5, 0.9, 0.3]])
     # The second atom crosses the boundary by 0.2. With the larger translation, the
@@ -699,7 +699,6 @@ def test_interpolate_path_deforms_cells(translation: float) -> None:
         make_crystal(cells[1], (start + displacement + translation) % 1),
     ]
     centered = displacement - displacement.mean(axis=0)
-    positions = [start @ cells[0], (start + centered) @ cells[1]]
 
     bands = interpolate_path(ends[0], ends[1], n_images=3, cell_deformation=True)
 
@@ -707,7 +706,7 @@ def test_interpolate_path_deforms_cells(translation: float) -> None:
         cell = (1 - fraction) * cells[0] + fraction * cells[1]
         image = bands[idx]
         np.testing.assert_allclose(image.row_vector_cell[0].cpu(), cell, atol=1e-14)
-        expected = (1 - fraction) * positions[0] + fraction * positions[1]
+        expected = (start + fraction * centered) @ cell
         np.testing.assert_allclose(image.positions.cpu(), expected, atol=1e-13)
 
     ends[1].positions = torch.tensor(
@@ -899,7 +898,8 @@ def test_cell_deformation_forces_are_energy_gradients(
     assert np.abs(expected).min(initial=1, where=np.triu(np.ones((3, 3))) > 0) > 1e-4
     # central differences have an O(strain_step^2) error
     np.testing.assert_allclose(stress[1].cpu().numpy(), expected, rtol=0, atol=1e-8)
-    assert torch.equal(forces[n_atoms : 2 * n_atoms], output["forces"][:n_atoms])
+    image_atoms = slice(n_atoms, 2 * n_atoms)
+    assert torch.equal(forces[image_atoms], output["forces"][image_atoms])
     assert not stress[[0, 2]].any()
 
 

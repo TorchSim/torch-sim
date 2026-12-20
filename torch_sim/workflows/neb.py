@@ -283,8 +283,9 @@ def interpolate_path(
         final (SimState): Final endpoints, matching ``initial`` system by system.
         n_images (int): Number of movable images per band.
         cell_deformation (bool): Whether the endpoints may have different cells, which
-            are then interpolated along with the positions. The lattice vectors of both
-            cells must correspond one by one. Defaults to False.
+            are then interpolated along with the fractional coordinates of the atoms.
+            The lattice vectors of both cells must correspond one by one. Defaults to
+            False.
 
     Returns:
         SimState: Bands of ``n_images + 2`` consecutive systems each, one
@@ -309,7 +310,11 @@ def interpolate_path(
     # from the initial to the final state
     if cell_deformation:
         initial, final = _align_endpoints(initial, final)
-        displacement = final.positions - initial.positions
+        system_idx = initial.system_idx
+        start, end = (
+            _to_fractional(state.positions, state.cell, system_idx)
+            for state in (initial, final)
+        )
     else:
         displacement = _shortest_displacement(
             initial.positions, final.positions, initial.cell, initial
@@ -320,9 +325,12 @@ def interpolate_path(
     images = [initial.clone() for _ in range(n_images)]
     for image_idx, image in enumerate(images, start=1):
         fraction = image_idx / (n_images + 1)
-        image.positions = initial.positions + fraction * displacement
         if cell_deformation:
             image.cell = initial.cell + fraction * (final.cell - initial.cell)
+            fractional = start + fraction * (end - start)
+            image.positions = _to_cartesian(fractional, image.cell, system_idx)
+        else:
+            image.positions = initial.positions + fraction * displacement
 
     # concatenate_states orders systems image by image, reorder them band by band
     n_bands, n_per_band = initial.n_systems, n_images + 2
