@@ -555,7 +555,7 @@ def calculate_elastic_tensor(
 
     Args:
         state: SimState containing the reference structures, usually relaxed ones
-        model: Model to use for stress calculation, or one replica per device
+        model: Model to use for stress calculation, or one ``ProcessModel`` per device
         bravais_type: Bravais type of the structures, or one per system. It sets the
             deformations applied and the symmetry the fit imposes. The default
             triclinic fit is valid for every crystal. :func:`get_bravais_type` detects

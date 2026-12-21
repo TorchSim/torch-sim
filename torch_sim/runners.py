@@ -46,6 +46,7 @@ from torch_sim.integrators.nve import NVEState
 from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
+from torch_sim.models.process import ProcessModel, check_stop
 from torch_sim.optimizers import (
     OPTIM_REGISTRY,
     BFGSState,
@@ -123,24 +124,19 @@ def _configure_batches_iterator(
     models: list[ModelInterface],
     *,
     batching: Batching | BatchPlan | None,
-    host: SimState | None = None,
+    host: SimState,
 ) -> _FixedBatches[SimState] | list[tuple[SimState, list[int]]]:
     """Bind the plan to this run without caching states or cursors on the policy.
 
-    Batches are sliced from ``host``, a copy of ``state`` from ``on_host``, if given.
+    Batches are planned on ``state`` and sliced from ``host``, its copy from
+    ``on_host``.
     """
     if batching is None:
-        return [(state, [])]
+        return [(host, [])]
     _require_reorderable_model(models[0])
     if isinstance(batching, BatchPlan):
-        if len(batching.limits) != len(models):
-            raise ValueError("Plan requires the original number of replicas")
-        batches = _FixedBatches(state, batching)
-    else:
-        batches = _FixedBatches(state, *batching._plan(state, models))  # noqa: SLF001
-    if host is not None and host is not state:
-        batches._slice_from(host)  # noqa: SLF001
-    return batches
+        return _FixedBatches(state, batching, host=host)
+    return _FixedBatches(state, *batching._plan(state, models), host=host)  # noqa: SLF001
 
 
 # State types each registered optimizer's init returns, without and with a cell filter
@@ -268,7 +264,7 @@ def _integrator_batch_kwargs(
     state: SimState,
     *,
     batching: bool,
-) -> Callable[[list[int]], dict[str, Any]]:
+) -> "_BatchKwargs":
     """Convert to internal units and check shapes before opening any files."""
     scopes = _kwarg_scopes(func)
     for name, factor in _unit_kwargs(func).items():
@@ -432,20 +428,110 @@ def _write_initial_state[State: SimState](
         record(state, 0)
 
 
+@dataclass(frozen=True, kw_only=True)
+class _IntegrateBatch[T: SimState]:
+    """Integrate one batch with its own settings and recorder.
+
+    It pickles, so that a replica in a process of its own can run it there.
+    """
+
+    init_func: Callable[..., T]
+    step_func: Callable[..., T]
+    init_keys: tuple[str, ...]
+    step_keys: tuple[str, ...]
+    thermal_energies: torch.Tensor  # kT of each step, and of each system if given
+    dt: torch.Tensor  # on the device the settings come from
+    init_for_batch: "_BatchKwargs"
+    step_for_batch: "_BatchKwargs"
+    n_steps: int
+    initial_step: int
+    batching: bool
+    multiple_batches: bool
+    stop_when: Callable[[T], bool] | None
+    pbar: dict[str, Any] | None  # options of a bar for each batch, if any
+
+    def __call__(
+        self,
+        model: ModelInterface,
+        batch_state: SimState,
+        system_indices: list[int],
+        record: _Recorder[T] | None,
+    ) -> T:
+        """The batch's final state."""
+        _forget_split(model)  # this batch calls the model on other systems
+        device, n_steps, kTs = batch_state.device, self.n_steps, self.thermal_energies
+        batch_kT = kTs
+        if system_indices and kTs.ndim == 2 and kTs.shape[1] > 1:
+            batch_kT = kTs[:, system_indices]
+        # Broadcast only after slicing and transferring the compact schedule.
+        systems = (batch_state.n_systems,) if batch_kT.ndim == 2 else ()
+        batch_kT = batch_kT.to(device).expand(max(n_steps, 1), *systems)
+        dt = self.dt
+        batch_dt = dt[system_indices] if system_indices and dt.numel() > 1 else dt
+        inputs = {"dt": batch_dt.to(device), "kT": batch_kT[0]}
+        batch_init_kwargs = self.init_for_batch(system_indices)
+        batch_step_kwargs = self.step_for_batch(system_indices)
+        if device != dt.device:  # moving rebuilds lists a callback may share
+            batch_init_kwargs = _multi_device.to_device(batch_init_kwargs, device)
+            batch_step_kwargs = _multi_device.to_device(batch_step_kwargs, device)
+        state = self.init_func(
+            state=batch_state,
+            model=model,
+            **{key: inputs[key] for key in self.init_keys},
+            **batch_init_kwargs,
+        )
+        if record and self.batching:
+            record.select(system_indices)
+        _write_initial_state(record, state)
+        stop_when, initial_step = self.stop_when, self.initial_step
+        budget = 0 if stop_when is not None and stop_when(state) else n_steps
+        steps = range(initial_step, initial_step + budget)
+        if self.pbar is not None:
+            desc = f"Batch systems {system_indices}" if system_indices else "Integrate"
+            steps = tqdm(steps, **{"desc": desc, "leave": False, **self.pbar})
+        for step in steps:
+            check_stop()
+            inputs["kT"] = batch_kT[step - initial_step]
+            state = self.step_func(
+                state=state,
+                model=model,
+                **{key: inputs[key] for key in self.step_keys},
+                **batch_step_kwargs,
+            )
+            stop = stop_when is not None and stop_when(state)
+            if record:
+                record(state, step, final=stop or step == initial_step + n_steps - 1)
+            if stop:
+                break
+        if self.multiple_batches:
+            _snapshot_predictions(state)
+        return state
+
+
 def _progress_bar(
     stack: contextlib.ExitStack,
     pbar: bool | dict[str, Any],  # noqa: FBT001
     *,
     total: int,
     desc: str,
-) -> tqdm | None:
-    """Progress bar over all systems, configured by the runners' ``pbar`` argument."""
+) -> Callable[[int], None] | None:
+    """Advance a progress bar over all systems by a number of finished ones.
+
+    The runners' ``pbar`` argument configures it.
+    """
     if not pbar:
         return None
     pbar_kwargs = pbar if isinstance(pbar, dict) else {}
-    return stack.enter_context(
+    bar = stack.enter_context(
         tqdm(total=total, **{"desc": desc, "disable": None, **pbar_kwargs})
     )
+    return functools.partial(_advance, bar)
+
+
+def _advance(bar: tqdm, n_systems: int) -> None:
+    """Count finished systems, which several workers may do at once."""
+    with bar.get_lock():
+        bar.update(n_systems)
 
 
 # One overload per state class, so that recordings, stop_when and the result are typed
@@ -606,7 +692,7 @@ def integrate[T: SimState](
 ) -> T: ...
 
 
-def integrate[T: SimState](  # noqa: C901, PLR0915
+def integrate[T: SimState](  # noqa: C901
     system: StateLike,
     model: ModelLike,
     *,
@@ -636,13 +722,13 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
     units, e.g. ``state.tau_p = 0.5 * ts.units.MetalUnits.time``. Defaults derived
     from the timestep (e.g. ``tau_p``) keep the first call's timestep, and resuming
     re-evaluates the model, so positions edited between calls take effect.
-    Replicas share whole optimizer groups and return results on the first device.
-    Custom callbacks must be thread-safe.
+    ``ProcessModel`` replicas, one per device, take whole batches as they finish
+    others and return results on the first replica's device.
 
     Args:
         system (StateLike): Input system to simulate
-        model (ModelInterface | Sequence[ModelInterface]): Model, or replicas of one
-            model on different devices
+        model (ModelInterface | Sequence[ProcessModel]): Model, or one
+            ``ProcessModel`` replica per device
         integrator (Integrator | tuple): Either a key from Integrator or a tuple of
             (init_func, step_func) functions. In both cases, kwargs annotated with a
             unit (e.g. ``TimeArg``, ``PressureArg``) are converted from metal units.
@@ -687,7 +773,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         unit_system = UnitSystem.metal
 
         initial_state: SimState = ts.initialize_state(system, model.device, model.dtype)
-        unseeded = initial_state._rng_streams is None  # noqa: SLF001
+        given = initial_state
         initial_state = _multi_device.seeded(initial_state, models)
         logger.info(
             "integrate: n_systems=%d, n_steps=%d, integrator=%s",
@@ -740,7 +826,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         initial_step = _determine_initial_step_for_integrate(record)
 
         pbar_kwargs = pbar if isinstance(pbar, dict) else {}
-        tqdm_pbar = (
+        progress = (
             _progress_bar(stack, pbar, total=initial_state.n_systems, desc="Integrate")
             if batching
             else None
@@ -750,68 +836,32 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             isinstance(batch_iterator, _FixedBatches) and len(batch_iterator.batches) > 1
         )
 
-        def run_batch(
-            model: ModelInterface,
-            batch_state: SimState,
-            system_indices: list[int],
-            record: _Recorder[T] | None,
-        ) -> T:
-            """Integrate one batch with its own settings and recorder."""
-            _forget_split(model)  # this batch calls the model on other systems
-            device = batch_state.device
-            batch_kT = kTs
-            if system_indices and kTs.ndim == 2 and kTs.shape[1] > 1:
-                batch_kT = kTs[:, system_indices]
-            # Broadcast only after slicing and transferring the compact schedule.
-            systems = (batch_state.n_systems,) if batch_kT.ndim == 2 else ()
-            batch_kT = batch_kT.to(device).expand(max(n_steps, 1), *systems)
-            batch_dt = dt[system_indices] if system_indices and dt.numel() > 1 else dt
-            inputs = {"dt": batch_dt.to(device), "kT": batch_kT[0]}
-            batch_init_kwargs = init_for_batch(system_indices)
-            batch_step_kwargs = step_for_batch(system_indices)
-            if device != source.device:
-                batch_init_kwargs = _multi_device.to_device(batch_init_kwargs, device)
-                batch_step_kwargs = _multi_device.to_device(batch_step_kwargs, device)
-            state = init_func(
-                state=batch_state,
-                model=model,
-                **{key: inputs[key] for key in init_keys},
-                **batch_init_kwargs,
-            )
-            if record and batching:
-                record.select(system_indices)
-            _write_initial_state(record, state)
-            budget = 0 if stop_when is not None and stop_when(state) else n_steps
-            steps = range(initial_step, initial_step + budget)
-            if len(models) == 1 and pbar is not False:
-                desc = (
-                    f"Batch systems {system_indices}" if system_indices else "Integrate"
-                )
-                steps = tqdm(steps, **{"desc": desc, "leave": False, **pbar_kwargs})
-            for step in steps:
-                _multi_device.check_stop()
-                inputs["kT"] = batch_kT[step - initial_step]
-                state = step_func(
-                    state=state,
-                    model=model,
-                    **{key: inputs[key] for key in step_keys},
-                    **batch_step_kwargs,
-                )
-                stop = stop_when is not None and stop_when(state)
-                if record:
-                    record(state, step, final=stop or step == initial_step + n_steps - 1)
-                if stop:
-                    break
-            if multiple_batches:
-                _snapshot_predictions(state)
-            if tqdm_pbar:
-                with tqdm_pbar.get_lock():
-                    tqdm_pbar.update(state.n_systems)
-            return state
-
+        run_batch = _IntegrateBatch(
+            init_func=init_func,
+            step_func=step_func,
+            init_keys=tuple(init_keys),
+            step_keys=tuple(step_keys),
+            thermal_energies=kTs,
+            dt=dt,
+            init_for_batch=init_for_batch,
+            step_for_batch=step_for_batch,
+            n_steps=n_steps,
+            initial_step=initial_step,
+            batching=bool(batching),
+            multiple_batches=multiple_batches,
+            stop_when=stop_when,
+            # a bar per batch, which a process of its own couldn't draw for the caller
+            pbar=pbar_kwargs
+            if pbar is not False and not isinstance(model, ProcessModel)
+            else None,
+        )
         splitters = [_split_on_oom(replica) for replica in models]
         final_states = _multi_device.map_batches(
-            splitters, batch_iterator, run_batch, record, forwards=n_steps + 1
+            splitters,
+            batch_iterator,
+            run_batch,
+            record,
+            progress=progress,
         )
         _warn_of_splits(splitters)
 
@@ -822,7 +872,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             final_states = typing.cast("list[T]", restored)
     logger.info("integrate: complete")
     final = final_states[0] if len(final_states) == 1 else _join(final_states)
-    if unseeded:  # drop the streams several devices ran on
+    if initial_state is not given:  # drop the streams the run seeded for its replicas
         final._rng_streams = DEFERRED  # noqa: SLF001
     return final
 
@@ -854,13 +904,45 @@ def _batch_value(
     return scope.scope if scope else "unannotated", value
 
 
+@dataclass(frozen=True)
+class _BatchKwargs:
+    """The settings of each batch, in its own system order."""
+
+    shared: dict[str, Any]
+    indexed: dict[str, tuple[str, Any]]  # name -> scope and one value per entry
+    states: SimState | None  # locates the atoms and groups of indexed settings
+
+    def __call__(self, system_indices: list[int]) -> dict[str, Any]:
+        """The shared settings and the batch's entries of the indexed ones."""
+        if self.states is None:
+            return self.shared
+        states = self.states
+        indices = {"per-system": torch.as_tensor(system_indices, device=states.device)}
+        selected = self.shared.copy()
+        for name, (scope, value) in self.indexed.items():
+            if scope not in indices:
+                system_idx = indices["per-system"]
+                indices[scope] = (
+                    _atom_indices(states, system_idx)
+                    if scope == "per-atom"
+                    else torch.unique_consecutive(states.group_idx[system_idx])
+                )
+            idx = indices[scope]
+            selected[name] = (
+                value[idx.to(value.device)]
+                if isinstance(value, torch.Tensor)
+                else [value[entry] for entry in idx.tolist()]
+            )
+        return selected
+
+
 def _prepare_batch_kwargs(
     kwargs: dict[str, Any],
     kwarg_scopes: dict[str, ScopeAnnotation],
     states: SimState,
     *,
     batching: bool = True,
-) -> Callable[[list[int]], dict[str, Any]]:
+) -> _BatchKwargs:
     """Validate settings once, then select each batch in its own system order.
 
     Scalars, a single system's shape and a leading dimension of one are shared.
@@ -894,32 +976,43 @@ def _prepare_batch_kwargs(
                 indexed[name] = (scope, value)
                 continue
         shared[name] = value
-
-    def select(system_indices: list[int]) -> dict[str, Any]:
-        if not indexed:
-            return shared
-        indices = {"per-system": torch.as_tensor(system_indices, device=states.device)}
-        selected = shared.copy()
-        for name, (scope, value) in indexed.items():
-            if scope not in indices:
-                system_idx = indices["per-system"]
-                indices[scope] = (
-                    _atom_indices(states, system_idx)
-                    if scope == "per-atom"
-                    else torch.unique_consecutive(states.group_idx[system_idx])
-                )
-            idx = indices[scope]
-            selected[name] = (
-                value[idx.to(value.device)]
-                if isinstance(value, torch.Tensor)
-                else [value[entry] for entry in idx.tolist()]
-            )
-        return selected
-
-    return select
+    return _BatchKwargs(shared, indexed, states if indexed else None)
 
 
-def generate_force_convergence_fn[T: MDState | FireState](
+@dataclass(frozen=True)
+class _ForceConvergence:
+    """Whether each system's largest force, and cell force if asked, is below a tol."""
+
+    force_tol: float
+    include_cell_forces: bool
+
+    def __call__(
+        self,
+        state: MDState | FireState,
+        last_energy: torch.Tensor | None = None,  # noqa: ARG002
+    ) -> torch.Tensor:
+        """Per-system convergence mask of shape (n_systems,)."""
+        force_conv = ts.system_wise_max_force(state) < self.force_tol
+        if not self.include_cell_forces:
+            return force_conv
+        if (cell_forces := getattr(state, "cell_forces", None)) is None:
+            raise ValueError("cell_forces not found in state")
+        cell_forces_norm, _ = cell_forces.norm(dim=2).max(dim=1)
+        return force_conv & (cell_forces_norm < self.force_tol)
+
+
+@dataclass(frozen=True)
+class _EnergyConvergence:
+    """Whether each system's energy changed by less than a tolerance since the last."""
+
+    energy_tol: float
+
+    def __call__(self, state: SimState, last_energy: torch.Tensor) -> torch.Tensor:
+        """Per-system convergence mask of shape (n_systems,)."""
+        return torch.abs(state.energy - last_energy) < self.energy_tol
+
+
+def generate_force_convergence_fn(
     force_tol: float = 1e-1, *, include_cell_forces: bool = False
 ) -> Callable:
     """Generate a force-based convergence function for optimize's convergence_fn.
@@ -933,24 +1026,7 @@ def generate_force_convergence_fn[T: MDState | FireState](
         Convergence function that takes a state and last energy and
         returns a systemwise boolean function
     """
-
-    def convergence_fn(
-        state: T,
-        last_energy: torch.Tensor | None = None,  # noqa: ARG001
-    ) -> torch.Tensor:
-        """Per-system convergence mask of shape (n_systems,)."""
-        force_conv = ts.system_wise_max_force(state) < force_tol
-
-        if include_cell_forces:
-            if (cell_forces := getattr(state, "cell_forces", None)) is None:
-                raise ValueError("cell_forces not found in state")
-            cell_forces_norm, _ = cell_forces.norm(dim=2).max(dim=1)
-            cell_force_conv = cell_forces_norm < force_tol
-            return force_conv & cell_force_conv
-
-        return force_conv
-
-    return convergence_fn
+    return _ForceConvergence(force_tol, include_cell_forces)
 
 
 def generate_energy_convergence_fn[T: MDState | OptimState](
@@ -965,12 +1041,7 @@ def generate_energy_convergence_fn[T: MDState | OptimState](
         Callable[[T, torch.Tensor | None], torch.Tensor]: Convergence function that takes
             a state and last energy and returns a systemwise boolean function.
     """
-
-    def convergence_fn(state: T, last_energy: torch.Tensor) -> torch.Tensor:
-        """Per-system convergence mask of shape (n_systems,)."""
-        return torch.abs(state.energy - last_energy) < energy_tol
-
-    return convergence_fn
+    return _EnergyConvergence(energy_tol)
 
 
 # As for integrate, plus the cell optimizer states when a cell_filter is given
@@ -1183,17 +1254,17 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
 ) -> OptimState:
     """Optimize a system using a model and optimizer.
 
-    With one replica per device, workers draw optimizer groups from a shared
+    ``ProcessModel`` replicas, one per device, draw optimizer groups from a shared
     queue as their own groups converge. Each group keeps its convergence interval
     and step limit. Batch composition can change between runs. The result is
-    returned in input order on the first device. Callbacks must be thread-safe
-    and convergence criteria should be independent of other groups in the batch.
+    returned in input order on the first replica's device. Convergence criteria
+    should be independent of other groups in the batch.
 
     Args:
         system (StateLike): Input system to optimize (ASE Atoms, Pymatgen Structure, or
             SimState)
-        model (ModelInterface | Sequence[ModelInterface]): Model, or replicas of one
-            model on different devices
+        model (ModelInterface | Sequence[ProcessModel]): Model, or one
+            ``ProcessModel`` replica per device
         optimizer (Optimizer | tuple): Optimization algorithm function
         convergence_fn (Callable | None): Condition for convergence, should return a
             boolean tensor of length n_systems. Defaults to an energy convergence
@@ -1256,7 +1327,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
                 "stateful quantities"
             )
         initial_state = ts.initialize_state(system, model.device, model.dtype)
-        unseeded = initial_state._rng_streams is None  # noqa: SLF001
+        given = initial_state
         if not isinstance(optimizer, Optimizer):  # built-in optimizers draw nothing
             initial_state = _multi_device.seeded(initial_state, models)
         logger.info(
@@ -1297,25 +1368,9 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         policy = resolved or Batching(max_atoms=initial_state.n_atoms)
         budget = policy._budget(initial_state, models)  # noqa: SLF001
         batches = _InFlightBatches[Any](
-            initial_state,
-            budget,
-            n_devices=min(len(models), initial_state.n_groups),
-            host=None if source is initial_state else source,
+            source, budget, n_devices=min(len(models), initial_state.n_groups)
         )
         step = torch.zeros(initial_state.n_systems, dtype=torch.long)  # on the CPU
-
-        def initialize(replica: ModelInterface, raw: SimState, indices: list[int]) -> T:
-            if resume:
-                state = typing.cast("T", raw)  # validated by _resumes_optimizer_state
-                # Its energies and forces may be another model's or older than its
-                # positions, and decide whether it steps at all.
-                _update_optimizer_state(state, replica)
-                return state
-            kwargs = _multi_device.to_device(init_for_batch(indices), raw.device)
-            state = detach_state_graph(init_fn(state=raw, model=replica, **kwargs))
-            # a new optimization has taken no step, whatever the input state had
-            state._last_energy = torch.full_like(state.energy, torch.inf)  # noqa: SLF001
-            return state
 
         record = None
         if trajectory:
@@ -1324,23 +1379,24 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             if previous := record.steps_at_open:
                 step = torch.tensor([last or 0 for last in previous])
 
-        tqdm_pbar = _progress_bar(
+        progress = _progress_bar(
             stack, pbar, total=initial_state.n_systems, desc="Optimize"
         )
         run = functools.partial(
             _run_in_flight,
-            initialize=initialize,
+            initialize=_InitOptimizer(
+                resume=resume, init_fn=init_fn, init_for_batch=init_for_batch
+            ),
             step=step,
             step_fn=step_fn,
             convergence_fn=convergence_fn,
             max_steps=max_steps,
             steps_between_swaps=steps_between_swaps,
             keep_optimizer_state=keep_optimizer_state,
-            tqdm_pbar=tqdm_pbar,
         )
         splitters = [_split_on_oom(replica) for replica in models]
         final_states_ordered, n_unconverged = _multi_device.run_in_flight(
-            splitters, batches, record, run
+            splitters, batches, record, run, progress
         )
         _warn_of_splits(splitters)
     if n_unconverged:
@@ -1354,10 +1410,35 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         logger.warning(msg)
 
     result = _join(final_states_ordered)
-    if unseeded:  # drop the streams several devices ran on
+    if initial_state is not given:  # drop the streams the run seeded for its replicas
         result._rng_streams = DEFERRED  # noqa: SLF001
     logger.info("optimize: complete, %d systems returned", result.n_systems)
     return result
+
+
+@dataclass(frozen=True, kw_only=True)
+class _InitOptimizer:
+    """Initialize groups arriving in an optimizer batch, or resume their states."""
+
+    resume: bool
+    init_fn: Callable[..., OptimState]
+    init_for_batch: _BatchKwargs
+
+    def __call__[T: OptimState](
+        self, replica: ModelInterface, raw: T, indices: list[int]
+    ) -> T:
+        """The arrivals' optimizer states."""
+        if self.resume:
+            # Validated by _resumes_optimizer_state. Its energies and forces may be
+            # another model's or older than its positions, and decide whether it
+            # steps at all.
+            _update_optimizer_state(raw, replica)
+            return raw
+        kwargs = _multi_device.to_device(self.init_for_batch(indices), raw.device)
+        state = detach_state_graph(self.init_fn(state=raw, model=replica, **kwargs))
+        # a new optimization has taken no step, whatever the input state had
+        state._last_energy = torch.full_like(state.energy, torch.inf)  # noqa: SLF001
+        return typing.cast("T", state)
 
 
 def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
@@ -1372,11 +1453,11 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
     max_steps: int,
     steps_between_swaps: int,
     keep_optimizer_state: bool,
-    tqdm_pbar: tqdm | None,
+    progress: Callable[[int], None] | None,
 ) -> tuple[list[OptimState], torch.Tensor | int]:
     """Return retired groups in completion order and the unconverged count.
 
-    Workers update disjoint entries of the shared CPU step counters. Checking
+    Each replica updates its own systems in its copy of the CPU step counters. Checking
     the budget once per swap avoids a host-device synchronization on every step.
     Convergence is checked at multiples of ``steps_between_swaps``, also on resume,
     where groups that join the batch at such a step are checked before they step.
@@ -1424,7 +1505,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
             budget = min(int(until_check.min()), max_steps - int(active.max()))
         last_energy = None
         for offset in range(budget):
-            _multi_device.check_stop()
+            check_stop()
             if offset == budget - 1:
                 last_energy = state.energy.clone()  # models may reuse output buffers
             state = step_fn(state=state, model=model)
@@ -1457,9 +1538,8 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
         )
         n_unconverged = n_unconverged + (unconverged > 0).sum()  # stays on device
         remaining, retired = batches.retire(state, convergence_tensor | exceeded)
-        if tqdm_pbar and retired:
-            with tqdm_pbar.get_lock():
-                tqdm_pbar.update(sum(group.n_systems for group in retired))
+        if progress and retired:
+            progress(sum(group.n_systems for group in retired))
         if record and retired:
             # Flush final samples even if initializing the next batch fails.
             indices = batches.system_indices(batches.retired_idx[-len(retired) :])
@@ -1517,7 +1597,49 @@ class StaticState(SimState):
         return qty.model.stress(self)
 
 
-def static(  # noqa: C901
+@dataclass(frozen=True, kw_only=True)
+class _StaticBatch:
+    """Evaluate and record one batch, in this process or a replica's."""
+
+    batching: bool
+    multiple_bins: bool
+
+    def __call__(
+        self,
+        model: ModelInterface,
+        sub_state: SimState,
+        system_indices: list[int],
+        record: _Recorder[StaticState],
+    ) -> tuple[list[int], list[dict[str, torch.Tensor]]]:
+        """The batch's system indices and the properties of each of its systems."""
+        model_outputs = model(sub_state)
+        if self.multiple_bins:
+            # A model may overwrite these buffers on its next call. Copy once
+            # per batch before splitting the predictions into per-system views.
+            model_outputs = {
+                key: value.clone() if isinstance(value, torch.Tensor) else value
+                for key, value in model_outputs.items()
+            }
+        static_state = StaticState.from_state(
+            state=sub_state,
+            energy=model_outputs["energy"],
+            # Scoped tensors must be splittable even when this prediction is absent.
+            _model_forces=model_outputs["forces"]
+            if "forces" in model_outputs
+            else sub_state.positions[:, :0],
+            _model_stress=model_outputs["stress"]
+            if "stress" in model_outputs
+            else sub_state.cell[:, :0],
+        )
+        static_state.store_model_extras(model_outputs)
+        if self.batching:
+            record.select(system_indices)
+        props = record(static_state, 0, model_outputs=model_outputs)
+        _add_extra_model_outputs(props, model_outputs, static_state)
+        return system_indices, props
+
+
+def static(
     system: StateLike,
     model: ModelLike,
     *,
@@ -1531,14 +1653,14 @@ def static(  # noqa: C901
     return potential energy and the model's enabled forces and stress. An explicit
     recording selects the quantities to evaluate at step zero.
 
-    With a list of model replicas, one per device, the batches are
-    evaluated on all of their devices at once, and the properties are returned on the
-    first replica's device.
+    With ``ProcessModel`` replicas, one per device, the batches are evaluated on all
+    of their devices at once, and the properties are returned on the first replica's
+    device.
 
     Args:
         system (StateLike): Input system to calculate properties for
-        model (ModelInterface | Sequence[ModelInterface]): Model, or replicas of one
-            model on different devices
+        model (ModelInterface | Sequence[ProcessModel]): Model, or one
+            ``ProcessModel`` replica per device
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
             (one filename per input system) or ``in_memory`` (read its ``results``).
         batching: Settings or fixed plan. Auto enables batching for multiple replicas.
@@ -1577,7 +1699,7 @@ def static(  # noqa: C901
             trajectory = Recording(filenames=(), schedules=(schedule,))
         record = stack.enter_context(trajectory.open(state.n_systems))
 
-        tqdm_pbar = (
+        progress = (
             _progress_bar(stack, pbar, total=state.n_systems, desc="Static")
             if batching
             else None
@@ -1587,45 +1709,11 @@ def static(  # noqa: C901
             isinstance(batch_iterator, _FixedBatches) and len(batch_iterator.batches) > 1
         )
 
-        def run_batch(
-            model: ModelInterface,
-            sub_state: SimState,
-            system_indices: list[int],
-            record: _Recorder[StaticState],
-        ) -> tuple[list[int], list[dict[str, torch.Tensor]]]:
-            model_outputs = model(sub_state)
-            if multiple_bins:
-                # A model may overwrite these buffers on its next call. Copy once
-                # per batch before splitting the predictions into per-system views.
-                model_outputs = {
-                    key: value.clone() if isinstance(value, torch.Tensor) else value
-                    for key, value in model_outputs.items()
-                }
-            static_state = StaticState.from_state(
-                state=sub_state,
-                energy=model_outputs["energy"],
-                # Scoped tensors must be splittable even when this prediction is
-                # absent.
-                _model_forces=model_outputs["forces"]
-                if "forces" in model_outputs
-                else sub_state.positions[:, :0],
-                _model_stress=model_outputs["stress"]
-                if "stress" in model_outputs
-                else sub_state.cell[:, :0],
-            )
-            static_state.store_model_extras(model_outputs)
-
-            if batching:
-                record.select(system_indices)
-            props = record(static_state, 0, model_outputs=model_outputs)
-            _add_extra_model_outputs(props, model_outputs, static_state)
-            if tqdm_pbar:
-                with tqdm_pbar.get_lock():
-                    tqdm_pbar.update(static_state.n_systems)
-            return system_indices, props
-
+        run_batch = _StaticBatch(batching=bool(batching), multiple_bins=multiple_bins)
         splitters = [_split_on_oom(replica) for replica in models]
-        results = _multi_device.map_batches(splitters, batch_iterator, run_batch, record)
+        results = _multi_device.map_batches(
+            splitters, batch_iterator, run_batch, record, progress=progress
+        )
         _warn_of_splits(splitters)
         original_indices = [idx for indices, _ in results for idx in indices]
         all_props = [props for _, batch_props in results for props in batch_props]

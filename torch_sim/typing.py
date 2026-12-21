@@ -146,7 +146,7 @@ StateLike = Union[
     list["SimState"],
 ]
 
-# A model, or a sequence of its replicas, one per device
+# A model, or one ``ProcessModel`` replica of it per device
 ModelLike = Union["ModelInterface", Sequence["ModelInterface"]]
 
 

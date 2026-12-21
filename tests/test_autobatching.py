@@ -27,7 +27,6 @@ from torch_sim.autobatching import (
     _n_edges_scalers,
     _pack_bins,
     _split_on_oom,
-    _WorkQueue,
     calculate_memory_scalers,
     estimate_max_memory_scaler,
 )
@@ -335,7 +334,7 @@ def test_fixed_batches_keeps_the_order_of_each_bin(
         list(plan.split(grouped[[0]]))
     with pytest.raises(
         ValueError,
-        match=f"Optimizer group {expected_bins[0][0]} exceeds all device limits",
+        match=f"Optimizer group {expected_bins[0][0]} exceeds the limit",
     ):
         fixed_batches(grouped, lj_model, 1.0)
 
@@ -413,14 +412,14 @@ def test_in_flight_batches(
 
     # groups that fit no batch are reported instead of missing from the result
     state = ts.concatenate_states([si_sim_state] * 3)
-    stuck = _InFlightBatches(state, _Budget([8, 16, 8], (8,), None, "n_atoms"))
+    stuck = _InFlightBatches(state, _Budget([8, 16, 8], 8, None, "n_atoms", 1))
     remaining, retired = swap(stuck, stuck.start(), convergence)
     assert remaining is None
     with pytest.raises(RuntimeError, match=r"2 optimizer group\(s\) fit no batch"):
         stuck.restore_original_order(retired)
 
     # a group over the limit is rejected up front, not when its turn comes mid-run
-    with pytest.raises(ValueError, match="Optimizer group 2 exceeds all device limits"):
+    with pytest.raises(ValueError, match="Optimizer group 2 exceeds the limit"):
         in_flight([si_sim_state, si_sim_state, fe_supercell_sim_state], lj_model, 12)
 
 
@@ -570,8 +569,9 @@ def test_preferred_size_respects_probe_limit_and_oom(
     [
         # fastest at the capacity of 54, padded to 48.6 copies
         (400, 1, 100, [445, 1, 2, 3, 5, 8, 13, 21, 34, 54, 86, 138], [48] * 8 + [16]),
-        # 6 fails, 5 fits: two steps below the failure, padded
-        (10, 2, 6, [6, 1, 2, 3, 5], [2] * 5),
+        # 6 fails, 5 fits: two steps below the failure, padded, in rounds of one
+        # batch per replica
+        (10, 2, 6, [6, 1, 2, 3, 5], [1, 2, 2, 1, 2, 2]),
         (10, 1, math.inf, [12], [10]),  # the whole input fits with room to spare
     ],
 )
@@ -601,7 +601,7 @@ def test_probed_plans_use_batches_as_large_as_fit(
         [bulk("Ar", "fcc", a=5.26, cubic=True)] * n_systems, DEVICE, DTYPE
     )
     replicas = [lj_model] + [copy.deepcopy(lj_model) for _ in range(n_replicas - 1)]
-    plan = ts.Batching(metric="n_atoms").plan(state, replicas)
+    plan, _ = ts.Batching(metric="n_atoms")._plan(state, replicas)
     assert attempts == tried
     assert [len(batch) for batch in plan.batches] == batches
 
@@ -921,7 +921,7 @@ def test_batching_pads_the_probed_limit(
 
     assert probed_n_atoms == [8, 256]
     # 200 copies of the 8-atom system fit, padded down to 80%
-    assert budget.limits == (pytest.approx(0.8 * 200 * 8),)
+    assert budget.limit == pytest.approx(0.8 * 200 * 8)
 
 
 @pytest.mark.parametrize(("identical", "expected"), [(True, [32]), (False, [32, 256])])
@@ -973,7 +973,7 @@ def test_optimize_estimates_the_init_with_the_settings_of_the_autobatcher(
 
     def capture(policy: ts.Batching, state: ts.SimState, models: list) -> Any:
         budget = original(policy, state, models)
-        measured.append(budget.limits[0])
+        measured.append(budget.limit)
         return budget
 
     monkeypatch.setattr(ts.Batching, "_budget", capture)
@@ -1053,7 +1053,7 @@ def test_batching_does_not_pad_below_a_group(
     state = ts.concatenate_states([si_sim_state, si_sim_state])
     policy = ts.Batching(metric="n_atoms", padding=0.9)
 
-    assert policy._budget(state, [lj_model]).limits == (si_sim_state.n_atoms,)
+    assert policy._budget(state, [lj_model]).limit == si_sim_state.n_atoms
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
@@ -1093,11 +1093,10 @@ def test_in_flight_batches_replicas_share_pending_groups(
     """Replicas admit a share each from one queue and track their own batches."""
     state = ar_supercells([3, 1, 1, 1, 2])  # scalers 12, 4, 4, 4, 8: share 16
     batcher = in_flight(state, lj_model, 32, n_devices=2)
-    replica = batcher._replica(DEVICE)
-    assert replica is not None
+    replica = batcher._replica(1)
     # the batch overshoots its share by the group that reaches it
     assert (batcher.current_idx, replica.current_idx) == ([0, 1], [2, 3, 4])
-    assert batcher._replica(DEVICE) is None  # no groups left
+    assert not batcher._pending
     for attr in ("_pending", "_batched", "costs", "_group_offsets", "_lock"):
         assert getattr(replica, attr) is getattr(batcher, attr)
     for attr in ("current_idx", "current_costs", "retired_idx"):
@@ -1137,8 +1136,8 @@ def test_in_flight_zero_edge_groups_and_streams(lj_model: LennardJonesModel) -> 
     state = ar_supercells([1] * 8)
     state.seed(123)
     batcher = in_flight(state, lj_model, 100, n_devices=4, metric="n_edges", cutoff=1)
-    workers = [batcher, *(batcher._replica(DEVICE, left) for left in (3, 2, 1))]
-    assert [worker.current_idx for worker in workers if worker] == [
+    workers = [batcher, *(batcher._replica(left) for left in (3, 2, 1))]
+    assert [worker.current_idx for worker in workers] == [
         [0, 1],
         [2, 3],
         [4, 5],
@@ -1146,8 +1145,7 @@ def test_in_flight_zero_edge_groups_and_streams(lj_model: LennardJonesModel) -> 
     ]
 
     batcher = in_flight(state, lj_model, 8, n_devices=2)
-    replica = batcher._replica(DEVICE)
-    assert replica is not None
+    replica = batcher._replica(1)
     draws = []
     for worker in (batcher, replica):
         first = worker.start()
@@ -1163,8 +1161,7 @@ def test_in_flight_batches_replicas_admit_one_at_a_time(
 ) -> None:
     """Replicas whose batches retire at once admit disjoint groups from their queue."""
     batcher = in_flight(ar_supercells([1] * 8), lj_model, 8, n_devices=2)
-    replica = batcher._replica(DEVICE)
-    assert replica is not None
+    replica = batcher._replica(1)
     assert (batcher.current_idx, replica.current_idx) == ([0, 1], [2, 3])
     # threads that peek the queue together would meet here, between peek and pop
     meet = threading.Barrier(2, timeout=0.1)
@@ -1249,9 +1246,9 @@ def test_batch_cost_inputs(lj_model: LennardJonesModel) -> None:
     state = ar_supercells([1] * 8)
     values = state.n_atoms_per_system
     original = values.clone()
-    policy = ts.Batching(metric=lambda _: values, limit=(12, 20))
+    policy = ts.Batching(metric=lambda _: values, limit=16)
     budget = policy._budget(state, [lj_model, lj_model])
-    assert list(map(len, budget.pack())) == [3, 5]
+    assert list(map(len, budget.pack())) == [4, 4]
     assert torch.equal(values, original)
     with pytest.raises(ValueError, match="1D"):
         replace(policy, metric=lambda _: values[:, None]).plan(state, lj_model)
@@ -1310,22 +1307,6 @@ def test_unseeded_batches_draw_from_the_global_generator(
     # equal systems in different batches don't repeat each other's noise
     first, second = momenta[0].view(2, -1)
     assert not torch.equal(first, second)
-
-
-def test_work_queue_eligibility() -> None:
-    """Large groups can wait without blocking any smaller eligible jobs."""
-    queue = _WorkQueue([8, 4, 8, 2, 4, 8], [8, 2, 4, 4], range(6))
-    assert [queue.pop(limit) for limit in (4, 2, 2, 8, 4, 4, 8, 8)] == [
-        1,
-        3,
-        None,
-        0,
-        4,
-        None,
-        2,
-        5,
-    ]
-    assert not queue
 
 
 @pytest.mark.parametrize("cap", [0.6, 3.0, 32.0])

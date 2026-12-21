@@ -1,14 +1,17 @@
-"""Run independent batches on one thread per model replica.
+"""Run the batches of a runner on replicas of a model, each in a process of its own.
 
-Workers pull work as they finish, so faster devices take more batches. A worker
-failure stops its peers at the next batch or step and propagates to the caller.
+A thread per replica hands its process one job, which asks this process for the next
+batch, or for optimizer groups, as it finishes the last, so faster devices take more.
+A failure stops the other replicas at their next batch or step and propagates to the
+caller.
 """
 
 import contextlib
 import copy
-import heapq
+import functools
 import threading
-from collections.abc import Callable, Iterable, Sequence
+import warnings
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
@@ -18,30 +21,15 @@ from torch.utils._pytree import tree_map  # noqa: PLC2701
 from torch_sim.autobatching import (
     _FixedBatches,
     _InFlightBatches,
-    _reserve,
-    _systems_of_groups,
-    _WorkQueue,
+    _RemoteBatches,
+    _split_on_oom,
+    _SplitOnOOM,
 )
 from torch_sim.models.interface import ModelInterface
-from torch_sim.neighbors import torchsim_nl
+from torch_sim.models.process import ProcessModel, _modes, _Stopped, ask, check_stop
 from torch_sim.recording._writer import _Recorder
-from torch_sim.state import SimState, _copies
+from torch_sim.state import SimState
 from torch_sim.typing import ModelLike
-
-
-class _Stopped(Exception):  # noqa: N818
-    """Raised in a worker whose run was stopped by a failure on another device."""
-
-
-_worker = threading.local()
-_pool_lock = threading.Lock()  # torch.compiler.set_stance affects the entire process
-
-
-def check_stop() -> None:
-    """Stop a worker once another worker has failed (a no-op outside workers)."""
-    stop: threading.Event | None = getattr(_worker, "stop", None)
-    if stop is not None and stop.is_set():
-        raise _Stopped
 
 
 def _normalized_device(device: torch.device | str) -> torch.device:
@@ -60,76 +48,48 @@ def as_replicas(model: ModelLike) -> list[ModelInterface]:
     """Validate replicas before running a probe or opening trajectory files."""
     if not isinstance(model, Sequence):
         return [model]  # as it is, so that a wrapper needn't be a ModelInterface
-    if not model:
-        raise TypeError("model must be a model or a non-empty sequence of models")
     models = list(model)
-    if not all(isinstance(replica, ModelInterface) for replica in models):
-        raise TypeError("Every model replica must be a ModelInterface")
-    if len(models) == 1:
-        return models
-    for attr in (
-        "dtype",
-        "compute_forces",
-        "compute_stress",
-        "memory_scales_with",
-        "requires_fixed_batch",
-    ):
-        if len({getattr(replica, attr) for replica in models}) > 1:
-            raise ValueError(f"Model replicas must share their {attr}")
-    if len({type(replica) for replica in models}) > 1:
-        raise ValueError(f"Model replicas must all be {type(models[0]).__name__}")
-    if torch._C._len_torch_function_stack() > 0:  # noqa: SLF001
-        raise RuntimeError(
-            "Several devices run in worker threads, which don't inherit the active "
-            "torch function modes (e.g. torch.set_default_device)"
+    if not models:
+        raise TypeError("model must be a model or a non-empty sequence of models")
+    if len(models) > 1 and not all(isinstance(rep, ProcessModel) for rep in models):
+        raise TypeError(
+            "Several replicas must each be a ProcessModel, which runs its model in a "
+            "process of its own"
         )
-    _check_devices(models)
-    return models
-
-
-def _check_devices(models: list[ModelInterface]) -> None:
-    """Raise unless each replica holds its weights on an accelerator of its own."""
     if len({id(replica) for replica in models}) < len(models):
         raise ValueError("Each device needs its own model object")
+    for attr in ("dtype", "compute_forces", "compute_stress", "memory_scales_with"):
+        if len({getattr(replica, attr) for replica in models}) > 1:
+            raise ValueError(f"Model replicas must share their {attr}")
     devices = [_normalized_device(replica.device) for replica in models]
     accelerators = [device for device in devices if device.type != "cpu"]
     if len(set(accelerators)) < len(accelerators):
         raise ValueError(
             f"An accelerator can run one replica only, got devices {devices}: each "
-            "worker fills its device's memory with a batch"
+            "replica fills its device's memory with a batch"
         )
-    if devices[0].type == "mps":
-        raise ValueError(
-            "An MPS replica can't come first: every worker reads the state held on the "
-            "first device, and PyTorch aborts when several threads use MPS"
-        )
-    for replica, device in zip(models, devices, strict=True):
-        tensors = [*replica.parameters(), *replica.buffers()]
-        if any(_normalized_device(tensor.device) != device for tensor in tensors):
-            raise ValueError(
-                f"A {type(replica).__name__} replica on {device} holds weights on "
-                "another device: replicas must not share an underlying module, as "
-                "module.to(device) moves it in place"
-            )
+    return models
 
 
 def on_host[T: SimState](state: T, models: Sequence[ModelInterface]) -> T:
-    """Where several devices slice batches and settings from: a CPU copy of ``state``.
+    """Where batches and settings are sliced from.
 
-    Copying a slice of the input to a device would otherwise wait for all the work
-    queued on the device that holds the input. One model uses ``state`` as it is.
+    That is a CPU copy of ``state`` for replicas in processes of their own, which move
+    them to their devices, else ``state`` itself.
     """
-    return state if len(models) == 1 else state.to(torch.device("cpu"))
+    if isinstance(models[0], ProcessModel):
+        return state.to(torch.device("cpu"))
+    return state
 
 
 def seeded[T: SimState](state: T, models: Sequence[ModelInterface]) -> T:
-    """``state``, with a random stream per system if several devices run it.
+    """``state``, with a random stream per system for replicas in processes of their own.
 
-    After ``torch.manual_seed`` all GPUs hold the same generator state, so unseeded
-    batches of equal shape would draw the same noise on each of them. The caller's
-    state stays unseeded, and so does the one the run returns.
+    Their processes draw from generators of their own, which the caller's
+    ``torch.manual_seed`` doesn't reach. The caller's state stays unseeded, and so does
+    the one the run returns.
     """
-    if len(models) == 1 or state._rng_streams is not None:  # noqa: SLF001
+    if not isinstance(models[0], ProcessModel) or state._rng_streams is not None:  # noqa: SLF001
         return state
     state = copy.copy(state)
     state.seed()
@@ -146,131 +106,64 @@ def to_device(value: Any, device: torch.device) -> Any:
     return tree_map(move, value)
 
 
-def _on_device(device: torch.device) -> contextlib.AbstractContextManager:
-    """Make ``device`` the current device of the calling thread, if it is a GPU."""
-    return (
-        torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
-    )
-
-
-def _in_stream(stream: torch.cuda.Stream | None) -> contextlib.AbstractContextManager:
-    """Select a CUDA stream. torch.cuda.stream(None) raises on machines with MPS."""
-    return contextlib.nullcontext() if stream is None else torch.cuda.stream(stream)
-
-
-def _warm_up(model: ModelInterface, device: torch.device, batch: SimState) -> None:
-    """Compile and load what a worker runs, while no other thread does.
-
-    Recorded quantities such as a radial distribution function use the default neighbor
-    list even if the model doesn't, so it runs here too, with and without periodicity.
-    """
-    # Give torch.compile up to two shapes, keeping coupled groups intact. Slice
-    # private samples so warm-up cannot change a worker's state or random streams.
-    with _on_device(device):
-        for n_groups in range(1, min(2, batch.n_groups) + 1):
-            sample = (
-                batch[:n_groups]
-                if batch.n_groups == batch.n_systems
-                else batch[batch.group_idx < n_groups]
-            )
-            model(to_device(sample, device))
-        if device.type == "mps":  # unsupported by Warp
-            return
-        positions = torch.eye(2, 3, device=device, dtype=model.dtype)
-        cell = 5 * torch.eye(3, device=device, dtype=model.dtype).unsqueeze(0)
-        system_idx = torch.zeros(2, device=device, dtype=torch.long)
-        for periodic in (True, False):
-            pbc = torch.full((1, 3), periodic, device=device)
-            torchsim_nl(positions, cell, pbc, 2, system_idx)
-
-
-def run_workers[R](
+def _run_jobs(
     models: Sequence[ModelInterface],
-    work: Callable[[ModelInterface, Any], R],
-    batches: Sequence[SimState],
+    job: Callable[..., Any],
+    args: Sequence[tuple],
+    answers: Sequence[Mapping[str, Callable[..., Any]]],
     record: _Recorder | None,
-    *,
-    primary: torch.device | None = None,
-) -> list[R]:
-    """Run work in replica order, propagating the first failure after all threads exit.
+) -> list[Any]:
+    """Run ``job(model, record, *args)`` in every replica's process at once.
 
-    Compile serially because Warp cannot load kernels concurrently. A custom recorded
-    quantity using other Warp kernels must warm them on each device before the run.
-    Dynamo compilation on one thread can disrupt Python code on another. Keep the
-    process-wide compiler stance scoped to a single pool and run new shapes eagerly.
+    A thread per replica answers its job's requests. Each process opens the files of
+    its systems itself, and the samples it keeps, the count of its split calls and its
+    warnings join this process's. The first failure stops the other jobs and is raised
+    once all have ended, with later failures as its notes.
     """
-    # resolved here, as the current GPU that "cuda" stands for is thread-local
-    devices = [_normalized_device(model.device) for model in models]
-    # Workers read the primary state and operate on their own GPU. Both streams
-    # must match the caller's so that input, warm-up and result copies are ordered.
-    primary = primary or devices[0]
-    streams = {
-        device: torch.cuda.current_stream(device)
-        for device in [*devices, primary]
-        if device.type == "cuda"
-    }
+    detached = None if record is None else record._detached()  # noqa: SLF001
     stop = threading.Event()
     errors: list[BaseException] = []  # in the order they were raised
-    grad_enabled = torch.is_grad_enabled()
-    inference_mode = torch.is_inference_mode_enabled()
-    autocast_modes = {
-        device_type: (
-            torch.is_autocast_enabled(device_type),
-            torch.get_autocast_dtype(device_type),
-        )
-        for device_type in {device.type for device in devices}
-    }
+    warned: list[tuple[type[Warning], str]] = []
 
-    if record is not None:
-        record.select([])
-
-    def run(model: ModelInterface, device: torch.device) -> R:
-        _worker.stop = stop
-        enabled, dtype = autocast_modes[device.type]
+    def run(
+        model: ModelInterface,
+        args: tuple,
+        answers: Mapping[str, Callable[..., Any]],
+        modes: tuple,
+    ) -> Any:
+        process = model._model if isinstance(model, _SplitOnOOM) else model  # noqa: SLF001
+        if not isinstance(process, ProcessModel):  # narrows the type for the call below
+            raise TypeError(f"{type(process).__name__} runs in this process")
         try:
-            with (
-                _in_stream(streams.get(primary)),
-                _in_stream(streams.get(device)),
-                _on_device(device),
-                torch.inference_mode(inference_mode),
-                torch.set_grad_enabled(grad_enabled),
-                torch.autocast(device.type, dtype=dtype, enabled=enabled),
-                contextlib.nullcontext() if record is None else record.worker() as own,
-            ):
-                return work(model, own)
+            value, samples, n_failed, caught = process.run_job(
+                _in_process, (job, detached, *args), answers, stop, modes
+            )
         except _Stopped:
             raise
         except BaseException as error:
             errors.append(error)
             stop.set()
             raise
-        finally:
-            _worker.stop = None
+        if record is not None:
+            record.samples.update(samples)  # of systems that no other replica ran
+        if isinstance(model, _SplitOnOOM):
+            model.n_failed += n_failed
+        warned.extend(caught)
+        return value
 
-    if not _pool_lock.acquire(blocking=False):
-        raise RuntimeError(
-            "Multi-device runs cannot overlap or nest because PyTorch's compiler "
-            "stance is process-wide"
-        )
-    try:
-        for idx, (model, device) in enumerate(zip(models, devices, strict=True)):
-            _warm_up(model, device, batches[0 if len(batches) == 1 else idx])
-        with (
-            torch.compiler.set_stance("eager_on_recompile"),
-            ThreadPoolExecutor(
-                len(models), thread_name_prefix="torch_sim_device"
-            ) as pool,
-        ):
-            try:
-                futures = [
-                    pool.submit(run, model, device)
-                    for model, device in zip(models, devices, strict=True)
-                ]
-                wait(futures)
-            finally:
-                stop.set()  # also stop workers if the caller was interrupted
-    finally:
-        _pool_lock.release()
+    # threads don't inherit the caller's grad, inference and autocast modes
+    modes = [_modes(torch.device(model.device)) for model in models]
+    with ThreadPoolExecutor(len(models), thread_name_prefix="torch_sim_device") as pool:
+        try:
+            futures = [
+                pool.submit(run, *item)
+                for item in zip(models, args, answers, modes, strict=True)
+            ]
+            wait(futures)
+        finally:
+            stop.set()  # also stop the jobs if the caller was interrupted
+    for category, message in dict.fromkeys(warned):  # once, whichever replicas warned
+        warnings.warn(message, category, stacklevel=4)  # the caller of the runner
     if errors:
         for other in errors[1:]:
             errors[0].add_note(f"Another device also failed: {other!r}")
@@ -278,97 +171,102 @@ def run_workers[R](
     return [future.result() for future in futures]
 
 
-def _warm_up_sample(
-    batcher: _FixedBatches | _InFlightBatches, limit: float
-) -> tuple[SimState, float]:
-    """The run's cheapest group, twice if that fits, and the cost of warming up on it.
+def _in_process(
+    model: ModelInterface, job: Callable[..., Any], record: _Recorder | None, *args: Any
+) -> tuple[Any, dict, int, list[tuple[type[Warning], str]]]:
+    """Run a job in a replica's process, splitting calls that run out of memory.
 
-    Warm-up runs one group, then two, so a compiler sees two shapes.
+    Returns:
+        The job's result, the samples it kept, the number of calls it split and its
+        warnings, which the caller's filters decide on.
     """
-    costs = batcher.costs
-    group = costs.index(min(costs))
-    systems = _systems_of_groups([group], batcher._group_offsets)  # noqa: SLF001
-    sample = batcher._batched[systems]  # noqa: SLF001
-    if 2 * costs[group] > limit:
-        return sample, costs[group]
-    return _copies(sample, 2), 3 * costs[group]
+    split = _split_on_oom(model)
+    with (
+        warnings.catch_warnings(record=True) as caught,
+        # the recorder's files close with its stack
+        contextlib.nullcontext() if record is None else record._stack,  # noqa: SLF001
+    ):
+        warnings.simplefilter("always")
+        value = job(split, record, *args)
+    samples = {} if record is None else record.samples
+    n_failed = split.n_failed if isinstance(split, _SplitOnOOM) else 0
+    warned = [(warning.category, str(warning.message)) for warning in caught]
+    return value, samples, n_failed, warned
 
 
-def _n_replicas(
-    bin_costs: Sequence[float], forwards: int, warm_up: float, most: int
-) -> int:
-    """How many replicas finish soonest, as each warms up in turn before working.
+def _serve_batches[R](
+    model: ModelInterface,
+    record: _Recorder | None,
+    run_batch: Callable[[ModelInterface, SimState, list[int], Any], R],
+) -> None:
+    """Run the batches the caller hands out, in a replica's process.
 
-    One replica runs without a warm-up. Each bin goes to the least loaded replica.
+    Each result goes back with the request for the next batch.
     """
-
-    def finish(n: int) -> float:
-        loads = [0.0] * n
-        for cost in sorted(bin_costs, reverse=True):
-            heapq.heapreplace(loads, loads[0] + cost)
-        return max(loads) * forwards + (n * warm_up if n > 1 else 0)
-
-    return min(range(1, most + 1), key=finish)
+    device = _normalized_device(model.device)
+    done = None
+    while (batch := ask("next", done)) is not None:
+        check_stop()  # a batch may hold no step to stop at
+        index, state, indices = batch
+        done = index, indices, run_batch(model, state.to(device), indices, record)
 
 
 def map_batches[R](
     models: Sequence[ModelInterface],
-    batcher: _FixedBatches | Iterable[tuple[SimState, list[int]]],
+    batcher: _FixedBatches | Sequence[tuple[SimState, list[int]]],
     run_batch: Callable[[ModelInterface, SimState, list[int], Any], R],
     record: _Recorder | None,
     *,
-    forwards: int = 1,
+    progress: Callable[[int], None] | None = None,
 ) -> list[R]:
-    """Run each bin once, returning results in bin order on the primary device.
+    """Run each batch once, returning results in batch order on the first device.
 
-    ``forwards`` is the number of model calls per bin. Replicas that would spend
-    longer warming up than they save stay idle, keeping those with the largest
-    limits, which every bin fits.
+    ``progress`` counts the systems of each finished batch.
     """
-    if len(models) == 1:
-        return [
-            run_batch(models[0], state, indices, record) for state, indices in batcher
-        ]
-    if not isinstance(batcher, _FixedBatches):
-        raise TypeError("Several devices need a batch plan")
-
+    if not isinstance(models[0], ProcessModel):
+        results = []
+        for state, indices in batcher:
+            results.append(run_batch(models[0], state, indices, record))
+            if progress:
+                progress(len(indices))
+        return results
     primary = _normalized_device(models[0].device)
-    costs, limits = batcher.batch_costs, batcher.limits
-    first = _reserve(costs, limits)
-    sample, warm_up = _warm_up_sample(batcher, min(limits[idx] for idx in first))
-    n_replicas = _n_replicas(costs, forwards, warm_up, len(first))
-    kept = sorted(first, key=lambda idx: (-limits[idx], idx))[:n_replicas]
-    first = {idx: start for idx, start in first.items() if idx in kept}
-    active = [models[idx] for idx in first]
-    assignments = {
-        id(models[idx]): (start, batcher.limits[idx]) for idx, start in first.items()
-    }
-    reserved = set(first.values())
-    pending = _WorkQueue(
-        costs, batcher.limits, (idx for idx in range(len(costs)) if idx not in reserved)
-    )
-    results: dict[int, R] = {}
+    pending = enumerate(batcher)  # slices each batch as it is handed out
     lock = threading.Lock()
+    stored: dict[int, R] = {}
 
-    def work(model: ModelInterface, record: _Recorder | None) -> None:
-        device = _normalized_device(model.device)
-        index, limit = assignments[id(model)]
-        while index is not None:
-            check_stop()
-            state, indices = batcher._batch_at(index)  # noqa: SLF001
-            if state.device != device:
-                state = state.to(device)
-            result = run_batch(model, state, indices, record)
-            results[index] = result if device == primary else to_device(result, primary)
-            with lock:
-                index = pending.pop(limit)
+    def next_batch(
+        done: tuple[int, list[int], R] | None,
+    ) -> tuple[int, SimState, list[int]] | None:
+        if done is not None:
+            index, indices, result = done
+            stored[index] = to_device(result, primary)
+            if progress:
+                progress(len(indices))
+        with lock:
+            item = next(pending, None)
+        return None if item is None else (item[0], *item[1])
 
-    if len(active) == 1:
-        with _on_device(_normalized_device(active[0].device)):
-            work(active[0], record)
-    else:
-        run_workers(active, work, [sample], record, primary=primary)
-    return [results[index] for index in range(len(batcher.batches))]
+    args, answers = [(run_batch,)] * len(models), [{"next": next_batch}] * len(models)
+    _run_jobs(models, _serve_batches, args, answers, record)
+    return [stored[index] for index in range(len(stored))]
+
+
+def _serve_in_flight[T: SimState](
+    model: ModelInterface,
+    record: _Recorder | None,
+    run: Callable[..., tuple[list[T], torch.Tensor | int]],
+    batches: _RemoteBatches[T],
+    progress: Callable[[int], None] | None,
+) -> tuple[list[T], int, list[int]]:
+    """Run an optimizer batch in a replica's process, returning its retired groups.
+
+    Groups join it from the caller's pending ones.
+    """
+    batches._device = device = _normalized_device(model.device)  # noqa: SLF001
+    batches._first_batch = batches._first_batch.to(device)  # noqa: SLF001
+    states, n_unconverged = run(batches, model, record, progress=progress)
+    return states, int(n_unconverged), batches.retired_idx
 
 
 def run_in_flight[T: SimState](
@@ -376,43 +274,27 @@ def run_in_flight[T: SimState](
     batches: _InFlightBatches[T],
     record: _Recorder | None,
     run: Callable[..., tuple[list[T], torch.Tensor | int]],
+    progress: Callable[[int], None] | None,
 ) -> tuple[list[T], int]:
-    """Share one queue and restore retired groups in the original input order."""
-    primary = _normalized_device(models[0].device)
-    active = [models[idx] for idx in batches.workers]
-    if active[0] is not models[0]:
-        batches._device = active[0].device  # noqa: SLF001
-        batches._first_batch = batches._first_batch.to(active[0].device)  # noqa: SLF001
-    batchers = {id(active[0]): batches}
+    """Optimize on each replica, which takes pending groups as its own retire.
 
-    def work(model: ModelInterface, record: _Recorder[T] | None) -> tuple[list[T], int]:
-        states, n_unconverged = run(batchers[id(model)], model, record)
-        return states, int(n_unconverged)
-
-    try:
-        for idx, replica in enumerate(active[1:], start=1):
-            batcher = batches._replica(replica.device, len(active) - idx)  # noqa: SLF001
-            if batcher is None:
-                raise RuntimeError("No groups reserved for a device")
-            batchers[id(replica)] = batcher
-        if len(active) == 1:
-            with _on_device(_normalized_device(active[0].device)):
-                results = [work(active[0], record)]
-        else:
-            # the budget sets the limit of each device, or the one they share
-            limits = batches._limits or (batches.limit,)  # noqa: SLF001
-            sample, _ = _warm_up_sample(batches, min(limits))
-            results = run_workers(active, work, [sample], record, primary=primary)
-    finally:
-        batches._lock = contextlib.nullcontext()  # noqa: SLF001 (locks don't pickle)
-
-    states: list[T] = []
-    for model, (retired, _) in zip(active, results, strict=True):
-        if model is not active[0]:
-            batches.retired_idx.extend(batchers[id(model)].retired_idx)
-        states.extend(
-            retired
-            if _normalized_device(model.device) == primary
-            else to_device(retired, primary)
-        )
-    return batches.restore_original_order(states), sum(count for _, count in results)
+    Returns:
+        The retired groups in the input order and the number that didn't converge.
+    """
+    if not isinstance(models[0], ProcessModel):
+        states, n_unconverged = run(batches, models[0], record, progress=progress)
+        return batches.restore_original_order(states), int(n_unconverged)
+    batchers = [
+        batches,
+        *(batches._replica(n_left) for n_left in range(batches.n_devices - 1, 0, -1)),  # noqa: SLF001
+    ]
+    shared = {"progress": progress} if progress else {}
+    remote_progress = functools.partial(ask, "progress") if progress else None
+    args = [(run, _RemoteBatches(batcher), remote_progress) for batcher in batchers]
+    answers = [{"admit": batcher._admit_for, **shared} for batcher in batchers]  # noqa: SLF001
+    results = _run_jobs(models[: len(batchers)], _serve_in_flight, args, answers, record)
+    batches.retired_idx = [idx for _, _, retired in results for idx in retired]
+    states = [state for retired, _, _ in results for state in retired]
+    states = to_device(states, _normalized_device(models[0].device))
+    n_unconverged = sum(count for _, count, _ in results)
+    return batches.restore_original_order(states), n_unconverged

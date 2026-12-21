@@ -145,7 +145,7 @@ assert relaxed.n_systems == state.n_systems
 """
 ## Datasets larger than memory
 
-The runners take a loaded state or a list of structures. To work through a dataset that does not fit in memory, load it in chunks and pass each chunk to the runner with the same `ts.Batching` object. That object keeps its memory probe and measures again only for a chunk with more atoms than it has probed. A call finishes its last groups without taking new ones from the next chunk, and several replicas warm up again on every call, so make a chunk tens of batches large. Structures that only exist once earlier ones have finished have to wait for the next call.
+The runners take a loaded state or a list of structures. To work through a dataset that does not fit in memory, load it in chunks and pass each chunk to the runner with the same `ts.Batching` object. That object keeps its memory probe and measures again only for a chunk with more atoms than it has probed. A call finishes its last groups without taking new ones from the next chunk, so make a chunk tens of batches large. Structures that only exist once earlier ones have finished have to wait for the next call.
 """
 
 # %%
@@ -184,21 +184,26 @@ print(f"Cell volumes: {volumes.tolist()}")
 """
 ## Multiple Devices
 
-Create independent weights for each replica. `MaceModel` moves its module in place, so copy the CPU weights for each additional GPU. Without CUDA, two CPU replicas exercise the same scheduling code. Results return in input order on the first device.
+Give each device a `ProcessModel`, which builds its model in a process of its own, so that the GPUs don't take turns holding one interpreter's GIL. Its argument builds the model there and must pickle, here a `functools.partial` of `MaceModel` with the CPU weights. Replicas take whole batches from a shared queue as they finish, and optimizer groups as their own converge, so faster devices take more of the work. One limit applies to every replica. Without CUDA, two CPU replicas exercise the same scheduling code. Results return in input order on the first device.
 
-Use a tuple such as `ts.Batching(max_atoms=(512, 1024))` to specify different limits in replica order. Workers only claim batches that fit. The limit is a ceiling, and the planner can choose smaller batches to distribute work. Each replica warms up on the cheapest group before the run, one at a time, so `static` and short `integrate` runs leave replicas idle when warming them up would take longer than the work they save.
+Processes are spawned, which imports the calling script, so in a script create the replicas under `if __name__ == "__main__":`. What runs in them has to pickle as well: pass module-level functions or classes as custom integrators, convergence functions or quantities, not lambdas.
 
-By default, stochastic integrators draw each batch's noise from PyTorch's global generator. Call `state.seed(42)` before partitioning to keep independent random streams through regrouping and restarts. Each system then draws the same numbers in any batch and on any device. Identical noise does not guarantee identical model outputs or trajectories.
+By default, stochastic integrators draw each batch's noise from PyTorch's global generator. Call `state.seed(42)` before partitioning to keep independent random streams through regrouping and restarts. Each system then draws the same numbers in any batch and on any device. Identical noise does not guarantee identical model outputs or trajectories. Replicas in processes of their own seed a copy of an unseeded state from the global generator.
 """
 
 
 # %%
+import functools
+
+from torch_sim.models.process import ProcessModel
+
 devices = [torch.device("cuda", idx) for idx in range(torch.cuda.device_count())]
 if not devices:
     devices = [torch.device("cpu")] * 2
-replicas = [mace_model]
-for extra_device in devices[1 : state.n_systems]:
-    replicas.append(MaceModel(model=copy.deepcopy(mace), device=extra_device))
+replicas = [
+    ProcessModel(functools.partial(MaceModel, model=mace, device=replica_device))
+    for replica_device in devices[: state.n_systems]
+]
 
 md_state = ts.integrate(
     state,
@@ -221,5 +226,9 @@ print(f"Relaxed {relaxed_state.n_systems} systems with {len(replicas)} replicas"
 
 # %% [markdown]
 """
-A recording passed as `trajectory` uses one file per system. Quantities declared `stateful` and `stop_when` need one fixed batch on a single model. Custom callbacks must be safe to run concurrently. Run one multi-device pool at a time per process because PyTorch's compiler settings are process-wide.
+A recording passed as `trajectory` uses one file per system, which each replica's process writes. Quantities declared `stateful` and `stop_when` need one fixed batch on a single model. A replica's process lives until `close()` or the end of the script.
 """
+
+# %%
+for replica in replicas:
+    replica.close()

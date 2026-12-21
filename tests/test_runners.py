@@ -1599,7 +1599,7 @@ def test_failed_runs_close_trajectory_files(
                 ts.static,
                 batching=ts.Batching(max_atoms=1),
             ),
-            "exceeds all device limits",
+            "exceeds the limit",
             True,
         ),
         "static_write": (ts.static, "out of memory", False),
