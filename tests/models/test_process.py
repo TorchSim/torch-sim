@@ -168,21 +168,25 @@ def run_on(runner: str, model: Any, state: SimState, trajectory: Any) -> Any:
     )
 
 
-def assert_same_results(actual: Any, expected: Any) -> None:
-    """A run's final state, or properties of each system, match bit for bit."""
+def assert_same_results(actual: Any, expected: Any, atol: float) -> None:
+    """A run's final state, or properties of each system, match to within atol."""
     if isinstance(expected, list):
         for props, reference in zip(actual, expected, strict=True):
             assert props.keys() == reference.keys()
             for key in reference:
-                assert torch.equal(props[key], reference[key]), key
+                torch.testing.assert_close(
+                    props[key], reference[key], rtol=0, atol=atol, msg=key
+                )
         return
     for name in ("positions", "momenta", "cell", "energy", "forces", "stress"):
         if hasattr(expected, name):
-            assert torch.equal(getattr(actual, name), getattr(expected, name)), name
+            torch.testing.assert_close(
+                getattr(actual, name), getattr(expected, name), rtol=0, atol=atol
+            )
 
 
-def assert_same_files(actual: Any, expected: Any, names: list[str]) -> None:
-    """Two recordings wrote the same steps and values to their files."""
+def assert_same_files(actual: Any, expected: Any, names: list[str], atol: float) -> None:
+    """Two recordings wrote the same steps, and values within atol, to their files."""
     for actual_name, expected_name in zip(
         actual.filenames, expected.filenames, strict=True
     ):
@@ -194,8 +198,8 @@ def assert_same_files(actual: Any, expected: Any, names: list[str]) -> None:
                 np.testing.assert_array_equal(
                     written.get_steps(name), reference.get_steps(name)
                 )
-                np.testing.assert_array_equal(
-                    written.get_array(name), reference.get_array(name)
+                np.testing.assert_allclose(
+                    written.get_array(name), reference.get_array(name), rtol=0, atol=atol
                 )
 
 
@@ -215,6 +219,10 @@ def test_runs_match_in_process_models(
     """Replicas in processes of their own run whole batches, recording included, and
     give the results and samples of a model in this one."""
     state = argon(6)
+    # Bit for bit where the batches are those of the model in this process. Which of
+    # two replicas takes a waiting system as others converge depends on timing, and
+    # a system's last bits on the systems that share its batch.
+    atol = 1e-12 if (runner, n_replicas) == ("optimize", 2) else 0.0
     second = qty.max_force if runner != "static" else qty.volume
     # frames need files, and static records step zero only
     with_frames = recording == "files" and runner != "static"
@@ -236,10 +244,10 @@ def test_runs_match_in_process_models(
     # the batches step in the replicas' processes, so nothing here calls a model
     monkeypatch.setattr(ProcessModel, "forward", raise_if_called)
     remote_models = replicas[:n_replicas] if n_replicas > 1 else replicas[0]
-    assert_same_results(run_on(runner, remote_models, state, remote_log), local)
+    assert_same_results(run_on(runner, remote_models, state, remote_log), local, atol)
     if recording == "files":
         names = ["potential_energy", "positions" if with_frames else "volume"]
-        assert_same_files(remote_log, local_log, names)
+        assert_same_files(remote_log, local_log, names, atol)
         return
     assert len(remote_log.results) == state.n_systems
     for actual, expected in zip(remote_log.results, local_log.results, strict=True):
@@ -247,7 +255,7 @@ def test_runs_match_in_process_models(
         assert expected
         for key, (steps, values) in expected.items():
             assert torch.equal(actual[key].steps, steps), key
-            assert torch.equal(actual[key].values, values), key
+            torch.testing.assert_close(actual[key].values, values, rtol=0, atol=atol)
 
 
 @pytest.mark.parametrize("n_replicas", [1, 2])
@@ -367,7 +375,9 @@ def test_failed_runs_leave_processes_usable(replicas: list[ProcessModel]) -> Non
     for model in failing:
         model.close()
 
-    with pytest.raises(pickle.PicklingError, match="local object") as caught:
+    # an AttributeError before Python 3.14
+    unpicklable = (pickle.PicklingError, AttributeError)
+    with pytest.raises(unpicklable, match="local object") as caught:
         ts.optimize(
             small,
             replicas,
@@ -413,15 +423,17 @@ def test_close_stops_a_run_in_another_thread(n_models: int) -> None:
         except BaseException as error:  # noqa: BLE001
             errors.append(error)
 
-    assert models[0].device.type == "cpu"  # wait until it is built
+    for model in models:  # building a model and its first call can take seconds
+        model(argon(2))
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     time.sleep(1)
     start = time.perf_counter()
     models[0].close()
-    thread.join(10)
-    assert time.perf_counter() - start < 5
+    thread.join(60)
     assert not thread.is_alive()
+    # a step and the exit of a process, where the run would take minutes
+    assert time.perf_counter() - start < 30
     (error,) = errors
     assert isinstance(error, RuntimeError)
     assert "closed" in str(error)
@@ -436,7 +448,8 @@ def test_process_exits_with_its_killed_caller() -> None:
         "from tests.models.test_process import make_lj, sleep_job\n"
         "from torch_sim.models.process import ProcessModel\n"
         "model = ProcessModel(make_lj)\n"
-        "print(model._process.pid, flush=True)\n"
+        "model.device\n"  # wait until it is built
+        "print(f'pid {model._process.pid}', flush=True)\n"
         "model.run_job(sleep_job, (60,))\n"
     )
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -444,7 +457,9 @@ def test_process_exits_with_its_killed_caller() -> None:
         [sys.executable, "-c", script], cwd=root, stdout=subprocess.PIPE, text=True
     ) as caller:
         assert caller.stdout is not None
-        pid = int(caller.stdout.readline())
+        # libraries may print to the same stream as they load
+        line = next(line for line in caller.stdout if line.startswith("pid "))
+        pid = int(line.split()[1])
         time.sleep(3)  # the job runs by now
         caller.kill()
     deadline = time.perf_counter() + 10

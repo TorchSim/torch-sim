@@ -193,6 +193,8 @@ filterwarnings = [
     # raised inside torch.compile on torch 2.13+ (nequip), not by the model code
     'ignore:`isinstance\(treespec, LeafSpec\)` is deprecated:FutureWarning',
     "ignore:The .grad attribute of a Tensor that is not a leaf Tensor:UserWarning",
+    # multiprocessing on Python 3.12, when the garbage collector frees a lock (gh-109629)
+    "ignore:ResourceTracker called reentrantly:UserWarning",
 ]
 testpaths = ["tests", "torch_sim"]
 markers = [
