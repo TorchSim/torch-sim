@@ -66,6 +66,7 @@ def test_calculate_elastic_tensor_of_a_batch(lj_model: LennardJonesModel) -> Non
     states = [ts.initialize_state(atoms, DEVICE, torch.float64) for atoms, _ in cases]
     bravais_types = [bravais_type for _, bravais_type in cases]
     batch = ts.concatenate_states(states)
+    batch.seed(0)  # the deformed copies of a system don't share its random stream
     elastic_64 = calculate_elastic_tensor(batch, lj_model, bravais_type=bravais_types)
     assert elastic_64.shape == (3, 6, 6)
     for system_idx, (state, bravais_type) in enumerate(

@@ -114,8 +114,9 @@ from torch_sim.units import MetalUnits
 
 kT = 1000 * MetalUnits.temperature
 
+# Seed the state: the MD noise and the swap moves both draw from it
+state.seed(42)
 # Initialize NVT Langevin dynamics state
-state.rng = 42
 md_state = ts.nvt_langevin_init(state=state, model=mace_model, kT=kT)
 
 # Create hybrid state from MD state
@@ -136,17 +137,11 @@ This creates a simulation that can both:
 """
 
 # %%
-# Create a persistent PRNG for reproducibility across the whole run
-rng = torch.Generator(device=mace_model.device)
-rng.manual_seed(42)
-
 unswapped = torch.arange(hybrid_state.n_atoms, device=hybrid_state.device)
 n_accepted = 0
 for step in range(100):
     if step % 10 == 0:  # Attempt swap Monte Carlo move
-        hybrid_state = ts.swap_mc_step(
-            state=hybrid_state, model=mace_model, kT=kT, rng=rng
-        )
+        hybrid_state = ts.swap_mc_step(state=hybrid_state, model=mace_model, kT=kT)
         if (hybrid_state.last_permutation != unswapped).any():
             n_accepted += 1
     else:  # Perform MD step

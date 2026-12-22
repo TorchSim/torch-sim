@@ -33,7 +33,7 @@ def _langevin_units(
 
 
 def _sampling_state(system: SimState, model: ModelInterface) -> SimState:
-    """Copy the coordinates, RNG and any MD momenta, dropping optimizer history."""
+    """Copy the coordinates, random streams and MD momenta, dropping optimizer history."""
     cls = SimState if isinstance(system, OptimState) else type(system)
     state = cls.from_state(system).to(
         torch.empty(0, device=model.device).device, model.dtype

@@ -14,11 +14,11 @@ from torch_sim.integrators import MDState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.monte_carlo import (
     SwapMCState,
+    _pick,
     generate_swaps,
     metropolis_criterion,
     swap_mc_init,
     swap_mc_step,
-    swaps_to_permutation,
 )
 
 
@@ -53,22 +53,56 @@ def ragged_state() -> ts.SimState:
     return ts.io.structures_to_state([s1, s2], device=DEVICE, dtype=torch.float64)
 
 
+def seed_state(state: ts.SimState, *, seeded: bool) -> None:
+    """Seed the state's streams, or torch's global generator for an unseeded state."""
+    if seeded:
+        state.seed(42)
+    else:
+        torch.manual_seed(42)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_pick_is_uniform_over_the_mask(dtype: torch.dtype) -> None:
+    """Each True entry of a row is equally likely, also at the ends of [0, 1)."""
+    row = torch.tensor([False, True, True, False, False, True, True, False])
+    n_rows = 60_000
+    generator = torch.Generator().manual_seed(0)
+    uniform = torch.rand(n_rows, dtype=dtype, generator=generator)
+    picks = _pick(row.expand(n_rows, -1), uniform)
+    assert picks.shape == (n_rows, 1)
+    counts = picks.flatten().bincount(minlength=len(row))
+    assert not counts[~row].any()
+    # binomial with p = 1/4: standard deviation 106, so 5 sigma
+    assert (counts[row] - n_rows / 4).abs().max() < 530
+    # the ends of [0, 1) pick the first and the last entry of masks of any length
+    below_one = torch.nextafter(torch.ones(1, dtype=dtype), torch.zeros(1, dtype=dtype))
+    for n_true in (1, 2, 3, 5, 7, 1000, 4096, 100_003):
+        mask = torch.ones(2, n_true + 2, dtype=torch.bool)
+        mask[:, [0, -1]] = False
+        ends = torch.cat([torch.zeros(1, dtype=dtype), below_one])
+        assert _pick(mask, ends).flatten().tolist() == [1, n_true]
+
+
 @pytest.mark.parametrize("state_name", ["batched_diverse_state", "ragged_state"])
-@pytest.mark.parametrize("use_generator", [True, False])
+@pytest.mark.parametrize("seeded", [True, False])
 @pytest.mark.parametrize("fixed_atoms", [[], [2, 5]])
 def test_generate_swaps(
     state_name: str,
     request: pytest.FixtureRequest,
     *,
-    use_generator: bool,
+    seeded: bool,
     fixed_atoms: list[int],
 ) -> None:
-    """Swaps pair different movable species within a system, reproducibly if seeded."""
+    """Swaps pair different movable species within a system, by the state's seed, or
+    by torch's global generator for an unseeded state.
+    """
     state = request.getfixturevalue(state_name)
     state.constraints = [FixAtoms(fixed_atoms)]
-    rng = torch.Generator(device=DEVICE).manual_seed(42) if use_generator else None
     system_idx, atomic_numbers = state.system_idx, state.atomic_numbers
-    all_swaps = [generate_swaps(state, rng=rng) for _ in range(100)]
+    torch.manual_seed(0)
+    seed_state(state, seeded=seeded)
+    all_swaps = [generate_swaps(state) for _ in range(100)]
+    stacked = torch.stack(all_swaps)
     # 100 swaps leave out an atom of the largest system with p = 3e-13
     movable = set(range(state.n_atoms)) - set(fixed_atoms)
     assert set(torch.cat(all_swaps).flatten().tolist()) == movable
@@ -78,9 +112,41 @@ def test_generate_swaps(
         assert torch.all(system_idx[swaps[:, 0]] == system_idx[swaps[:, 1]])
         assert torch.all(atomic_numbers[swaps[:, 0]] != atomic_numbers[swaps[:, 1]])
 
-    if rng is not None:
-        rng.manual_seed(42)
-        assert torch.equal(generate_swaps(state, rng=rng), all_swaps[0])
+    # a seeded state decides its swaps, whatever torch's global generator holds
+    torch.manual_seed(1)
+    seed_state(state, seeded=seeded)
+    assert torch.equal(torch.stack([generate_swaps(state) for _ in range(100)]), stacked)
+    assert not torch.equal(stacked[:50], stacked[50:])
+    if not seeded:
+        torch.manual_seed(1)
+        other = torch.stack([generate_swaps(state) for _ in range(100)])
+        assert not torch.equal(other, stacked)
+
+
+def test_swap_picks_follow_their_own_numbers(ragged_state: ts.SimState) -> None:
+    """The first number alone picks the first atom, the second its partner among all
+    atoms of another species.
+    """
+    state = ragged_state
+    numbers, systems = state.atomic_numbers, state.system_idx
+    grid = torch.linspace(0, 0.999, 200, dtype=state.dtype, device=DEVICE)
+
+    def swaps_for(first: torch.Tensor, second: torch.Tensor) -> torch.Tensor:
+        uniform = torch.stack((first, second)).expand(state.n_systems, 2)
+        return generate_swaps(state, uniform)
+
+    for fixed in grid[[0, 77, 199]]:
+        partners = torch.stack([swaps_for(fixed, number) for number in grid])
+        assert (partners[:, :, 0] == partners[0, :, 0]).all()
+        firsts = torch.stack([swaps_for(number, fixed) for number in grid])
+        for system in range(state.n_systems):
+            first = int(partners[0, system, 0])
+            others = (systems == system) & (numbers != numbers[first])
+            assert set(partners[:, system, 1].tolist()) == set(
+                others.nonzero().flatten().tolist()
+            )
+            in_system = (systems == system).nonzero().flatten().tolist()
+            assert set(firsts[:, system, 0].tolist()) == set(in_system)
 
 
 @pytest.mark.parametrize(
@@ -103,31 +169,6 @@ def test_generate_swaps_impossible(
     ragged_state.constraints = [constraint]
     with pytest.raises(ValueError, match=match):
         generate_swaps(ragged_state)
-
-
-@pytest.mark.parametrize("n_swaps", [0, 1, 3])
-def test_swaps_to_permutation(
-    batched_diverse_state: ts.SimState, *, n_swaps: int
-) -> None:
-    """Composed swaps give a permutation that keeps every atom in its system."""
-    n_atoms = batched_diverse_state.n_atoms
-    rng = torch.Generator(device=DEVICE).manual_seed(42)
-
-    if n_swaps == 0:
-        combined_swaps = torch.empty((0, 2), dtype=torch.long, device=DEVICE)
-    else:
-        all_swaps = [
-            generate_swaps(batched_diverse_state, rng=rng) for _ in range(n_swaps)
-        ]
-        combined_swaps = torch.cat(all_swaps, dim=0)
-
-    permutation = swaps_to_permutation(combined_swaps, n_atoms)
-
-    assert permutation.shape == (n_atoms,)
-    expected_range = torch.arange(n_atoms, device=permutation.device)
-    assert torch.sort(permutation)[0].equal(expected_range)
-    original_system = batched_diverse_state.system_idx
-    assert torch.all(original_system == original_system[permutation])
 
 
 @pytest.mark.parametrize(
@@ -153,29 +194,21 @@ def test_metropolis_criterion(
         torch.tensor(energy_new, device=DEVICE),
         torch.tensor(energy_old, device=DEVICE),
         kT,
+        torch.tensor([0.0, 0.99], device=DEVICE),  # exp(-5/1000) = 0.995
     )
-    assert abs(accepted.float().mean().item() - expected_rate) < 0.1
+    assert accepted.float().mean().item() == expected_rate
 
 
 def test_metropolis_criterion_statistics() -> None:
-    """Uphill moves are accepted with probability exp(-dE/kT), reproducibly per seed."""
+    """Uphill moves are accepted where the uniform number is below exp(-dE/kT)."""
     energy_old = torch.zeros(20_000, device=DEVICE)
     energy_new = torch.ones(20_000, device=DEVICE)
-    accepted = [
-        metropolis_criterion(
-            energy_new,
-            energy_old,
-            kT=2.0,
-            rng=torch.Generator(device=DEVICE).manual_seed(seed),
-        )
-        for seed in (42, 42, 43)
-    ]
-    # same seed gives the same decisions, another seed different ones (equal aggregate
-    # rates across seeds are possible, so compare the decisions themselves)
-    assert torch.equal(accepted[0], accepted[1])
-    assert not torch.equal(accepted[0], accepted[2])
+    generator = torch.Generator(device=DEVICE).manual_seed(42)
+    uniform = torch.rand(20_000, device=DEVICE, generator=generator)
+    accepted = metropolis_criterion(energy_new, energy_old, 2.0, uniform)
+    assert torch.equal(accepted, uniform < math.exp(-0.5))
     # exp(-1/2) = 0.6065 with a standard error of 0.0035
-    assert accepted[0].float().mean().item() == pytest.approx(math.exp(-0.5), abs=0.012)
+    assert accepted.float().mean().item() == pytest.approx(math.exp(-0.5), abs=0.012)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda", "mps"])
@@ -185,7 +218,8 @@ def test_metropolis_criterion_takes_one_temperature_per_system(device: str) -> N
         pytest.skip(f"{device} not available")
     energy_old = torch.zeros(200, device=device)
     kT = torch.tensor([1e-3, 1e9]).repeat(100)
-    accepted = metropolis_criterion(energy_old + 1, energy_old, kT)
+    uniform = torch.rand(200, device=device)
+    accepted = metropolis_criterion(energy_old + 1, energy_old, kT, uniform)
     # exp(-1000) is zero in float32, exp(-1e-9) rounds to one
     assert accepted.tolist() == [False, True] * 100
 
@@ -249,7 +283,7 @@ def test_monte_carlo_integration(
 ) -> None:
     """Swap MC permutes positions within systems and tracks the outputs it accepts."""
     model = _SpeciesFieldModel()
-    rng = torch.Generator(device=DEVICE).manual_seed(42)
+    batched_diverse_state.seed(42)
     mc_state = swap_mc_init(state=batched_diverse_state, model=model)
     assert isinstance(mc_state, SwapMCState)
     if hybrid:
@@ -270,7 +304,7 @@ def test_monte_carlo_integration(
     n_steps = 20
     for _step in range(n_steps):
         old_positions, old_energy = mc_state.positions.clone(), mc_state.energy.clone()
-        mc_state = swap_mc_step(state=mc_state, model=model, kT=kT, rng=rng)
+        mc_state = swap_mc_step(state=mc_state, model=model, kT=kT)
         permutation = mc_state.last_permutation
         assert torch.equal(permutation.sort().values, identity)
         assert torch.equal(system_idx[permutation], system_idx)
@@ -319,11 +353,11 @@ def test_swap_mc_respects_constraints(
     system_1 = state.system_idx == 1
     shiftable = fix_com & system_1
     shiftable[fixed] = False
-    rng = torch.Generator(device=DEVICE).manual_seed(42)
+    state.seed(42)
     mc_state = swap_mc_init(state=state, model=model)
     for _step in range(20):
         old_positions = mc_state.positions
-        mc_state = swap_mc_step(state=mc_state, model=model, kT=1e9, rng=rng)
+        mc_state = swap_mc_step(state=mc_state, model=model, kT=1e9)
         # FixCom moves the movable atoms back by one common shift, others just swap
         shift = mc_state.positions - old_positions[mc_state.last_permutation]
         assert not shift[~shiftable].any()
@@ -335,6 +369,90 @@ def test_swap_mc_respects_constraints(
     assert not displacements[fixed].any()
     com_drift = masses[system_1] @ displacements[system_1] / masses[system_1].sum()
     assert (com_drift.abs().max() < 1e-13) == fix_com
+
+
+def run_swaps(state: ts.SimState, n_steps: int = 30) -> torch.Tensor:
+    """Positions after ``n_steps`` swap steps of a copy of ``state``."""
+    model = _SpeciesFieldModel()
+    mc_state = swap_mc_init(state.clone(), model)
+    for _step in range(n_steps):
+        # some swaps are accepted and some rejected at this temperature
+        mc_state = swap_mc_step(mc_state, model, kT=20.0)
+    return mc_state.positions
+
+
+@pytest.mark.parametrize("seeded", [True, False])
+def test_swap_mc_draws_from_the_state(
+    batched_diverse_state: ts.SimState, *, seeded: bool
+) -> None:
+    """A seeded state fixes a swap run and leaves the global generator of its device
+    alone. An unseeded one follows that generator.
+    """
+    get_rng_state = (torch.cuda if DEVICE.type == "cuda" else torch).get_rng_state
+    state = batched_diverse_state
+    if seeded:
+        state.seed(42)
+    torch.manual_seed(0)
+    global_state = get_rng_state()
+    positions = run_swaps(state)
+    assert not torch.equal(positions, state.positions)
+    assert torch.equal(get_rng_state(), global_state) == seeded
+    torch.manual_seed(0)
+    assert torch.equal(run_swaps(state), positions)
+    torch.manual_seed(1)
+    assert torch.equal(run_swaps(state), positions) == seeded
+
+
+def test_swap_mc_step_gives_each_decision_its_own_number(
+    batched_diverse_state: ts.SimState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Columns 0 and 1 of a step's draw pick the atoms, column 2 alone accepts."""
+    model, kT = _SpeciesFieldModel(), 20.0
+    state = batched_diverse_state
+    # heavier atoms sit at larger x: mix them, for swaps that raise and lower the energy
+    order = torch.tensor([4, 1, 6, 3, 0, 5, 2, 7], device=DEVICE)
+    state.positions = state.positions[torch.cat([order, order + 8])]
+    initial = swap_mc_init(state, model)
+    generator = torch.Generator().manual_seed(0)
+    n_trials, n_accepted = 40, 0
+    for _trial in range(n_trials):
+        uniform = torch.rand(
+            initial.n_systems, 3, dtype=torch.float64, generator=generator
+        ).to(DEVICE)
+        monkeypatch.setattr(
+            ts.SimState, "rand", lambda _self, _shape, drawn=uniform: drawn
+        )
+        swaps = generate_swaps(initial, uniform[:, :2])
+        proposal = initial.clone()
+        proposal.positions[swaps] = initial.positions[swaps.flip(1)]
+        delta = model(proposal)["energy"] - initial.energy
+        accepted = uniform[:, 2] < torch.exp(-delta / kT)
+        n_accepted += int(accepted.sum())
+        expected = torch.where(
+            accepted[initial.system_idx, None], proposal.positions, initial.positions
+        )
+        stepped = swap_mc_step(initial.clone(), model, kT=kT)
+        assert torch.equal(stepped.positions, expected)
+    assert 50 < n_accepted < 75  # of 80, so both outcomes occur often
+
+
+def test_swap_mc_with_system_streams_ignores_the_batch(ragged_state: ts.SimState) -> None:
+    """Once seeded, each system makes the same moves alone as in a batch."""
+    ragged_state.seed([7, 11])
+
+    def swapped(state: ts.SimState) -> torch.Tensor:
+        model = _SpeciesFieldModel()
+        mc_state = swap_mc_init(state.clone(), model)
+        for _step in range(30):
+            mc_state = swap_mc_step(mc_state, model, kT=0.2)
+        return mc_state.positions
+
+    together = swapped(ragged_state)
+    assert not torch.equal(together, ragged_state.positions)
+    alone = torch.cat([swapped(ragged_state[idx]) for idx in (0, 1)])
+    assert torch.equal(alone, together)
+    reordered = swapped(ragged_state[[1, 0]])
+    assert torch.equal(reordered, torch.cat([together[2:], together[:2]]))
 
 
 @pytest.mark.parametrize("kT", [1e-9, float("inf")])

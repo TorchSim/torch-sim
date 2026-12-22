@@ -20,10 +20,14 @@ from torch_sim.optimizers.state import BFGSState, FireState, LBFGSState, OptimSt
 from torch_sim.state import (
     DeformGradMixin,
     SimState,
+    _child_streams,
+    _copies,
+    _draw,
     _normalize_system_indices,
+    _philox,
     _slice_system_range,
     _split_constraints,
-    coerce_prng,
+    _uniform,
     get_attrs_for_scope,
 )
 
@@ -51,11 +55,11 @@ def test_get_attrs_for_scope(si_sim_state: SimState) -> None:
     per_atom_attrs = dict(get_attrs_for_scope(si_sim_state, "per-atom"))
     assert set(per_atom_attrs) == {"positions", "masses", "atomic_numbers", "system_idx"}
     per_system_attrs = dict(get_attrs_for_scope(si_sim_state, "per-system"))
-    assert set(per_system_attrs) == {"cell", "pbc", "group_idx"}
+    assert set(per_system_attrs) == {"cell", "pbc", "group_idx", "_rng_streams"}
     per_group_attrs = dict(get_attrs_for_scope(si_sim_state, "per-group"))
     assert set(per_group_attrs) == set()
     global_attrs = dict(get_attrs_for_scope(si_sim_state, "global"))
-    assert set(global_attrs) == {"_rng", "_model_output_keys"}
+    assert set(global_attrs) == {"_model_output_keys"}
     assert global_attrs["_model_output_keys"] == frozenset()
 
 
@@ -766,9 +770,8 @@ def test_state_to_device_no_side_effects(si_sim_state: SimState) -> None:
     """SimState.to() returns a new state and leaves the original unchanged."""
     original_positions = si_sim_state.positions.clone()
     original_dtype, original_device = si_sim_state.dtype, si_sim_state.device
-    # a used generator: its state can't be copied across device types
-    torch.rand(1, generator=si_sim_state.rng, device=original_device)
-    rng_state = si_sim_state.rng.get_state()
+    si_sim_state.seed(3)
+    streams = si_sim_state._rng_streams.clone()
     targets = [(original_device, torch.float64)]
     targets.extend(
         (torch.device(device_type), torch.float32)
@@ -782,8 +785,9 @@ def test_state_to_device_no_side_effects(si_sim_state: SimState) -> None:
         assert torch.equal(si_sim_state.positions, original_positions)
         assert si_sim_state.dtype == original_dtype
         assert si_sim_state.device == original_device
-        assert new_state.rng.device.type == device.type
-        assert torch.equal(si_sim_state.rng.get_state(), rng_state)
+        assert new_state._rng_streams.device.type == device.type
+        assert torch.equal(new_state._rng_streams.cpu(), streams.cpu())
+        assert torch.equal(si_sim_state._rng_streams, streams)
 
 
 def test_state_set_cell(ti_sim_state: SimState) -> None:
@@ -837,39 +841,33 @@ def test_wrap_positions_batched(si_double_sim_state: SimState) -> None:
     assert torch.allclose(wrapped, original_positions, atol=1e-5)
 
 
-def test_rng_lazy_init_and_reset(si_sim_state: SimState) -> None:
-    """rng is created on first access, survives cloning as None and resets on None."""
+def test_unseeded_draws_follow_the_global_generator(si_sim_state: SimState) -> None:
+    """An unseeded state draws from torch's global generator, a seeded one never."""
     state = si_sim_state.clone()
-    state.rng = None
-    assert state._rng is None
-    assert state.clone()._rng is None
-    first_gen = state.rng
-    assert isinstance(first_gen, torch.Generator)
-    assert first_gen.device == state.device
-    state.rng = None
-    second_gen = state.rng
-    assert isinstance(second_gen, torch.Generator)
-    assert second_gen is not first_gen
-
-
-def test_rng_generator_passthrough(si_sim_state: SimState) -> None:
-    """Setting rng to a Generator on the state's device stores that same object."""
-    state = si_sim_state.clone()
-    gen = torch.Generator(device=state.device)
-    gen.manual_seed(7)
-    state.rng = gen
-    assert state.rng is gen
-
-
-def test_rng_int_seed(si_sim_state: SimState) -> None:
-    """Equal int seeds give equal streams, different seeds diverge, draws advance."""
-    states = [SimState.from_state(si_sim_state, _rng=seed) for seed in (99, 99, 2)]
-    r1, r2, r3 = (torch.randn(5, generator=state.rng, device=DEVICE) for state in states)
-    assert torch.equal(r1, r2)
-    assert not torch.equal(r1, r3)
-    # the int is replaced by a Generator, so the next draw differs
-    again = torch.randn(5, generator=states[0].rng, device=DEVICE)
-    assert not torch.equal(again, r1)
+    shape = state.positions.shape
+    assert state._rng_streams is None
+    for draw, reference in ((state.randn, torch.randn), (state.rand, torch.rand)):
+        torch.manual_seed(5)
+        expected = reference(shape, device=state.device, dtype=state.dtype)
+        torch.manual_seed(5)
+        assert torch.equal(draw(shape), expected)
+    for seeded in (False, True):  # the same shapes are valid either way
+        with pytest.raises(ValueError, match="one row per atom or system"):
+            state.randn((state.n_atoms + 1, 3))
+        # without a seed, seed() takes one from the global generator
+        torch.manual_seed(5)
+        state.seed()
+        assert seeded or state._rng_streams.shape == (state.n_systems, 2)
+    other = si_sim_state.clone()
+    torch.manual_seed(5)
+    other.seed()
+    assert torch.equal(other._rng_streams, state._rng_streams)
+    global_state = torch.get_rng_state()
+    first = state.randn(shape)
+    assert torch.equal(torch.get_rng_state(), global_state)
+    assert torch.equal(other.randn(shape), first)
+    assert not torch.equal(state.randn(shape), first)  # draws advance the stream
+    assert 0 <= state.rand(shape).min() <= state.rand(shape).max() < 1
 
 
 def test_clone_of_split_state_holds_only_its_own_memory(
@@ -915,6 +913,34 @@ def test_index_with_tensor_on_another_device(
             assert torch.equal(state[index.to(index_device)].positions.cpu(), expected)
 
 
+@pytest.mark.parametrize("device", ["cuda", "mps"])
+def test_seeded_streams_move_between_device_types(
+    ar_double_sim_state: SimState, device: str
+) -> None:
+    """A state seeded on the CPU draws the same numbers on a GPU, and seeding there
+    gives the same streams. torch.unique miscounts these 2000 keys on MPS.
+    """
+    if not getattr(torch, device).is_available():
+        pytest.skip(f"{device} not available")
+    on_cpu = ts.concatenate_states(
+        [ar_double_sim_state.to(torch.device("cpu"), torch.float32)] * 1000
+    )
+    on_cpu.seed(0)
+    on_gpu = on_cpu.to(torch.device(device))
+    seeded_there = on_cpu.to(torch.device(device))
+    seeded_there.seed(0)
+    assert torch.equal(seeded_there._rng_streams.cpu(), on_cpu._rng_streams)
+    shape = on_cpu.positions.shape
+    # float32 log, cos and sin may differ by a few ulp (4.8e-7 measured on MPS)
+    torch.testing.assert_close(
+        _draw(on_gpu, shape).cpu(),
+        _draw(on_cpu, shape),
+        rtol=0,
+        atol=2e-6,
+    )
+    assert torch.equal(on_gpu._rng_streams.cpu(), on_cpu._rng_streams)
+
+
 def test_extras_must_be_on_the_state_device(si_sim_state: SimState) -> None:
     """Extras on another device are rejected instead of failing or crashing later."""
     for scope, size in (
@@ -927,74 +953,85 @@ def test_extras_must_be_on_the_state_device(si_sim_state: SimState) -> None:
             SimState(**attrs)
 
 
-def test_rng_clone_independent(si_sim_state: SimState) -> None:
-    """Cloned state has an independent Generator with the same state."""
+@pytest.mark.parametrize(
+    ("seed", "same_as"),
+    [
+        (np.int64(5), 5),
+        (torch.tensor(5), 5),
+        (np.array([3, 9]), [3, 9]),
+        (torch.tensor([3, 9]), [3, 9]),
+        (-1, 2**64 - 1),  # seeds are 64 bits wide
+    ],
+)
+def test_seed_takes_any_integers(
+    ar_double_sim_state: SimState, seed: typing.Any, same_as: int | list[int]
+) -> None:
+    """Integers of numpy and torch seed like Python's, one for all systems or one each."""
+    state, expected = ar_double_sim_state.clone(), ar_double_sim_state.clone()
+    state.seed(seed)
+    expected.seed(same_as)
+    assert torch.equal(state._rng_streams, expected._rng_streams)
+    assert state._rng_streams.shape == (2, 2)
+    assert len(state._rng_streams[:, 0].unique()) == 2
+
+
+@pytest.mark.parametrize(
+    ("seed", "error", "match"),
+    [
+        ([1], ValueError, "one seed per system"),
+        ([1, 2, 3], ValueError, "one seed per system"),
+        ([4, 4], ValueError, "one distinct seed per system"),
+        (1.5, TypeError, "float"),
+        ([1.0, 2.0], TypeError, "float"),
+    ],
+)
+def test_seed_rejects_wrong_seeds(
+    ar_double_sim_state: SimState, seed: typing.Any, error: type[Exception], match: str
+) -> None:
+    """Seeds are integers, one for the state or one distinct seed per system."""
+    with pytest.raises(error, match=match):
+        ar_double_sim_state.seed(seed)
+    # the attribute that seeded a state before would be set and then ignored
+    with pytest.raises(AttributeError, match=r"state\.seed\(42\)"):
+        setattr(ar_double_sim_state, "rng", 42)  # noqa: B010 (a type error as written)
+    assert ar_double_sim_state._rng_streams is None
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_seeded_draws_need_float32_or_float64(
+    ar_double_sim_state: SimState, dtype: torch.dtype
+) -> None:
+    """Seeded half-precision uniforms would overflow or round to 1, so they raise."""
+    state, unseeded = (
+        ar_double_sim_state.to(dtype=dtype),
+        ar_double_sim_state.to(dtype=dtype),
+    )
+    state.seed(0)
+    for draw in (state.rand, state.randn):
+        with pytest.raises(TypeError, match="float32 or float64"):
+            draw((state.n_atoms, 3))
+    # torch's generator draws in any dtype
+    assert 0 <= float(unseeded.rand((state.n_atoms, 3)).max()) < 1
+
+
+def test_seed_follows_clones_and_derived_states(si_sim_state: SimState) -> None:
+    """Clones and states built from a seeded state continue its stream on their own."""
     state = si_sim_state.clone()
-    state.rng = 42
+    state.seed(42)
     clone = state.clone()
-
-    assert torch.equal(state.rng.get_state(), clone.rng.get_state())
-    assert clone.rng is not state.rng
-
-    # Drawing from one does not affect the other
-    torch.randn(3, generator=state.rng, device=DEVICE)
-    assert not torch.equal(state.rng.get_state(), clone.rng.get_state())
-
-
-def test_rng_from_state_mdstate(si_sim_state: SimState) -> None:
-    """MDState.from_state copies the rng from the source SimState."""
-    state = si_sim_state.clone()
-    state.rng = 42
-    original_rng_state = state.rng.get_state().clone()
-
-    md = MDState.from_state(
+    md_state = MDState.from_state(
         state,
         momenta=torch.zeros_like(state.positions),
         energy=torch.zeros(state.n_systems, device=state.device),
         forces=torch.zeros_like(state.positions),
     )
-    assert isinstance(md.rng, torch.Generator)
-    assert torch.equal(md.rng.get_state(), original_rng_state)
-    assert md.rng is not state.rng
-
-
-def test_rng_concat_and_split(si_sim_state: SimState) -> None:
-    """concatenate_states takes the first state's rng and split passes it on."""
-    s1, s2 = si_sim_state.clone(), si_sim_state.clone()
-    s1.rng, s2.rng = 11, 22
-    combined = ts.concatenate_states([s1, s2])
-    assert torch.equal(combined.rng.get_state(), s1.rng.get_state())
-    parts = combined.split()
-    assert len(parts) == 2
-    for part in parts:
-        assert torch.equal(part.rng.get_state(), s1.rng.get_state())
-
-
-def test_coerce_prng_none() -> None:
-    """Draw fresh seeds from the global generator and reuse same-device generators."""
-    torch.manual_seed(1)
-    gen = coerce_prng(None, device=DEVICE)
-    assert isinstance(gen, torch.Generator)
-    assert gen.initial_seed() != coerce_prng(None, device=DEVICE).initial_seed()
-    torch.manual_seed(1)
-    assert coerce_prng(None, device=DEVICE).initial_seed() == gen.initial_seed()
-    # a generator on the requested device is kept, however the device is spelled
-    for device in (DEVICE, str(DEVICE), DEVICE.type):
-        assert coerce_prng(gen, device=device) is gen
-    cpu = torch.Generator()
-    assert coerce_prng(cpu, "cpu:0") is cpu
-
-
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
-def test_coerce_prng_current_cuda_device() -> None:
-    """An unindexed CUDA target follows the current GPU without advancing the source."""
-    source = torch.Generator(device="cuda:0").manual_seed(7)
-    before = source.get_state()
-    with torch.cuda.device(1):
-        target = coerce_prng(source, "cuda")
-        assert target.device == torch.device("cuda:1")
-        assert coerce_prng(target, "cuda") is target
-    assert torch.equal(source.get_state(), before)
+    streams = state._rng_streams.clone()
+    shape = state.positions.shape
+    expected = clone.randn(shape)
+    assert torch.equal(md_state.randn(shape), expected)
+    # drawing from the copies left the source where it was
+    assert torch.equal(state._rng_streams, streams)
+    assert torch.equal(state.randn(shape), expected)
 
 
 def _make_nhc(n_systems: int = 1, chain_length: int = 3) -> NoseHooverChain:
@@ -1115,8 +1152,7 @@ def test_subclass_instantiation_coerces_pbc_and_system_idx(
     assert state.system_idx.tolist() == [0] * 4
     # Nose-Hoover states held closures that couldn't be pickled
     assert type(pickle.loads(pickle.dumps(state))) is state_cls  # noqa: S301
-    assert state._rng is None  # rng is created lazily, also by subclasses
-    assert isinstance(state.rng, torch.Generator)
+    assert state._rng_streams is None  # unseeded, also in subclasses
 
 
 def test_volume_is_positive_for_left_handed_cell(si_sim_state: SimState) -> None:
@@ -1192,3 +1228,104 @@ def test_setting_a_sized_attribute_broadcasts_scalars_and_checks_length(
     target = type(state).from_state(state, max_step=state.max_step.to("meta"))
     target.max_step = column.flatten()
     assert target.max_step.device.type == "meta"
+
+
+def _signed(value: int) -> int:
+    return (value + 2**63) % 2**64 - 2**63
+
+
+@pytest.mark.parametrize(
+    ("counter", "key", "expected"),
+    [  # known-answer vectors of Random123's philox4x32-10
+        ((0, 0, 0, 0), (0, 0), (0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8)),
+        (
+            (0xFFFFFFFF,) * 4,
+            (0xFFFFFFFF,) * 2,
+            (0x408F276D, 0x41C83B0E, 0xA20BC7C6, 0x6D5451FD),
+        ),
+        (
+            (0x243F6A88, 0x85A308D3, 0x13198A2E, 0x03707344),
+            (0xA4093822, 0x299F31D0),
+            (0xD16CFE09, 0x94FDCCEB, 0x5001E420, 0x24126EA1),
+        ),
+    ],
+)
+def test_philox_known_answers(
+    counter: tuple[int, ...], key: tuple[int, int], expected: tuple[int, ...]
+) -> None:
+    """Philox4x32-10 on int64 tensors reproduces the reference outputs."""
+    block = torch.tensor([_signed(counter[1] << 32 | counter[0])])
+    words = _philox(
+        block, counter[2], counter[3], torch.tensor([_signed(key[1] << 32 | key[0])])
+    )
+    assert tuple(int(word) for word in words) == expected
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_uniforms_stay_inside_unit_interval(dtype: torch.dtype) -> None:
+    """The extreme words give uniforms strictly between 0 and 1."""
+    words = torch.tensor([0, 0xFFFFFFFF])
+    low, high = _uniform(words, words, dtype).tolist()
+    assert 0 < low < high < 1
+    assert torch.isfinite(torch.erfinv(2 * _uniform(words, words, dtype) - 1)).all()
+
+
+def test_stream_draws_are_standard(ar_double_sim_state: SimState) -> None:
+    """Normals have zero mean, unit variance and uncorrelated Box-Muller pairs, and
+    uniforms fill (0, 1) evenly.
+    """
+    state = ar_double_sim_state.clone()
+    state.seed(3)
+    normals = _draw(state, (state.n_atoms, 4000))  # over 10^5 values
+    pairs = normals.reshape(-1, 2).T
+    # standard errors below 0.003 for the mean and correlation, 0.005 for the std
+    assert abs(normals.mean().item()) < 0.015
+    assert normals.std().item() == pytest.approx(1, abs=0.02)
+    assert abs(torch.corrcoef(pairs)[0, 1].item()) < 0.015
+    uniforms = _draw(state, (state.n_atoms, 4000), uniform=True)
+    counts = torch.histc(uniforms, bins=10, min=0, max=1)
+    assert ((counts / counts.mean() - 1).abs() < 0.05).all()
+
+
+def test_streams_follow_systems(ar_double_sim_state: SimState) -> None:
+    """Streams follow systems through splitting, concatenation, cloning and moves."""
+    state = ar_double_sim_state.clone()
+    for seeds in ([12, 12], [12, 12 + 2**64]):
+        with pytest.raises(ValueError, match="distinct"):
+            state.seed(seeds)
+    state.seed([12, 23])
+    first, second = state.split()
+    single = first.clone()
+    single.seed(12)
+    assert torch.equal(single._rng_streams, first._rng_streams)
+    shape = state.positions.shape
+    noise = _draw(state.clone(), shape)
+    reordered = torch.cat([noise[state.system_idx == 1], noise[state.system_idx == 0]])
+    for candidate in (state.clone()[[1, 0]], ts.concatenate_states([second, first])):
+        assert torch.equal(_draw(candidate, shape), reordered)
+    # a draw from a split system moves only that system's copy of its stream
+    before = state._rng_streams.clone()
+    _draw(first, first.positions.shape)
+    assert torch.equal(state._rng_streams, before)
+    _draw(state, (2,), uniform=True, advance=torch.tensor([True, False], device=DEVICE))
+    assert torch.equal(
+        state._rng_streams[:, 1] - before[:, 1], torch.tensor([1, 0], device=DEVICE)
+    )
+    assert not torch.equal(_draw(state.clone(), shape), noise)
+    children = _child_streams(state._rng_streams, 3)
+    assert len(torch.unique(children[:, 0])) == 6
+    assert torch.equal(children, _child_streams(state._rng_streams, 3))
+    # copies of a system may be evaluated together but not draw the same noise
+    with pytest.raises(ValueError, match="distinct random streams"):
+        ts.concatenate_states([second, second])
+    # the package's own copies get children of the streams, copy by copy
+    copies = _copies(state, 3)
+    assert copies.n_systems == 6
+    assert torch.equal(
+        copies._rng_streams.view(3, 2, 2).transpose(0, 1).reshape(-1, 2), children
+    )
+    assert torch.equal(copies.positions, state.positions.repeat(3, 1))
+    assert not torch.equal(_copies(state, 1)._rng_streams, state._rng_streams)
+    assert _copies(ar_double_sim_state, 2)._rng_streams is None
+    with pytest.raises(ValueError, match="with and without _rng_streams"):
+        ts.concatenate_states([ar_double_sim_state[0], second])

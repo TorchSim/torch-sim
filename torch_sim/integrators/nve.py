@@ -33,8 +33,8 @@ def nve_init(
     """Initialize an NVE state with the model's energy and forces.
 
     Momenta are sampled from a Maxwell-Boltzmann distribution at ``kT`` unless
-    ``state`` already has them. To seed the RNG set ``state.rng = seed`` before
-    calling.
+    ``state`` already has them. Call ``state.seed(seed)`` first to seed
+    the random numbers.
 
     Args:
         state: SimState with positions, masses, cell, pbc and other state variables

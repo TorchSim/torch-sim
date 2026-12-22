@@ -586,15 +586,14 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
     into the autobatcher's batches.
 
     A state returned by an earlier call with the same integrator continues that run
-    without running the init again: its momenta, thermostat and barostat variables,
-    init settings and random stream carry over, so two calls of n steps match one of
-    2n. ``temperature``, ``timestep`` and the step kwargs are those of the new call,
-    while init kwargs raise: write a stored setting on the state instead, in internal
-    units, e.g. ``state.tau_p = 0.5 * ts.units.MetalUnits.time``. Defaults derived
-    from the timestep (e.g. ``tau_p``) keep the first call's timestep, and resuming
-    re-evaluates the model, so positions edited between calls take effect.
-    With an autobatcher, batches after the first get new random seeds on each call,
-    so a stochastic integrator then continues with different noise.
+    without running the init again: its momenta, thermostat and barostat variables and
+    init settings carry over. So do the random streams of a state seeded with
+    ``state.seed``, in any batches, so two calls of n steps match one of 2n.
+    ``temperature``, ``timestep`` and the step kwargs are those of the new call, while
+    init kwargs raise: write a stored setting on the state instead, in internal units,
+    e.g. ``state.tau_p = 0.5 * ts.units.MetalUnits.time``. Defaults derived from the
+    timestep (e.g. ``tau_p``) keep the first call's timestep, and resuming re-evaluates
+    the model, so positions edited between calls take effect.
 
     Args:
         system (StateLike): Input system to simulate

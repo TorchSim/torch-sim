@@ -98,7 +98,7 @@ def test_bxd_ratchets_the_floor(
     window_steps: int,
 ) -> None:
     """Real dynamics place rising floors that the energy never drops below."""
-    ethanol_state.rng = 2
+    ethanol_state.seed(2)
     final = _bxd(
         ethanol_state,
         harmonic_model,
@@ -131,7 +131,7 @@ def test_bxd_ratchets_the_floor(
         actual, expected = getattr(resumed, name), getattr(final, name)
         assert torch.equal(actual, expected), name
         assert actual.data_ptr() != expected.data_ptr(), name
-    final.rng = 3
+    final.seed(3)
     more = _bxd(final, harmonic_model, n_steps=20, window_steps=window_steps)
     for key in ("energy_floor", "n_floors", "n_rejected"):
         assert getattr(more, key).item() >= getattr(final, key).item(), key
@@ -159,7 +159,7 @@ def test_bxd_requires_static_bias(
     dynamic = RMSDBiasModel(0.1, 1, update_interval=2, device=DEVICE)
     model = SumModel(harmonic_model, static)
     nested = SerialSumModel(model, dynamic)
-    ethanol_state.rng = 2
+    ethanol_state.seed(2)
     boxed = _bxd(ethanol_state, model, n_steps=3, window_steps=1)
     assert boxed.rmsd_bias_n_refs.item() == 1
     for start in (ethanol_state, boxed):
@@ -185,7 +185,7 @@ def test_bxd_stop_and_release(
     ethanol_state: ts.SimState, harmonic_model: HarmonicModel, tmp_path: Path
 ) -> None:
     """Stop off cadence, resume at the threshold and release the floor without a kick."""
-    ethanol_state.rng = 2
+    ethanol_state.seed(2)
     filename = tmp_path / "boxed.h5"
     boxed = _bxd(
         ethanol_state,
@@ -211,7 +211,7 @@ def test_bxd_stop_and_release(
     released = ts.integrate(resumed, harmonic_model, n_steps=0, **NVT)
     assert type(released) is MDState
     assert torch.equal(released.momenta, boxed.momenta)
-    assert torch.equal(released.rng.get_state(), boxed.rng.get_state())
+    assert torch.equal(released._rng_streams, boxed._rng_streams)
     with pytest.raises(ValueError, match="autobatcher=False"):
         _bxd(
             boxed, harmonic_model, n_steps=10, stop_when=lambda _: True, autobatcher=True
@@ -226,7 +226,7 @@ def test_bxd_keeps_moving_at_a_floor() -> None:
     def positions(current: MDState) -> torch.Tensor:
         return current.positions.reshape(current.n_systems, -1)
 
-    state.rng = 0
+    state.seed(0)
     recording = in_memory(every(1, per_system(positions)))
     final = _bxd(state, model, n_steps=1500, window_steps=10, trajectory=recording)
     path = torch.cat([system["positions"].values for system in recording.results], dim=1)
@@ -248,7 +248,7 @@ def test_bxd_places_floors_and_rolls_back(  # noqa: PLR0915
 ) -> None:
     """Scripted energies pin down floor placement and the full rollback snapshot."""
     ethanol_state.positions = ethanol_state.positions + 0.3  # nonzero net force
-    ethanol_state.rng = 0
+    ethanol_state.seed(0)
     md_state = nvt_langevin_init(ethanol_state, harmonic_model, kT=0.03)
     md_state.constraints = [constraint]
     md_state.set_constrained_momenta(md_state.momenta)
@@ -259,7 +259,7 @@ def test_bxd_places_floors_and_rolls_back(  # noqa: PLR0915
     noise: list[float] = []
 
     def scripted_step(state: MDState, _model: object, **_kwargs: object) -> MDState:
-        noise.append(torch.rand(1, generator=state.rng, device=state.device).item())
+        noise.append(state.rand((1,)).item())
         state.positions = state.positions + 1.0
         state.momenta = state.momenta * 2.0
         state.forces.mul_(3.0)
@@ -361,7 +361,7 @@ def test_bxd_batched_matches_single_systems() -> None:
     """Each system of a batch gets the floors, rejections and path it gets alone."""
     names = ("CH3CH2OH", "H2O", "CH4")
     batch = ts.io.atoms_to_state([molecule(name) for name in names], DEVICE, DTYPE)
-    batch.rng = 0
+    batch.seed(0)
     model = HarmonicModel(batch.positions, k=2.0)
     # start at the energy minimum with fast momenta: the energy rises through
     # several floors, then the friction pins each system at its own floor

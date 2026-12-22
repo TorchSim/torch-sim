@@ -53,7 +53,7 @@ ar_atoms = bulk("Ar", "fcc", a=5.26, cubic=True)
 initial_state = ts.initialize_state(
     ar_atoms, device=torch.device("cpu"), dtype=torch.float64
 )
-initial_state.rng = 42  # seed the SimState RNG for reproducibility
+initial_state.seed(42)  # one random stream per system, stored on the state
 
 print(f"Initial state: {initial_state.n_atoms} atoms")
 
@@ -71,12 +71,11 @@ snapshots = frames(every=10, velocities=True)
 ## Part 1: Run 50 Steps, Save State, Resume for 50 More
 
 We save the complete state with `torch.save()`. It pickles the state object, so its
-class, its integrator-specific fields and its `torch.Generator` (RNG) are included — no
+class, its integrator-specific fields and its random streams are included — no
 need to save them separately.
 
 **PyTorch 2.6+**: You must pass `weights_only=False` to `torch.load()` to unpickle a
-state and its `torch.Generator`. Unpickling runs code from the file, so only load
-checkpoints you wrote yourself.
+state. Unpickling runs code from the file, so only load checkpoints you wrote yourself.
 """
 
 # %%
@@ -89,7 +88,7 @@ state_after_50 = ts.integrate(
     **nvt_kwargs,
 )
 
-# Save the complete state (including RNG) in one file
+# Save the complete state (including its random streams) in one file
 checkpoint_file = f"{restart_dir}/checkpoint.pt"
 torch.save(state_after_50, checkpoint_file)
 print(f"Saved checkpoint after 50 steps to {checkpoint_file}")
@@ -103,9 +102,9 @@ Now restore the state and continue for another 50 steps:
 # Load checkpoint (weights_only=False needed to unpickle the state in PyTorch 2.6+)
 restored_state = torch.load(checkpoint_file, weights_only=False)
 
-# Verify RNG was restored
-assert torch.equal(restored_state.rng.get_state(), state_after_50.rng.get_state())
-print(f"Restored state: {restored_state.n_atoms} atoms, RNG matches ✓")
+# Verify the random streams were restored
+assert torch.equal(restored_state._rng_streams, state_after_50._rng_streams)
+print(f"Restored state: {restored_state.n_atoms} atoms, random streams match ✓")
 
 # Continue for another 50 steps (append to existing trajectory)
 state_after_100_restart = ts.integrate(
@@ -124,7 +123,7 @@ print("Completed restart simulation: 50 + 50 = 100 steps")
 # %%
 trajectory_file_continuous = f"{restart_dir}/continuous_trajectory.h5"
 state_after_100_continuous = ts.integrate(
-    system=initial_state.clone(),  # same atoms and RNG seed as the restarted run
+    system=initial_state.clone(),  # same atoms and seed as the restarted run
     n_steps=100,
     trajectory=to_file(trajectory_file_continuous, snapshots),
     **nvt_kwargs,
@@ -136,16 +135,15 @@ print("Completed continuous simulation: 100 steps")
 ## Part 3: Compare Trajectories
 
 Both runs started from the same initial state and seed. The restarted run saved and
-restored the RNG state at step 50. If everything is correct, the trajectories should
-match exactly:
+restored the random streams at step 50. If everything is correct, the trajectories
+should match exactly:
 """
 
 # %%
 assert torch.equal(
-    state_after_100_restart.rng.get_state(),
-    state_after_100_continuous.rng.get_state(),
+    state_after_100_restart._rng_streams, state_after_100_continuous._rng_streams
 )
-print("Final RNG states match")
+print("Final random streams match")
 
 
 def read_frames(filename: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -173,18 +171,16 @@ print("Restarted and continuous trajectories match exactly.")
 ## Key Takeaways
 
 1. **Save with `torch.save(state, ...)`**: This captures everything — positions,
-   momenta, forces, energy, cell, and the `torch.Generator` RNG state — in a single
-   checkpoint file.
+   momenta, forces, energy, cell, and the random streams of a seeded state — in a
+   single checkpoint file.
 
 2. **Restore with `torch.load(..., weights_only=False)`**: The state comes back as the
-   class it was saved as, with its RNG state, without any extra steps.
+   class it was saved as, with its random streams, without any extra steps.
 
 3. **Use append mode** with `to_file(filename, snapshots, mode="a")` to continue an existing trajectory file. If the run was killed, samples may extend past the last saved frame. Resuming then raises an error until you truncate the file to that frame.
 
 4. **Pickle caveats**: The pickled state requires `weights_only=False` and may not
-   load across PyTorch or TorchSim versions. For portable
-   checkpoints, save tensors normally and use `state.rng.get_state()` to extract the
-   RNG state as a plain `uint8` tensor that works with `weights_only=True`.
+   load across PyTorch or TorchSim versions.
 
 5. **Verify**: Always compare restarted trajectories to continuous runs.
 """
