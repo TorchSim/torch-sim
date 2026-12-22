@@ -679,7 +679,11 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             )
             for kwargs, func in ((init_kwargs, init_func), (step_kwargs, step_func))
         )
-        if step_func in {npt_langevin_step, nvt_nose_hoover_step, npt_nose_hoover_step}:
+        # by identity, as custom step functions may not be hashable
+        if any(
+            step_func is func
+            for func in (npt_langevin_step, nvt_nose_hoover_step, npt_nose_hoover_step)
+        ):
             _check_targets(kTs, step_kwargs.get("external_pressure"))
         if step_func is npt_langevin_step:
             step_func = _npt_langevin_step

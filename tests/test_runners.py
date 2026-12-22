@@ -163,15 +163,17 @@ def test_integrate_converts_step_kwarg(
     received: dict[str, object] = {}
     init, real_step = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator.nvt_langevin]
 
-    @functools.wraps(real_step)
-    def spy_step(**kwargs: object) -> MDState:
-        received["gamma"] = kwargs["gamma"]
-        return real_step(**kwargs)
+    class SpyStep:
+        __hash__ = None  # like a dataclass instance
+
+        def __call__(self, **kwargs: object) -> MDState:
+            received["gamma"] = kwargs["gamma"]
+            return real_step(**kwargs)
 
     ts.integrate(
         system=ar_supercell_sim_state,
         model=lj_model,
-        integrator=(init, spy_step),
+        integrator=(init, functools.update_wrapper(SpyStep(), real_step)),
         n_steps=1,
         temperature=100.0,
         timestep=0.002,

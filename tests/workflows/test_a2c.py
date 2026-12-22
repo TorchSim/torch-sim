@@ -206,6 +206,14 @@ def test_get_subcells_to_crystallize(
     assert len({tuple(corner) for corner in corners}) == n_candidates
 
 
+@pytest.mark.parametrize("d_frac", [0, -0.5, 1.5])
+def test_subcell_grid_spacing_must_fit_the_cell(d_frac: float) -> None:
+    """A spacing larger than the cell leaves no subcells to search."""
+    positions = torch.tensor(FRAC_POSITIONS, device=DEVICE, dtype=torch.float64)
+    with pytest.raises(ValueError, match=r"must be in \(0, 1\]"):
+        a2c.get_subcells_to_crystallize(positions, ["Cu"] * 5, d_frac=d_frac)
+
+
 @pytest.mark.parametrize(
     ("step", "expected_temp"),
     [

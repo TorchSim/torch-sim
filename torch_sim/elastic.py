@@ -84,11 +84,12 @@ def get_bravais_type(  # noqa: PLR0911
         torch.arccos(torch.dot(row_vector_cell[0], row_vector_cell[1]) / (a * b))
     )
 
-    # The equation matrices of symmetric crystals assume lattice vectors along x, y, z
-    cosines = row_vector_cell.diagonal().abs() / torch.stack([a, b, c])
-    along_x, along_y, along_z = (
-        torch.rad2deg(torch.arccos(cosines.clamp(max=1))) < angle_tol
-    ).tolist()
+    # The equation matrices of symmetric crystals assume lattice vectors along x, y, z,
+    # for cubic and orthorhombic ones in any order
+    cosines = row_vector_cell.abs() / torch.stack([a, b, c])[:, None]
+    along = torch.rad2deg(torch.arccos(cosines.clamp(max=1))) < angle_tol
+    aligned = bool(along.any(dim=1).all())
+    along_y, along_z = along[1, 1], along[2, 2]
 
     # Cubic: a = b = c, alpha = beta = gamma = 90°
     if (
@@ -98,7 +99,6 @@ def get_bravais_type(  # noqa: PLR0911
         and abs(beta - 90) < angle_tol
         and abs(gamma - 90) < angle_tol
     ):
-        aligned = along_x and along_y and along_z
         return BravaisType.CUBIC if aligned else BravaisType.TRICLINIC
 
     # Hexagonal: a = b ≠ c, alpha = beta = 90°, gamma = 120°
@@ -139,7 +139,6 @@ def get_bravais_type(  # noqa: PLR0911
         and abs(a - b) > length_tol
         and (abs(b - c) > length_tol or abs(a - c) > length_tol)
     ):
-        aligned = along_x and along_y and along_z
         return BravaisType.ORTHORHOMBIC if aligned else BravaisType.TRICLINIC
 
     # Monoclinic: a ≠ b ≠ c, alpha = gamma = 90°, beta ≠ 90°

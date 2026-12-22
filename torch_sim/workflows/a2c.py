@@ -531,6 +531,9 @@ def get_subcells_to_crystallize(
         - Composition restrictions help focus on chemically relevant structures
         - The max_coef parameter is useful for limiting complexity of compositions
     """
+    if not 0 < d_frac <= 1:
+        raise ValueError(f"{d_frac=} must be in (0, 1]")
+
     # Get device and dtype from input tensors for consistency
     device = fractional_positions.device
     dtype = fractional_positions.dtype
