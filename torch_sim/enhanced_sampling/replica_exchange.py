@@ -65,6 +65,7 @@ from torch_sim.integrators.npt import NPTState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import (
     SimState,
+    _atom_indices,
     _copies,
     _declared_attrs,
     _draw,
@@ -113,14 +114,6 @@ def _ladder_layout(state: SimState) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.arange(state.n_systems, device=state.device) - bottom, bottom
 
 
-def _atom_partners(state: SimState, partner: torch.Tensor) -> torch.Tensor:
-    """Index of the atom each atom takes its values from when systems swap."""
-    counts = state.n_atoms_per_system
-    starts = torch.cumsum(counts, 0) - counts
-    local = torch.arange(state.n_atoms, device=state.device) - starts[state.system_idx]
-    return starts[partner[state.system_idx]] + local
-
-
 def _check_ladders(state: SimState, kT: torch.Tensor, *, constant_volume: bool) -> None:
     """Raise unless each ladder holds replicas of one system at ordered temperatures.
 
@@ -147,7 +140,7 @@ def _check_ladders(state: SimState, kT: torch.Tensor, *, constant_volume: bool) 
     counts = state.n_atoms_per_system
     if not torch.equal(counts, counts[bottom]):
         raise ValueError("All replicas of a ladder must have the same atoms")
-    reference = _atom_partners(state, bottom)
+    reference = _atom_indices(state, bottom)
     shared = {
         "atomic_numbers": (state.atomic_numbers, reference),
         "masses": (state.masses, reference),
@@ -168,10 +161,10 @@ def _check_ladders(state: SimState, kT: torch.Tensor, *, constant_volume: bool) 
 def _swap_systems(state: SimState, partner: torch.Tensor, keep: frozenset[str]) -> None:
     """Give each system the attributes and extras of ``partner``, except ``keep``.
 
-    The exchange counters always stay with their replica.
+    The exchange counters and random streams always stay with their replica.
     """
-    atom_partner = _atom_partners(state, partner)
-    keep |= frozenset(_COUNTERS) | {"_rng_streams"}
+    atom_partner = _atom_indices(state, partner)  # partners have equally many atoms
+    keep |= {*_COUNTERS, "_rng_streams"}
     for scope, index in (("per-atom", atom_partner), ("per-system", partner)):
         for name, value in _declared_attrs(state, scope):
             if name not in keep:

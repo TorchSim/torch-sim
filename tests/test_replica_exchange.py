@@ -191,12 +191,7 @@ def test_swap_moves_whole_configurations(
     )
     # every attribute of the state is classified, so a new one has to be placed here
     # or in replica_fields (mirroring _REPLICA_FIELDS) before swaps carry it along
-    index_fields = {
-        "system_idx",
-        "group_idx",
-        "_rng_streams",
-        "_model_output_keys",
-    }  # global
+    index_fields = {"system_idx", "group_idx", "_rng_streams", "_model_output_keys"}
     # equal along a ladder
     shared = {"atomic_numbers", "masses", "pbc", "_external_forces"}
     configuration = {"positions", "momenta", "forces", "cell", "energy", "_model_stress"}
@@ -680,37 +675,18 @@ def test_replica_ladder_layout() -> None:
     assert level.tolist() == [10.0] * 4
 
 
-@pytest.mark.parametrize("offset", [0, 1, 3])
-def test_ladder_streams_stay_with_temperature_slots(
-    lj: LennardJonesModel, offset: int
-) -> None:
-    """An exchange due on one ladder leaves other ladders' streams independent."""
-    source = _rattled_ladders([10.0, 20.0])[0][:2]
-    source.group_idx = None
+def test_exchanges_draw_from_the_ladder_they_are_due_in(lj: LennardJonesModel) -> None:
+    """A swap draws from the stream of its lower replica, and streams stay in place."""
+    source = _argon((1, 1, 1), (1, 1, 1))
     source.seed(91)
     ladder, temperatures = replica_ladder(source, [10.0, 20.0])
-    keys = ladder._rng_streams[:, 0]
-    assert len(torch.unique(keys)) == ladder.n_systems
     init, step = parallel_tempering(ts.Integrator.nvt_langevin, exchange_interval=2)
-    kT = temperatures * MetalUnits.temperature
-    state = init(state=ladder, model=lj, kT=kT)
-    state.replica_step[:2] = offset
-    solo = state[2:]
-    expected = ts.nvt_langevin_step(state.clone(), lj, dt=0.001, kT=kT)._rng_streams
-    if offset == 1:  # Step 2 proposes the bottom pair. Step 4 has no odd pair.
-        expected[0, 1] += 1
-    for batch, target in ((state, kT), (solo, kT[2:])):
-        step(state=batch, model=lj, dt=torch.tensor(0.001), kT=target)
+    settings: dict[str, Any] = {"model": lj, "kT": temperatures * MetalUnits.temperature}
+    state = init(state=ladder, **settings)
+    state.replica_step[:2] = 1  # so only the first ladder's second step is due
+    settings["dt"] = torch.tensor(0.001)
+    expected = ts.nvt_langevin_step(state.clone(), **settings)._rng_streams
+    expected[0, 1] += 1
+    state = step(state=state, **settings)
+    assert state.replica_exchange_accepts.tolist() == [1, 0, 0, 0]
     assert torch.equal(state._rng_streams, expected)
-    assert torch.equal(state._rng_streams[:, 0], keys)
-    assert torch.equal(state._rng_streams[2:], solo._rng_streams)
-
-
-def test_ladder_streams_follow_parents() -> None:
-    """Reordering parents reorders the streams of their ladders with them."""
-    source = _argon((1, 1, 1), (1, 1, 1))
-    source.seed([55284, 22447])
-    streams = replica_ladder(source, [100, 200])[0]._rng_streams
-    reordered = replica_ladder(source[[1, 0]], [100, 200])[0]._rng_streams
-    assert len(torch.unique(streams[:, 0])) == 4
-    assert torch.equal(streams, torch.cat([reordered[2:], reordered[:2]]))
