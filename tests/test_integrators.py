@@ -3,7 +3,7 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 import torch
@@ -1675,20 +1675,44 @@ def test_npt_langevin_stationary_cell(cell_dof: Any) -> None:
     assert torch.equal(state.positions, before.positions)
 
 
-def test_npt_langevin_samples_ideal_gas_volumes() -> None:
-    """The unconstrained ideal gas samples V**N exp(-PV/kT) dV."""
+@pytest.mark.filterwarnings("ignore:Constraints are present in the system")
+@pytest.mark.parametrize(
+    ("constraint", "cell_dof"),
+    [
+        (None, "isotropic"),
+        ("FixAtoms", "isotropic"),
+        ("FixAtoms", "anisotropic"),
+        ("FixAtoms", "triclinic"),
+        ("FixCom", "isotropic"),
+    ],
+)
+def test_npt_langevin_samples_ideal_gas_volumes(
+    constraint: str | None, cell_dof: Literal["isotropic", "anisotropic", "triclinic"]
+) -> None:
+    """An ideal gas with N_f degrees of freedom samples V**(N_f/3) exp(-PV/kT) dV."""
     n_systems, n_atoms, dt = 256, 4, 0.05
     gas = _cell_batch(n_systems, n_atoms, torch.eye(3, dtype=DTYPE) * n_atoms ** (1 / 3))
+    system_idx = torch.arange(n_systems, device=DEVICE)
+    n_free = torch.full_like(system_idx, n_atoms)
+    if constraint == "FixAtoms":  # the first 0 to 3 atoms, depending on the system
+        n_free -= system_idx % n_atoms
+        fixed = torch.arange(n_atoms, device=DEVICE) < (n_atoms - n_free)[:, None]
+        gas.constraints = [ts.constraints.FixAtoms(atom_mask=fixed.flatten())]
+    elif constraint == "FixCom":
+        n_free -= 1
+        gas.constraints = [ts.constraints.FixCom(system_idx)]
     model = IdealGas()
-    state = ts.npt_langevin_init(gas, model, kT=1.0, dt=dt, b_tau=1, cell_alpha=8)
+    state = ts.npt_langevin_init(
+        gas, model, kT=1.0, dt=dt, b_tau=1, cell_alpha=8, cell_dof=cell_dof
+    )
     samples = []
     for step in range(600):
         ts.npt_langevin_step(state, model, dt=dt, kT=1.0, external_pressure=1.0)
         if step >= 200 and step % 10 == 0:
             samples.append(state.volume)
     # Independent chains, not time steps, determine the standard error.
-    means = torch.stack(samples).mean(dim=0)
-    assert (means.mean() - (n_atoms + 1)).abs() < 4.5 * means.std() / math.sqrt(n_systems)
+    errors = torch.stack(samples).mean(dim=0) - (n_free + 1)
+    assert errors.mean().abs() < 4.5 * errors.std() / math.sqrt(n_systems)
 
 
 class _ElasticCell(ModelInterface):
