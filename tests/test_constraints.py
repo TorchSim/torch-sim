@@ -1,3 +1,4 @@
+import contextlib
 from collections.abc import Callable
 from typing import Any
 
@@ -600,7 +601,16 @@ def test_md_init_samples_momenta_through_constraints(
     """Fixed atoms start at rest, mobile ones keep their sample without COM removal."""
     cu_sim_state.constraints = [FixAtoms(atom_idx=[0, 1])]
     cu_sim_state.rng = 7
-    momenta = md_init(init_fn, state=cu_sim_state, model=lj_model, kT=KT, dt=DT).momenta
+    # barostats move all atoms with the cell
+    is_npt = init_fn in {
+        ts.npt_langevin_init,
+        ts.npt_nose_hoover_init,
+        ts.npt_crescale_init,
+    }
+    warns = pytest.warns(UserWarning, match="Constraints are present")
+    with warns if is_npt else contextlib.nullcontext():
+        state = md_init(init_fn, state=cu_sim_state, model=lj_model, kT=KT, dt=DT)
+    momenta = state.momenta
     assert torch.all(momenta[:2] == 0)
     raw = initialize_momenta(
         cu_sim_state.positions,

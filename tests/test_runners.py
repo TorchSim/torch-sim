@@ -2249,3 +2249,26 @@ def test_generate_force_convergence_fn_logic(
     # by default, cell forces are left out
     default_fn = ts.generate_force_convergence_fn(force_tol=force_tol)
     assert default_fn(state).tolist() == [force < force_tol for force in atomic_forces]
+
+
+@pytest.mark.parametrize(
+    ("integrator", "kwargs"),
+    [("nvt_nose_hoover", {}), ("npt_nose_hoover", {"external_pressure": 0.0})],
+)
+def test_nose_hoover_rejects_zero_temperature(
+    ar_supercell_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    integrator: str,
+    kwargs: dict[str, Any],
+) -> None:
+    """A chain has no mass at 0 K, which filled the state with NaN without an error."""
+    with pytest.raises(ValueError, match="require a finite, positive temperature"):
+        ts.integrate(
+            ar_supercell_sim_state,
+            lj_model,
+            integrator=ts.Integrator(integrator),
+            n_steps=3,
+            temperature=torch.linspace(0, 50, 3),
+            timestep=0.001,
+            **kwargs,
+        )

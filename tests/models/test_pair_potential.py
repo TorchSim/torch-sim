@@ -9,7 +9,7 @@ import torch
 from ase.build import bulk, molecule
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, assert_same
 from tests.models.conftest import make_validate_model_outputs_test
 from torch_sim import io
 from torch_sim.models.lennard_jones import (
@@ -431,6 +431,10 @@ def test_wrapped_model_shapes_and_force_conservation(
             rtol=0,
             atol=1e-10,
         )
+    with torch.no_grad():  # forces don't need the caller's graph
+        results_no_grad = model(state)
+    for key, value in results.items():
+        assert_same(results_no_grad[key], value, key)
 
 
 def test_zero_volume_stress() -> None:

@@ -15,6 +15,7 @@ from tests.conftest import DEVICE, DTYPE, OPTIMIZERS, assert_same, make_left_han
 from torch_sim.constraints import FixSymmetry
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.models.morse import MorseModel
 from torch_sim.optimizers import BFGSState, FireFlavor, FireState, LBFGSState, OptimState
 from torch_sim.optimizers.cell_filters import (
     CellLBFGSState,
@@ -321,6 +322,35 @@ def test_lbfgs_skips_negative_curvature_pairs(lj_model: ModelInterface) -> None:
     assert energies[ts.Optimizer.lbfgs] == pytest.approx(
         energies[ts.Optimizer.fire], abs=1e-4
     )
+
+
+def test_lbfgs_keeps_curvature_near_the_minimum() -> None:
+    """L-BFGS relaxes a stiff crystal to tight tolerances.
+
+    The curvature <y, s> vanishes at the minimum, so an absolute cutoff would drop good
+    pairs there: this took over 400 steps instead of 60, with rising forces between.
+    """
+    atoms = bulk("Cu", "fcc", a=3.61, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.03, seed=1)
+    model = MorseModel(
+        sigma=2.55,
+        epsilon=3.429,
+        alpha=1.8,
+        cutoff=6.0,
+        dtype=DTYPE,
+        compute_stress=True,
+        device=DEVICE,
+    )
+    is_converged = ts.generate_force_convergence_fn(1e-8, include_cell_forces=True)
+    relaxed = ts.optimize(
+        atoms,
+        model,
+        optimizer=ts.Optimizer.lbfgs,
+        cell_filter=ts.CellFilter.frechet,
+        convergence_fn=is_converged,
+        max_steps=120,
+    )
+    assert is_converged(relaxed).all()
 
 
 @pytest.mark.parametrize(

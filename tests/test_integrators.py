@@ -200,6 +200,12 @@ def test_vrescale_kinetic_energy_statistics(dt_over_tau: float) -> None:
         assert new.mean().item() == pytest.approx(mean.item(), rel=0.05)
         assert new.var().item() == pytest.approx(var.item(), rel=0.1)
 
+    # no factor can heat a system at rest, whose kinetic energy it would divide by
+    state.momenta[0:2] = 0
+    state = _vrescale_update(state, torch.tensor(1.0, dtype=DTYPE), kT, dt)
+    assert not state.momenta[:2].any()
+    assert state.momenta.isfinite().all()
+
 
 @pytest.mark.parametrize(
     ("init_fn", "step_fn", "tau_kwargs", "step_kwargs"),
@@ -223,8 +229,10 @@ def test_nose_hoover_chain_time_steps(
     step_kwargs: dict[str, torch.Tensor],
 ) -> None:
     """Chains span dt/2 of each step's dt, which may be per-system."""
-    for weights in SUZUKI_YOSHIDA_WEIGHTS.values():  # float32 weights summed to 1 - 1e-7
-        assert sum(weights) == pytest.approx(1, abs=1e-14)
+    for n_weights, weights in SUZUKI_YOSHIDA_WEIGHTS.items():
+        assert sum(weights) == pytest.approx(1, abs=1e-14)  # in float32: 1 - 1e-7
+        if n_weights > 1:  # the errors of third order in dt cancel
+            assert sum(weight**3 for weight in weights) == pytest.approx(0, abs=1e-13)
         assert weights == weights[::-1]  # symmetric, so time reversible
     # 3 systems, so a (3,) dt misbroadcast over the 3 chain links would go unnoticed
     three = ts.concatenate_states([ar_double_sim_state, ar_double_sim_state[0]])
@@ -540,7 +548,7 @@ def test_nvt_nose_hoover(
     )
 
     assert torch.allclose(
-        temperatures[-1], torch.tensor([305.6400, 305.4556], dtype=DTYPE)
+        temperatures[-1], torch.tensor([305.6361, 305.4769], dtype=DTYPE, device=DEVICE)
     )
     _assert_stable_run(state, energies, temperatures, temp_tol=100.0)
     _assert_invariant_conserved(invariants, max_drift=5e-5)  # 1e-5 here
@@ -581,7 +589,7 @@ def test_npt_nose_hoover(
     )
 
     assert torch.allclose(
-        temperatures[-1], torch.tensor([300.0565, 315.1339], dtype=DTYPE)
+        temperatures[-1], torch.tensor([300.0662, 315.1859], dtype=DTYPE, device=DEVICE)
     )
     # NPT allows more energy and invariant fluctuation than NVT due to volume changes
     _assert_stable_run(state, energies, temperatures, temp_tol=100.0, max_energy_std=2.0)

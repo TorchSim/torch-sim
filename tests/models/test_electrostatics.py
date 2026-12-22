@@ -131,7 +131,7 @@ def test_mixed_pbc_batch_matches_systems_alone(
     tolerances: dict[str, float],
     benzene_sim_state: ts.SimState,
 ) -> None:
-    """A batch of bulk, slab, wire and molecule matches each system evaluated alone."""
+    """A batch of bulk, slab, wire, molecule and one atom matches each system alone."""
     model = model_cls(cutoff=8.0, device=DEVICE, dtype=DTYPE)
     bulk = _make_charged_state()
     # rattled, so that multipole corrections don't vanish by symmetry
@@ -144,7 +144,16 @@ def test_mixed_pbc_batch_matches_systems_alone(
     wire = bulk.clone()
     wire.pbc = torch.tensor([False, True, False], device=DEVICE)
     molecule = _add_partial_charges(benzene_sim_state)
-    systems = [bulk, slab, wire, molecule]
+    # one atom is at its own center, where the wires' multipoles vanish
+    atom = ts.SimState(
+        positions=torch.zeros(1, 3, dtype=DTYPE, device=DEVICE),
+        masses=torch.ones(1, dtype=DTYPE, device=DEVICE),
+        cell=6 * torch.eye(3, dtype=DTYPE, device=DEVICE)[None],
+        pbc=True,
+        atomic_numbers=torch.tensor([18], device=DEVICE),
+    )
+    atom._atom_extras["partial_charges"] = torch.zeros(1, dtype=DTYPE, device=DEVICE)
+    systems = [bulk, slab, wire, molecule, atom]
 
     out = model(ts.concatenate_states(systems))
     atom_start = 0
@@ -361,8 +370,10 @@ def _wire_reference_energy_forces(
         ([[0.0, 0.0, 7.0], [1.5, 6.0, 2.0], [5.0, -4.0, 1.0]], [1.0, 1.0, 1.0]),
         # 6 times wider than its period, where the high multipole orders matter
         ([[0.0, 0.0, 30.0], [0.0, 3.0, 0.0], [30.0, 0.0, 0.0]], [3.0, 0.5, 3.0]),
+        # a straight chain, whose atoms all lie on the wire's center line
+        ([[10.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 10.0]], [0.0, 1.0, 0.0]),
     ],
-    ids=["vacuum", "no-vacuum", "wide"],
+    ids=["vacuum", "no-vacuum", "wide", "chain"],
 )
 @pytest.mark.parametrize("model_cls", EWALD_PME_CLASSES)
 def test_wire_matches_1d_lattice_sum(

@@ -415,6 +415,40 @@ def test_elastic_tensor_symmetries(
     )
 
 
+@pytest.mark.parametrize(
+    ("sim_state_name", "free_axis", "bravais_type"),
+    [
+        ("cu_sim_state", None, BravaisType.CUBIC),
+        ("mg_sim_state", 2, BravaisType.HEXAGONAL),
+        ("tio2_sim_state", 2, BravaisType.TETRAGONAL),
+        ("ga_sim_state", None, BravaisType.ORTHORHOMBIC),
+        ("niti_sim_state", 1, BravaisType.MONOCLINIC),
+    ],
+)
+def test_bravais_type_of_rotated_crystals(
+    sim_state_name: str,
+    free_axis: int | None,
+    bravais_type: BravaisType,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Elastic tensors have the form of their crystal system only along x, y, z.
+
+    Rotating about the unique axis keeps the form; other rotations need a full tensor.
+    """
+    state = request.getfixturevalue(sim_state_name)
+    assert get_bravais_type(state) == bravais_type
+    for axis in range(3):
+        generator = torch.zeros(3, 3, dtype=state.dtype, device=state.device)
+        row, col = (axis + 1) % 3, (axis + 2) % 3
+        generator[row, col], generator[col, row] = -0.5, 0.5
+        rotation = torch.matrix_exp(generator)
+        rotated = state.clone()
+        rotated.cell = rotation @ rotated.cell
+        rotated.positions = rotated.positions @ rotation.mT
+        expected = bravais_type if axis == free_axis else BravaisType.TRICLINIC
+        assert get_bravais_type(rotated) == expected
+
+
 def test_copper_elastic_properties(
     mace_model: ModelInterface, cu_sim_state: ts.SimState
 ) -> None:

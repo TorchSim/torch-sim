@@ -800,6 +800,13 @@ def test_state_set_cell(ti_sim_state: SimState) -> None:
             ti_sim_state.positions.cpu(), torch.from_numpy(ase_atoms.positions)
         )
 
+    # slabs as ASE builds them have no third lattice vector
+    slab = ts.io.atoms_to_state(graphene(vacuum=None), DEVICE, DTYPE)
+    slab.positions[:, 2] = 1.0
+    expected = slab.positions * slab.positions.new_tensor([1.1, 1.1, 1.0])
+    slab.set_cell(1.1 * slab.cell, scale_atoms=True)
+    torch.testing.assert_close(slab.positions, expected, rtol=1e-14, atol=1e-14)
+
 
 @pytest.mark.parametrize(
     "pbc", [[False, False, False], [True, True, True], [True, False, True]]

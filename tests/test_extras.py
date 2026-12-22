@@ -1,5 +1,6 @@
 import pytest
 import torch
+from ase import Atoms
 
 import torch_sim as ts
 from tests.conftest import DEVICE
@@ -183,6 +184,24 @@ class TestExtrasStateOps:
         merged = ts.concatenate_states(splits)
         assert torch.equal(merged.charge, s1.charge)
         assert torch.equal(merged.tags, s1.tags)
+
+    def test_concatenate_one_atom_systems(self) -> None:
+        """One-atom systems can't tell the scopes apart, so other states decide."""
+        larger, atom = (
+            ts.io.atoms_to_state(
+                Atoms(f"Ar{n_atoms}", cell=[9] * 3), torch.device("cpu"), torch.float64
+            )
+            for n_atoms in (2, 1)
+        )
+        for state, value in ((larger, 1.0), (atom, 2.0)):
+            state.store_model_extras({"spread": torch.tensor([value])})
+        assert larger.system_extras.keys() == atom.atom_extras.keys() == {"spread"}
+        for states in ([larger, atom], [atom, larger]):
+            merged = ts.concatenate_states(states)
+            assert merged.system_extras["spread"].tolist() == [
+                state.spread.item() for state in states
+            ]
+            assert not merged.atom_extras
 
     @pytest.mark.parametrize(
         ("index", "charge", "tags"),

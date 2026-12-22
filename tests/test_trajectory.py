@@ -197,6 +197,26 @@ def test_optional_and_variable_arrays(
         with pytest.raises(ValueError, match=f"{name.title()} can only be saved"):
             trajectory.write_state(plain_state, 2, **{f"save_{name}": True})
 
+    # frames are paired by index, so an array can't stop or start varying
+    with pytest.raises(ValueError, match="Cannot write cell as static after 2 frames"):
+        trajectory.write_state(random_state, 2, variable_cell=False)
+    assert trajectory.get_steps("positions").tolist() == [0, 1]
+
+
+def test_static_arrays_stay_static(
+    trajectory: TorchSimTrajectory, random_state: MDState
+) -> None:
+    """A static cell can start to vary after the frame it was saved for, not later."""
+    trajectory.write_state(random_state, 0)
+    grown = random_state.clone()
+    grown.cell = 1.1 * grown.cell
+    trajectory.write_state(grown, 1, variable_cell=True)
+    for frame, expected in enumerate((random_state, grown)):
+        cell = trajectory.get_state(frame).cell
+        torch.testing.assert_close(cell, expected.cell.to(cell))
+    with pytest.raises(ValueError, match="Cannot write masses as variable after 2"):
+        trajectory.write_state(grown, 2, variable_cell=True, variable_masses=True)
+
 
 def test_invalid_writes(trajectory: TorchSimTrajectory, positions: np.ndarray) -> None:
     """Test error handling for invalid writes."""
@@ -216,6 +236,11 @@ def test_invalid_writes(trajectory: TorchSimTrajectory, positions: np.ndarray) -
     two_frames = np.stack([positions, positions])
     with pytest.raises(ValueError, match="steps 3 must match the number of frames 2"):
         trajectory.write_arrays({"positions": two_frames}, steps=[1, 2, 3])
+    for steps in ([1, 3], [3, 2]):
+        with pytest.raises(ValueError, match="must increase for array positions"):
+            trajectory.write_arrays(
+                {"positions": np.stack([positions] * 3)}, steps=[*steps, steps[-1]]
+            )
     with pytest.raises(OverflowError):  # steps are int32 on disk
         trajectory.write_arrays({"positions": positions}, steps=2**31)
     assert trajectory.get_steps("positions").tolist() == [0]
@@ -358,6 +383,16 @@ def test_compression(test_file: Path) -> None:
         sizes[compress_data] = os.path.getsize(test_file)
 
     assert sizes[True] < sizes[False]
+
+    # Reopening the file for each frame, as batches that swap systems do, rewrites
+    # the last chunk each time, which must not leave its old copies behind
+    test_file.unlink()
+    for idx, frame in enumerate(frames):  # 3x the size with leftovers
+        with TorchSimTrajectory(test_file, compress_data=True, mode="a") as traj:
+            traj.write_arrays({"data": frame}, steps=idx)
+    assert os.path.getsize(test_file) < 1.5 * sizes[True]
+    with TorchSimTrajectory(test_file) as traj:
+        np.testing.assert_array_equal(traj.get_array("data"), frames)
 
 
 @pytest.mark.parametrize("coerce", [True, False])

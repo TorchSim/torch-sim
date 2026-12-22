@@ -2,6 +2,7 @@
 
 import bisect
 import contextlib
+import itertools
 import json
 import math
 import os
@@ -175,7 +176,20 @@ class TorchSimTrajectory:  # noqa: PLR0904
         if mode != "r":
             filename.parent.mkdir(parents=True, exist_ok=True)
         self._filename = str(filename)
-        self._file = h5py.File(self._filename, mode=mode)
+        creates = mode == "w" or (mode == "a" and not filename.is_file())
+        # Files remember their free space, or each compressed chunk that is rewritten
+        # after reopening the file (a frame appended) would leave its old copy behind
+        self._file = (
+            h5py.File(
+                self._filename,
+                mode="w" if mode == "w" else "x",
+                fs_strategy="fsm",
+                fs_persist=True,
+                fs_threshold=1,
+            )
+            if creates
+            else h5py.File(self._filename, mode=mode)
+        )
         # datasets are cached: reopening one per call drops its chunk cache
         self._datasets: dict[str, h5py.Dataset] = {}
         try:
@@ -313,7 +327,9 @@ class TorchSimTrajectory:  # noqa: PLR0904
                 f"to match stored dtype {registered_dtype}"
             )
 
-        # Validate step monotonicity via O(1) tail lookup
+        # Validate step monotonicity, against stored steps via O(1) tail lookup
+        if any(later <= step for step, later in itertools.pairwise(steps)):
+            raise ValueError(f"{steps=} must increase for array {name}")
         last_step = self.last_step_of(name)
         if last_step is not None and steps[0] <= last_step:
             raise ValueError(
@@ -347,6 +363,9 @@ class TorchSimTrajectory:  # noqa: PLR0904
 
         data_node = self._dataset(f"/data/{name}")
         steps_node = self._dataset(f"/steps/{name}")
+        narrows = data.dtype == np.int64 and data_node.dtype == np.int32 and data.size
+        if narrows and max(-1 - int(data.min()), int(data.max())) > int32_info.max:
+            raise OverflowError(f"Values of array {name} must fit in int32")
         steps_array = np.asarray(steps, dtype=np.int32)
         old_data_len, old_steps_len = data_node.shape[0], steps_node.shape[0]
         try:
@@ -525,6 +544,17 @@ class TorchSimTrajectory:  # noqa: PLR0904
         for name, variable in is_variable.items():
             # drop the single system's cell axis to get one (3, 3) cell per frame
             frames = [s.cell[0] if name == "cell" else getattr(s, name) for s in state]
+            # frames are paired by index, so an array can't start or stop varying
+            n_stored, n_positions = (
+                len(self._dataset(f"/data/{key}")) if key in self.array_registry else 0
+                for key in (name, "positions")
+            )
+            if n_stored != n_positions if variable else n_stored > 1:
+                raise ValueError(
+                    f"Cannot write {name} as {'variable' if variable else 'static'} "
+                    f"after {n_positions} frames that stored it otherwise. Keep "
+                    f"variable_{name} as it was or write to a new file."
+                )
             if variable:
                 data[name] = torch.stack(frames)
             elif name not in self.array_registry:

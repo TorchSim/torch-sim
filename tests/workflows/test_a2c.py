@@ -170,6 +170,8 @@ FRAC_POSITIONS = [[0.1] * 3, [0.2] * 3, [0.4] * 3, [0.6] * 3, [0.8] * 3]
         ({"d_frac": 0.5, "n_min": 1, "n_max": 5}, 15),
         ({"d_frac": 0.5, "n_min": 3, "n_max": 5}, 8),
         ({"d_frac": 0.1, "n_min": 5, "n_max": 10}, 216),
+        # took over a minute as a loop over 64 million pairs of corners
+        ({"d_frac": 0.05, "n_min": 5, "n_max": 10}, 15**3),
         # higher max_coeff admits more compositions
         ({"d_frac": 0.5, "n_min": 1, "n_max": 5, "max_coeff": 1}, 7),
         ({"d_frac": 0.5, "n_min": 1, "n_max": 5, "max_coeff": 2}, 14),
@@ -189,6 +191,19 @@ def test_get_subcells_to_crystallize(
     )
 
     assert len(candidates) == n_candidates
+    # atoms, lower and upper corner of every subcell, ordered by its corners
+    corners = []
+    for ids, lower, upper in candidates:
+        assert (lower < upper).all()
+        inside = [
+            all(low <= x <= high for low, x, high in zip(lower, atom, upper, strict=True))
+            for atom in torch.tensor(FRAC_POSITIONS, dtype=dtype, device=DEVICE)
+        ]
+        assert ids.tolist() == [idx for idx, is_in in enumerate(inside) if is_in]
+        assert kwargs["n_min"] <= len(ids) <= kwargs["n_max"]
+        corners.append(lower.tolist() + upper.tolist())
+    assert corners == sorted(corners)
+    assert len({tuple(corner) for corner in corners}) == n_candidates
 
 
 @pytest.mark.parametrize(
