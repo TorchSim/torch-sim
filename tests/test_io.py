@@ -422,7 +422,7 @@ def test_export_warns_about_constraints_it_leaves_out() -> None:
     """One warning names the constraints left out, the others are still exported."""
     state = ts.io.atoms_to_state([argon(1), argon(1)], DEVICE, DTYPE)
     state.constraints = [
-        FixSymmetry.from_state(state),
+        FixSymmetry.from_state(state[0]),
         type("CustomFixAtoms", (FixAtoms,), {})(atom_idx=[5]),
         FixCom([0]),
     ]

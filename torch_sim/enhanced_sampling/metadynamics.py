@@ -85,6 +85,7 @@ class LogFermiWallModel(_BiasModel):
     """
 
     _default_label = SystemExtras.LOG_FERMI_WALL_ENERGY.value
+    conserves_momentum = False
 
     def __init__(
         self,

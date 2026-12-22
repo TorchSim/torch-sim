@@ -6,6 +6,7 @@ from typing import Annotated, Any, ClassVar
 import torch
 
 from torch_sim._duecredit import dcite
+from torch_sim.constraints import FixSymmetry
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.quantities import calc_kinetic_energy, calc_kT
@@ -49,14 +50,29 @@ class MDState(SimState):
     energy: torch.Tensor
     forces: torch.Tensor
     _model_stress: torch.Tensor = DEFERRED
+    # Whether the model's forces can change each system's total momentum, which the
+    # init functions take from ModelInterface.conserves_momentum. False by default.
+    _external_forces: torch.Tensor = DEFERRED
 
     _atom_attributes: ClassVar[set[str]] = {"momenta", "forces"}
-    _system_attributes: ClassVar[set[str]] = {"energy", "_model_stress"}
-    # Whether the dynamics conserve each system's total momentum, so its momenta
-    # start without center-of-mass motion and temperatures skip those 3 DOF (see
-    # ``sample_momenta`` and ``momentum_conserving_dof``). False for Langevin, whose
-    # noise thermalizes the center-of-mass motion.
+    _system_attributes: ClassVar[set[str]] = {
+        "energy",
+        "_model_stress",
+        "_external_forces",
+    }
+    # Whether the integrator conserves each system's total momentum if the forces do, so
+    # its momenta start without center-of-mass motion and temperatures skip those DOF
+    # (see ``sample_momenta`` and ``conserved_com_dof``). False for Langevin, whose noise
+    # thermalizes the center-of-mass motion.
     momentum_conserving: ClassVar[bool] = False
+
+    def __post_init__(self) -> None:
+        """Validate the state, taking unset forces to conserve momentum."""
+        super().__post_init__()
+        if self._external_forces is None:
+            self._external_forces = torch.zeros(
+                self.n_systems, dtype=torch.bool, device=self.device
+            )
 
     def store_model_extras(self, model_output: dict[str, torch.Tensor]) -> None:
         """Retain stress for reporting when the integrator does not store it."""
@@ -77,7 +93,7 @@ class MDState(SimState):
     def get_number_of_degrees_of_freedom(self) -> torch.Tensor:
         """Degrees of freedom per system, minus the COM DOF if momentum is conserved."""
         if self.momentum_conserving:
-            return momentum_conserving_dof(self)
+            return thermostat_dof(self, external_forces=self._external_forces)
         return super().get_number_of_degrees_of_freedom()
 
     def set_constrained_momenta(self, new_momenta: torch.Tensor) -> None:
@@ -163,19 +179,24 @@ def sample_momenta(
     kT: torch.Tensor,
     state_cls: type[MDState],
     momenta: torch.Tensor | None = None,
+    *,
+    external_forces: bool = False,
 ) -> torch.Tensor:
     """Initial momenta of a ``state_cls`` state built from ``state``.
 
     Takes ``momenta``, else ``state.momenta`` (e.g. from a previous run), else samples
     them at ``kT`` from ``state.rng``. If ``state_cls`` conserves momentum, the
     center-of-mass momentum is removed in systems that conserve it (see
-    ``conserves_momentum``), so their temperature's 3N - 3 DOF carry all the kinetic
+    ``conserved_com_dof``), so their temperature's 3N - 3 DOF carry all the kinetic
     energy, also when continuing from Langevin, which thermalizes it. The momenta
     then go through the state's constraints like any momentum update, so e.g. atoms
     fixed by ``FixAtoms`` start at rest while the mobile atoms keep their full
     Maxwell-Boltzmann sample.
     """
-    remove_com = conserves_momentum(state) & state_cls.momentum_conserving
+    # the base count, as states that override it subtract the conserved DOF
+    dof = SimState.get_number_of_degrees_of_freedom(state)
+    conserved = conserved_com_dof(state, dof, external_forces=external_forces) > 0
+    remove_com = conserved & state_cls.momentum_conserving
     if momenta is None:
         momenta = getattr(state, "momenta", None)
     if momenta is None:
@@ -189,23 +210,39 @@ def sample_momenta(
     return momenta
 
 
-def conserves_momentum(state: SimState) -> torch.Tensor:
-    """Per-system mask of systems whose dynamics conserve total momentum.
+def conserved_com_dof(
+    state: SimState, dof: torch.Tensor, *, external_forces: torch.Tensor | bool
+) -> torch.Tensor:
+    """Center-of-mass DOF per system that momentum-conserving integrators leave at rest.
 
-    False where constraints already remove DOF: ``FixCom`` removes the center-of-mass
-    DOF itself, and fixed atoms pin the frame. Also False for single atoms, whose
-    momentum is their center-of-mass motion. Uses the base ``SimState`` count so
-    states that override it don't subtract twice.
+    Usually 3. ``FixSymmetry`` leaves only the directions that all operations of the
+    crystal keep, as symmetric forces add up to zero along the others. None are conserved
+    where another constraint removes DOF: ``FixCom`` removes these itself, and fixed atoms
+    pin the frame. The same goes for external forces, and for systems that can only move
+    as a whole, such as single atoms.
+
+    Args:
+        state: Systems to count for
+        dof: DOF per system that the constraints leave
+        external_forces: Whether the forces on a system may not add up to zero, shared or
+            per system (see ``ModelInterface.conserves_momentum``)
     """
-    dof = SimState.get_number_of_degrees_of_freedom(state)
-    n_atoms = state.n_atoms_per_system
-    return (dof == 3 * n_atoms) & (n_atoms > 1)
+    com_dof = torch.full_like(dof, 3)
+    for constraint in state.constraints:
+        if isinstance(constraint, FixSymmetry):
+            com_dof = torch.minimum(com_dof, constraint.com_dof(state))
+        else:
+            com_dof = torch.where(constraint.get_removed_dof(state) > 0, 0, com_dof)
+    com_dof = com_dof * ~torch.as_tensor(external_forces, device=dof.device)
+    return torch.where(dof > com_dof, com_dof, 0)
 
 
-def momentum_conserving_dof(state: SimState) -> torch.Tensor:
-    """Degrees of freedom per system, minus 3 center-of-mass DOF where conserved."""
+def thermostat_dof(
+    state: SimState, *, external_forces: torch.Tensor | bool
+) -> torch.Tensor:
+    """DOF per system that a momentum-conserving thermostat controls."""
     dof = SimState.get_number_of_degrees_of_freedom(state)
-    return torch.where(conserves_momentum(state), dof - 3, dof)
+    return dof - conserved_com_dof(state, dof, external_forces=external_forces)
 
 
 def _randn_for_state(
@@ -296,9 +333,15 @@ def _init_md_state[T: MDState](
     if "stress" in state_cls.__dataclass_fields__:
         fields["stress"] = model_output["stress"]
     kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
+    external_forces = not model.conserves_momentum
     md_state = state_cls.from_state(
         state,
-        momenta=sample_momenta(state, kT, state_cls, momenta),
+        momenta=sample_momenta(
+            state, kT, state_cls, momenta, external_forces=external_forces
+        ),
+        _external_forces=torch.full(
+            (state.n_systems,), external_forces, device=state.device
+        ),
         energy=model_output["energy"],
         forces=model_output["forces"],
         **fields,
@@ -318,9 +361,32 @@ def _update_from_model[T: MDState](
         state.stress = model_output["stress"]
     if initial:
         _store_initial_extras(state, model_output)
+        _recount_dof(state, model)
     else:
         state.store_model_extras(model_output)
     return state
+
+
+def _recount_dof(state: MDState, model: ModelInterface) -> None:
+    """Follow a change of the model or the constraints since the state's last run.
+
+    Leaves the state exactly as it is if there was none.
+    """
+    external_forces = torch.full_like(
+        state._external_forces,  # noqa: SLF001
+        not model.conserves_momentum,
+    )
+    if not torch.equal(external_forces, state._external_forces):  # noqa: SLF001
+        state._external_forces = external_forces  # noqa: SLF001
+        if state.momentum_conserving:  # no DOF for a center of mass that nothing moves
+            dof = SimState.get_number_of_degrees_of_freedom(state)
+            com_dof = conserved_com_dof(state, dof, external_forces=external_forces)
+            state.momenta = remove_com_momentum(
+                state.momenta, state.masses, state.system_idx, com_dof > 0
+            )
+    for name in {"chain", "thermostat"} & state.__dataclass_fields__.keys():
+        dof = state.get_number_of_degrees_of_freedom().to(state.dtype)
+        setattr(state, name, replace(getattr(state, name), degrees_of_freedom=dof))
 
 
 def momentum_step[T: MDState](state: T, dt: TimeArg) -> T:
