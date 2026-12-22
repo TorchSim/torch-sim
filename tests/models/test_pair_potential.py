@@ -590,6 +590,20 @@ def test_full_list_direct_forces_preserve_asymmetric_interactions() -> None:
     expected = torch.tensor([[-1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=DTYPE)
     torch.testing.assert_close(model(state)["forces"], expected)
 
+    # the net force moves the center of mass, unlike the opposite forces of a half list
+    half = PairForcesModel(
+        force_fn=asymmetric_force,
+        cutoff=1.0,
+        device=state.device,
+        dtype=DTYPE,
+        reduce_to_half_list=True,
+    )
+    for pair_forces, n_dof in ((model, 6), (half, 3)):
+        md_state = ts.nve_init(state, pair_forces, kT=1.0)
+        assert md_state.get_number_of_degrees_of_freedom().item() == n_dof
+        conserves = pair_forces(state)["forces"].sum(dim=0).abs().max() < 1e-12
+        assert conserves == pair_forces.conserves_momentum
+
 
 def test_full_list_asymmetric_pair_fn_forces_are_conservative() -> None:
     """Full-list forces of an asymmetric pair_fn equal -grad(E) and sum to zero."""

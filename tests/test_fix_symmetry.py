@@ -356,9 +356,24 @@ class TestFixSymmetryCreation:
         """Averages over other sets of operations would leave no symmetry."""
         state = make_state("hcp")
         full = FixSymmetry.from_state(state, symprec=SYMPREC)
+        full.adjust_forces(state, torch.ones_like(state.positions))
         partial = FixSymmetry([full.rotations[0][1:]], [full.symm_maps[0][1:]])
-        with pytest.raises(ValueError, match="don't form a group"):
-            partial.adjust_forces(state, torch.ones_like(state.positions))
+        # the same for operations that are assigned later
+        full.rotations, full.symm_maps = partial.rotations, partial.symm_maps
+        # no atom changes place here, but a 90 degree rotation needs the other three
+        rotations = torch.eye(3, dtype=DTYPE, device=DEVICE).repeat(2, 1, 1)
+        rotations[1, :2, :2] = rotations.new_tensor([[0, -1], [1, 0]])
+        single_atom = ts.io.atoms_to_state(bulk("Po", "sc", a=3.3), DEVICE, DTYPE)
+        symm_map = torch.zeros(2, 1, dtype=torch.long, device=DEVICE)
+        for crystal_state, constraint in (
+            (state, partial),
+            (state, full),
+            (single_atom, FixSymmetry([rotations], [symm_map])),
+        ):
+            with pytest.raises(ValueError, match="don't form a group"):
+                constraint.adjust_forces(
+                    crystal_state, torch.ones_like(crystal_state.positions)
+                )
 
     def test_operations_must_match_the_atoms(self) -> None:
         """Operations of another crystal are rejected when they are attached."""
@@ -445,9 +460,11 @@ def test_batch_matches_average_over_operations(dtype: torch.dtype) -> None:
         torch.tensor(order, device=DEVICE),
     ).to(dtype=dtype)
     state = state.to(dtype=dtype)
-    state.seed(0)
-    vectors = state.randn(state.positions.shape)
-    stress = state.randn((state.n_systems, 3, 3))
+    generator = torch.Generator().manual_seed(0)
+    vectors, stress = (
+        torch.randn(shape, generator=generator, dtype=dtype).to(DEVICE)
+        for shape in (state.positions.shape, state.cell.shape)
+    )
     expected_vectors, expected_stress = vectors.clone(), stress.clone()
     for sys_idx in order:
         atoms = state.system_idx == sys_idx
@@ -468,6 +485,12 @@ def test_batch_matches_average_over_operations(dtype: torch.dtype) -> None:
     constraint.adjust_stress(state, stress)
     torch.testing.assert_close(vectors, expected_vectors, rtol=0, atol=atol)
     torch.testing.assert_close(stress, expected_stress, rtol=0, atol=atol)
+
+    # a round trip to the other dtype doesn't leave the round-off of float32
+    other = torch.float32 if dtype == torch.float64 else torch.float64
+    again = given.clone()
+    constraint.to(dtype=other).to(dtype=dtype).adjust_forces(state, again)
+    torch.testing.assert_close(again, expected_vectors, rtol=0, atol=atol)
 
     # slices, single systems and merged batches keep the averages made above
     state.constraints = [constraint]
@@ -534,6 +557,30 @@ def test_dof_are_the_rank_of_the_constraints(*, fix_com: bool, fix_atoms: bool) 
         energy=state.cell[:, 0, 0],
     )
     assert conserving.get_number_of_degrees_of_freedom().tolist() == ranks(NVEState)
+
+
+def test_dof_of_many_atoms_in_float32() -> None:
+    """Fractional DOF per atom, here 2/3, don't add up to wrong counts in float32."""
+    rotation = torch.tensor([[0.0, -1, 0], [1, -1, 0], [0, 0, 1]], device=DEVICE)
+    mirror = torch.tensor([[0.0, -1, 0], [-1, 0, 0], [0, 0, 1]], device=DEVICE)
+    turns = [torch.linalg.matrix_power(rotation, n_turns) for n_turns in range(3)]
+    # each orbit has 3 atoms on mirrors, numbered by the turns that lead to them
+    turn, n_orbits = torch.arange(3, device=DEVICE), 10_000
+    orbit_maps = [(turn + shift) % 3 for shift in range(3)]
+    orbit_maps += [(-turn - shift) % 3 for shift in range(3)]
+    first_atoms = 3 * torch.arange(n_orbits, device=DEVICE)[:, None]
+    symm_map = torch.stack([(first_atoms + idx).flatten() for idx in orbit_maps])
+    rotations = torch.stack([*turns, *(mirror @ turn for turn in turns)])
+    ones = torch.ones(3 * n_orbits, device=DEVICE)
+    state = ts.SimState(
+        positions=torch.zeros(len(ones), 3, device=DEVICE),
+        masses=ones,
+        cell=torch.eye(3, device=DEVICE)[None],
+        pbc=True,
+        atomic_numbers=ones.long(),
+    )
+    state.constraints = [FixSymmetry([rotations], [symm_map])]
+    assert state.get_number_of_degrees_of_freedom().tolist() == [2 * n_orbits]
 
 
 def test_dof_need_whole_orbits_fixed() -> None:

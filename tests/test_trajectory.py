@@ -206,7 +206,7 @@ def test_static_arrays_stay_static(
     trajectory: TorchSimTrajectory, random_state: MDState
 ) -> None:
     """A static cell can start to vary after the frame it was saved for, not later."""
-    trajectory.write_state(random_state, 0)
+    trajectory.write_state(random_state, 0, variable_cell=False)
     grown = random_state.clone()
     grown.cell = 1.1 * grown.cell
     trajectory.write_state(grown, 1, variable_cell=True)
@@ -235,11 +235,9 @@ def test_invalid_writes(trajectory: TorchSimTrajectory, positions: np.ndarray) -
     two_frames = np.stack([positions, positions])
     with pytest.raises(ValueError, match="steps 3 must match the number of frames 2"):
         trajectory.write_arrays({"positions": two_frames}, steps=[1, 2, 3])
-    for steps in ([1, 3], [3, 2]):
+    for steps in ([1, 3, 3], [3, 2, 1]):
         with pytest.raises(ValueError, match="must increase for array positions"):
-            trajectory.write_arrays(
-                {"positions": np.stack([positions] * 3)}, steps=[*steps, steps[-1]]
-            )
+            trajectory.write_arrays({"positions": np.stack([positions] * 3)}, steps=steps)
     with pytest.raises(OverflowError):  # steps are int32 on disk
         trajectory.write_arrays({"positions": positions}, steps=2**31)
     assert trajectory.get_steps("positions").tolist() == [0]

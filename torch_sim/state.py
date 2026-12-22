@@ -1405,7 +1405,7 @@ def _filter_attrs_by_index(
     system_mask = torch.zeros(state.n_systems, dtype=torch.bool, device=state.device)
     system_mask[system_indices] = True
     filtered_attrs["_constraints"] = [
-        copy.copy(c)  # its indices are replaced below
+        copy.deepcopy(c)  # so that nothing is shared with the state
         for con in state.constraints
         if (c := con.select_constraint(atom_mask, system_mask))
     ]
@@ -1792,7 +1792,11 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
             system_extras_tensors[key].append(val)
         for key, val in state.atom_extras.items():
             # one-atom systems can't tell the scopes apart, so the others decide
-            is_system_extra = state.n_atoms == state.n_systems and key in system_extras
+            is_system_extra = (
+                state.n_atoms == state.n_systems
+                and key in system_extras
+                and key not in state.system_extras
+            )
             extras = system_extras_tensors if is_system_extra else atom_extras_tensors
             extras[key].append(val)
 
@@ -1890,8 +1894,11 @@ def initialize_state(
 
     if isinstance(system, SimState):
         moved = system.to(device, dtype)
-        # a move to another device has copied every tensor already
-        return moved.clone() if moved.device == system.device else moved
+        if moved.device == system.device:
+            return moved.clone()
+        # the move has copied every tensor, except for those that constraints add
+        moved._constraints = copy.deepcopy(moved.constraints)  # noqa: SLF001
+        return moved
 
     if isinstance(system, list | tuple) and all(isinstance(s, SimState) for s in system):
         system: list[SimState] = typing.cast("list[SimState]", system)

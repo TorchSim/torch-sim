@@ -32,7 +32,7 @@ import traceback
 import warnings
 from abc import ABC, abstractmethod
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -262,7 +262,6 @@ class SumModel(ModelInterface):
         self._compute_stress = all(m.compute_stress for m in models)
         self._compute_forces = all(m.compute_forces for m in models)
         self.requires_fixed_batch = any(model.requires_fixed_batch for model in models)
-        self.conserves_momentum = all(model.conserves_momentum for model in models)
 
     @cached_property
     def md_biases(self) -> tuple[RMSDBiasModel, ...]:
@@ -270,6 +269,11 @@ class SumModel(ModelInterface):
         return tuple(
             dict.fromkeys(bias for model in self._children() for bias in model.md_biases)
         )
+
+    @property
+    def conserves_momentum(self) -> bool:  # ty: ignore[incompatible-property-override]
+        """Whether the forces of every child model add up to zero."""
+        return all(model.conserves_momentum for model in self._children())
 
     def _children(self) -> list[ModelInterface]:
         """Return child models with proper typing for static analysis."""
@@ -395,7 +399,7 @@ def _warn_import_failure(package: str) -> None:
 class _ImportFailedModel(ModelInterface):
     """Placeholder for a model whose package failed to import.
 
-    Subclasses set ``import_error``, raised on instantiation or ``from_compiled_model``.
+    Subclasses set ``import_error``, raised on instantiation.
     """
 
     import_error: ImportError
@@ -407,11 +411,6 @@ class _ImportFailedModel(ModelInterface):
     def forward(self, *_args: Any, **_kwargs: Any) -> Any:
         """Unreachable, since ``__init__`` always raises."""
         raise NotImplementedError
-
-    @classmethod
-    def from_compiled_model(cls, *_args: Any, **_kwargs: Any) -> Self:
-        """Raise the import error, like ``__init__``."""
-        raise cls.import_error
 
 
 def _check_output_detached(

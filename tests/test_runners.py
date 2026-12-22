@@ -164,15 +164,17 @@ def test_integrate_converts_step_kwarg(
     received: dict[str, object] = {}
     init, real_step = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator.nvt_langevin]
 
-    @functools.wraps(real_step)
-    def spy_step(**kwargs: object) -> MDState:
-        received["gamma"] = kwargs["gamma"]
-        return real_step(**kwargs)
+    class SpyStep:
+        __hash__ = None  # like a dataclass instance
+
+        def __call__(self, **kwargs: object) -> MDState:
+            received["gamma"] = kwargs["gamma"]
+            return real_step(**kwargs)
 
     ts.integrate(
         system=ar_supercell_sim_state,
         model=lj_model,
-        integrator=(init, spy_step),
+        integrator=(init, functools.update_wrapper(SpyStep(), real_step)),
         n_steps=1,
         temperature=100.0,
         timestep=0.002,
@@ -2467,16 +2469,18 @@ def test_nose_hoover_rejects_zero_temperature(
     kwargs: dict[str, Any],
 ) -> None:
     """A chain has no mass at 0 K, which filled the state with NaN without an error."""
+    integrate = functools.partial(
+        ts.integrate,
+        ar_supercell_sim_state,
+        lj_model,
+        integrator=ts.Integrator(integrator),
+        timestep=0.001,
+        **kwargs,
+    )
     with pytest.raises(ValueError, match="require a finite, positive temperature"):
-        ts.integrate(
-            ar_supercell_sim_state,
-            lj_model,
-            integrator=ts.Integrator(integrator),
-            n_steps=3,
-            temperature=torch.linspace(0, 50, 3),
-            timestep=0.001,
-            **kwargs,
-        )
+        integrate(n_steps=3, temperature=torch.linspace(0, 50, 3))
+    # but a state at rest can be made without any steps
+    assert not integrate(n_steps=0, temperature=0.0).momenta.any()
 
 
 class GraphModel(LennardJonesModel):

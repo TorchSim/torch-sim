@@ -156,9 +156,9 @@ def _settings(model: ModelInterface) -> dict[str, Any]:
         "dtype": model.dtype,
         "compute_forces": model.compute_forces,
         "compute_stress": model.compute_stress,
+        "conserves_momentum": model.conserves_momentum,
         "memory_scales_with": model.memory_scales_with,
         "requires_fixed_batch": model.requires_fixed_batch,
-        "conserves_momentum": model.conserves_momentum,
         "name": type(model).__name__,
     }
 
@@ -403,9 +403,9 @@ class ProcessModel(ModelInterface):
     dtype = _setting("dtype")
     compute_forces = _setting("compute_forces")
     compute_stress = _setting("compute_stress")
+    conserves_momentum = _setting("conserves_momentum")
     memory_scales_with = _setting("memory_scales_with")
     requires_fixed_batch = _setting("requires_fixed_batch")
-    conserves_momentum = _setting("conserves_momentum")
 
     def __repr__(self) -> str:
         """The model's name and device, once its process reported them."""

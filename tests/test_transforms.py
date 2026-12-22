@@ -486,8 +486,10 @@ def test_minimum_image_displacement(
     """minimum_image_displacement with and without (mixed) PBC and skewed cells."""
     dr_tensor = torch.tensor(dr, dtype=DTYPE)
     cell = torch.as_tensor(cell, dtype=DTYPE)
-    result = tst.minimum_image_displacement(dr=dr_tensor, cell=cell, pbc=pbc)
-    torch.testing.assert_close(result, torch.tensor(expected, dtype=DTYPE))
+    # flags may have the shape they have in the state of a single system
+    for flags in (pbc, torch.as_tensor(pbc).expand(1, 3)):
+        result = tst.minimum_image_displacement(dr=dr_tensor, cell=cell, pbc=flags)
+        torch.testing.assert_close(result, torch.tensor(expected, dtype=DTYPE))
 
 
 @pytest.mark.parametrize("periodic", [False, True])

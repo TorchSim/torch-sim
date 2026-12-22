@@ -312,9 +312,32 @@ def _update_from_model[T: MDState](
         state.stress = model_output["stress"]
     if initial:
         _store_initial_extras(state, model_output)
+        _recount_dof(state, model)
     else:
         state.store_model_extras(model_output)
     return state
+
+
+def _recount_dof(state: MDState, model: ModelInterface) -> None:
+    """Follow a change of the model or the constraints since the state's last run.
+
+    Leaves the state exactly as it is if there was none.
+    """
+    external_forces = torch.full_like(
+        state._external_forces,  # noqa: SLF001
+        not model.conserves_momentum,
+    )
+    if not torch.equal(external_forces, state._external_forces):  # noqa: SLF001
+        state._external_forces = external_forces  # noqa: SLF001
+        if state.momentum_conserving:  # no DOF for a center of mass that nothing moves
+            dof = SimState.get_number_of_degrees_of_freedom(state)
+            com_dof = conserved_com_dof(state, dof, external_forces=external_forces)
+            state.momenta = remove_com_momentum(
+                state.momenta, state.masses, state.system_idx, com_dof > 0
+            )
+    for name in {"chain", "thermostat"} & state.__dataclass_fields__.keys():
+        dof = state.get_number_of_degrees_of_freedom().to(state.dtype)
+        setattr(state, name, replace(getattr(state, name), degrees_of_freedom=dof))
 
 
 def momentum_step[T: MDState](state: T, dt: TimeArg) -> T:

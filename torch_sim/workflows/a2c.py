@@ -526,6 +526,9 @@ def get_subcells_to_crystallize(
         - Composition restrictions help focus on chemically relevant structures
         - The max_coef parameter is useful for limiting complexity of compositions
     """
+    if not 0 < d_frac <= 1:
+        raise ValueError(f"{d_frac=} must be in (0, 1]")
+
     # Get device and dtype from input tensors for consistency
     device = fractional_positions.device
     dtype = fractional_positions.dtype
@@ -575,7 +578,8 @@ def get_subcells_to_crystallize(
     intervals = intervals[torch.argsort((corners * place_values).sum(dim=1))]
 
     candidates: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-    for interval in intervals:
+    for row in range(len(intervals)):  # iterating makes tensors of all rows first
+        interval = intervals[row]
         x_idx, y_idx, z_idx = interval
         ids = torch.where(inside[0, x_idx] & inside[1, y_idx] & inside[2, z_idx])[0]
         if restrict_to_compositions:

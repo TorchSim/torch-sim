@@ -1,3 +1,5 @@
+import itertools
+import math
 import traceback
 
 import pytest
@@ -434,19 +436,22 @@ def test_bravais_type_of_rotated_crystals(
 ) -> None:
     """Elastic tensors have the form of their crystal system only along x, y, z.
 
-    Rotating about the unique axis keeps the form; other rotations need a full tensor.
+    Rotating about the unique axis keeps the form, as do quarter turns of cubic and
+    orthorhombic crystals, which swap axes. Other rotations need a full tensor.
     """
     state = request.getfixturevalue(sim_state_name)
     assert get_bravais_type(state) == bravais_type
-    for axis in range(3):
+    for axis, angle in itertools.product(range(3), (0.5, math.pi / 2)):
         generator = torch.zeros(3, 3, dtype=state.dtype, device=state.device)
         row, col = (axis + 1) % 3, (axis + 2) % 3
-        generator[row, col], generator[col, row] = -0.5, 0.5
+        generator[row, col], generator[col, row] = -angle, angle
         rotation = torch.matrix_exp(generator)
         rotated = state.clone()
         rotated.cell = rotation @ rotated.cell
         rotated.positions = rotated.positions @ rotation.mT
-        expected = bravais_type if axis == free_axis else BravaisType.TRICLINIC
+        swaps_axes = free_axis is None and angle == math.pi / 2
+        keeps_form = axis == free_axis or swaps_axes
+        expected = bravais_type if keeps_form else BravaisType.TRICLINIC
         assert get_bravais_type(rotated) == expected
 
 

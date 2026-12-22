@@ -350,6 +350,8 @@ def test_fixed_atoms_must_respect_fixed_symmetry(cu_sim_state: ts.SimState) -> N
     for constraints in orders:
         with pytest.raises(ValueError, match=r"keep the symmetry of systems \[1\]"):
             state.constraints = constraints
+    with pytest.raises(ValueError, match="FixAtoms has indices from 0 to 100"):
+        state.constraints = [symmetry, FixAtoms(atom_idx=[0, 100])]
     # free to leave the symmetric positions
     state.constraints = [
         partly_fixed,
@@ -950,6 +952,19 @@ def test_constraint_atom_idx_remapped_on_reordered_slice(
     assert torch.all(forces[expected_atom_idx] == 0.0)
     assert torch.all(forces[:expected_atom_idx] == 1.0)
     assert torch.all(forces[expected_atom_idx + 1 :] == 1.0)
+
+
+def test_slices_and_initialized_states_own_their_constraints(
+    mixed_double_sim_state: ts.SimState,
+) -> None:
+    """Constraints that update tensors of their own don't do so in the source state."""
+    on_cpu = mixed_double_sim_state.to(torch.device("cpu"))
+    constraint = FixAtoms(atom_idx=torch.arange(on_cpu.n_atoms))
+    vars(constraint)["n_calls"] = torch.zeros(1)
+    on_cpu.constraints = [constraint]
+    for state in (on_cpu[0], on_cpu[[1, 0]], ts.initialize_state(on_cpu, DEVICE)):
+        vars(state.constraints[0])["n_calls"] += 1
+    assert vars(on_cpu.constraints[0])["n_calls"] == 0
 
 
 def test_split_by_group_matches_indexing(

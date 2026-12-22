@@ -202,6 +202,13 @@ class TestExtrasStateOps:
                 state.spread.item() for state in states
             ]
             assert not merged.atom_extras
+        # unless a state has the key in both
+        for state in (larger, atom):
+            state._system_extras["spread"] = torch.ones(1)
+            state._atom_extras["spread"] = torch.zeros(state.n_atoms)
+        merged = ts.concatenate_states([atom, larger])
+        assert merged.system_extras["spread"].tolist() == [1, 1]
+        assert merged.atom_extras["spread"].tolist() == [0, 0, 0]
 
     @pytest.mark.parametrize(
         ("index", "charge", "tags"),
