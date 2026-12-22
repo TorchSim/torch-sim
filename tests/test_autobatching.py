@@ -1,12 +1,8 @@
-import contextlib
 import copy
 import math
 import random
-import threading
 import weakref
-from collections import deque
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
 
@@ -183,13 +179,12 @@ def in_flight(
     states: ts.SimState | list[ts.SimState],
     model: LennardJonesModel,
     limit: float,
-    n_devices: int = 1,
     **kwargs: Any,
 ) -> _InFlightBatches:
     """Admit the first batch of the states' groups within a metric limit."""
     state = ts.concatenate_states(states) if isinstance(states, list) else states
     budget = budget_for(state, model, limit, **kwargs)
-    return _InFlightBatches(state, budget, n_devices=n_devices)
+    return _InFlightBatches(state, budget)
 
 
 def swap(
@@ -563,7 +558,7 @@ def test_sweep_ends_below_a_known_failure(
         (400, 1, 99, [445, 1, 2, 3, 5, 8, 13, 21, 34, 54, 86, 138], [48] * 8 + [16]),
         # 6 fails on both, 5 fits: two steps below the failure, padded, in rounds of
         # one batch per replica
-        (10, 2, 5, [6, 6, 1, 2, 3, 5], [1, 2, 2, 1, 2, 2]),
+        (10, 2, 5, [6, 6, *[1, 2, 3, 5] * 2], [1, 2, 2, 1, 2, 2]),
         (10, 1, math.inf, [12], [10]),  # the whole input fits with room to spare
     ],
 )
@@ -1165,102 +1160,22 @@ def ar_supercells(sizes: list[int]) -> ts.SimState:
     return ts.io.atoms_to_state(atoms, DEVICE, DTYPE)
 
 
-def test_in_flight_batches_replicas_share_pending_groups(
-    lj_model: LennardJonesModel,
-) -> None:
-    """Replicas admit a share each from one queue and track their own batches."""
-    state = ar_supercells([3, 1, 1, 1, 2])  # scalers 12, 4, 4, 4, 8: share 16
-    batcher = in_flight(state, lj_model, 32, n_devices=2)
-    replica = batcher._replica(1)
-    # the batch overshoots its share by the group that reaches it
-    assert (batcher.current_idx, replica.current_idx) == ([0, 1], [2, 3, 4])
-    assert not batcher._pending
-    for attr in ("_pending", "_batched", "costs", "_group_offsets", "_lock"):
-        assert getattr(replica, attr) is getattr(batcher, attr)
-    for attr in ("current_idx", "current_costs", "retired_idx"):
-        assert getattr(replica, attr) is not getattr(batcher, attr)
-
-    completed: dict[int, ts.SimState] = {}
-    for shared in (batcher, replica):
-        first = shared.start()
-        done = torch.ones(first.n_systems, dtype=torch.bool)
-        remaining, retired = swap(shared, first, done)
-        assert remaining is None
-        completed |= dict(zip(shared.retired_idx, retired, strict=True))
-    assert sorted(completed) == list(range(state.n_systems))
-    for idx, system in completed.items():
-        torch.testing.assert_close(system.positions, state[idx].positions)
-
-
-@pytest.mark.parametrize(
-    ("sizes", "n_devices", "expected"),
-    [
-        ([5, 5, 5], 2, [0, 1]),  # 20 + 20 / 2 reaches the share of 30 exactly: rounds up
-        ([5, 6, 4], 2, [0]),  # 20 + 24 / 2 exceeds it: rounds down
-        ([10, 1, 1], 3, [0]),  # a group above the share still gets a batch
-        ([1, 1, 10], 3, [0]),  # leave work for both remaining devices
-    ],
-)
-def test_in_flight_batches_rounds_its_share_to_the_nearest_group(
-    lj_model: LennardJonesModel, sizes: list[int], n_devices: int, expected: list[int]
-) -> None:
-    """A batch takes groups until one overshoots the share by more than half of itself."""
-    batcher = in_flight(ar_supercells(sizes), lj_model, 1000, n_devices=n_devices)
-    assert batcher.current_idx == expected
-
-
-def test_in_flight_zero_edge_groups_and_streams(lj_model: LennardJonesModel) -> None:
-    """Isolated systems share devices evenly and every system draws its own noise."""
+def test_replicas_share_pending_groups(lj_model: LennardJonesModel) -> None:
+    """Replicas start with the groups given to them, admit the others from one queue,
+    track their own batches and draw noise of their own for every system."""
     state = ar_supercells([1] * 8)
     state.seed(123)
-    batcher = in_flight(state, lj_model, 100, n_devices=4, metric="n_edges", cutoff=1)
-    workers = [batcher, *(batcher._replica(left) for left in (3, 2, 1))]
-    assert [worker.current_idx for worker in workers] == [
-        [0, 1],
-        [2, 3],
-        [4, 5],
-        [6, 7],
-    ]
-
-    batcher = in_flight(state, lj_model, 8, n_devices=2)
-    replica = batcher._replica(1)
+    replicas = in_flight(state, lj_model, 8)._replicas([[0, 5], [1, 2]])
     draws = []
-    for worker in (batcher, replica):
-        first = worker.start()
+    for replica, admitted in zip(replicas, ([3, 4], [6, 7]), strict=True):
+        first = replica.start()
+        started = replica.current_idx
         draws.append(first.rand((first.n_systems, 8)))
-        second, _ = swap(worker, first, torch.ones(2, dtype=torch.bool))
+        second, _ = swap(replica, first, torch.ones(2, dtype=torch.bool))
+        assert (replica.retired_idx, replica.current_idx) == (started, admitted)
         assert second is not None
         draws.append(second.rand((second.n_systems, 8)))
     assert torch.cat(draws).unique(dim=0).shape[0] == state.n_systems
-
-
-def test_in_flight_batches_replicas_admit_one_at_a_time(
-    lj_model: LennardJonesModel,
-) -> None:
-    """Replicas whose batches retire at once admit disjoint groups from their queue."""
-    batcher = in_flight(ar_supercells([1] * 8), lj_model, 8, n_devices=2)
-    replica = batcher._replica(1)
-    assert (batcher.current_idx, replica.current_idx) == ([0, 1], [2, 3])
-    # threads that peek the queue together would meet here, between peek and pop
-    meet = threading.Barrier(2, timeout=0.1)
-
-    class MeetingQueue(deque):
-        def popleft(self) -> int:
-            with contextlib.suppress(threading.BrokenBarrierError):
-                meet.wait()
-            return super().popleft()
-
-    batcher._pending = replica._pending = MeetingQueue(batcher._pending)
-
-    def retire_all(shared: _InFlightBatches) -> None:
-        first = shared.start()
-        second, _ = swap(shared, first, torch.ones(first.n_systems, dtype=torch.bool))
-        assert second is not None
-        assert second.n_systems == 2
-
-    with ThreadPoolExecutor(2) as pool:
-        list(pool.map(retire_all, (batcher, replica)))
-    assert sorted(batcher.current_idx + replica.current_idx) == [4, 5, 6, 7]
 
 
 @pytest.mark.parametrize(

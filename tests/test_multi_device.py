@@ -3,11 +3,10 @@
 import functools
 import gc
 import io
-import math
 import multiprocessing
 import threading
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +31,7 @@ from torch_sim.enhanced_sampling import (
     replica_ladder,
 )
 from torch_sim.models.lennard_jones import LennardJonesModel
-from torch_sim.models.process import ProcessModel, _modes, _Stopped, check_stop
+from torch_sim.models.process import ProcessModel, _Stopped, check_stop, run_on_each
 from torch_sim.neighbors import torch_nl_linked_cell
 from torch_sim.recording import every, frames, in_memory, per_system, to_file
 from torch_sim.recording import quantities as qty
@@ -270,7 +269,7 @@ def test_out_of_memory_model_calls_run_again_in_chunks(
     assert all(n_failed), n_failed
     warned = [(str(entry.message).split(" model")[0], entry.filename) for entry in caught]
     caller = run_in_batches.__code__.co_filename
-    assert warned == [(str(sum(n_failed)), caller)]
+    assert sorted(warned) == sorted((str(count), caller) for count in set(n_failed))
     n_batches = len(ts.Batching(max_atoms=72).plan(state, cramped).batches)
     for model in cramped:
         model.close()
@@ -561,8 +560,9 @@ def test_device_failure_surfaces(
     assert again.n_systems == 3
 
 
-def fail_first_or_later(_model: Any, _record: None, role: str) -> None:
+def fail_first_or_later(_model: Any, _record: None, role: str) -> Generator:
     """Fail at once as "first", or as "later" once the caller stops the job."""
+    yield
     if role == "first":
         raise ValueError("first")
     try:
@@ -576,9 +576,9 @@ def test_first_failure_is_raised_with_later_ones_as_notes(
     pool: list[ProcessModel],
 ) -> None:
     """The failure that stopped the others is raised, whichever replica it came from."""
-    args = [("later",), ("first",)]
+    args, answers = [("later",), ("first",)], [lambda _request: None] * 2
     with pytest.raises(ValueError, match="first") as error:
-        _multi_device._run_jobs(pool[:2], fail_first_or_later, args, [{}, {}], None)
+        _multi_device._run_jobs(pool[:2], fail_first_or_later, args, answers, None)
     assert error.value.__notes__[-1] == (
         "Another device also failed: RuntimeError('later')"
     )
@@ -625,9 +625,14 @@ def test_multi_device_progress(
     assert "4/4" in stream.getvalue()
 
 
-def modes_in_process(model: Any, _record: None) -> tuple:
+def torch_modes(_model: Any = None) -> tuple:
     """The grad, inference and autocast modes a job runs in."""
-    return _modes(model.device)
+    return (
+        torch.is_grad_enabled(),
+        torch.is_inference_mode_enabled(),
+        torch.is_autocast_enabled("cpu"),
+        torch.get_autocast_dtype("cpu"),
+    )
 
 
 @pytest.mark.parametrize(
@@ -638,13 +643,9 @@ def test_jobs_run_in_the_callers_modes(
     mode: Callable[[], Any], pool: list[ProcessModel]
 ) -> None:
     """Replicas' processes run in the caller's grad, inference and autocast modes,
-    which the threads that serve them don't inherit."""
+    which they don't inherit."""
     with mode():
-        expected = _modes(torch.device("cpu"))
-        results = _multi_device._run_jobs(
-            pool[:2], modes_in_process, [()] * 2, [{}, {}], None
-        )
-    assert results == [expected] * 2
+        assert run_on_each(pool[:2], torch_modes) == [torch_modes()] * 2
 
 
 def lj(**kwargs: Any) -> LennardJonesModel:
@@ -663,7 +664,6 @@ replica_cases: dict[str, tuple[type[Exception] | None, str]] = {
     "cpu_twice": (None, ""),
     "empty": (TypeError, "non-empty sequence"),
     "in_this_process": (TypeError, "must each be a ProcessModel"),
-    "same_object": (ValueError, "its own model object"),
     "dtype": (ValueError, "share their dtype"),
     "same_gpu": (ValueError, "one replica only"),
 }
@@ -686,7 +686,6 @@ def test_as_replicas_checks_replicas(
         "cpu_twice": pool[:2],
         "empty": [],
         "in_this_process": [lj(), lj()],
-        "same_object": [pool[0], pool[0]],
         "dtype": spawned,
         "same_gpu": spawned,
     }[case]
@@ -754,16 +753,6 @@ def test_npt_constraint_warning_names_the_caller_of_integrate(
             external_pressure=0.0,
         )
     assert {warning.filename for warning in caught} == {__file__}
-
-
-def test_sweep_runs_on_the_gpu_with_least_free_memory(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The memory limit is looked for on the fullest GPU."""
-    free = {torch.device("cuda", 0): 30, torch.device("cuda", 1): 10}
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free[device], 40))
-    models = [lj_on("cuda:0"), lj_on("cuda:1")]
-    assert ts.autobatching._fullest(models) is models[1]
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
@@ -848,13 +837,12 @@ def test_probed_budget_on_gpus_matches_one_gpu(
         gc.collect()
         allocated.append([torch.cuda.memory_allocated(device) for device in devices])
     assert allocated[1] == allocated[0]
-    if nearly_full:  # the sweep ran on the GPU with the least free memory
-        swept = [
-            replica
+    if nearly_full:  # the GPU with the least free memory has the lowest limit
+        limits = [
+            min(probe.capacity for probe in many._probes[replica].values())
             for replica in replicas
-            if any(probe.capacity < math.inf for probe in many._probes[replica].values())
         ]
-        assert swept == [replicas[-1]]
+        assert limits.index(min(limits)) == len(replicas) - 1, limits
     del hog
     torch.cuda.empty_cache()  # or the GPU stays nearly full for later tests
     for replica in replicas:
@@ -926,7 +914,10 @@ def test_gpu_out_of_memory_runs_again_in_chunks(n_devices: int) -> None:
     with pytest.warns(UserWarning, match="ran out of memory on cuda") as caught:
         md, relaxed, props = run()
     # every runner failed and said so: MD, optimize after its step warning, static
-    assert sum("ran out of memory" in str(warning.message) for warning in caught) == 3
+    assert (
+        sum("ran out of memory" in str(warning.message) for warning in caught)
+        == 3 * n_devices
+    )
     assert_same_states(md, expected[0], atol=1e-10)
     assert_same_states(relaxed, expected[1], atol=1e-10)
     for sys_props, ref in zip(props, expected[2], strict=True):
@@ -940,18 +931,12 @@ def test_gpu_out_of_memory_runs_again_in_chunks(n_devices: int) -> None:
     not (torch.cuda.is_available() or torch.backends.mps.is_available()),
     reason="needs a GPU or MPS",
 )
-def test_replica_lets_go_of_a_result_before_the_next_batch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The result that a replica's process sends with its next request is on the CPU."""
+def test_model_lets_go_of_a_result_before_the_next_batch() -> None:
+    """A batch's result waits for the others on the CPU."""
     device = torch.device("cuda:0" if torch.cuda.is_available() else "mps")
     model = lj_on(str(device))
-    batches = [(idx, ar_state([(1, 1, 1)], dtype=torch.float32), [idx]) for idx in "abc"]
+    batches = [(ar_state([(1, 1, 1)], dtype=torch.float32), [idx]) for idx in range(3)]
     on_device: list[weakref.ref] = []
-
-    def ask(_name: str, done: tuple | None) -> tuple | None:
-        assert done is None or done[2].device.type == "cpu"
-        return batches.pop(0) if batches else None
 
     def run_batch(_model: Any, batch: SimState, *_args: Any) -> SimState:
         assert batch.device.type == device.type
@@ -960,8 +945,8 @@ def test_replica_lets_go_of_a_result_before_the_next_batch(
         on_device.append(weakref.ref(result))
         return result
 
-    monkeypatch.setattr(_multi_device, "ask", ask)
-    _multi_device._serve_batches(model, None, run_batch)
+    results = _multi_device.map_batches([model], batches, run_batch, None, None)
+    assert {result.device.type for result in results} == {"cpu"}
     assert len(on_device) == 3
 
 
@@ -1231,13 +1216,13 @@ class Cached(LennardJonesModel):
         return {"energy": torch.zeros(state.n_systems, dtype=DTYPE), "forces": buffer}
 
 
-def test_survivor_predictions_during_refill() -> None:
+def test_survivor_predictions_during_refill(manager: Any) -> None:
     """Initializing arrivals must not overwrite live gradients on the same replica."""
-    ready = SPAWN.Event()
+    ready = manager.Event()
     replicas = spawn(functools.partial(Cached, ready), 2)
-    state = ar_state([(1, 1, 1), (2, 1, 1), (1, 1, 1)])
+    state = ar_state([(1, 1, 1), (2, 1, 1), (1, 1, 1), (1, 1, 1)])
     state.positions.copy_((state.system_idx + 1)[:, None])
-    with pytest.warns(UserWarning, match="3 of 3"):
+    with pytest.warns(UserWarning, match="4 of 4"):
         result = ts.optimize(
             state,
             replicas,

@@ -71,7 +71,6 @@ def simulated_gpu(monkeypatch: pytest.MonkeyPatch) -> SimulatedGpu:
     monkeypatch.setattr(ts.autobatching, "_measure_model_memory_forward", measure)
     # every call takes as long, so larger batches are faster
     monkeypatch.setattr(ts.autobatching, "_forward_seconds", lambda *_args: 0.01)
-    monkeypatch.setattr(ts.autobatching, "_free_memory", lambda _model: 1)
     return gpu
 
 

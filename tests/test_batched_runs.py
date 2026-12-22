@@ -246,11 +246,11 @@ def test_probe_target_is_soft(
     model = argon_lj()
     state = ar_state([(1, 1, 1)] * 4 + [(3, 1, 1)])
 
-    def sweep(*_args: Any, **_kwargs: Any) -> tuple[float, list[tuple[float, float]]]:
+    def sweep(*_args: Any) -> tuple[float, list[tuple[float, float]]]:
         return 32, [(4, 60), (8, 98), (16, 100)]
 
     simulated_gpu.capacity = 20  # too little for the whole input
-    monkeypatch.setattr(ts.autobatching, "_sweep", sweep)
+    monkeypatch.setattr(ts.autobatching, "_sweep_groups", sweep)
     assert ts.Batching(metric="n_atoms").plan(state, model).batches == (
         (4,),
         (0, 1),
