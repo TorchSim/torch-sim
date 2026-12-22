@@ -391,7 +391,6 @@ def test_in_flight_batches(
     assert isinstance(completed, list)
     assert isinstance(completed[0], ts.SimState)
     # the converged state was swapped out
-    assert len(batcher.current_costs) == 1
     assert len(batcher.current_idx) == 1
     assert len(batcher.retired_idx) == 1
 

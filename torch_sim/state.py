@@ -1237,10 +1237,7 @@ def normalized_device(device: torch.device | str) -> torch.device:
     That is the current GPU for ``cuda`` and 0 for others such as ``mps``.
     """
     device = torch.device(device)
-    if device.type == "cpu" or device.index is not None:
-        return device
-    index = torch.cuda.current_device() if device.type == "cuda" else 0
-    return torch.device(device.type, index)
+    return torch.empty(0, device=device).device if device.index is None else device
 
 
 def to_device(value: Any, device: torch.device) -> Any:

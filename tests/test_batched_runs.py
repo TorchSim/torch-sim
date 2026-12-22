@@ -17,13 +17,12 @@ from tests.conftest import (
     assert_same_files,
     assert_same_states,
 )
-from torch_sim.autobatching import _materialize
 from torch_sim.constraints import FixAtoms
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.neighbors import torch_nl_linked_cell
 from torch_sim.recording import every, frames, in_memory, to_file
 from torch_sim.recording import quantities as qty
-from torch_sim.state import SimState, to_device
+from torch_sim.state import SimState, _slice_system_range, to_device
 from torch_sim.trajectory import TorchSimTrajectory
 
 
@@ -228,7 +227,7 @@ def test_reusable_plan_checks_layout_and_costs() -> None:
         policy.plan(state, model, batches=[[0], [1]])
     with pytest.raises(ValueError, match="layout"):
         ts.static(state[:3], model, batching=plan)
-    with pytest.raises(ValueError, match="finite and positive"):
+    with pytest.raises(ValueError, match="exceeds"):
         ts.static(state, model, batching=replace(plan, limit=float("nan")))
     costs[1] = 2.0
     with pytest.raises(ValueError, match="exceeds"):
@@ -455,7 +454,7 @@ def test_a_device_holds_its_active_batch_alone(
         return ts.concatenate_states(states)
 
     def materialize(*args: Any) -> SimState:
-        waiting.append(_materialize(*args))
+        waiting.append(_slice_system_range(*args))
         return waiting[-1]
 
     called_on: set[str] = set()
@@ -464,7 +463,7 @@ def test_a_device_holds_its_active_batch_alone(
         called_on.add(args[0].device.type)
 
     monkeypatch.setattr(ts.runners, "concatenate_states", join)
-    monkeypatch.setattr(ts.autobatching, "_materialize", materialize)
+    monkeypatch.setattr(ts.autobatching, "_slice_system_range", materialize)
     with model.register_forward_pre_hook(called):
         *results, props = run()
     assert {part.device.type for part in waiting} == {"cpu"}
