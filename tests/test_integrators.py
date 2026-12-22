@@ -36,7 +36,6 @@ from torch_sim.quantities import (
     calc_kinetic_energy,
     compute_instantaneous_pressure_tensor,
 )
-from torch_sim.state import _draw
 from torch_sim.units import MetalUnits
 
 
@@ -176,18 +175,13 @@ def test_ou_step_fluctuation_dissipation(friction: float) -> None:
 
 
 @pytest.mark.parametrize("dt_over_tau", [0.7, 50.0])
-@pytest.mark.parametrize("seeded", [False, True])
-def test_vrescale_kinetic_energy_statistics(dt_over_tau: float, *, seeded: bool) -> None:
-    """A rescale moves each KE toward Gamma(N_f/2, kT) at its system's kT (Bussi A7),
-    with noise from per-system streams or from torch's global generator.
-    """
+def test_vrescale_kinetic_energy_statistics(dt_over_tau: float) -> None:
+    """A rescale moves each KE toward Gamma(N_f/2, kT) at its system's kT (Bussi A7)."""
     n_systems = 20_000  # of two atoms: N_f = 3 without the center-of-mass motion
     system_idx = torch.arange(n_systems).repeat_interleave(2)
     momenta = torch.randn(2 * n_systems, 3, dtype=DTYPE)
     state = _bare_md_state(NVTVRescaleState, system_idx, momenta)
-    if seeded:
-        state.seed(0)
-    assert (state._rng_streams is not None) == seeded
+    state.seed(0)
     kT = torch.tensor([0.5, 2.0], dtype=DTYPE).repeat_interleave(n_systems // 2)
     old_kinetic = 1.5 * state.calc_kT()
     dt = torch.tensor(dt_over_tau, dtype=DTYPE)
@@ -329,18 +323,12 @@ def test_sample_momenta(atom_systems: list[int]) -> None:
     """Sampled momenta lose their COM motion in multi-atom systems only."""
     system_idx = torch.tensor(atom_systems, device=DEVICE)
     n_atoms = len(system_idx)
-    masses = torch.rand(n_atoms, dtype=DTYPE, device=DEVICE) + 0.5
+    md_state = _bare_md_state(MDState, system_idx.cpu(), torch.zeros(n_atoms, 3))
+    state = ts.SimState.from_state(md_state).to(DEVICE)  # without its momenta
+    masses = state.masses
     kT = torch.tensor([0.1, 0.2, 0.3, 0.4], dtype=DTYPE, device=DEVICE)
-    state = ts.SimState(
-        positions=torch.randn(n_atoms, 3, dtype=DTYPE, device=DEVICE),
-        masses=masses,
-        cell=torch.eye(3, dtype=DTYPE, device=DEVICE).repeat(4, 1, 1),
-        pbc=False,
-        atomic_numbers=torch.ones(n_atoms, dtype=torch.long, device=DEVICE),
-        system_idx=system_idx,
-    )
     state.seed(42)
-    noise = _draw(state.clone(), state.positions.shape)
+    noise = state.clone().randn(state.positions.shape)
     raw_momenta = noise * torch.sqrt(masses * kT[system_idx]).unsqueeze(-1)
 
     # Langevin thermalizes the COM motion, so its momenta keep it
