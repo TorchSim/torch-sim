@@ -1103,9 +1103,9 @@ def test_seeded_draws_are_standard_and_never_repeat(
     shape = (state.n_atoms, 2000)
     normals = torch.cat([state.randn(shape), state.randn(shape)])  # over 10^5 values
     # Box-Muller makes pairs; standard errors are below 0.005 for all these moments
-    assert normals.mean().abs() < 0.02
+    assert normals.mean().abs() < 0.015
     covariance = torch.cov(normals.reshape(-1, 2).T).cpu()
-    torch.testing.assert_close(covariance, torch.eye(2, dtype=dtype), rtol=0, atol=0.03)
+    torch.testing.assert_close(covariance, torch.eye(2, dtype=dtype), rtol=0, atol=0.015)
     uniforms = state.rand(shape)
     counts = torch.histc(uniforms, bins=10, min=0, max=1)
     assert ((counts / counts.mean() - 1).abs() < 0.05).all()
