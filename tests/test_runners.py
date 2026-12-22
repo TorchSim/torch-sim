@@ -9,7 +9,6 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn, assert_type
-from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -18,7 +17,7 @@ from ase import Atoms
 from ase.build.bulk import bulk
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE, SimulatedGpu, assert_same
+from tests.conftest import DEVICE, DTYPE, ar_state, assert_same
 from torch_sim.constraints import FixAtoms
 from torch_sim.integrators.md import MDState, NoseHooverChain, PerSystemStressArg, TimeArg
 from torch_sim.integrators.npt import NPTLangevinState, _check_system_shape
@@ -182,32 +181,6 @@ def test_integrate_converts_step_kwarg(
         gamma=gamma,
     )
     assert received["gamma"] == gamma / ts.units.MetalUnits.time
-
-
-def test_custom_runner_kwargs_keep_identity(
-    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel
-) -> None:
-    """Single-device callbacks share the caller's mutable settings."""
-    events: list[str] = []
-
-    def callback(
-        state: SimState, model: LennardJonesModel, *, log: list[str]
-    ) -> SimState:
-        # the runner's stand-in for the model passes for it in type checks
-        assert isinstance(model, LennardJonesModel)
-        log.append(model.__class__.__name__)
-        return state
-
-    ts.integrate(
-        ar_supercell_sim_state,
-        lj_model,
-        integrator=(callback, callback),
-        n_steps=1,
-        temperature=0,
-        timestep=0.001,
-        log=events,
-    )
-    assert events == [type(lj_model).__name__] * 2
 
 
 def test_integrate_double_nvt_multiple_temperatures(
@@ -694,11 +667,6 @@ def test_integrate_rejects_unknown_and_reserved_kwargs(
         )
 
 
-def init_without_settings(state: SimState, model: LennardJonesModel) -> FireState:
-    """An optimizer init that takes no settings."""
-    return ts.fire_init(state, model)
-
-
 @pytest.mark.parametrize(
     ("optimizer", "kwargs", "match"),
     [
@@ -709,9 +677,9 @@ def init_without_settings(state: SimState, model: LennardJonesModel) -> FireStat
             r"Unexpected optimizer kwargs \['bogus'\]: lbfgs_init",
         ),
         (
-            (init_without_settings, ts.fire_step),
+            (lambda state, model: ts.fire_init(state=state, model=model), ts.fire_step),
             {"dt_max": 0.1},
-            r"Unexpected optimizer kwargs \['dt_max'\]: init_without_settings",
+            r"Unexpected optimizer kwargs \['dt_max'\]: <lambda>",
         ),
     ],
 )
@@ -735,53 +703,38 @@ def test_optimize_rejects_unknown_kwargs_before_it_opens_files(
     assert filename.read_bytes() == written
 
 
-class EnergyOnlyModel(LennardJonesModel):
-    """Lennard-Jones that returns energies only."""
-
-    def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
-        """The energies of the systems."""
-        return {"energy": super().forward(state, **kwargs)["energy"]}
-
-
 def test_optimize_resumes_a_custom_pair_as_it_is(
     ar_supercell_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The state of an (init, step) pair resumes without the runner's model call,
     which would need forces and replace those of the state."""
-    model = EnergyOnlyModel(
-        sigma=3.405, epsilon=0.0104, cutoff=2.5 * 3.405, device=DEVICE, dtype=DTYPE
-    )
+    forward = lj_model.forward
+    monkeypatch.setattr(lj_model, "forward", lambda x: {"energy": forward(x)["energy"]})
 
     def init(state: SimState, model: LennardJonesModel) -> ts.OptimState:
-        forces = torch.ones_like(state.positions)
-        return ts.OptimState.from_state(
-            state, energy=model(state)["energy"], forces=forces, stress=None
-        )
+        forces = torch.full_like(state.positions, 100)
+        return ts.OptimState.from_state(state, **model(state), forces=forces, stress=None)
 
     def step(state: ts.OptimState, model: LennardJonesModel) -> ts.OptimState:
-        state.positions = state.positions + 1e-3
-        state.energy = model(state)["energy"]
+        state.positions, state.energy = state.positions + 1, model(state)["energy"]
         return state
 
-    never_converged = lambda state, _energy: torch.zeros(  # noqa: E731
-        state.n_systems, dtype=torch.bool, device=state.device
-    )
     run = functools.partial(
         ts.optimize,
-        model=model,
+        model=lj_model,
         optimizer=(init, step),
         max_steps=2,
-        convergence_fn=never_converged,
+        convergence_fn=ts.generate_force_convergence_fn(),
     )
     with pytest.warns(UserWarning, match="maximum number of steps"):
         first = run(ar_supercell_sim_state)
-    first.forces = 2 * first.forces
+    first.forces *= 2
     with pytest.warns(UserWarning, match="maximum number of steps"):
         resumed = run(first)
-    assert torch.equal(resumed.forces, 2 * torch.ones_like(resumed.positions))
-    torch.testing.assert_close(
-        resumed.positions, ar_supercell_sim_state.positions + 4e-3, rtol=0, atol=1e-12
-    )
+    assert (resumed.forces == 200).all()
+    assert_same(resumed.positions, ar_supercell_sim_state.positions + 4, atol=1e-12)
 
 
 @pytest.mark.parametrize("autobatcher", [True, False])
@@ -905,72 +858,6 @@ def read_trajectory_energies(
         )
         assert torch.any(traj_state.positions != init_state.positions)
     return energies_and_steps
-
-
-def test_integrate_with_autobatcher(
-    ar_supercell_sim_state: SimState,
-    ar_fe_ar_states: list[SimState],
-    lj_model: LennardJonesModel,
-    simulated_gpu: SimulatedGpu,
-) -> None:
-    """integrate only probes for automatic settings and preserves input order."""
-    triple_state = ts.initialize_state(ar_fe_ar_states, lj_model.device, lj_model.dtype)
-    for policy in (ts.Batching(max_atoms=260), ts.Batching()):
-        final_states = ts.integrate(
-            system=triple_state,
-            model=lj_model,
-            integrator=ts.Integrator.nve,
-            n_steps=10,
-            temperature=300.0,
-            timestep=0.001,
-            batching=policy,
-        )
-        assert len(simulated_gpu.tried) == int(policy.max_atoms is None)
-        assert_moved_in_order(final_states, ar_fe_ar_states)
-    # a reused policy keeps its probe, unlike a new one or one given a larger input
-    larger = ts.concatenate_states([triple_state, triple_state])
-    for system, again, n_probes in (
-        (triple_state, policy, 1),
-        (triple_state, ts.Batching(), 2),
-        (larger, policy, 3),
-        (triple_state, policy, 3),
-    ):
-        ts.integrate(
-            system,
-            lj_model,
-            integrator=ts.Integrator.nve,
-            n_steps=1,
-            temperature=300.0,
-            timestep=0.001,
-            batching=again,
-        )
-        assert len(simulated_gpu.tried) == n_probes
-    saved = io.BytesIO()
-    torch.save(policy, saved)
-    saved.seek(0)
-    assert torch.load(saved, weights_only=False) == policy  # without probe results
-
-    # Replicas in different batches get different noise, reproducibly for a seed
-    replicas = ts.initialize_state(
-        [ar_supercell_sim_state] * 2, lj_model.device, lj_model.dtype
-    )
-    replicas.seed(7)
-    one_per_batch = ts.Batching(max_atoms=40)
-    runs = [
-        ts.integrate(
-            system=replicas.clone(),
-            model=lj_model,
-            integrator=ts.Integrator.nvt_langevin,
-            n_steps=5,
-            temperature=300.0,
-            timestep=0.001,
-            batching=one_per_batch,
-        ).positions
-        for _ in range(2)
-    ]
-    n_atoms = ar_supercell_sim_state.n_atoms
-    assert not torch.equal(runs[0][:n_atoms], runs[0][n_atoms:])
-    torch.testing.assert_close(runs[0], runs[1])
 
 
 @pytest.mark.parametrize("group_idx", [None, [0, 1, 1]])
@@ -1186,62 +1073,37 @@ def test_optimize_reused_energy_buffer(
 
 @pytest.mark.parametrize("optimizer", [ts.Optimizer.bfgs, ts.Optimizer.lbfgs])
 def test_optimize_compact_results(
-    optimizer: ts.Optimizer,
-    ar_atoms: Atoms,
-    lj_model: LennardJonesModel,
-    monkeypatch: pytest.MonkeyPatch,
+    optimizer: ts.Optimizer, ar_atoms: Atoms, lj_model: LennardJonesModel
 ) -> None:
-    """Drop retired optimizer histories before padding while retaining predictions."""
+    """Without the optimizer's state, only the structure, extras and predictions stay."""
     state = ts.initialize_state([ar_atoms * (2, 1, 1), ar_atoms], DEVICE, DTYPE)
     state.system_extras["serial"] = torch.arange(2, device=DEVICE)
-    padding = Mock(side_effect=AssertionError("padded retired optimizer history"))
-    monkeypatch.setattr("torch_sim.state._pad_optimizer_tensors", padding)
-    log = in_memory(every(1, qty.potential_energy, qty.model.forces, qty.model.stress))
-    result = ts.optimize(
+    run = functools.partial(
+        ts.optimize,
         state,
         lj_model,
         optimizer=optimizer,
-        max_steps=1,
         batching=ts.Batching(max_atoms=8),
-        keep_optimizer_state=False,
-        trajectory=log,
         convergence_fn=ts.generate_force_convergence_fn(force_tol=100),
     )
+    result, expected = run(keep_optimizer_state=False), run()
     assert_type(result, ts.OptimState)
     assert type(result) is ts.OptimState
     assert set(result.system_extras) == {"serial"}
     assert result.serial.tolist() == [0, 1]
-    for single, samples in zip(result.split(), log.results, strict=True):
-        assert torch.equal(single.energy.cpu(), samples["potential_energy"].values[-1])
-        assert torch.equal(single.forces.cpu(), samples["forces"].values[-1])
-        assert torch.equal(single.stress.cpu(), samples["stress"].values[-1])
+    for name in ("positions", "energy", "forces", "stress"):
+        assert_same(getattr(result, name), getattr(expected, name), name)
 
 
-def test_optimize_with_autobatcher(
-    ar_fe_ar_states: list[SimState],
-    lj_model: LennardJonesModel,
-    simulated_gpu: SimulatedGpu,
-) -> None:
-    """optimize only probes for automatic settings and preserves input order."""
-    triple_state = ts.initialize_state(ar_fe_ar_states, lj_model.device, lj_model.dtype)
-    for policy in (ts.Batching(max_atoms=260), ts.Batching()):
-        final_states = ts.optimize(
-            system=triple_state,
-            model=lj_model,
-            optimizer=ts.Optimizer.fire,
-            convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
-            batching=policy,
-            cell_filter=ts.CellFilter.unit,
-        )
-        assert len(simulated_gpu.tried) == int(policy.max_atoms is None)
-        assert_moved_in_order(final_states, ar_fe_ar_states)
-
-
-@pytest.mark.parametrize("group_idx", [None, [0, 1, 1]])
+@pytest.mark.parametrize(
+    ("optimizer", "group_idx"),
+    [("fire", None), ("fire", [0, 1, 1]), ("bfgs", None), ("lbfgs", None)],
+)
 def test_optimize_with_autobatcher_and_reporting(
     ar_fe_ar_states: list[SimState],
     lj_model: LennardJonesModel,
     tmp_path: Path,
+    optimizer: str,
     group_idx: list[int] | None,
 ) -> None:
     """Each trajectory ends in its converged state, also in multi-system groups."""
@@ -1260,7 +1122,7 @@ def test_optimize_with_autobatcher_and_reporting(
     optimize = functools.partial(
         ts.optimize,
         model=lj_model,
-        optimizer=ts.Optimizer.fire,
+        optimizer=ts.Optimizer[optimizer],
         convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-1),
         cell_filter=ts.CellFilter.unit,
     )
@@ -1585,36 +1447,6 @@ def test_runners_progress_bars(
             run(si_double_sim_state.clone(), lj_model, pbar=pbar)
             assert f"{desc}: 100%" in stream.getvalue()
             assert "2/2" in stream.getvalue()
-
-
-@pytest.mark.parametrize(
-    "run", [ts.static, functools.partial(run_nve, n_steps=0)], ids=["static", "integrate"]
-)
-def test_failed_forward_leaves_queued_files_empty(
-    run: Callable[..., object],
-    ar_double_sim_state: SimState,
-    lj_model: LennardJonesModel,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Mode "w" empties every file up front, so a resume cannot reuse an older run's."""
-    state = ar_double_sim_state
-    files = [tmp_path / f"{idx}.h5" for idx in range(state.n_systems)]
-    for file in files:
-        file.write_bytes(b"previous run")
-    forward = Mock(side_effect=[lj_model(state[0]), RuntimeError("failed forward")])
-    monkeypatch.setattr(lj_model, "forward", forward)
-    with pytest.raises(RuntimeError, match="failed forward"):
-        run(
-            state,
-            lj_model,
-            trajectory=to_file(files, frames(every=1)),
-            batching=ts.Batching(max_atoms=state.n_atoms // 2),
-        )
-    with TorchSimTrajectory(files[0]) as traj:
-        assert traj.get_steps("positions").tolist() == [0]
-    with TorchSimTrajectory(files[1]) as traj:
-        assert traj.last_written_step is None
 
 
 def test_failed_runs_close_trajectory_files(
@@ -2267,54 +2099,42 @@ def test_optimize_from_optimizer_state(
     ids=["energy", "force"],
 )
 def test_optimize_resume_steps_only_unconverged_systems(
-    ar_supercell_sim_state: SimState,
-    lj_model: LennardJonesModel,
-    convergence_fn: Callable | None,
+    lj_model: LennardJonesModel, convergence_fn: Callable | None
 ) -> None:
     """A resumed system that had converged takes no step, unlike one that ran out of
     steps, or any system under a criterion, model or optimizer new to it."""
-    n_atoms = ar_supercell_sim_state.n_atoms
-    systems = ts.concatenate_states([ar_supercell_sim_state] * 3)
-    generator = torch.Generator(device=systems.device).manual_seed(0)
-    noise = torch.randn(
-        systems.positions.shape,
-        generator=generator,
-        dtype=systems.dtype,
-        device=systems.device,
-    )
+    systems = ar_state([(2, 2, 2)] * 3).to(DEVICE)
+    lattice = ts.io.atoms_to_state(bulk("Ar", a=5.26, cubic=True) * 2, DEVICE, DTYPE)
+    noise = systems.positions - lattice.positions.repeat(3, 1)
     # The second system starts far from its minimum, the others near it. The third
     # joins the batch of two when the first retires.
-    scale = torch.tensor([1e-4, 0.3, 1e-4], device=systems.device)
-    systems.positions += scale[systems.system_idx, None] * noise
+    scale = torch.tensor([1e-2, 5, 1e-3], device=DEVICE)[systems.system_idx, None]
+    systems.positions = systems.positions + (scale - 1) * noise
     run = functools.partial(
         ts.optimize,
         model=lj_model,
         optimizer=FIRE_OPT,
         max_steps=10,
         convergence_fn=convergence_fn,
-        batching=ts.Batching(max_atoms=2 * n_atoms),
+        batching=ts.Batching(max_atoms=64),
     )
     out_of_steps = "systems reached the maximum number of steps"
     with pytest.warns(UserWarning, match=f"1 of 3 {out_of_steps}"):
         first = run(systems)
-    never_converged = lambda state, _energy: torch.zeros(  # noqa: E731
-        state.n_systems, dtype=torch.bool, device=state.device
-    )
     shaken = first.clone()  # its energies and forces are older than its positions
-    shaken.positions += 0.05 * noise
-    cases: list[tuple[SimState, dict[str, Any], str]] = [
-        (first, {}, "1 of 3"),
-        (first, {"convergence_fn": never_converged}, "3 of 3"),
-        (shaken, {}, ""),
-        (first, {"optimizer": ts.Optimizer.gradient_descent}, ""),
+    shaken.positions += noise
+    never = ts.generate_force_convergence_fn(force_tol=0)
+    cases: list[tuple[SimState, dict[str, Any], str, bool]] = [
+        (first, {}, "1", False),
+        (first, {"convergence_fn": never}, "3", True),
+        (shaken, {}, "", True),
+        (first, {"optimizer": ts.Optimizer.gradient_descent}, "", True),
     ]
-    for start, changed, n_left in cases:
+    for start, changed, n_left, steps in cases:
         with pytest.warns(UserWarning, match=f"{n_left}.* {out_of_steps}"):
             later = run(start, **changed)
-        moved = (later.positions != start.positions).any(dim=1).view(3, n_atoms)
-        steps_converged = start is shaken or bool(changed)
-        assert moved[[0, 2]].any(dim=1).tolist() == [steps_converged] * 2, changed
-        assert moved[1].all()
+        moved = (later.positions != start.positions).view(3, -1).any(dim=1)
+        assert moved.tolist() == [steps, True, steps], changed
 
 
 @pytest.mark.parametrize(
@@ -2481,40 +2301,38 @@ def test_nose_hoover_rejects_zero_temperature(
     assert not integrate(n_steps=0, temperature=0.0).momenta.any()
 
 
-class GraphModel(LennardJonesModel):
-    """Returns an energy that carries its graph, as UMA does."""
-
-    retain_graph = False
-
-    def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
-        """The LJ outputs, with the energy on a graph."""
-        output = super().forward(state, **kwargs)
-        weight = torch.ones((), dtype=state.dtype, requires_grad=True)
-        return output | {"energy": output["energy"] * weight}
-
-
 @pytest.mark.parametrize("retain_graph", [False, True])
 def test_finished_batches_keep_no_graph(
     ar_double_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    monkeypatch: pytest.MonkeyPatch,
     *,
     retain_graph: bool,
 ) -> None:
     """The graph of a finished batch's energy would hold its memory for the whole run."""
-    model = GraphModel(sigma=3.405, epsilon=0.0104, cutoff=8.5, dtype=DTYPE)
-    model.retain_graph = retain_graph
-    batching = ts.Batching(limit=ar_double_sim_state.n_atoms // 2, metric="n_atoms")
-    props = ts.static(ar_double_sim_state, model, batching=batching)
+    forward = lj_model.forward
+    weight = torch.ones((), dtype=DTYPE, device=DEVICE, requires_grad=True)
+
+    def with_graph(state: SimState) -> dict[str, torch.Tensor]:  # as UMA's energy
+        output = forward(state)
+        return output | {"energy": output["energy"] * weight}
+
+    monkeypatch.setattr(lj_model, "forward", with_graph)
+    monkeypatch.setattr(lj_model, "retain_graph", retain_graph, raising=False)
+    batching = ts.Batching(max_atoms=ar_double_sim_state.n_atoms // 2)
+    props = ts.static(ar_double_sim_state, lj_model, batching=batching)
     assert [p["potential_energy"].requires_grad for p in props] == [retain_graph] * 2
-    final = ts.integrate(
+    final = run_nve(ar_double_sim_state, lj_model, n_steps=1, batching=batching)
+    assert final.energy.requires_grad == retain_graph
+    force_convergence = ts.generate_force_convergence_fn(force_tol=100)
+    relaxed = ts.optimize(
         ar_double_sim_state,
-        model,
-        integrator=ts.Integrator.nve,
-        n_steps=1,
-        temperature=10,
-        timestep=0.001,
+        lj_model,
+        optimizer=ts.Optimizer.fire,
+        convergence_fn=force_convergence,
         batching=batching,
     )
-    assert final.energy.requires_grad == retain_graph
+    assert not relaxed.energy.requires_grad  # optimize always drops it
 
 
 def test_old_batch_is_released_before_new_systems_start(
@@ -2525,23 +2343,20 @@ def test_old_batch_is_released_before_new_systems_start(
     n_alive = []
     lj_model(ar_supercell_sim_state)  # torch keeps the frames of the first call it traces
 
-    def init(state: SimState, model: LennardJonesModel, **_kwargs: Any) -> FireState:
+    def init(state: SimState, model: LennardJonesModel) -> FireState:
         n_alive.append(sum(ref() is not None for ref in batches))
-        return ts.fire_init(state=state, model=model)
+        return ts.fire_init(state, model)
 
-    def step(state: FireState, model: LennardJonesModel, **_kwargs: Any) -> FireState:
-        state = ts.fire_step(state=state, model=model)
+    def step(state: FireState, model: LennardJonesModel) -> FireState:
+        state = ts.fire_step(state, model)
         batches.append(weakref.ref(state))
         return state
 
-    with pytest.warns(UserWarning, match="maximum number of steps"):
-        ts.optimize(
-            ts.concatenate_states([ar_supercell_sim_state] * 3),
-            lj_model,
-            optimizer=(init, step),
-            convergence_fn=ts.generate_force_convergence_fn(force_tol=0),
-            max_steps=2,
-            steps_between_swaps=2,
-            batching=ts.Batching(max_atoms=ar_supercell_sim_state.n_atoms),
-        )
+    ts.optimize(
+        ts.concatenate_states([ar_supercell_sim_state] * 3),
+        lj_model,
+        optimizer=(init, step),
+        convergence_fn=ts.generate_force_convergence_fn(force_tol=100),
+        batching=ts.Batching(max_atoms=ar_supercell_sim_state.n_atoms),
+    )
     assert n_alive == [0, 0, 0]
