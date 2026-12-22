@@ -1,3 +1,5 @@
+import itertools
+import math
 import traceback
 
 import pytest
@@ -6,7 +8,13 @@ from ase.build import bulk
 from ase.spacegroup import crystal
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE, MACE_WARNINGS, ignore_import_warnings
+from tests.conftest import (
+    DEVICE,
+    DTYPE,
+    MACE_WARNINGS,
+    assert_same,
+    ignore_import_warnings,
+)
 from torch_sim.elastic import (
     _equation_matrix,
     calculate_elastic_moduli,
@@ -87,7 +95,7 @@ def test_calculate_elastic_tensor_of_a_batch(lj_model: LennardJonesModel) -> Non
     # numpy input runs the same operations on the same values
     np_moduli = calculate_elastic_moduli(elastic_64.cpu().numpy())
     for from_numpy, from_tensor in zip(np_moduli, moduli, strict=True):
-        assert torch.equal(from_numpy, from_tensor.cpu())
+        assert_same(from_numpy, from_tensor.cpu())
     with pytest.raises(ValueError, match=r"C must have shape \(\.\.\., 6, 6\)"):
         calculate_elastic_moduli(elastic_64[:, :3, :3])
 
@@ -409,6 +417,43 @@ def test_elastic_tensor_symmetries(
     )
 
 
+@pytest.mark.parametrize(
+    ("sim_state_name", "free_axis", "bravais_type"),
+    [
+        ("cu_sim_state", None, BravaisType.CUBIC),
+        ("mg_sim_state", 2, BravaisType.HEXAGONAL),
+        ("tio2_sim_state", 2, BravaisType.TETRAGONAL),
+        ("ga_sim_state", None, BravaisType.ORTHORHOMBIC),
+        ("niti_sim_state", 1, BravaisType.MONOCLINIC),
+    ],
+)
+def test_bravais_type_of_rotated_crystals(
+    sim_state_name: str,
+    free_axis: int | None,
+    bravais_type: BravaisType,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Elastic tensors have the form of their crystal system only along x, y, z.
+
+    Rotating about the unique axis keeps the form, as do quarter turns of cubic and
+    orthorhombic crystals, which swap axes. Other rotations need a full tensor.
+    """
+    state = request.getfixturevalue(sim_state_name)
+    assert get_bravais_type(state) == bravais_type
+    for axis, angle in itertools.product(range(3), (0.5, math.pi / 2)):
+        generator = torch.zeros(3, 3, dtype=state.dtype, device=state.device)
+        row, col = (axis + 1) % 3, (axis + 2) % 3
+        generator[row, col], generator[col, row] = -angle, angle
+        rotation = torch.matrix_exp(generator)
+        rotated = state.clone()
+        rotated.cell = rotation @ rotated.cell
+        rotated.positions = rotated.positions @ rotation.mT
+        swaps_axes = free_axis is None and angle == math.pi / 2
+        keeps_form = axis == free_axis or swaps_axes
+        expected = bravais_type if keeps_form else BravaisType.TRICLINIC
+        assert get_bravais_type(rotated) == expected
+
+
 def test_copper_elastic_properties(
     mace_model: ModelInterface, cu_sim_state: ts.SimState
 ) -> None:
@@ -431,7 +476,10 @@ def test_copper_elastic_properties(
     # array input gives the same moduli, up to float64 differences between devices
     np_moduli = calculate_elastic_moduli(elastic_tensors.cpu().numpy())
     torch.testing.assert_close(
-        torch.stack(tuple(np_moduli)), torch.stack(tuple(moduli)), rtol=1e-12, atol=0
+        torch.stack(tuple(np_moduli)),
+        torch.stack(tuple(moduli)).cpu(),
+        rtol=1e-12,
+        atol=0,
     )
     # a single tensor gives 0-d moduli
     single = calculate_elastic_moduli(elastic_tensor)

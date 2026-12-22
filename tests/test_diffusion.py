@@ -77,3 +77,27 @@ def test_msd_from_trajectory(
                 torch.testing.assert_close(
                     actual[:, lag], expected, rtol=1e-10, atol=1e-9
                 )
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "mps",
+            marks=pytest.mark.skipif(
+                not torch.backends.mps.is_available(), reason="MPS not available"
+            ),
+        ),
+    ],
+)
+def test_msd_of_long_float32_path(device: str) -> None:
+    """Positions as saved in float32 give the MSD to the precision they are saved in,
+    also on MPS, which has no float64."""
+    gen = torch.Generator().manual_seed(0)
+    path = torch.randn(50_000, 2, 3, generator=gen, dtype=DTYPE).cumsum(dim=0).float()
+    msd = mean_squared_displacement(path.to(device), max_lag=2)
+    for lag in (1, 2):  # 1e-2 off when summed in float32
+        steps = path[lag:].double() - path[:-lag].double()
+        expected = steps.square().sum(dim=-1).mean(dim=0)
+        torch.testing.assert_close(msd[:, lag], expected, rtol=1e-7, atol=0)

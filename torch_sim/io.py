@@ -53,7 +53,7 @@ def _extras_of_system(
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """A system's mapped system and atom extras, keyed by their external names."""
     system_extras = {
-        key: _numpy(state.system_extras[ts_key][sys_idx])
+        key: _numpy(state.system_extras[ts_key][sys_idx]).copy()
         for ts_key, key in (system_extras_map or {}).items()
         if ts_key in state.system_extras
     }

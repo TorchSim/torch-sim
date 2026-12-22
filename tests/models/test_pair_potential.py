@@ -9,7 +9,7 @@ import torch
 from ase.build import bulk, molecule
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, assert_same
 from tests.models.conftest import make_validate_model_outputs_test
 from torch_sim import io
 from torch_sim.models.lennard_jones import (
@@ -102,6 +102,7 @@ def bmhtf_model_pp() -> PairPotentialModel:
         compute_stress=True,
         per_atom_energies=True,
         per_atom_stresses=True,
+        device=DEVICE,
     )
 
 
@@ -113,6 +114,7 @@ def particle_life_model() -> PairForcesModel:
         dtype=DTYPE,
         compute_stress=True,
         per_atom_stresses=True,
+        device=DEVICE,
     )
 
 
@@ -162,6 +164,7 @@ def test_half_list_matches_full(rattled_batch_state: ts.SimState, key: str) -> N
         compute_stress=needs_stress,
         per_atom_energies=(key == "energies"),
         per_atom_stresses=(key == "stresses"),
+        device=DEVICE,
     )
     out_full = make_model()(rattled_batch_state)
     out_half = make_model(reduce_to_half_list=True)(rattled_batch_state)
@@ -172,16 +175,29 @@ def test_half_list_matches_full(rattled_batch_state: ts.SimState, key: str) -> N
 @pytest.mark.parametrize(
     "make_model",
     [
-        functools.partial(LennardJonesModel, sigma=3.0, epsilon=0.01, cutoff=7.0),
-        functools.partial(MorseModel, sigma=3.0, epsilon=0.3, alpha=1.2, cutoff=6.0),
-        functools.partial(SoftSphereModel, sigma=4.5, epsilon=0.5, alpha=2.5),
+        functools.partial(
+            LennardJonesModel, sigma=3.0, epsilon=0.01, cutoff=7.0, device=DEVICE
+        ),
+        functools.partial(
+            MorseModel, sigma=3.0, epsilon=0.3, alpha=1.2, cutoff=6.0, device=DEVICE
+        ),
+        functools.partial(
+            SoftSphereModel, sigma=4.5, epsilon=0.5, alpha=2.5, device=DEVICE
+        ),
         functools.partial(
             SoftSphereMultiModel,
-            atomic_numbers=torch.tensor([12, 18]),
-            sigma_matrix=torch.tensor([[4.0, 4.5], [4.5, 5.0]], dtype=DTYPE),
-            alpha_matrix=torch.tensor([[2.5, 2.0], [2.0, 3.0]], dtype=DTYPE),
+            device=DEVICE,
+            atomic_numbers=torch.tensor([12, 18], device=DEVICE),
+            sigma_matrix=torch.tensor(
+                [[4.0, 4.5], [4.5, 5.0]], dtype=DTYPE, device=DEVICE
+            ),
+            alpha_matrix=torch.tensor(
+                [[2.5, 2.0], [2.0, 3.0]], dtype=DTYPE, device=DEVICE
+            ),
         ),
-        functools.partial(PairPotentialModel, pair_fn=_bmhtf_nacl(), cutoff=7.0),
+        functools.partial(
+            PairPotentialModel, pair_fn=_bmhtf_nacl(), cutoff=7.0, device=DEVICE
+        ),
     ],
 )
 def test_forces_and_stress_are_energy_derivatives(
@@ -191,8 +207,10 @@ def test_forces_and_stress_are_energy_derivatives(
     state = rattled_batch_state
     model = make_model(dtype=DTYPE, compute_stress=True, retain_graph=True)
     positions = state.positions.clone().requires_grad_()
-    strain = torch.zeros(state.n_systems, 3, 3, dtype=DTYPE, requires_grad=True)
-    deformation = torch.eye(3, dtype=DTYPE) + 0.5 * (strain + strain.mT)
+    strain = torch.zeros(
+        state.n_systems, 3, 3, dtype=DTYPE, requires_grad=True, device=DEVICE
+    )
+    deformation = torch.eye(3, dtype=DTYPE, device=DEVICE) + 0.5 * (strain + strain.mT)
     strained_state = ts.SimState.from_state(
         state,
         positions=torch.einsum("ni,nij->nj", positions, deformation[state.system_idx]),
@@ -233,12 +251,12 @@ def test_analytic_force_fn_matches_potential_model(
     """PairForcesModel with each analytic pair force matches its energy model."""
     kwargs: dict[str, Any] = {"cutoff": 4.5, "dtype": DTYPE, "compute_stress": True}
     kwargs |= {"per_atom_stresses": True}
-    out_pp = PairPotentialModel(functools.partial(pair_fn, **params), **kwargs)(
-        rattled_batch_state
-    )
-    out_pf = PairForcesModel(functools.partial(force_fn, **params), **kwargs)(
-        rattled_batch_state
-    )
+    out_pp = PairPotentialModel(
+        functools.partial(pair_fn, **params), **kwargs, device=DEVICE
+    )(rattled_batch_state)
+    out_pf = PairForcesModel(
+        functools.partial(force_fn, **params), **kwargs, device=DEVICE
+    )(rattled_batch_state)
     assert out_pp["forces"].abs().max() > 1e-3
     for key in ("forces", "stress", "stresses"):
         torch.testing.assert_close(out_pf[key], out_pp[key], rtol=1e-10, atol=1e-12)
@@ -302,6 +320,7 @@ def test_autograd_force_fn_matches_potential_model(
         compute_forces=True,
         compute_stress=True,
         per_atom_stresses=True,
+        device=DEVICE,
     )
     model_pf = PairForcesModel(
         force_fn=force_fn,
@@ -309,6 +328,7 @@ def test_autograd_force_fn_matches_potential_model(
         dtype=sim_state.dtype,
         compute_stress=True,
         per_atom_stresses=True,
+        device=DEVICE,
     )
     out_pp = model_pp(sim_state)
     out_pf = model_pf(sim_state)
@@ -338,6 +358,7 @@ def test_forces_model_half_list_matches_full(
         dtype=DTYPE,
         compute_stress=needs_stress,
         per_atom_stresses=(key == "stresses"),
+        device=DEVICE,
     )
     model_full = make_model()
     model_half = make_model(reduce_to_half_list=True)
@@ -349,11 +370,32 @@ def test_forces_model_half_list_matches_full(
 @pytest.mark.parametrize(
     ("make_model", "cutoff"),
     [
-        (functools.partial(LennardJonesModel, sigma=3.405, epsilon=0.0104), 2.5 * 3.405),
-        (functools.partial(MorseModel, sigma=2.55, epsilon=0.436, alpha=1.359), 6.0),
-        (functools.partial(SoftSphereModel, sigma=5.0, epsilon=0.0104), 5.0),
-        (functools.partial(ParticleLifeModel, epsilon=1.0, beta=0.3, sigma=5.26), None),
-        (functools.partial(PairPotentialModel, pair_fn=_bmhtf_nacl()), BMHTF_CUTOFF),
+        (
+            functools.partial(
+                LennardJonesModel, sigma=3.405, epsilon=0.0104, device=DEVICE
+            ),
+            2.5 * 3.405,
+        ),
+        (
+            functools.partial(
+                MorseModel, sigma=2.55, epsilon=0.436, alpha=1.359, device=DEVICE
+            ),
+            6.0,
+        ),
+        (
+            functools.partial(SoftSphereModel, sigma=5.0, epsilon=0.0104, device=DEVICE),
+            5.0,
+        ),
+        (
+            functools.partial(
+                ParticleLifeModel, epsilon=1.0, beta=0.3, sigma=5.26, device=DEVICE
+            ),
+            None,
+        ),
+        (
+            functools.partial(PairPotentialModel, pair_fn=_bmhtf_nacl(), device=DEVICE),
+            BMHTF_CUTOFF,
+        ),
     ],
 )
 def test_wrapped_model_shapes_and_force_conservation(
@@ -385,10 +427,14 @@ def test_wrapped_model_shapes_and_force_conservation(
         mask = state.system_idx == sys_idx
         torch.testing.assert_close(
             results["forces"][mask].sum(dim=0),
-            torch.zeros(3, dtype=DTYPE),
+            torch.zeros(3, dtype=DTYPE, device=DEVICE),
             rtol=0,
             atol=1e-10,
         )
+    with torch.no_grad():  # forces don't need the caller's graph
+        results_no_grad = model(state)
+    for key, value in results.items():
+        assert_same(results_no_grad[key], value, key)
 
 
 def test_zero_volume_stress() -> None:
@@ -443,10 +489,10 @@ def test_retain_graph_controls_param_grad(
     force pass only with retain_graph=True; otherwise the freed graph makes autograd
     raise."""
     state = nacl_sim_state.clone()
-    generator = torch.Generator(device=state.device).manual_seed(0)
-    state.positions += 0.1 * torch.randn(
-        state.positions.shape, generator=generator, dtype=state.dtype
+    noise = torch.randn(
+        state.positions.shape, generator=torch.Generator().manual_seed(0), dtype=DTYPE
     )
+    state.positions += 0.1 * noise.to(DEVICE)  # the same noise on every device
 
     def outputs(A: torch.Tensor) -> dict[str, torch.Tensor]:
         model = PairPotentialModel(
@@ -457,10 +503,11 @@ def test_retain_graph_controls_param_grad(
             compute_stress=True,
             neighbor_list_fn=torch_nl_n2,
             retain_graph=retain_graph,
+            device=DEVICE,
         )
         return model(state)
 
-    A = torch.tensor(BMHTF_A, dtype=state.dtype, requires_grad=True)
+    A = torch.tensor(BMHTF_A, dtype=DTYPE, device=DEVICE, requires_grad=True)
     out = outputs(A)
     if retain_graph:
         step = 1e-4
@@ -490,12 +537,13 @@ def test_batched_atom_energies_unequal_system_sizes(*, reduce_to_half_list: bool
                 [0.5, 0.0, 0.0],
             ],
             dtype=DTYPE,
+            device=DEVICE,
         ),
-        cell=(10 * torch.eye(3, dtype=DTYPE)).repeat(2, 1, 1),
+        cell=(10 * torch.eye(3, dtype=DTYPE, device=DEVICE)).repeat(2, 1, 1),
         pbc=False,
-        masses=torch.ones(5, dtype=DTYPE),
-        atomic_numbers=torch.ones(5, dtype=torch.long),
-        system_idx=torch.tensor([0, 0, 0, 1, 1]),
+        masses=torch.ones(5, dtype=DTYPE, device=DEVICE),
+        atomic_numbers=torch.ones(5, dtype=torch.long, device=DEVICE),
+        system_idx=torch.tensor([0, 0, 0, 1, 1], device=DEVICE),
     )
     model = PairPotentialModel(
         pair_fn=soft_sphere_pair,
@@ -503,13 +551,16 @@ def test_batched_atom_energies_unequal_system_sizes(*, reduce_to_half_list: bool
         dtype=DTYPE,
         per_atom_energies=True,
         reduce_to_half_list=reduce_to_half_list,
+        device=DEVICE,
     )
     out = model(state)
     # System 0 has two adjacent r=0.5 pairs; system 1 has one such pair.
-    torch.testing.assert_close(out["energy"], torch.tensor([0.25, 0.125], dtype=DTYPE))
+    torch.testing.assert_close(
+        out["energy"], torch.tensor([0.25, 0.125], dtype=DTYPE, device=DEVICE)
+    )
     torch.testing.assert_close(
         out["energies"],
-        torch.tensor([0.0625, 0.125, 0.0625, 0.0625, 0.0625], dtype=DTYPE),
+        torch.tensor([0.0625, 0.125, 0.0625, 0.0625, 0.0625], dtype=DTYPE, device=DEVICE),
     )
     for system in range(state.n_systems):
         atom_energy_sum = out["energies"][state.system_idx == system].sum()
@@ -534,9 +585,7 @@ def test_full_list_direct_forces_preserve_asymmetric_interactions() -> None:
         return zi.to(dr)
 
     model = PairForcesModel(
-        force_fn=asymmetric_force,
-        cutoff=1.0,
-        dtype=DTYPE,
+        force_fn=asymmetric_force, cutoff=1.0, dtype=DTYPE, device=DEVICE
     )
     expected = torch.tensor([[-1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=DTYPE)
     torch.testing.assert_close(model(state)["forces"], expected)
@@ -559,27 +608,33 @@ def test_full_list_direct_forces_preserve_asymmetric_interactions() -> None:
 def test_full_list_asymmetric_pair_fn_forces_are_conservative() -> None:
     """Full-list forces of an asymmetric pair_fn equal -grad(E) and sum to zero."""
     positions = torch.tensor(
-        [[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [0.3, 1.1, 0.0]], dtype=torch.float64
+        [[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [0.3, 1.1, 0.0]],
+        dtype=torch.float64,
+        device=DEVICE,
     )
 
     def make_state(pos: torch.Tensor) -> ts.SimState:
         return ts.SimState(
             positions=pos,
-            masses=torch.ones(3, dtype=torch.float64),
-            cell=30 * torch.eye(3, dtype=torch.float64),
+            masses=torch.ones(3, dtype=torch.float64, device=DEVICE),
+            cell=30 * torch.eye(3, dtype=torch.float64, device=DEVICE),
             pbc=False,
-            atomic_numbers=torch.tensor([1, 2, 2]),
+            atomic_numbers=torch.tensor([1, 2, 2], device=DEVICE),
         )
 
     def asymmetric(dr: torch.Tensor, zi: torch.Tensor, zj: torch.Tensor) -> torch.Tensor:
         del zj
         return torch.where(zi == 1, 1.0, 3.0).to(dr) * torch.exp(-dr)
 
-    model = PairPotentialModel(pair_fn=asymmetric, cutoff=5.0, dtype=torch.float64)
+    model = PairPotentialModel(
+        pair_fn=asymmetric, cutoff=5.0, dtype=torch.float64, device=DEVICE
+    )
     forces = model(make_state(positions))["forces"]
     step = 1e-5
     grad = torch.zeros_like(positions)
-    for atom, dim in torch.cartesian_prod(torch.arange(3), torch.arange(3)).tolist():
+    for atom, dim in torch.cartesian_prod(
+        torch.arange(3, device=DEVICE), torch.arange(3, device=DEVICE)
+    ).tolist():
         shift = torch.zeros_like(positions)
         shift[atom, dim] = step
         e_plus = model(make_state(positions + shift))["energy"]
@@ -587,4 +642,6 @@ def test_full_list_asymmetric_pair_fn_forces_are_conservative() -> None:
         grad[atom, dim] = (e_plus - e_minus).item() / (2 * step)
     # central differences with step 1e-5 are accurate to ~1e-10 here
     torch.testing.assert_close(forces, -grad, rtol=0, atol=1e-9)
-    torch.testing.assert_close(forces.sum(dim=0), torch.zeros(3, dtype=torch.float64))
+    torch.testing.assert_close(
+        forces.sum(dim=0), torch.zeros(3, dtype=torch.float64, device=DEVICE)
+    )

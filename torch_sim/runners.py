@@ -28,13 +28,18 @@ from torch_sim.integrators.npt import (
     NPTLangevinState,
     NPTNoseHooverState,
     _check_langevin_cell,
-    _check_langevin_targets,
     _check_system_shape,
+    _check_targets,
     _npt_langevin_step,
     npt_langevin_step,
+    npt_nose_hoover_step,
 )
 from torch_sim.integrators.nve import NVEState
-from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
+from torch_sim.integrators.nvt import (
+    NVTNoseHooverState,
+    NVTVRescaleState,
+    nvt_nose_hoover_step,
+)
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import (
@@ -674,8 +679,13 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             )
             for kwargs, func in ((init_kwargs, init_func), (step_kwargs, step_func))
         )
+        # by identity, as custom step functions may not be hashable
+        if n_steps and any(
+            step_func is func
+            for func in (npt_langevin_step, nvt_nose_hoover_step, npt_nose_hoover_step)
+        ):
+            _check_targets(kTs, step_kwargs.get("external_pressure"))
         if step_func is npt_langevin_step:
-            _check_langevin_targets(kTs, step_kwargs["external_pressure"])
             step_func = _npt_langevin_step
         batch_iterator = _configure_batches_iterator(
             initial_state, model, autobatcher=autobatcher

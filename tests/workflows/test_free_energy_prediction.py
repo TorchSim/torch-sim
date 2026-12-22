@@ -11,6 +11,7 @@ import torch
 from ase import Atoms
 
 import torch_sim as ts
+from tests.conftest import DEVICE
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.einstein import EinsteinModel
 from torch_sim.models.interface import SumModel
@@ -34,6 +35,7 @@ def crystal() -> ts.SimState:
     state = ts.initialize_state(
         Atoms("NaCl", positions=[[0, 0, 0], [2, 2, 2]], cell=[5] * 3, pbc=True),
         dtype=torch.float64,
+        device=DEVICE,
     )
     state.rng = 123
     return state
@@ -231,7 +233,9 @@ def test_frequency_estimate(crystal: ts.SimState) -> None:
 
 def test_resume_single_site_window(crystal: ts.SimState) -> None:
     """A sliced replica must never reuse the previous window's energy difference."""
-    atom = ts.initialize_state(Atoms("Na", cell=[5] * 3, pbc=True), dtype=crystal.dtype)
+    atom = ts.initialize_state(
+        Atoms("Na", cell=[5] * 3, pbc=True), dtype=crystal.dtype, device=DEVICE
+    )
     batch = ts.concatenate_states([atom, crystal])
     batch.rng = 42
 
@@ -251,7 +255,7 @@ def test_resume_single_site_window(crystal: ts.SimState) -> None:
 def test_retain_graph_and_invalid_protocol(crystal: ts.SimState, tmp_path: Path) -> None:
     """Detach retained graphs and close a supplied reporter on protocol failure."""
     target = LennardJonesModel(
-        device=torch.device("cpu:0"), retain_graph=True, per_atom_energies=True, cutoff=4
+        device=DEVICE, retain_graph=True, per_atom_energies=True, cutoff=4
     )
     reference = EinsteinModel(crystal, 1)
     crystal.positions.requires_grad_()
@@ -285,7 +289,10 @@ def test_retain_graph_and_invalid_protocol(crystal: ts.SimState, tmp_path: Path)
     assert not (tmp_path / "invalid.h5").is_file()
     with pytest.raises(ValueError, match="potential energy"):
         run_switching_from_einstein(
-            crystal, SumModel(reference, ParticleLifeModel(sigma=4.5)), 300, frequencies=1
+            crystal,
+            SumModel(reference, ParticleLifeModel(sigma=4.5, device=DEVICE)),
+            300,
+            frequencies=1,
         )
     crystal.pbc[:] = False
     with pytest.raises(ValueError, match="fully periodic"):

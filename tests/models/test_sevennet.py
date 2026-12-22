@@ -43,7 +43,7 @@ modal_name = "mpa"
 DTYPE = torch.float32
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def pretrained_sevenn_model() -> AtomGraphSequential:
     """Load a pretrained SevenNet model for testing."""
     cp = sevenn.util.load_checkpoint(model_name)
@@ -54,13 +54,13 @@ def pretrained_sevenn_model() -> AtomGraphSequential:
     return model_loaded.to(DEVICE)
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def sevenn_model(pretrained_sevenn_model: AtomGraphSequential) -> SevenNetModel:
     """Create an SevenNetModel wrapper for the pretrained model."""
     return SevenNetModel(model=pretrained_sevenn_model, modal=modal_name, device=DEVICE)
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def sevenn_calculator() -> SevenNetCalculator:
     """Create an SevenNetCalculator for the pretrained model."""
     return SevenNetCalculator(model_name, modal=modal_name, device=DEVICE)

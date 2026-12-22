@@ -351,6 +351,13 @@ def test_multiplicative_isotropic_cutoff(
     assert 0.0 < result[1] < mid_bound
     torch.testing.assert_close(result[2], torch.tensor(0.0))
 
+    # radii that float32 rounds keep the precision of float64 distances
+    onset, cutoff, dr = 1.7, 2.3, torch.tensor([2.0], dtype=torch.float64)
+    cutoff_fn = tst.multiplicative_isotropic_cutoff(torch.ones_like, onset, cutoff)
+    numerator = (cutoff**2 - 4) ** 2 * (cutoff**2 + 8 - 3 * onset**2)
+    expected = dr.new_tensor([numerator / (cutoff**2 - onset**2) ** 3])
+    torch.testing.assert_close(cutoff_fn(dr), expected, rtol=1e-14, atol=0)
+
 
 def test_multiplicative_isotropic_cutoff_continuity() -> None:
     """Test that the cutoff function is continuous at boundaries."""
@@ -453,6 +460,20 @@ def test_get_fractional_coordinates_batched() -> None:
             torch.tensor([True, True, False], dtype=torch.bool),
             [[0.031, -0.051, 0.0]],
         ),
+        (  # a tilted open axis must not count toward the images along x
+            [[0.0, 0.0, 15.0], [2.0, 0.0, -15.0]],
+            torch.tensor(
+                [[3.0, 0.0, 1.2], [0.0, 3.0, 0.0], [0.0, 0.0, 3.0]], dtype=DTYPE
+            ),
+            torch.tensor([True, False, False], dtype=torch.bool),
+            [[0.0, 0.0, 15.0], [-1.0, 0.0, -15.0]],
+        ),
+        (  # as ASE builds slabs
+            [[2.2, 0.0, 15.0]],
+            torch.diag(torch.tensor([2.0, 2.0, 0.0], dtype=DTYPE)),
+            torch.tensor([True, True, False], dtype=torch.bool),
+            [[0.2, 0.0, 15.0]],
+        ),
     ],
 )
 def test_minimum_image_displacement(
@@ -465,8 +486,10 @@ def test_minimum_image_displacement(
     """minimum_image_displacement with and without (mixed) PBC and skewed cells."""
     dr_tensor = torch.tensor(dr, dtype=DTYPE)
     cell = torch.as_tensor(cell, dtype=DTYPE)
-    result = tst.minimum_image_displacement(dr=dr_tensor, cell=cell, pbc=pbc)
-    torch.testing.assert_close(result, torch.tensor(expected, dtype=DTYPE))
+    # flags may have the shape they have in the state of a single system
+    for flags in (pbc, torch.as_tensor(pbc).expand(1, 3)):
+        result = tst.minimum_image_displacement(dr=dr_tensor, cell=cell, pbc=flags)
+        torch.testing.assert_close(result, torch.tensor(expected, dtype=DTYPE))
 
 
 @pytest.mark.parametrize("periodic", [False, True])

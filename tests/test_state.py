@@ -561,7 +561,7 @@ def test_initialize_state_from_state(
     assert torch.equal(state.cell, ar_supercell_sim_state.cell)
 
     as_float32 = ts.initialize_state(
-        [si_double_sim_state, fe_supercell_sim_state], dtype=torch.float32
+        [si_double_sim_state, fe_supercell_sim_state], dtype=torch.float32, device=DEVICE
     )
     assert as_float32.dtype == torch.float32
     assert as_float32.n_systems == 3
@@ -800,6 +800,13 @@ def test_state_set_cell(ti_sim_state: SimState) -> None:
             ti_sim_state.positions.cpu(), torch.from_numpy(ase_atoms.positions)
         )
 
+    # slabs as ASE builds them have no third lattice vector
+    slab = ts.io.atoms_to_state(graphene(vacuum=None), DEVICE, DTYPE)
+    slab.positions[:, 2] = 1.0
+    expected = slab.positions * slab.positions.new_tensor([1.1, 1.1, 1.0])
+    slab.set_cell(1.1 * slab.cell, scale_atoms=True)
+    torch.testing.assert_close(slab.positions, expected, rtol=1e-14, atol=1e-14)
+
 
 @pytest.mark.parametrize(
     "pbc", [[False, False, False], [True, True, True], [True, False, True]]
@@ -857,11 +864,12 @@ def test_rng_generator_passthrough(si_sim_state: SimState) -> None:
 def test_rng_int_seed(si_sim_state: SimState) -> None:
     """Equal int seeds give equal streams, different seeds diverge, draws advance."""
     states = [SimState.from_state(si_sim_state, _rng=seed) for seed in (99, 99, 2)]
-    r1, r2, r3 = (torch.randn(5, generator=state.rng) for state in states)
+    r1, r2, r3 = (torch.randn(5, generator=state.rng, device=DEVICE) for state in states)
     assert torch.equal(r1, r2)
     assert not torch.equal(r1, r3)
     # the int is replaced by a Generator, so the next draw differs
-    assert not torch.equal(torch.randn(5, generator=states[0].rng), r1)
+    again = torch.randn(5, generator=states[0].rng, device=DEVICE)
+    assert not torch.equal(again, r1)
 
 
 def test_clone_of_split_state_holds_only_its_own_memory(
@@ -929,7 +937,7 @@ def test_rng_clone_independent(si_sim_state: SimState) -> None:
     assert clone.rng is not state.rng
 
     # Drawing from one does not affect the other
-    torch.randn(3, generator=state.rng)
+    torch.randn(3, generator=state.rng, device=DEVICE)
     assert not torch.equal(state.rng.get_state(), clone.rng.get_state())
 
 

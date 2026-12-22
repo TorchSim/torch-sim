@@ -101,6 +101,7 @@ def model() -> LennardJonesModel:
         cutoff=6.0,
         compute_stress=True,
         dtype=DTYPE,
+        device=DEVICE,
     )
 
 
@@ -144,12 +145,12 @@ class NoisyModelWrapper(ModelInterface):
             if key in results:
                 shape = results[key].shape
                 # Random direction on the unit sphere (per element for stress)
-                direction = torch.randn(shape, generator=state.rng)
+                direction = torch.randn(shape, generator=state.rng, device=state.device)
                 direction = direction / torch.norm(direction, dim=-1, keepdim=True).clamp(
                     min=1e-12
                 )
                 # Weibull magnitude via inverse CDF: scale * (-ln(U))^(1/k)
-                u = torch.rand(shape[0], generator=state.rng)
+                u = torch.rand(shape[0], generator=state.rng, device=state.device)
                 magnitudes = self.noise_scale * (-torch.log(u)).pow(
                     1.0 / self.concentration
                 )
@@ -182,7 +183,12 @@ def symmetry_breaking_lj_model() -> NoisyModelWrapper:
     real forces, and large noise that FixSymmetry removes exactly.
     """
     model = LennardJonesModel(
-        sigma=2.5, epsilon=0.05, cutoff=6.0, compute_stress=True, dtype=DTYPE
+        sigma=2.5,
+        epsilon=0.05,
+        cutoff=6.0,
+        compute_stress=True,
+        dtype=DTYPE,
+        device=DEVICE,
     )
     return NoisyModelWrapper(
         model, noise_scale=5e-1, concentration=1.0, symmetry_breaking_only=True
@@ -258,12 +264,12 @@ class TestFixSymmetryCreation:
         constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
         assert constraint.rotations[0].shape[0] == 1
 
-        forces = torch.randn(2, 3, dtype=DTYPE)
+        forces = torch.randn(2, 3, dtype=DTYPE, device=DEVICE)
         orig_forces = forces.clone()
         constraint.adjust_forces(state, forces)
         assert torch.allclose(forces, orig_forces, atol=1e-10)
 
-        stress = torch.randn(1, 3, 3, dtype=DTYPE)
+        stress = torch.randn(1, 3, 3, dtype=DTYPE, device=DEVICE)
         stress = (stress + stress.mT) / 2
         orig_stress = stress.clone()
         constraint.adjust_stress(state, stress)
@@ -305,7 +311,7 @@ class TestFixSymmetryCreation:
         # All FCC atoms (first REPEATS**3) should have zero forces
         n_fcc = REPEATS**3
         assert torch.allclose(
-            forces[:n_fcc], torch.zeros(n_fcc, 3, dtype=DTYPE), atol=1e-10
+            forces[:n_fcc], torch.zeros(n_fcc, 3, dtype=DTYPE, device=DEVICE), atol=1e-10
         )
 
     def test_large_deformation_clamped(self) -> None:
@@ -318,7 +324,7 @@ class TestFixSymmetryCreation:
         # Cell should have changed (not rejected) but less than requested
         assert not torch.allclose(new_cell, orig_cell * 1.5, atol=1e-6)
         # Per-step clamp limits single-step strain to 0.25
-        identity = torch.eye(3, dtype=DTYPE)
+        identity = torch.eye(3, dtype=DTYPE, device=DEVICE)
         cur_cell = state.row_vector_cell[0]
         strain = torch.linalg.solve(cur_cell, new_cell[0].mT) - identity
         assert torch.abs(strain).max().item() <= 0.25 + 1e-6
@@ -623,10 +629,10 @@ class TestFixSymmetryComparisonWithASE:
         state, ts_c, ase_atoms, ase_c = p6bar_both_constraints
         rng = np.random.default_rng(42)
         forces_np = rng.standard_normal((len(ase_atoms), 3))
-        forces_ts = torch.tensor(forces_np.copy(), dtype=DTYPE)
+        forces_ts = torch.tensor(forces_np.copy(), dtype=DTYPE, device=DEVICE)
         ts_c.adjust_forces(state, forces_ts)
         ase_c.adjust_forces(ase_atoms, forces_np)
-        assert np.allclose(forces_ts.numpy(), forces_np, atol=1e-10)
+        assert np.allclose(forces_ts.cpu().numpy(), forces_np, atol=1e-10)
 
     def test_stress_symmetrization_matches_ase(
         self, p6bar_both_constraints: tuple
@@ -635,11 +641,11 @@ class TestFixSymmetryComparisonWithASE:
         state, ts_c, ase_atoms, ase_c = p6bar_both_constraints
         stress_3x3 = np.array([[10.0, 1.0, 0.5], [1.0, 8.0, 0.3], [0.5, 0.3, 6.0]])
         stress_voigt = full_3x3_to_voigt_6_stress(stress_3x3).copy()
-        stress_ts = torch.tensor(stress_3x3[None], dtype=DTYPE)
+        stress_ts = torch.tensor(stress_3x3[None], dtype=DTYPE, device=DEVICE)
         ts_c.adjust_stress(state, stress_ts)
         ase_c.adjust_stress(ase_atoms, stress_voigt)
         assert np.allclose(
-            stress_ts[0].numpy(),
+            stress_ts[0].cpu().numpy(),
             voigt_6_to_full_3x3_stress(stress_voigt),
             atol=1e-10,
         )
@@ -649,11 +655,11 @@ class TestFixSymmetryComparisonWithASE:
         state, ts_c, ase_atoms, ase_c = p6bar_both_constraints
         deformed = ase_atoms.get_cell().copy()
         deformed[0, 1] += 0.05
-        new_cell_ts = torch.tensor(np.array(deformed).T[None], dtype=DTYPE)
+        new_cell_ts = torch.tensor(np.array(deformed).T[None], dtype=DTYPE, device=DEVICE)
         ts_c.adjust_cell(state, new_cell_ts)
         ase_cell = deformed.copy()
         ase_c.adjust_cell(ase_atoms, ase_cell)
-        assert np.allclose(new_cell_ts[0].mT.numpy(), ase_cell, atol=1e-10)
+        assert np.allclose(new_cell_ts[0].mT.cpu().numpy(), ase_cell, atol=1e-10)
 
     def test_position_symmetrization_matches_ase(
         self, p6bar_both_constraints: tuple
@@ -662,11 +668,13 @@ class TestFixSymmetryComparisonWithASE:
         state, ts_c, ase_atoms, ase_c = p6bar_both_constraints
         rng = np.random.default_rng(42)
         disp = rng.standard_normal((len(ase_atoms), 3)) * 0.01
-        new_pos_ts = state.positions.clone() + torch.tensor(disp, dtype=DTYPE)
+        new_pos_ts = state.positions.clone() + torch.tensor(
+            disp, dtype=DTYPE, device=DEVICE
+        )
         new_pos_ase = ase_atoms.positions.copy() + disp
         ts_c.adjust_positions(state, new_pos_ts)
         ase_c.adjust_positions(ase_atoms, new_pos_ase)
-        assert np.allclose(new_pos_ts.numpy(), new_pos_ase, atol=1e-10)
+        assert np.allclose(new_pos_ts.cpu().numpy(), new_pos_ase, atol=1e-10)
 
 
 class TestFixSymmetryMergeSelectReindex:
@@ -726,7 +734,7 @@ class TestFixSymmetryMergeSelectReindex:
         )
         constraint.adjust_forces(combined, forces)
         assert torch.allclose(
-            forces[:n_fcc], torch.zeros(n_fcc, 3, dtype=DTYPE), atol=1e-10
+            forces[:n_fcc], torch.zeros(n_fcc, 3, dtype=DTYPE, device=DEVICE), atol=1e-10
         )
 
     def test_split(self, fcc_diamond: tuple) -> None:
@@ -749,11 +757,11 @@ class TestFixSymmetryMergeSelectReindex:
         """Select first system via system_mask."""
         state, constraint = fcc_diamond
         n_atoms = state.positions.shape[0]
-        atom_mask = torch.zeros(n_atoms, dtype=torch.bool)
+        atom_mask = torch.zeros(n_atoms, dtype=torch.bool, device=DEVICE)
         atom_mask[0] = True  # keep at least one atom from first system
         selected = constraint.select_constraint(
             atom_mask=atom_mask,
-            system_mask=torch.tensor([True, False]),
+            system_mask=torch.tensor([True, False], device=DEVICE),
         )
         assert selected is not None
         assert len(selected.rotations) == 1
@@ -766,8 +774,8 @@ class TestFixSymmetryMergeSelectReindex:
         n_atoms = state.positions.shape[0]
         assert (
             constraint.select_constraint(
-                atom_mask=torch.zeros(n_atoms, dtype=torch.bool),
-                system_mask=torch.zeros(2, dtype=torch.bool),
+                atom_mask=torch.zeros(n_atoms, dtype=torch.bool, device=DEVICE),
+                system_mask=torch.zeros(2, dtype=torch.bool, device=DEVICE),
             )
             is None
         )
@@ -984,7 +992,7 @@ class TestFixSymmetryCellPositionsResync:
         state.constraints = [FixSymmetry.from_state(state, symprec=SYMPREC)]
         # Compress a/b and stretch c by 10% so the cell must change shape
         # under the symmetry constraint
-        strain = torch.eye(3, dtype=DTYPE)
+        strain = torch.eye(3, dtype=DTYPE, device=DEVICE)
         strain[0, 0] = 0.90
         strain[1, 1] = 0.90
         strain[2, 2] = 1.10

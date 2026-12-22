@@ -283,13 +283,15 @@ class PairPotentialModel(ModelInterface):
         )
         zi, zj = state.atomic_numbers[mapping[0]], state.atomic_numbers[mapping[1]]
 
+        # the gradient below needs a graph, also when called under no_grad
         need_grad = self._compute_forces or self._compute_stress
-        dist_for_grad = distances.requires_grad_() if need_grad else distances
-
-        pair_energies = self.pair_fn(dist_for_grad, zi, zj)
-        pair_energies = torch.where(
-            distances < self.cutoff, pair_energies, torch.zeros_like(pair_energies)
-        )
+        with torch.set_grad_enabled(need_grad or torch.is_grad_enabled()):
+            dist_for_grad = distances.requires_grad_() if need_grad else distances
+            pair_energies = self.pair_fn(dist_for_grad, zi, zj)
+            pair_energies = torch.where(
+                distances < self.cutoff, pair_energies, torch.zeros_like(pair_energies)
+            )
+            total_energy = pair_energies.sum()
 
         # Half list: each pair appears once → weight 1.0.
         # Full list: each pair appears as (i,j) and (j,i) → weight 0.5.
@@ -314,7 +316,7 @@ class PairPotentialModel(ModelInterface):
         if need_grad:
             # create_graph keeps forces and stress differentiable, not just attached
             (dv_dr,) = torch.autograd.grad(
-                pair_energies.sum(), dist_for_grad, create_graph=self.retain_graph
+                total_energy, dist_for_grad, create_graph=self.retain_graph
             )
             safe_dist = torch.where(distances > 0, distances, torch.ones_like(distances))
             # force_vectors = -dV/dr * r̂_ij: positive (repulsive) pushes j away from i.

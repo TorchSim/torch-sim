@@ -240,6 +240,14 @@ def test_extras_map_export_roundtrip(backend: str) -> None:
     del get_extras(systems[1])[0]["charge"]
     partial = to_state(systems, DEVICE, DTYPE, system_extras_map=sys_map)
     assert partial.system_extras == {}
+    # editing an exported system leaves the state alone
+    before = {key: val.clone() for key, val in state.system_extras.items()}
+    for extras in get_extras(exported[0]):
+        for value in extras.values():
+            if isinstance(value, np.ndarray):
+                value.fill(-1)
+    for key, val in state.system_extras.items():
+        assert torch.equal(val, before[key])
 
 
 @pytest.mark.parametrize(
