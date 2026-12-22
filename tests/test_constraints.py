@@ -355,6 +355,8 @@ def test_fixed_atoms_must_respect_fixed_symmetry(cu_sim_state: ts.SimState) -> N
     for constraints in orders:
         with pytest.raises(ValueError, match=r"keep the symmetry of systems \[1\]"):
             state.constraints = constraints
+    with pytest.raises(ValueError, match="FixAtoms has indices from 0 to 100"):
+        state.constraints = [symmetry, FixAtoms(atom_idx=[0, 100])]
     # free to leave the symmetric positions
     state.constraints = [
         partly_fixed,

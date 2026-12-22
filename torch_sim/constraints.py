@@ -685,10 +685,12 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
             check_no_index_out_of_bounds(constraint.system_idx, state.n_systems, name)
             if isinstance(constraint, FixCom | FixSymmetry):
                 system_idx[name].append(constraint.system_idx)
-        if isinstance(constraint, FixSymmetry):
-            constraint.check_n_atoms(state)
-            if constraint.do_adjust_positions:  # else atoms may lose their symmetry
-                constraint.check_fixed_atoms(state, constraints)
+
+    # these checks index atoms by all constraints, so all indices must be valid
+    for symmetry in [con for con in constraints if isinstance(con, FixSymmetry)]:
+        symmetry.check_n_atoms(state)
+        if symmetry.do_adjust_positions:  # else atoms may lose their symmetry
+            symmetry.check_fixed_atoms(state, constraints)
 
     for name, indices in system_idx.items():
         if _any_repeats(indices):
