@@ -358,6 +358,15 @@ class SimState:
     # per-system and per-group settings whose writes __setattr__ checks
     _sized_attributes: ClassVar[dict[str, str]] = {}
 
+    @property
+    def rng(self) -> typing.NoReturn:
+        """Raise: a state is seeded with :meth:`seed`."""
+        raise AttributeError("SimState has no rng: seed a state with state.seed(42)")
+
+    @rng.setter
+    def rng(self, _value: object) -> typing.NoReturn:
+        raise AttributeError("SimState has no rng: seed a state with state.seed(42)")
+
     def seed(self, seed: int | Sequence[int] | None = None) -> None:
         """Give each system its own random stream, which all its random draws follow.
 

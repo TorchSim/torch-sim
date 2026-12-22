@@ -61,7 +61,11 @@ from torch_sim.optimizers import (
     Optimizer,
     OptimState,
 )
-from torch_sim.optimizers.cell_filters import CellFilterArg, cell_filter_settings
+from torch_sim.optimizers.cell_filters import (
+    CellFilterArg,
+    cell_filter_settings,
+    check_filter_kwargs,
+)
 from torch_sim.optimizers.cell_filters import (
     _update_from_model as _update_optimizer_state,
 )
@@ -171,6 +175,27 @@ def _resumes_optimizer_state(
             "with new ones"
         )
     return True
+
+
+def _check_optimizer_kwargs(
+    optimizer: Optimizer | tuple[Callable[..., Any], Callable[..., Any]],
+    init_fn: Callable[..., Any],
+    kwargs: dict[str, Any],
+) -> None:
+    """Raise for settings the optimizer's init doesn't take, before any file opens."""
+    params = inspect.signature(init_fn).parameters
+    unknown = kwargs.keys() - params.keys()
+    if any(param.kind is param.VAR_KEYWORD for param in params.values()):
+        if not isinstance(optimizer, Optimizer):
+            return  # an init of your own may take anything
+        # the built-in inits pass what they don't take to their cell filter
+        check_filter_kwargs(kwargs.get("cell_filter"), dict.fromkeys(unknown))
+        unknown -= inspect.signature(cell_filter_settings).parameters.keys()
+    if unknown:
+        name = getattr(init_fn, "__name__", init_fn)
+        raise TypeError(
+            f"Unexpected optimizer kwargs {sorted(unknown)}: {name} doesn't take them"
+        )
 
 
 def _unit_kwargs(func: Callable[..., Any]) -> dict[str, float]:
@@ -1362,6 +1387,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             resume = _resumes_optimizer_state(initial_state, optimizer, optimizer_kwargs)
         else:
             resume = isinstance(initial_state, OptimState) and not optimizer_kwargs
+        _check_optimizer_kwargs(optimizer, init_fn, optimizer_kwargs)
         scopes = _kwarg_scopes(cell_filter_settings) | _kwarg_scopes(init_fn)
         source = _multi_device.on_host(initial_state, models)
         init_for_batch = _prepare_batch_kwargs(optimizer_kwargs, scopes, source)
@@ -1385,7 +1411,10 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         run = functools.partial(
             _run_in_flight,
             initialize=_InitOptimizer(
-                resume=resume, init_fn=init_fn, init_for_batch=init_for_batch
+                resume=resume,
+                refresh=isinstance(optimizer, Optimizer),
+                init_fn=init_fn,
+                init_for_batch=init_for_batch,
             ),
             step=step,
             step_fn=step_fn,
@@ -1421,6 +1450,7 @@ class _InitOptimizer:
     """Initialize groups arriving in an optimizer batch, or resume their states."""
 
     resume: bool
+    refresh: bool  # a built-in optimizer's state, whose outputs the runner knows
     init_fn: Callable[..., OptimState]
     init_for_batch: _BatchKwargs
 
@@ -1431,8 +1461,9 @@ class _InitOptimizer:
         if self.resume:
             # Validated by _resumes_optimizer_state. Its energies and forces may be
             # another model's or older than its positions, and decide whether it
-            # steps at all.
-            _update_optimizer_state(raw, replica)
+            # steps at all. A state of your own pair resumes as it is.
+            if self.refresh:
+                _update_optimizer_state(raw, replica)
             return raw
         kwargs = _multi_device.to_device(self.init_for_batch(indices), raw.device)
         state = detach_state_graph(self.init_fn(state=raw, model=replica, **kwargs))

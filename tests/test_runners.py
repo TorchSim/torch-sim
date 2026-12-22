@@ -693,6 +693,96 @@ def test_integrate_rejects_unknown_and_reserved_kwargs(
         )
 
 
+def init_without_settings(state: SimState, model: LennardJonesModel) -> FireState:
+    """An optimizer init that takes no settings."""
+    return ts.fire_init(state, model)
+
+
+@pytest.mark.parametrize(
+    ("optimizer", "kwargs", "match"),
+    [
+        (ts.Optimizer.fire, {"dt_begin": 0.05}, "need a cell_filter"),
+        (
+            ts.Optimizer.lbfgs,
+            {"cell_filter": ts.CellFilter.frechet, "bogus": 1},
+            r"Unexpected optimizer kwargs \['bogus'\]: lbfgs_init",
+        ),
+        (
+            (init_without_settings, ts.fire_step),
+            {"dt_max": 0.1},
+            r"Unexpected optimizer kwargs \['dt_max'\]: init_without_settings",
+        ),
+    ],
+)
+def test_optimize_rejects_unknown_kwargs_before_it_opens_files(
+    ar_supercell_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
+    optimizer: Any,
+    kwargs: dict[str, Any],
+    match: str,
+) -> None:
+    """Settings no init takes raise before the files of an earlier run are replaced."""
+    filename = tmp_path / "relax.h5"
+    run = functools.partial(
+        ts.optimize, ar_supercell_sim_state, lj_model, optimizer=optimizer, max_steps=2
+    )
+    run(trajectory=to_file([filename], every(1, qty.potential_energy)))
+    written = filename.read_bytes()
+    with pytest.raises(TypeError, match=match):
+        run(trajectory=to_file([filename], every(1, qty.potential_energy)), **kwargs)
+    assert filename.read_bytes() == written
+
+
+class EnergyOnlyModel(LennardJonesModel):
+    """Lennard-Jones that returns energies only."""
+
+    def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+        """The energies of the systems."""
+        return {"energy": super().forward(state, **kwargs)["energy"]}
+
+
+def test_optimize_resumes_a_custom_pair_as_it_is(
+    ar_supercell_sim_state: SimState,
+) -> None:
+    """The state of an (init, step) pair resumes without the runner's model call,
+    which would need forces and replace those of the state."""
+    model = EnergyOnlyModel(
+        sigma=3.405, epsilon=0.0104, cutoff=2.5 * 3.405, device=DEVICE, dtype=DTYPE
+    )
+
+    def init(state: SimState, model: LennardJonesModel) -> ts.OptimState:
+        forces = torch.ones_like(state.positions)
+        return ts.OptimState.from_state(
+            state, energy=model(state)["energy"], forces=forces, stress=None
+        )
+
+    def step(state: ts.OptimState, model: LennardJonesModel) -> ts.OptimState:
+        state.positions = state.positions + 1e-3
+        state.energy = model(state)["energy"]
+        return state
+
+    never_converged = lambda state, _energy: torch.zeros(  # noqa: E731
+        state.n_systems, dtype=torch.bool, device=state.device
+    )
+    run = functools.partial(
+        ts.optimize,
+        model=model,
+        optimizer=(init, step),
+        max_steps=2,
+        convergence_fn=never_converged,
+    )
+    with pytest.warns(UserWarning, match="maximum number of steps"):
+        first = run(ar_supercell_sim_state)
+    first.forces = 2 * first.forces
+    with pytest.warns(UserWarning, match="maximum number of steps"):
+        resumed = run(first)
+    assert torch.equal(resumed.forces, 2 * torch.ones_like(resumed.positions))
+    torch.testing.assert_close(
+        resumed.positions, ar_supercell_sim_state.positions + 4e-3, rtol=0, atol=1e-12
+    )
+
+
 @pytest.mark.parametrize("autobatcher", [True, False])
 @pytest.mark.parametrize(
     ("integrator", "settings", "match"),
@@ -2150,6 +2240,7 @@ def test_optimize_from_optimizer_state(
     init_fn, step_fn = ts.optimizers.OPTIM_REGISTRY[second_optimizer]
     n_init_calls = 0
 
+    @functools.wraps(init_fn)  # optimize checks its settings against the signature
     def counting_init(**kwargs: object) -> ts.optimizers.OptimState:
         nonlocal n_init_calls
         n_init_calls += 1

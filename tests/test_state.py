@@ -984,6 +984,9 @@ def test_seed_rejects_wrong_seeds(
     """Seeds are integers, one for the state or one distinct seed per system."""
     with pytest.raises(error, match=match):
         ar_double_sim_state.seed(seed)
+    # the attribute that seeded a state before would be set and then ignored
+    with pytest.raises(AttributeError, match=r"state\.seed\(42\)"):
+        setattr(ar_double_sim_state, "rng", 42)  # noqa: B010 (a type error as written)
     assert ar_double_sim_state._rng_streams is None
 
 
