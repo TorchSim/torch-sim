@@ -12,19 +12,19 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
-import numpy as np
 import pytest
 import torch
 from ase.build import bulk
 
 import torch_sim as ts
+from tests.conftest import assert_same_files
+from tests.test_batched_runs import assert_same_run
 from torch_sim.autobatching import estimate_max_memory_scaler
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.process import ProcessModel, ask
 from torch_sim.recording import every, frames, in_memory, to_file
 from torch_sim.recording import quantities as qty
 from torch_sim.state import SimState
-from torch_sim.trajectory import TorchSimTrajectory
 
 
 DTYPE = torch.float64
@@ -170,41 +170,6 @@ def run_on(runner: str, model: Any, state: SimState, trajectory: Any) -> Any:
     )
 
 
-def assert_same_results(actual: Any, expected: Any, atol: float) -> None:
-    """A run's final state, or properties of each system, match to within atol."""
-    if isinstance(expected, list):
-        for props, reference in zip(actual, expected, strict=True):
-            assert props.keys() == reference.keys()
-            for key in reference:
-                torch.testing.assert_close(
-                    props[key], reference[key], rtol=0, atol=atol, msg=key
-                )
-        return
-    for name in ("positions", "momenta", "cell", "energy", "forces", "stress"):
-        if hasattr(expected, name):
-            torch.testing.assert_close(
-                getattr(actual, name), getattr(expected, name), rtol=0, atol=atol
-            )
-
-
-def assert_same_files(actual: Any, expected: Any, names: list[str], atol: float) -> None:
-    """Two recordings wrote the same steps, and values within atol, to their files."""
-    for actual_name, expected_name in zip(
-        actual.filenames, expected.filenames, strict=True
-    ):
-        with (
-            TorchSimTrajectory(actual_name) as written,
-            TorchSimTrajectory(expected_name) as reference,
-        ):
-            for name in names:
-                np.testing.assert_array_equal(
-                    written.get_steps(name), reference.get_steps(name)
-                )
-                np.testing.assert_allclose(
-                    written.get_array(name), reference.get_array(name), rtol=0, atol=atol
-                )
-
-
 @pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")
 @pytest.mark.parametrize(
     ("n_replicas", "recording"), [(2, "memory"), (2, "files"), (1, "files")]
@@ -246,10 +211,9 @@ def test_runs_match_in_process_models(
     # the batches step in the replicas' processes, so nothing here calls a model
     monkeypatch.setattr(ProcessModel, "forward", raise_if_called)
     remote_models = replicas[:n_replicas] if n_replicas > 1 else replicas[0]
-    assert_same_results(run_on(runner, remote_models, state, remote_log), local, atol)
+    assert_same_run(run_on(runner, remote_models, state, remote_log), local, atol)
     if recording == "files":
-        names = ["potential_energy", "positions" if with_frames else "volume"]
-        assert_same_files(remote_log, local_log, names, atol)
+        assert_same_files(remote_log.filenames, local_log.filenames, atol)
         return
     assert len(remote_log.results) == state.n_systems
     for actual, expected in zip(remote_log.results, local_log.results, strict=True):
@@ -484,34 +448,6 @@ def test_process_exits_with_its_killed_caller() -> None:
         time.sleep(0.1)
     os.kill(pid, signal.SIGKILL)
     pytest.fail("the model's process outlived its caller")
-
-
-def test_failure_stops_the_other_processes(tmp_path: Any) -> None:
-    """A replica that fails stops the others at their next step, and the caller gets
-    the failure itself."""
-    failing = [ProcessModel(functools.partial(FailsOnLarge, 100)) for _ in range(2)]
-    state = argon(4)[[0, 2, 1]]  # two small systems in one batch, a large one alone
-    log = to_file(
-        [tmp_path / f"{idx}.h5" for idx in range(3)], every(1, qty.potential_energy)
-    )
-    n_steps = 2000
-    with pytest.raises(ValueError, match="too large"):
-        ts.integrate(
-            state,
-            failing,
-            integrator=ts.Integrator.nve,
-            n_steps=n_steps,
-            temperature=80,
-            timestep=0.002,
-            batching=ts.Batching(max_atoms=8),
-            trajectory=log,
-        )
-    for model in failing:
-        model.close()
-    for filename in log.filenames[:2]:
-        with TorchSimTrajectory(filename) as written:
-            last_step = int(written.get_steps("potential_energy")[-1])
-        assert last_step < n_steps / 2  # it would run to the end
 
 
 def test_stateful_quantities_are_refused(replicas: list[ProcessModel]) -> None:

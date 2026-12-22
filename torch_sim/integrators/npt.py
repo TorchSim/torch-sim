@@ -78,7 +78,7 @@ def _warn_if_constrained(state: SimState, integrator_name: str) -> None:
     """Warn about constraints in NPT, attributed to the first caller outside torch_sim.
 
     That is the caller of ts.integrate or of a public init, however many TorchSim
-    frames lie between. The worker threads of several devices have no such caller.
+    frames lie between.
     """
     if state.constraints:
         msg = (

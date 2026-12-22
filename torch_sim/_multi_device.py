@@ -26,29 +26,10 @@ from torch_sim.autobatching import (
     _SplitOnOOM,
 )
 from torch_sim.models.interface import ModelInterface
-from torch_sim.models.process import (
-    ProcessModel,
-    _modes,
-    _Stopped,
-    ask,
-    check_stop,
-    to_device,
-)
+from torch_sim.models.process import ProcessModel, _modes, _Stopped, ask, check_stop
 from torch_sim.recording._writer import _Recorder
-from torch_sim.state import SimState
+from torch_sim.state import SimState, normalized_device, to_device
 from torch_sim.typing import ModelLike
-
-
-def normalized_device(device: torch.device | str) -> torch.device:
-    """The device, with an unindexed accelerator resolved to its tensors' index.
-
-    That is the current GPU for ``cuda`` and 0 for others such as ``mps``.
-    """
-    device = torch.device(device)
-    if device.type == "cpu" or device.index is not None:
-        return device
-    index = torch.cuda.current_device() if device.type == "cuda" else 0
-    return torch.device(device.type, index)
 
 
 def as_replicas(model: ModelLike) -> list[ModelInterface]:

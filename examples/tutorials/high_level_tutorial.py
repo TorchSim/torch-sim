@@ -252,7 +252,7 @@ for sys_idx, filename in enumerate(filenames):
 """
 ## Autobatching
 
-Pass `batching=ts.Batching()` to enable batching for a single model. CUDA estimates a batch size from memory and throughput probes. A single CPU model takes the whole input unless you supply a limit such as `ts.Batching(max_atoms=1024)`.
+Pass `batching=ts.Batching()` to enable batching. CUDA estimates a batch size from memory and throughput probes. A single CPU model takes the whole input unless you supply a limit such as `ts.Batching(max_atoms=1024)`.
 """
 
 

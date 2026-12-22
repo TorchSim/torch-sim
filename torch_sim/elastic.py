@@ -22,7 +22,7 @@ import itertools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
@@ -554,7 +554,7 @@ def calculate_elastic_tensor(
     max_strain_normal: float = 0.01,
     max_strain_shear: float = 0.06,
     n_deform: int = 5,
-    batching: Literal["auto"] | Batching | BatchPlan | None = "auto",
+    batching: Batching | BatchPlan | None = None,
     pbar: bool | dict[str, Any] = False,
 ) -> torch.Tensor:
     """Calculate the elastic tensors of the systems of a state.

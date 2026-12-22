@@ -32,7 +32,6 @@ import io
 import multiprocessing
 import multiprocessing.connection
 import multiprocessing.synchronize
-import operator
 import os
 import pickle  # noqa: S403 (between our own processes)
 import signal
@@ -45,27 +44,9 @@ from multiprocessing.connection import Connection
 from typing import Any
 
 import torch
-from torch.utils._pytree import tree_flatten, tree_unflatten  # noqa: PLC2701
 
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import SimState
-
-
-def to_device(value: Any, device: torch.device) -> Any:
-    """Move the states and tensors in dicts, lists and tuples to ``device``.
-
-    Containers that hold nothing to move stay the same objects, as a callback may share
-    them with the caller.
-    """
-    if isinstance(value, SimState | torch.Tensor):
-        return value if value.device == device else value.to(device)
-    children, spec = tree_flatten(value, is_leaf=lambda node: node is not value)
-    if len(children) == 1 and children[0] is value:  # not a container
-        return value
-    moved = [to_device(child, device) for child in children]
-    if all(map(operator.is_, moved, children)):
-        return value
-    return tree_unflatten(moved, spec)
+from torch_sim.state import SimState, to_device
 
 
 def _modes(device: torch.device) -> tuple[bool, bool, bool, torch.dtype]:

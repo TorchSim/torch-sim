@@ -1,5 +1,6 @@
 import functools
 import io
+import itertools
 import sys
 import typing
 import weakref
@@ -332,11 +333,8 @@ DETERMINISTIC_INTEGRATORS = (
 @pytest.mark.parametrize(
     ("integrator", "autobatched", "final_temperature"),
     [
-        *((integrator, False, 80) for integrator in ts.Integrator),
+        *itertools.product(ts.Integrator, [False, True], [80]),
         *((integrator, False, 120) for integrator in DETERMINISTIC_INTEGRATORS),
-        # an autobatcher seeds its later batches anew on every call, so there only
-        # integrators that draw no noise continue the same run
-        *((integrator, True, 80) for integrator in DETERMINISTIC_INTEGRATORS),
     ],
 )
 def test_integrate_continues_its_own_state(

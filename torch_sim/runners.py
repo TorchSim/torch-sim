@@ -84,6 +84,8 @@ from torch_sim.state import (
     _snapshot_predictions,
     concatenate_states,
     detach_state_graph,
+    normalized_device,
+    to_device,
 )
 from torch_sim.typing import ModelLike, ScopeAnnotation, StateLike, scope_from_annotation
 from torch_sim.units import UnitSystem, unit_factor_from_annotation
@@ -92,19 +94,14 @@ from torch_sim.units import UnitSystem, unit_factor_from_annotation
 logger = logging.getLogger(__name__)
 
 
-type _Batching = Literal["auto"] | Batching | BatchPlan | None
+type _Batching = Batching | BatchPlan | None
 
 
-def _resolve_batching(batching: _Batching, replicas: int) -> Batching | BatchPlan | None:
-    if batching == "auto":
-        return Batching() if replicas > 1 else None
-    if batching is None:
-        if replicas > 1:
-            raise ValueError("Several model replicas need batching")
-        return None
-    if not isinstance(batching, Batching | BatchPlan):
-        raise TypeError("Expected batching='auto', None, Batching or BatchPlan")
-    return batching
+def _resolve_batching(batching: _Batching, n_replicas: int) -> _Batching:
+    """The given batching, which several replicas need, by default one batch for each."""
+    if not isinstance(batching, Batching | BatchPlan | None):
+        raise TypeError(f"Expected batching=None, Batching or BatchPlan, got {batching}")
+    return Batching() if batching is None and n_replicas > 1 else batching
 
 
 def _join[T: SimState](states: list[T], device: torch.device | str) -> T:
@@ -113,13 +110,11 @@ def _join[T: SimState](states: list[T], device: torch.device | str) -> T:
     A run in batches keeps them on the CPU, so the device only has to fit the whole.
     """
     joined = states[0] if len(states) == 1 else concatenate_states(states)
-    return _multi_device.to_device(joined, _multi_device.normalized_device(device))
+    return to_device(joined, normalized_device(device))
 
 
 def _configure_batches_iterator(
-    state: SimState,
-    models: list[ModelInterface],
-    batching: Batching | BatchPlan | None,
+    state: SimState, models: list[ModelInterface], batching: _Batching
 ) -> _FixedBatches[SimState] | list[tuple[SimState, list[int]]]:
     """Bind the plan to this run without caching states or cursors on the policy."""
     if batching is None:
@@ -483,8 +478,8 @@ class _IntegrateBatch[T: SimState]:
         inputs = {"dt": batch_dt.to(device), "kT": batch_kT[0]}
         batch_init_kwargs = self.init_for_batch(system_indices)
         batch_step_kwargs = self.step_for_batch(system_indices)
-        batch_init_kwargs = _multi_device.to_device(batch_init_kwargs, device)
-        batch_step_kwargs = _multi_device.to_device(batch_step_kwargs, device)
+        batch_init_kwargs = to_device(batch_init_kwargs, device)
+        batch_step_kwargs = to_device(batch_step_kwargs, device)
         state = self.init_func(
             state=batch_state,
             model=model,
@@ -560,7 +555,7 @@ def integrate(
     temperature: float | list | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[NVEState] | None = None,
-    batching: _Batching = "auto",
+    batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
     stop_when: Callable[[NVEState], bool] | None = None,
     **integrator_kwargs: Any,
@@ -577,7 +572,7 @@ def integrate(
     temperature: float | list | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[NVTVRescaleState] | None = None,
-    batching: _Batching = "auto",
+    batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
     stop_when: Callable[[NVTVRescaleState], bool] | None = None,
     **integrator_kwargs: Any,
@@ -594,7 +589,7 @@ def integrate(
     temperature: float | list | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[NVTNoseHooverState] | None = None,
-    batching: _Batching = "auto",
+    batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
     stop_when: Callable[[NVTNoseHooverState], bool] | None = None,
     **integrator_kwargs: Any,
@@ -611,7 +606,7 @@ def integrate(
     temperature: float | list | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[BoxedMDState] | None = None,
-    batching: _Batching = "auto",
+    batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
     stop_when: Callable[[BoxedMDState], bool] | None = None,
     **integrator_kwargs: Any,
@@ -628,7 +623,7 @@ def integrate(
     temperature: float | list | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[NPTLangevinState] | None = None,
-    batching: _Batching = "auto",
+    batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
     stop_when: Callable[[NPTLangevinState], bool] | None = None,
     **integrator_kwargs: Any,
@@ -645,7 +640,7 @@ def integrate(
     temperature: float | list | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[NPTNoseHooverState] | None = None,
-    batching: _Batching = "auto",
+    batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
     stop_when: Callable[[NPTNoseHooverState], bool] | None = None,
     **integrator_kwargs: Any,
@@ -664,7 +659,7 @@ def integrate(
     temperature: float | list | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[NPTCRescaleState] | None = None,
-    batching: _Batching = "auto",
+    batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
     stop_when: Callable[[NPTCRescaleState], bool] | None = None,
     **integrator_kwargs: Any,
@@ -681,7 +676,7 @@ def integrate(
     temperature: float | list | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[MDState] | None = None,
-    batching: _Batching = "auto",
+    batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
     stop_when: Callable[[MDState], bool] | None = None,
     **integrator_kwargs: Any,
@@ -698,7 +693,7 @@ def integrate[T: SimState](
     temperature: float | list | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[T] | None = None,
-    batching: _Batching = "auto",
+    batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
     stop_when: Callable[[T], bool] | None = None,
     **integrator_kwargs: Any,
@@ -714,7 +709,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
     temperature: float | list | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[T] | None = None,
-    batching: _Batching = "auto",
+    batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
     stop_when: Callable[[T], bool] | None = None,
     **integrator_kwargs: Any,
@@ -757,7 +752,8 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
         timestep: Integration time step in ps, shared or one per system
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
             (one filename per input system) or ``in_memory`` (read its ``results``).
-        batching: Settings or fixed plan. Auto enables batching for multiple replicas.
+        batching: Settings or a fixed plan. None runs all systems in one batch, or in
+            one batch per replica.
         pbar (bool | dict[str, Any], optional): Show a progress bar. If a dict is given,
             it's passed to `tqdm` as kwargs.
         stop_when: Stop the whole run when this predicate returns true on the
@@ -1073,7 +1069,7 @@ def optimize(
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[CellGradientDescentState] | None = None,
-    batching: Literal["auto"] | Batching | None = "auto",
+    batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
@@ -1091,7 +1087,7 @@ def optimize(
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[GradientDescentState] | None = None,
-    batching: Literal["auto"] | Batching | None = "auto",
+    batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
@@ -1109,7 +1105,7 @@ def optimize(
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[CellFireState] | None = None,
-    batching: Literal["auto"] | Batching | None = "auto",
+    batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
@@ -1126,7 +1122,7 @@ def optimize(
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[FireState] | None = None,
-    batching: Literal["auto"] | Batching | None = "auto",
+    batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
@@ -1144,7 +1140,7 @@ def optimize(
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[CellLBFGSState] | None = None,
-    batching: Literal["auto"] | Batching | None = "auto",
+    batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
@@ -1161,7 +1157,7 @@ def optimize(
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[LBFGSState] | None = None,
-    batching: Literal["auto"] | Batching | None = "auto",
+    batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
@@ -1179,7 +1175,7 @@ def optimize(
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[CellBFGSState] | None = None,
-    batching: Literal["auto"] | Batching | None = "auto",
+    batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
@@ -1196,7 +1192,7 @@ def optimize(
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[BFGSState] | None = None,
-    batching: Literal["auto"] | Batching | None = "auto",
+    batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
@@ -1213,7 +1209,7 @@ def optimize(
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[OptimState] | None = None,
-    batching: Literal["auto"] | Batching | None = "auto",
+    batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
@@ -1230,7 +1226,7 @@ def optimize[T: OptimState](
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[T] | None = None,
-    batching: Literal["auto"] | Batching | None = "auto",
+    batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
@@ -1247,7 +1243,7 @@ def optimize[T: OptimState](
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[T] | None = None,
-    batching: Literal["auto"] | Batching | None = "auto",
+    batching: Batching | None = None,
     keep_optimizer_state: bool,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
@@ -1263,7 +1259,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[T] | None = None,
-    batching: Literal["auto"] | Batching | None = "auto",
+    batching: Batching | None = None,
     keep_optimizer_state: bool = True,
     pbar: bool | dict[str, Any] = False,
     **optimizer_kwargs: Any,
@@ -1291,9 +1287,9 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
             (one filename per input system) or ``in_memory`` (read its ``results``).
         batching: Settings for dynamic replacement of converged groups.
-            Auto enables batching with multiple replicas. None runs one batch.
-            Limits apply to active batches. Finished groups wait on the CPU, and the
-            first device only has to fit the returned state at the end.
+            None runs one batch per device. Limits apply to active batches. Finished
+            groups wait on the CPU, and the first device only has to fit the returned
+            state at the end.
         keep_optimizer_state: Keep the optimizer's settings and history for
             resuming. Set False to return an ``OptimState`` with the final structure,
             energy, forces and stress. This drops optimizer-specific fields as
@@ -1458,7 +1454,7 @@ class _InitOptimizer:
             if self.refresh:
                 _update_optimizer_state(raw, replica)
             return raw
-        kwargs = _multi_device.to_device(self.init_for_batch(indices), raw.device)
+        kwargs = to_device(self.init_for_batch(indices), raw.device)
         state = detach_state_graph(self.init_fn(state=raw, model=replica, **kwargs))
         # a new optimization has taken no step, whatever the input state had
         state._last_energy = torch.full_like(state.energy, torch.inf)  # noqa: SLF001
@@ -1486,11 +1482,11 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
     Convergence is checked at multiples of ``steps_between_swaps``, also on resume,
     where groups that join the batch at such a step are checked before they step.
     """
-    device = _multi_device.normalized_device(model.device)
+    device = normalized_device(model.device)
 
     def start(raw: T, indices: list[int]) -> T:
         """Initialize arriving systems and write step zero of those with new files."""
-        arrivals = initialize(model, _multi_device.to_device(raw, device), indices)
+        arrivals = initialize(model, to_device(raw, device), indices)
         if record:
             previous = record.steps_at_open
             fresh = [
@@ -1572,7 +1568,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
             if progress:
                 progress(retired.n_systems)
             kept = retired if keep_optimizer_state else OptimState.from_state(retired)
-            kept = _multi_device.to_device(kept, torch.device("cpu"))
+            kept = to_device(kept, torch.device("cpu"))
             finished += kept.split_groups()
             del kept
         del state, retired  # or the device holds them while the next groups join
@@ -1690,7 +1686,7 @@ def static(
     model: ModelLike,
     *,
     trajectory: Recording[StaticState] | None = None,
-    batching: _Batching = "auto",
+    batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
 ) -> list[dict[str, torch.Tensor]]:
     """Run single point calculations on a batch of systems.
@@ -1709,7 +1705,8 @@ def static(
             ``ProcessModel`` replica per device
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
             (one filename per input system) or ``in_memory`` (read its ``results``).
-        batching: Settings or fixed plan. Auto enables batching for multiple replicas.
+        batching: Settings or a fixed plan. None runs all systems in one batch, or in
+            one batch per replica.
         pbar (bool | dict[str, Any], optional): Show a progress bar.
             Only works with batching in an interactive shell. If a dict is given,
             it's passed to `tqdm` as kwargs.
@@ -1763,7 +1760,7 @@ def static(
         )
         _warn_of_splits(splitters)
         original_indices = [idx for indices, _ in results for idx in indices]
-        device = _multi_device.normalized_device(model.device)
+        device = normalized_device(model.device)
         all_props = [
             props
             for _, batch_props in results
