@@ -144,5 +144,4 @@ StateLike = Union[
     list["SimState"],
 ]
 
-
 MemoryScaling = Literal["n_atoms_x_density", "n_atoms", "n_edges"]

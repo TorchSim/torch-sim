@@ -23,7 +23,6 @@ from torch_sim.state import (
     _draw,
     _normalize_system_indices,
     _philox,
-    _repeats,
     _slice_system_range,
     _split_constraints,
     _uniform,
@@ -716,8 +715,6 @@ def test_state_to_device_no_side_effects(si_sim_state: SimState) -> None:
             drawn = seeded.randn(original_positions.shape)
             # float32 log, cos and sin differ by a few ulp (4.8e-7 measured on MPS)
             torch.testing.assert_close(drawn, noise.to(drawn), rtol=0, atol=2e-6)
-        # torch.unique of torch 2.13 compares only the lower halves of keys on MPS
-        assert not _repeats(torch.tensor([5, 5 + 2**32], device=device))
 
 
 def test_state_set_cell(ti_sim_state: SimState) -> None:
@@ -1037,7 +1034,7 @@ def test_seed_takes_any_integers(
 @pytest.mark.parametrize(
     ("seed", "error", "match"),
     [
-        ([1], ValueError, "one seed per system"),
+        ([1], ValueError, "one distinct seed per system"),
         ([4, 4 + 2**64], ValueError, "one distinct seed per system"),
         (1.5, TypeError, "float"),
         ([1.0, 2.0], TypeError, "float"),
@@ -1067,30 +1064,26 @@ def test_invalid_draws_raise(si_sim_state: SimState) -> None:
 
 
 @pytest.mark.parametrize(
-    ("block", "word", "tag", "key", "expected"),
+    ("low", "high", "key", "expected"),
     [  # known-answer vectors of Random123's philox4x32-10
         (
             2**64 - 1,
-            0xFFFFFFFF,
-            0xFFFFFFFF,
+            2**64 - 1,
             2**64 - 1,
             [0x408F276D, 0x41C83B0E, 0xA20BC7C6, 0x6D5451FD],
         ),
         (
             0x85A308D3243F6A88,
-            0x13198A2E,
-            0x03707344,
+            0x0370734413198A2E,
             0x299F31D0A4093822,
             [0xD16CFE09, 0x94FDCCEB, 0x5001E420, 0x24126EA1],
         ),
     ],
 )
-def test_philox_known_answers(
-    block: int, word: int, tag: int, key: int, expected: list[int]
-) -> None:
+def test_philox_known_answers(low: int, high: int, key: int, expected: list[int]) -> None:
     """Philox4x32-10 on int64 tensors reproduces the reference outputs."""
-    counter, keys = torch.tensor([[block], [key]], dtype=torch.uint64).to(torch.int64)
-    assert torch.cat(_philox(counter, word, tag, keys)).tolist() == expected
+    inputs = torch.tensor([[low], [high], [key]], dtype=torch.uint64).to(torch.int64)
+    assert torch.cat(_philox(*inputs)).tolist() == expected
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -1149,7 +1142,7 @@ def test_copies_of_seeded_systems_get_their_own_streams(
     first, second = state.split()
     with pytest.raises(ValueError, match="distinct random streams"):
         ts.concatenate_states([second, second])
-    with pytest.raises(ValueError, match="with and without _rng_streams"):
+    with pytest.raises(ValueError, match="different _rng_streams"):
         ts.concatenate_states([unseeded, second])
     copies = _copies(state, 3)
     assert torch.equal(copies.positions, state.positions.repeat(3, 1))

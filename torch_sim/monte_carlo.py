@@ -23,7 +23,7 @@ import torch
 
 from torch_sim.constraints import FixAtoms, FixCom, _movable_atoms
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import SimState, _first_atoms
+from torch_sim.state import SimState, _starts
 
 
 @dataclass(kw_only=True)
@@ -96,7 +96,8 @@ def generate_swaps(state: SimState, uniform: torch.Tensor | None = None) -> torc
             raise ValueError(f"Swap moves cannot satisfy {constraint}")
     movable = _movable_atoms(state)
 
-    system_lengths, system_starts = state.n_atoms_per_system, _first_atoms(state)
+    system_lengths = state.n_atoms_per_system
+    system_starts = _starts(system_lengths)
     # Pad the ragged systems to [n_systems, max_length], masking padding and fixed atoms
     local_idx = torch.arange(int(system_lengths.max()), device=state.device)
     global_idx = (system_starts.unsqueeze(1) + local_idx).clamp(max=state.n_atoms - 1)
