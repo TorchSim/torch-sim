@@ -12,8 +12,6 @@ from torch_sim.models.interface import _ImportFailedModel
         ("fairchem", "FairChemModel"),
         ("mace", "MaceModel"),
         ("mattersim", "MatterSimModel"),
-        ("metatomic", "MetatomicModel"),
-        ("nequip_framework", "NequIPFrameworkModel"),
         ("nequix", "NequixModel"),
         ("sevennet", "SevenNetModel"),
     ],
@@ -33,6 +31,3 @@ def test_placeholder_raises_import_error(module_name: str, class_name: str) -> N
         with pytest.raises(ImportError) as exc_info:
             model_cls(*args, **kwargs)
         assert exc_info.value is model_cls.import_error
-    with pytest.raises(ImportError) as exc_info:
-        model_cls.from_compiled_model("model.pt2")
-    assert exc_info.value is model_cls.import_error

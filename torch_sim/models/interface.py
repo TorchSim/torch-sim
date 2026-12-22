@@ -32,7 +32,7 @@ import traceback
 import warnings
 from abc import ABC, abstractmethod
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -388,7 +388,7 @@ def _warn_import_failure(package: str) -> None:
 class _ImportFailedModel(ModelInterface):
     """Placeholder for a model whose package failed to import.
 
-    Subclasses set ``import_error``, raised on instantiation or ``from_compiled_model``.
+    Subclasses set ``import_error``, raised on instantiation.
     """
 
     import_error: ImportError
@@ -400,11 +400,6 @@ class _ImportFailedModel(ModelInterface):
     def forward(self, *_args: Any, **_kwargs: Any) -> Any:
         """Unreachable, since ``__init__`` always raises."""
         raise NotImplementedError
-
-    @classmethod
-    def from_compiled_model(cls, *_args: Any, **_kwargs: Any) -> Self:
-        """Raise the import error, like ``__init__``."""
-        raise cls.import_error
 
 
 def _check_output_detached(

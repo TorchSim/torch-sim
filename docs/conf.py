@@ -67,8 +67,6 @@ autodoc_mock_imports = [
     "fairchem",
     "mace",
     "mattersim",
-    "metatomic_torchsim",
-    "nequip",
     "nequix",
     "sevenn",
 ]
