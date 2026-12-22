@@ -391,7 +391,10 @@ def _vrescale_update[T: MDState](
     )
 
     c1 = torch.exp(-dt / tau)
-    c2 = (1 - c1) * KE_new / KE_old / dof
+    # no factor can heat a system at rest: wait until the forces have moved it
+    at_rest = KE_old == 0
+    c2 = (1 - c1) * KE_new / KE_old.masked_fill(at_rest, 1) / dof
+    c2 = c2.masked_fill(at_rest, 0)
     scale = c1 + (c2 * (torch.square(r1) + r2)) + (2 * r1 * torch.sqrt(c1 * c2))
     state.momenta = state.momenta * torch.sqrt(scale)[state.system_idx].unsqueeze(-1)
     return state

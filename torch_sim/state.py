@@ -837,7 +837,11 @@ class SimState:
                 f"New cell must have shape {self.cell.shape}, got {cell.shape}"
             )
         if scale_atoms:
-            transform = self._cell_transform(self.cell, cell)
+            old, new = (
+                ts.transforms.complete_cell(value.mT, self.pbc).mT
+                for value in (self.cell, cell)
+            )
+            transform = self._cell_transform(old, new)
             self.positions = torch.bmm(
                 self.positions.unsqueeze(1), transform[self.system_idx]
             ).squeeze(1)
@@ -1401,8 +1405,8 @@ def _filter_attrs_by_index(
     system_mask = torch.zeros(state.n_systems, dtype=torch.bool, device=state.device)
     system_mask[system_indices] = True
     filtered_attrs["_constraints"] = [
-        c
-        for con in copy.deepcopy(state.constraints)
+        copy.deepcopy(c)  # so that nothing is shared with the state
+        for con in state.constraints
         if (c := con.select_constraint(atom_mask, system_mask))
     ]
     new_atom_idx = atom_remap[torch.where(atom_mask)[0]]
@@ -1765,6 +1769,7 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
     per_group_tensors = defaultdict(list)
     system_extras_tensors: dict[str, list[torch.Tensor]] = defaultdict(list)
     atom_extras_tensors: dict[str, list[torch.Tensor]] = defaultdict(list)
+    system_extras = {key for state in states for key in state.system_extras}
     new_system_indices, new_group_indices = [], []
     system_offset = group_offset = 0
 
@@ -1786,7 +1791,14 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
         for key, val in state.system_extras.items():
             system_extras_tensors[key].append(val)
         for key, val in state.atom_extras.items():
-            atom_extras_tensors[key].append(val)
+            # one-atom systems can't tell the scopes apart, so the others decide
+            is_system_extra = (
+                state.n_atoms == state.n_systems
+                and key in system_extras
+                and key not in state.system_extras
+            )
+            extras = system_extras_tensors if is_system_extra else atom_extras_tensors
+            extras[key].append(val)
 
         new_system_indices.append(state.system_idx + system_offset)
         new_group_indices.append(state.group_idx + group_offset)
@@ -1881,7 +1893,12 @@ def initialize_state(
     # TODO: create a way to pass velocities from pmg and ase
 
     if isinstance(system, SimState):
-        return system.clone().to(device, dtype)
+        moved = system.to(device, dtype)
+        if moved.device == system.device:
+            return moved.clone()
+        # the move has copied every tensor, except for those that constraints add
+        moved._constraints = copy.deepcopy(moved.constraints)  # noqa: SLF001
+        return moved
 
     if isinstance(system, list | tuple) and all(isinstance(s, SimState) for s in system):
         system: list[SimState] = typing.cast("list[SimState]", system)

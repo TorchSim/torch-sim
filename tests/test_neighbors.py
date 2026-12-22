@@ -558,6 +558,7 @@ def test_strict_nl_edge_cases(
     pos = torch.tensor([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]], device=DEVICE, dtype=DTYPE)
     cell = torch.eye(3, device=DEVICE, dtype=DTYPE).repeat(2, 1, 1) * 2
     mapping_t = torch.tensor(mapping, device=DEVICE)
+    system_mapping_t = torch.tensor(system_mapping, device=DEVICE)
     shifts_t = torch.tensor(shifts, device=DEVICE, dtype=DTYPE)
     keep = torch.tensor(kept, device=DEVICE, dtype=torch.bool)
     new_mapping, new_system_mapping, new_shifts = neighbors.strict_nl(
@@ -565,9 +566,9 @@ def test_strict_nl_edge_cases(
         positions=pos,
         cell=cell,
         mapping=mapping_t,
-        system_mapping=torch.tensor(system_mapping, device=DEVICE),
+        system_mapping=system_mapping_t,
         shifts_idx=shifts_t,
     )
     assert torch.equal(new_mapping, mapping_t[:, keep])
-    assert torch.equal(new_system_mapping, torch.tensor(system_mapping)[keep])
+    assert torch.equal(new_system_mapping, system_mapping_t[keep])
     assert torch.equal(new_shifts, shifts_t[keep])

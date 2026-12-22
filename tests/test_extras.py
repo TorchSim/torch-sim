@@ -1,7 +1,9 @@
 import pytest
 import torch
+from ase import Atoms
 
 import torch_sim as ts
+from tests.conftest import DEVICE
 from torch_sim.state import get_attrs_for_scope
 from torch_sim.units import BaseConstant, UnitConversion
 
@@ -183,6 +185,31 @@ class TestExtrasStateOps:
         assert torch.equal(merged.charge, s1.charge)
         assert torch.equal(merged.tags, s1.tags)
 
+    def test_concatenate_one_atom_systems(self) -> None:
+        """One-atom systems can't tell the scopes apart, so other states decide."""
+        larger, atom = (
+            ts.io.atoms_to_state(
+                Atoms(f"Ar{n_atoms}", cell=[9] * 3), torch.device("cpu"), torch.float64
+            )
+            for n_atoms in (2, 1)
+        )
+        for state, value in ((larger, 1.0), (atom, 2.0)):
+            state.store_model_extras({"spread": torch.tensor([value])})
+        assert larger.system_extras.keys() == atom.atom_extras.keys() == {"spread"}
+        for states in ([larger, atom], [atom, larger]):
+            merged = ts.concatenate_states(states)
+            assert merged.system_extras["spread"].tolist() == [
+                state.spread.item() for state in states
+            ]
+            assert not merged.atom_extras
+        # unless a state has the key in both
+        for state in (larger, atom):
+            state._system_extras["spread"] = torch.ones(1)
+            state._atom_extras["spread"] = torch.zeros(state.n_atoms)
+        merged = ts.concatenate_states([atom, larger])
+        assert merged.system_extras["spread"].tolist() == [1, 1]
+        assert merged.atom_extras["spread"].tolist() == [0, 0, 0]
+
     @pytest.mark.parametrize(
         ("index", "charge", "tags"),
         [
@@ -268,7 +295,7 @@ class TestExtrasFromState:
     """Tests for from_state routing of unknown additional_attrs."""
 
     def test_atom_tensor_routes_to_atom_extras(self, si_sim_state: ts.SimState) -> None:
-        charges = torch.randn(si_sim_state.n_atoms)
+        charges = torch.randn(si_sim_state.n_atoms, device=DEVICE)
         new_state = ts.SimState.from_state(si_sim_state, partial_charges=charges)
         assert "partial_charges" in new_state.atom_extras
         assert torch.equal(new_state.partial_charges, charges)
@@ -276,7 +303,7 @@ class TestExtrasFromState:
     def test_system_tensor_routes_to_system_extras(
         self, si_sim_state: ts.SimState
     ) -> None:
-        dipole = torch.randn(si_sim_state.n_systems, 3)
+        dipole = torch.randn(si_sim_state.n_systems, 3, device=DEVICE)
         new_state = ts.SimState.from_state(si_sim_state, dipole=dipole)
         assert "dipole" in new_state._system_extras
         assert torch.equal(new_state.dipole, dipole)

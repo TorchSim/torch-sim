@@ -323,7 +323,11 @@ def _isolate_wires(
             )
         coords = (coords - center[:, system_idx]) / side[system_idx]
         orders = torch.arange(max(_SQUARE_LATTICE_SUMS) + 1, device=state.device)
-        powers = torch.complex(coords[0], coords[1])[:, None] ** orders
+        # powers by products, as the gradient of complex 0**0 is NaN
+        factors = torch.complex(coords[0], coords[1])[:, None].expand(-1, len(orders) - 1)
+        powers = torch.cat(
+            [torch.ones_like(factors[:, :1]), factors.cumprod(dim=1)], dim=1
+        )
         moments = torch.zeros(
             state.n_systems, len(orders), dtype=powers.dtype, device=state.device
         ).index_add(0, system_idx, powers * state.partial_charges[:, None])

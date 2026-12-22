@@ -16,7 +16,7 @@ from ase import Atoms
 from ase.build.bulk import bulk
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, assert_same
 from torch_sim.constraints import FixAtoms
 from torch_sim.integrators.md import MDState, NoseHooverChain, PerSystemStressArg, TimeArg
 from torch_sim.integrators.npt import NPTLangevinState, _check_system_shape
@@ -163,15 +163,17 @@ def test_integrate_converts_step_kwarg(
     received: dict[str, object] = {}
     init, real_step = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator.nvt_langevin]
 
-    @functools.wraps(real_step)
-    def spy_step(**kwargs: object) -> MDState:
-        received["gamma"] = kwargs["gamma"]
-        return real_step(**kwargs)
+    class SpyStep:
+        __hash__ = None  # like a dataclass instance
+
+        def __call__(self, **kwargs: object) -> MDState:
+            received["gamma"] = kwargs["gamma"]
+            return real_step(**kwargs)
 
     ts.integrate(
         system=ar_supercell_sim_state,
         model=lj_model,
-        integrator=(init, spy_step),
+        integrator=(init, functools.update_wrapper(SpyStep(), real_step)),
         n_steps=1,
         temperature=100.0,
         timestep=0.002,
@@ -387,7 +389,7 @@ def test_integrate_continues_its_own_state(
     assert {"positions.", "momenta.", "cell."} <= resumed.keys() == uninterrupted.keys()
     for name, expected in uninterrupted.items():
         # Refreshing model outputs must preserve the dynamic state exactly.
-        assert torch.equal(resumed[name], expected), name
+        assert_same(resumed[name], expected, name)
 
 
 def test_integrate_refreshes_forces_on_resume(
@@ -407,8 +409,8 @@ def test_integrate_refreshes_forces_on_resume(
         temperature=80,
         timestep=0.002,
     )
-    assert torch.equal(actual.positions, expected.positions)
-    assert torch.equal(actual.momenta, expected.momenta)
+    assert_same(actual.positions, expected.positions)
+    assert_same(actual.momenta, expected.momenta)
 
 
 def test_integrate_resume_keeps_init_settings_and_rejects_new_ones(
@@ -539,7 +541,7 @@ def test_integrate_per_system_kwargs_follow_their_systems(
     )
     if "crescale" in integrator:
         torch.testing.assert_close(
-            final.tau_p / ts.units.MetalUnits.time, tau_p, rtol=1e-15, atol=0
+            final.tau_p / ts.units.MetalUnits.time, tau_p.to(DEVICE), rtol=1e-15, atol=0
         )
     per_system = (
         pressure.reshape(value_shape).expand(3, *value_shape) if shared else pressure
@@ -654,7 +656,7 @@ def test_integrate_atom_inputs_follow_reordered_systems(
     actual = ts.integrate(state, model, **kwargs, batching=batcher)
     assert torch.equal(actual.atomic_numbers, numbers)
     assert torch.equal(actual.momenta, expected.momenta)
-    assert torch.equal(actual.energy, model(actual)["energy"])
+    assert_same(actual.energy, model(actual)["energy"])
     chain = "thermostat" if integrator.startswith("npt") else "chain"
     assert torch.equal(getattr(actual, chain).tau, getattr(expected, chain).tau)
 
@@ -1127,7 +1129,7 @@ def test_optimize_per_system_kwargs_follow_their_systems(
         optimizer=ts.Optimizer.fire,
         max_steps=1,
         cell_filter=np.array([option.name for option in cell_filters]),
-        cell_factor=cell_factor.numpy(),
+        cell_factor=cell_factor.cpu().numpy(),
         max_step=[0.3],
     )
     assert torch.equal(from_numpy.cell_factor.flatten(), cell_factor)
@@ -1319,7 +1321,7 @@ def test_static(
             saved_energy = traj.get_array("potential_energy")
             assert len(saved_energy) == 1  # static calc = single frame
             np.testing.assert_allclose(
-                saved_energy[0], system_props["potential_energy"].numpy()
+                saved_energy[0], system_props["potential_energy"].cpu().numpy()
             )
             assert traj.get_array("atomic_numbers").shape == (1, n_atoms)
             assert traj.get_array("masses").shape == (1, n_atoms)
@@ -1371,9 +1373,8 @@ def test_static_recorded_forces(
     with TorchSimTrajectory(traj_file) as traj:
         assert ("forces" in traj.array_registry) == expect_forces
         if expect_forces:
-            np.testing.assert_array_equal(
-                traj.get_array("forces"), lj_model(state)["forces"][None].float().numpy()
-            )
+            forces = lj_model(state)["forces"][None].float().cpu()
+            assert_same(traj.get_array("forces"), forces)
 
 
 @pytest.mark.parametrize(
@@ -1570,7 +1571,7 @@ def test_static_with_autobatcher_and_reporting(
     # without recording, the same props come back in the same order
     unreported = ts.static(batched_initial_state, lj_model, batching=autobatcher)
     for props, reported in zip(unreported, returned_props, strict=True):
-        assert torch.equal(props["potential_energy"], reported["potential_energy"])
+        assert_same(props["potential_energy"], reported["potential_energy"])
 
 
 def test_runners_progress_bars(
@@ -2018,7 +2019,7 @@ def test_in_memory_results_match_files(
             assert result.keys() == traj.array_registry.keys()
             for name, (steps, values) in result.items():
                 np.testing.assert_array_equal(steps, traj.get_steps(name))
-                np.testing.assert_array_equal(values, traj.get_array(name))
+                assert_same(values, traj.get_array(name), name)
 
 
 def test_in_memory_keeps_copies(ar_double_sim_state: SimState) -> None:
@@ -2342,7 +2343,7 @@ def test_static_after_optimize(
     )
 
     results = ts.static(system=final_state, model=lj_model)
-    assert results[0]["potential_energy"] == final_state.energy
+    assert_same(results[0]["potential_energy"], final_state.energy)
 
 
 def test_readme_example(lj_model: LennardJonesModel, tmp_path: Path) -> None:
@@ -2440,7 +2441,9 @@ def test_generate_force_convergence_fn_logic(
 ) -> None:
     """Systems converge when atom and, if included, cell forces are below force_tol."""
     n_systems, n_atoms = len(atomic_forces), 8
-    system_idx = torch.repeat_interleave(torch.arange(n_systems), n_atoms // n_systems)
+    system_idx = torch.arange(n_systems, device=DEVICE).repeat_interleave(
+        n_atoms // n_systems
+    )
     forces = torch.zeros(n_atoms, 3, device=DEVICE, dtype=DTYPE)
     forces[:, 0] = torch.tensor(atomic_forces, device=DEVICE, dtype=DTYPE)[system_idx]
     cell_forces_tensor = torch.zeros(n_systems, 3, 3, device=DEVICE, dtype=DTYPE)
@@ -2461,3 +2464,28 @@ def test_generate_force_convergence_fn_logic(
     # by default, cell forces are left out
     default_fn = ts.generate_force_convergence_fn(force_tol=force_tol)
     assert default_fn(state).tolist() == [force < force_tol for force in atomic_forces]
+
+
+@pytest.mark.parametrize(
+    ("integrator", "kwargs"),
+    [("nvt_nose_hoover", {}), ("npt_nose_hoover", {"external_pressure": 0.0})],
+)
+def test_nose_hoover_rejects_zero_temperature(
+    ar_supercell_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    integrator: str,
+    kwargs: dict[str, Any],
+) -> None:
+    """A chain has no mass at 0 K, which filled the state with NaN without an error."""
+    integrate = functools.partial(
+        ts.integrate,
+        ar_supercell_sim_state,
+        lj_model,
+        integrator=ts.Integrator(integrator),
+        timestep=0.001,
+        **kwargs,
+    )
+    with pytest.raises(ValueError, match="require a finite, positive temperature"):
+        integrate(n_steps=3, temperature=torch.linspace(0, 50, 3))
+    # but a state at rest can be made without any steps
+    assert not integrate(n_steps=0, temperature=0.0).momenta.any()
