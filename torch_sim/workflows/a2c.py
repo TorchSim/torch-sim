@@ -583,7 +583,8 @@ def get_subcells_to_crystallize(
     intervals = intervals[torch.argsort((corners * place_values).sum(dim=1))]
 
     candidates: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-    for interval in intervals:
+    for row in range(len(intervals)):  # iterating makes tensors of all rows first
+        interval = intervals[row]
         x_idx, y_idx, z_idx = interval
         ids = torch.where(inside[0, x_idx] & inside[1, y_idx] & inside[2, z_idx])[0]
         if restrict_to_compositions:

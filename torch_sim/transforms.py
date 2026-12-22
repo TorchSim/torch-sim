@@ -247,7 +247,8 @@ def minimum_image_displacement(
         dr (torch.Tensor): Displacement vectors [N, 3] or [N, N, 3].
         cell (Optional[torch.Tensor]): Unit cell matrix [3, 3].
         pbc (Optional[torch.Tensor]): Boolean tensor of shape (3,) indicating
-            periodic boundary conditions in each dimension.
+            periodic boundary conditions in each dimension, or (1, 3) as in the state
+            of a single system.
 
     Returns:
         torch.Tensor: Minimum image displacement vectors with same shape as input.
@@ -257,7 +258,7 @@ def minimum_image_displacement(
     if cell is None or not pbc.any():
         return dr
 
-    basis, dual, shifts = _periodic_geometry(cell[None], pbc[None])
+    basis, dual, shifts = _periodic_geometry(cell[None], pbc.expand(1, 3))
     dr = dr - (dr @ dual[0].mT).round() @ basis[0].mT
     if shifts is None:  # rounding is exact for orthogonal cells
         return dr

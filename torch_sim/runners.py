@@ -680,7 +680,7 @@ def integrate[T: SimState](  # noqa: C901, PLR0915
             for kwargs, func in ((init_kwargs, init_func), (step_kwargs, step_func))
         )
         # by identity, as custom step functions may not be hashable
-        if any(
+        if n_steps and any(
             step_func is func
             for func in (npt_langevin_step, nvt_nose_hoover_step, npt_nose_hoover_step)
         ):

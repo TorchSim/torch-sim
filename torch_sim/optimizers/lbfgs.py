@@ -217,14 +217,21 @@ def lbfgs_step(  # noqa: PLR0915
     alphas: list[torch.Tensor] = []  # list of [S] tensors
     rhos: list[torch.Tensor] = []  # list of [S] tensors, 0 for skipped pairs
 
+    # Shorter steps are round-off of the positions, so their curvature means nothing
+    largest_position = pad(state.positions).abs().amax(dim=(1, 2))  # [S]
+    min_step = 4 * torch.finfo(dtype).eps * largest_position  # [S]
+
     # First loop (from newest to oldest)
     for i in range(cur_history_len - 1, -1, -1):
         s_i = state.s_history[:, i]  # [S, M_ext, 3]
         y_i = state.y_history[:, i]  # [S, M_ext, 3]
         ys = _per_system_vdot(y_i, s_i, ext_mask)  # [S]
-        yy, ss = (_per_system_vdot(vec, vec, ext_mask) for vec in (y_i, s_i))  # [S]
+        y_norm, s_norm = (
+            _per_system_vdot(vec, vec, ext_mask).sqrt() for vec in (y_i, s_i)
+        )  # [S]
         # relative to |y||s|, as ⟨y, s⟩ of good pairs also vanishes at the minimum
-        is_valid = ys > state.curvature_eps * yy.sqrt() * ss.sqrt()
+        is_valid = ys > state.curvature_eps * y_norm * s_norm
+        is_valid &= s_norm > min_step
         rho = torch.where(is_valid, 1.0 / ys, torch.zeros_like(ys))  # [S]
         alpha = rho * _per_system_vdot(s_i, q, ext_mask)  # [S]
         alphas.append(alpha)

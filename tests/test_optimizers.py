@@ -353,6 +353,27 @@ def test_lbfgs_keeps_curvature_near_the_minimum() -> None:
     assert is_converged(relaxed).all()
 
 
+def test_lbfgs_stays_converged_in_float32() -> None:
+    """Steps as small as the round-off of the positions don't enter the history.
+
+    Their curvature is noise, which threw converged crystals out of the minimum again.
+    """
+    crystals = [bulk("Ar", cubic=True, a=5.3) for _ in range(48)]
+    for seed, atoms in enumerate(crystals):
+        atoms.rattle(0.1, seed=seed)
+    state = ts.io.atoms_to_state(crystals, DEVICE, torch.float32)
+    model = LennardJonesModel(
+        sigma=3.405, epsilon=1.0, cutoff=8.0, dtype=torch.float32, device=DEVICE
+    )
+    state = ts.lbfgs_init(state, model)
+    max_forces = []
+    for _ in range(150):
+        state = ts.lbfgs_step(state, model)
+        max_forces.append(state.forces.norm(dim=-1).max())
+    # 1e-3 is usual, and 0.09 to 7 where noise entered the history
+    assert torch.stack(max_forces[70:]).max().item() < 2e-2
+
+
 @pytest.mark.parametrize(
     ("init_fn", "step_fn"),
     [

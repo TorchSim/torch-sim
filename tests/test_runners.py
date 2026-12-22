@@ -2264,13 +2264,15 @@ def test_nose_hoover_rejects_zero_temperature(
     kwargs: dict[str, Any],
 ) -> None:
     """A chain has no mass at 0 K, which filled the state with NaN without an error."""
+    integrate = functools.partial(
+        ts.integrate,
+        ar_supercell_sim_state,
+        lj_model,
+        integrator=ts.Integrator(integrator),
+        timestep=0.001,
+        **kwargs,
+    )
     with pytest.raises(ValueError, match="require a finite, positive temperature"):
-        ts.integrate(
-            ar_supercell_sim_state,
-            lj_model,
-            integrator=ts.Integrator(integrator),
-            n_steps=3,
-            temperature=torch.linspace(0, 50, 3),
-            timestep=0.001,
-            **kwargs,
-        )
+        integrate(n_steps=3, temperature=torch.linspace(0, 50, 3))
+    # but a state at rest can be made without any steps
+    assert not integrate(n_steps=0, temperature=0.0).momenta.any()
