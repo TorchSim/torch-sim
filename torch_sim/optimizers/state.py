@@ -21,9 +21,12 @@ class OptimState(SimState):
     energy: torch.Tensor
     stress: torch.Tensor
     _model_forces: torch.Tensor = DEFERRED
+    # Energy before the last step that ts.optimize took, infinite if it took none. A
+    # resumed system is judged with it, so a converged one takes no further step.
+    _last_energy: torch.Tensor = DEFERRED
 
     _atom_attributes: ClassVar[set[str]] = {"forces", "_model_forces"}
-    _system_attributes: ClassVar[set[str]] = {"energy", "stress"}
+    _system_attributes: ClassVar[set[str]] = {"energy", "stress", "_last_energy"}
 
     @classmethod
     def from_state(cls, state: SimState, **additional_attrs: Any) -> Self:
@@ -43,6 +46,8 @@ class OptimState(SimState):
 
     def __post_init__(self) -> None:
         """Validate the state and constrain the forces."""
+        if self._last_energy is None:
+            self._last_energy = torch.full_like(self.energy, torch.inf)
         super().__post_init__()
         # A split can drop the constraints on some systems. Unconstrained states
         # need only one tensor, even after cloning or concatenating.

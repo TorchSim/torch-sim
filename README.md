@@ -89,7 +89,7 @@ relaxed_state = ts.optimize(
     system=final_state,
     model=mace_model,
     optimizer=ts.Optimizer.fire,
-    autobatcher=True,
+    batching=ts.Batching(),
     cell_filter=ts.CellFilter.frechet,
 )
 

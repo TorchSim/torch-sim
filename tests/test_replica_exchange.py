@@ -474,9 +474,7 @@ def test_demuxed_walkers_move_continuously(lj: LennardJonesModel) -> None:
 def test_autobatched_ladders_stay_together(lj: LennardJonesModel) -> None:
     """Autobatching runs each ladder in one batch and restores the input order."""
     ladder, temps = _rattled_ladders([10.0, 20.0], ((1, 1, 1), (1, 1, 2), (1, 1, 1)))
-    batcher = ts.BinningAutoBatcher(
-        model=lj, memory_scales_with="n_atoms", max_memory_scaler=16
-    )
+    batcher = ts.Batching(max_atoms=16).plan(ladder, lj)
     state = ts.integrate(
         ladder,
         lj,
@@ -484,9 +482,9 @@ def test_autobatched_ladders_stay_together(lj: LennardJonesModel) -> None:
         temperature=temps,
         timestep=0.002,
         n_steps=8,
-        autobatcher=batcher,
+        batching=batcher,
     )
-    assert sorted(map(sorted, batcher.index_bins)) == [[0, 2], [1]]
+    assert sorted(map(sorted, batcher.batches)) == [[0, 2], [1]]
     assert torch.equal(state.atomic_numbers, ladder.atomic_numbers)
     assert torch.equal(state.n_atoms_per_system, ladder.n_atoms_per_system)
     assert torch.equal(state.group_idx, ladder.group_idx)

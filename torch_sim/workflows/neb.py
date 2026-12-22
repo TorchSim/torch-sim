@@ -2,7 +2,7 @@
 
 Each band is stored as consecutive systems ``[initial, image_1, ..., image_n, final]``
 that share one ``group_idx``, so FIRE couples all images of a band (power ``F · v``,
-velocity mixing and step size) and the autobatchers keep a band in one batch. Several
+velocity mixing and step size) and batching keeps a band in one batch. Several
 bands with different reactions, atom counts or cells can be optimized together: every
 band adapts its own FIRE parameters and leaves the batch once it has converged.
 
@@ -290,7 +290,7 @@ def run_neb(
             assume forces that are the gradient of the energy, which NEB forces are
             not.
         **optimize_kwargs: Passed to :func:`torch_sim.optimize`, e.g. ``max_steps``,
-            ``autobatcher``, optimizer settings, or a ``trajectory`` schedule with one
+            ``batching``, optimizer settings, or a ``trajectory`` schedule with one
             file per image. ``steps_between_swaps`` defaults to 1, so converged bands
             stop moving right away. Cell filters and ``convergence_fn`` are not
             supported.

@@ -18,6 +18,7 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 import torch
+from torch.utils._pytree import tree_flatten, tree_unflatten  # noqa: PLC2701
 
 import torch_sim as ts
 from torch_sim.math import _sum_per_system
@@ -299,7 +300,7 @@ class SimState:
         ``system_idx``, while ``group_idx`` binds consecutive coupled systems (such
         as the images of a Nudged Elastic Band path) into a single optimizer and
         autobatching unit. Optimizers like FIRE adapt velocities and step sizes
-        per group, and autobatchers keep all systems of a group together while
+        per group, and batching keeps all systems of a group together while
         batching independent groups simultaneously. Gradient descent, BFGS and
         L-BFGS still step each system on its own: a group only converges and
         batches together, so a system that converged early keeps stepping until
@@ -1255,6 +1256,46 @@ def _state_to_device[T: SimState](
             attrs[attr_name] = _map_tensor_fields(attr_value, move)
     attrs["atomic_numbers"] = attrs["atomic_numbers"].to(dtype=torch.int)
     return type(state)(**attrs)
+
+
+def normalized_device(device: torch.device | str) -> torch.device:
+    """The device, with an unindexed accelerator resolved to its tensors' index.
+
+    That is the current GPU for ``cuda`` and 0 for others such as ``mps``.
+    """
+    device = torch.device(device)
+    if device.type == "cpu" or device.index is not None:
+        return device
+    index = torch.cuda.current_device() if device.type == "cuda" else 0
+    return torch.device(device.type, index)
+
+
+def to_device(value: Any, device: torch.device) -> Any:
+    """Move the states and tensors in dicts, lists and tuples to ``device``.
+
+    Containers that hold nothing to move stay the same objects, as a callback may share
+    them with the caller.
+    """
+    if isinstance(value, SimState | torch.Tensor):
+        return value if value.device == device else value.to(device)
+    children, spec = tree_flatten(value, is_leaf=lambda node: node is not value)
+    if len(children) == 1 and children[0] is value:  # not a container
+        return value
+    moved = [to_device(child, device) for child in children]
+    if all(map(operator.is_, moved, children)):
+        return value
+    return tree_unflatten(moved, spec)
+
+
+def _snapshot_predictions(state: SimState) -> None:
+    """Keep predictions before another bin reuses the model's output buffers."""
+    # Copy just predictions, not the entire state (e.g. a dense optimizer Hessian).
+    for name in (*_CANONICAL_MODEL_KEYS, "_model_forces", "_model_stress"):
+        if isinstance(value := vars(state).get(name), torch.Tensor):
+            vars(state)[name] = value.clone()
+    for extras in (state.atom_extras, state.system_extras):
+        for key in extras.keys() & state._model_output_keys:  # noqa: SLF001
+            extras[key] = extras[key].clone()
 
 
 def detach_state_graph[T: SimState](state: T) -> T:

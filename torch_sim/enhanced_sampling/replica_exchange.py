@@ -19,7 +19,7 @@ extras, so record ``state.replica_walker`` with a prop calculator at the state c
 to follow a walker through the ladder with :func:`demux_walkers`. At constant volume
 all replicas of a ladder share one cell.
 
-``BinningAutoBatcher`` keeps the systems of a group in one batch, so each ladder runs
+Batching keeps the systems of a group in one batch, so each ladder runs
 in a single batch and its replicas share every step. A whole ladder must fit in
 memory.
 

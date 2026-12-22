@@ -12,7 +12,7 @@ and Bohr⁻² by ``UnitConversion.Ang_to_Bohr ** 2``.
 
 Both biases use raw Cartesian positions, ignore the cell and supply no stress.
 They suit molecules and clusters in NVT, which leaves positions unwrapped.
-Disable per-atom energies on the base model and disable autobatching for
+Disable per-atom energies on the base model and pass ``batching=None`` for
 per-system parameters or reference histories bound to the batch order.
 """
 
@@ -205,7 +205,7 @@ class RMSDBiasModel(_BiasModel):
     MD seeds an empty history and deposits synchronously across systems,
     replacing the oldest reference at capacity before evaluating forces.
     Standalone evaluation never deposits. Call :meth:`push_reference` first
-    and :meth:`reset` to change batches. Disable autobatching.
+    and :meth:`reset` to change batches. Pass ``batching=None`` to the runners.
 
     MD records ``rmsd_bias_n_refs`` and ``rmsd_bias_deposited`` on the state,
     counting the initial seed as a deposit. A custom energy label replaces

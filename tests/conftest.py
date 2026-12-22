@@ -1,8 +1,11 @@
 import contextlib
 import inspect
+import math
 import os
 import warnings
 from collections.abc import Callable, Generator
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -16,6 +19,7 @@ import torch_sim as ts
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.testing import SIMSTATE_GENERATORS
+from torch_sim.trajectory import TorchSimTrajectory
 
 
 # one torch thread per pytest-xdist worker (CI runs 4 on 4 vCPUs), else 4
@@ -42,6 +46,32 @@ OPTIMIZERS: dict[str, tuple[Callable, dict[str, Any], Callable]] = {
     "bfgs": (ts.bfgs_init, {}, ts.bfgs_step),
     "lbfgs": (ts.lbfgs_init, {}, ts.lbfgs_step),
 }
+
+
+@dataclass
+class SimulatedGpu:
+    """A GPU whose memory fits ``capacity`` atoms, for probing models on the CPU."""
+
+    capacity: float = math.inf
+    tried: list[int] = field(default_factory=list)  # atoms of each probed batch
+
+
+@pytest.fixture
+def simulated_gpu(monkeypatch: pytest.MonkeyPatch) -> SimulatedGpu:
+    """Probe the memory of CPU models as if they were on a GPU."""
+    gpu = SimulatedGpu()
+
+    def measure(sample: ts.SimState, _model: ModelInterface) -> float:
+        gpu.tried.append(sample.n_atoms)
+        if sample.n_atoms > gpu.capacity:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        return 0.0
+
+    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _model: True)
+    monkeypatch.setattr(ts.autobatching, "_measure_model_memory_forward", measure)
+    # every call takes as long, so larger batches are faster
+    monkeypatch.setattr(ts.autobatching, "_forward_seconds", lambda *_args: 0.01)
+    return gpu
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -129,6 +159,44 @@ def ignore_import_warnings(*messages: str) -> Generator[list[pytest.MarkDecorato
         for message in messages:
             warnings.filterwarnings("ignore", message=message)
         yield [pytest.mark.filterwarnings(f"ignore:{message}") for message in messages]
+
+
+def ar_state(
+    repeats: list[tuple[int, int, int]], dtype: torch.dtype = DTYPE
+) -> ts.SimState:
+    """Rattled argon supercells, rattled more for later systems."""
+    atoms = []
+    for idx, repeat in enumerate(repeats):
+        system = bulk("Ar", "fcc", a=5.26, cubic=True).repeat(repeat)
+        system.rattle(0.02 * (1 + idx % 4), seed=idx)
+        atoms.append(system)
+    return ts.io.atoms_to_state(atoms, torch.device("cpu"), dtype)
+
+
+def assert_same_files(filenames: list[Path], expected: list[Path], atol: float) -> None:
+    """Each trajectory file holds the arrays and steps of its expected counterpart."""
+    for filename, expected_name in zip(filenames, expected, strict=True):
+        with (
+            TorchSimTrajectory(filename) as traj,
+            TorchSimTrajectory(expected_name) as ref,
+        ):
+            assert traj.array_registry.keys() == ref.array_registry.keys()
+            for name in ref.array_registry:
+                assert traj.get_steps(name).tolist() == ref.get_steps(name).tolist()
+                torch.testing.assert_close(
+                    torch.as_tensor(traj.get_array(name)),
+                    torch.as_tensor(ref.get_array(name)),
+                    rtol=0,
+                    atol=atol,
+                )
+
+
+def assert_same_states(state: ts.SimState, expected: ts.SimState, atol: float) -> None:
+    """Two states hold the same tensors, in the same system order."""
+    for name in ("positions", "momenta", "cell", "energy", "forces", "stress"):
+        if hasattr(expected, name):
+            actual, ref = getattr(state, name), getattr(expected, name)
+            torch.testing.assert_close(actual, ref, rtol=0, atol=atol, msg=name)
 
 
 def _make_simstate_fixture(name: str) -> Callable[[], ts.SimState]:
