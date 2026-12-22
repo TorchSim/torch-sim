@@ -220,12 +220,14 @@ def _strain_force(
     return torch.einsum("sij,kij->sk", force, _cell_basis(n_cell_dof, state))
 
 
-def _check_langevin_targets(
+def _check_targets(
     kT: torch.Tensor, external_pressure: torch.Tensor | None = None
 ) -> None:
     """Validate a complete temperature schedule or a single step before any writes."""
     if not ((kT > 0) & kT.isfinite()).all():
-        raise ValueError("NPT Langevin requires a finite, positive temperature.")
+        raise ValueError(
+            "NPT Langevin and Nose-Hoover require a finite, positive temperature."
+        )
     if (
         external_pressure is not None
         and external_pressure.ndim >= 2
@@ -280,7 +282,7 @@ def npt_langevin_init(
     """
     _warn_if_constrained(state, "NPT Langevin")
     kT = _system_tensor("kT", kT, state)
-    _check_langevin_targets(kT)
+    _check_targets(kT)
     b_tau = _system_tensor("b_tau", 300 * dt if b_tau is None else b_tau, state)
     n_cell_dof = {"isotropic": 1, "anisotropic": 3, "triclinic": 6}[
         cell_dof or "isotropic"
@@ -391,7 +393,7 @@ def npt_langevin_step(
     )
     _check_system_shape("external_pressure", external_pressure, state.n_systems, 2)
     kT = torch.as_tensor(kT, device=state.device, dtype=state.dtype)
-    _check_langevin_targets(kT, external_pressure)
+    _check_targets(kT, external_pressure)
     _check_langevin_cell(state)
     return _npt_langevin_step(
         state, model, dt=dt, kT=kT, external_pressure=external_pressure
@@ -1378,6 +1380,10 @@ def npt_crescale_init(
             Defaults to 1000*dt.
         isothermal_compressibility: Isothermal compressibility of the system.
             Defaults to 1e-6 bar^-1, typical of metals.
+
+    Warns:
+        UserWarning: If the state has constraints. All positions scale with the cell,
+            including those of atoms fixed by ``FixAtoms``.
     """
     dt = torch.as_tensor(dt, device=state.device, dtype=state.dtype)
     if tau_p is None:
@@ -1392,6 +1398,7 @@ def npt_crescale_init(
             "initial_cell_inv": torch.inverse(initial_cell),
             "initial_volume": state.volume,  # for the deviatoric correction
         }
+    _warn_if_constrained(state, "NPT C-Rescale")
     return _init_md_state(
         NPTCRescaleState,
         state,

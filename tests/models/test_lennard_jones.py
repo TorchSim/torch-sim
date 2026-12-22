@@ -3,6 +3,7 @@
 import torch
 
 import torch_sim as ts
+from tests.conftest import DEVICE
 from tests.models.conftest import dummy_z
 from torch_sim.models.lennard_jones import (
     LennardJonesModel,
@@ -77,6 +78,7 @@ def test_lennard_jones_model_mixed_pbc_batch(
         cutoff=2.5 * 3.405,
         dtype=torch.float64,
         compute_forces=True,
+        device=DEVICE,
     )
     mixed = ts.concatenate_states([ar_supercell_sim_state, benzene_sim_state])
     assert mixed.pbc.tolist() == [[True, True, True], [False, False, False]]

@@ -191,16 +191,16 @@ def test_validate_model_outputs_keeps_retain_graph(*, retain_graph: bool) -> Non
     models and leaves the flag as it found it."""
 
     def add_field(state: ts.SimState) -> ts.SimState:
-        field = torch.zeros(state.n_systems, 3, dtype=state.dtype)
+        field = state.positions.new_zeros(state.n_systems, 3)
         state._system_extras["external_E_field"] = field
         return state
 
-    polarization = UniformPolarizationModel(dtype=DTYPE)
+    polarization = UniformPolarizationModel(dtype=DTYPE, device=DEVICE)
     validate_model_outputs(
         polarization, DEVICE, DTYPE, check_detached=True, state_modifier=add_field
     )
     assert polarization.retain_graph is False
 
-    lj_model = LennardJonesModel(dtype=DTYPE, retain_graph=retain_graph)
+    lj_model = LennardJonesModel(dtype=DTYPE, retain_graph=retain_graph, device=DEVICE)
     validate_model_outputs(lj_model, DEVICE, DTYPE, check_detached=True)
     assert lj_model.retain_graph is retain_graph

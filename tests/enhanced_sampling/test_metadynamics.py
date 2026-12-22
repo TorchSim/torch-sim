@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation
 from torch.testing import assert_close
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, assert_same
 from tests.enhanced_sampling.conftest import OTHER_DEVICE, needs_other_device
 from tests.models.conftest import finite_difference_forces
 from torch_sim.enhanced_sampling.metadynamics import LogFermiWallModel, RMSDBiasModel
@@ -298,7 +298,9 @@ def test_rmsd_restart_on_another_device() -> None:
     torch.save(bias.state_dict(), buffer)
     buffer.seek(0)
     restored = _bias(dtype=dtype)
-    restored.load_state_dict(torch.load(buffer, map_location=OTHER_DEVICE))
+    restored.load_state_dict(
+        torch.load(buffer, map_location=OTHER_DEVICE, weights_only=True)
+    )
     probe = _perturbed(base, 9).to(dtype=dtype)
     assert_close(restored(probe), bias(probe), rtol=0, atol=0)
 
@@ -535,7 +537,7 @@ def test_nvt_with_wall_and_rmsd_bias(ethanol_state: ts.SimState) -> None:
     ]
     assert bias.n_steps == 10
     for name in ("positions", "momenta", "energy", "forces"):
-        assert torch.equal(getattr(resumed, name), getattr(final, name)), name
+        assert_same(getattr(resumed, name), getattr(final, name), name)
 
 
 @pytest.mark.parametrize("history", [False, True])

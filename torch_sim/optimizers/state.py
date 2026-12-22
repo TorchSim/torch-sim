@@ -150,7 +150,7 @@ class LBFGSState(OptimState):
             every step from the curvature of the newest history pair [n_systems]
         max_step: Cap on the largest atom (or cell row) displacement [n_systems]
         max_history: Number of (s, y) pairs kept
-        curvature_eps: Pairs with curvature ⟨y, s⟩ at or below this are skipped
+        curvature_eps: Pairs with curvature ⟨y, s⟩ / (|y||s|) at or below this are skipped
     """
 
     s_history: torch.Tensor

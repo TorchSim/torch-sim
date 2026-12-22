@@ -33,14 +33,19 @@ def mean_squared_displacement(
         max_lag: Largest lag in frames. Defaults to all.
 
     Returns:
-        torch.Tensor: MSDs in Å², shape ``(n_atoms, max_lag + 1)``. Average the rows of
-            a species or system for its MSD.
+        torch.Tensor: MSDs in Å² in float64, shape ``(n_atoms, max_lag + 1)``, on the
+            CPU for positions on MPS, which has no float64. Average the rows of a species
+            or system for its MSD.
     """
     n_frames = len(positions)
     max_lag = n_frames - 1 if max_lag is None else max_lag
     if not 0 <= max_lag < n_frames:
         raise ValueError(f"max_lag must be in [0, {n_frames - 1}], got {max_lag}")
-    # centering keeps the sum of squares and the autocorrelation from canceling
+    # centering and float64 keep the sum of squares and the autocorrelation, which grow
+    # with the length of the trajectory, from canceling
+    if positions.device.type == "mps":
+        positions = positions.cpu()
+    positions = positions.to(torch.float64)
     centered = positions - positions.mean(dim=0)
     squared = centered.square().sum(dim=-1).cumsum(dim=0)
     squared = torch.cat([torch.zeros_like(squared[:1]), squared])

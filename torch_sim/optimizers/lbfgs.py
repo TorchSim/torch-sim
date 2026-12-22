@@ -75,7 +75,7 @@ def lbfgs_init(
         max_step: Cap on the largest atom (or cell row) displacement per iteration,
             a scalar or one value per system.
         max_history: Number of (s, y) pairs retained for the two-loop recursion.
-        curvature_eps: History pairs with curvature ⟨y, s⟩ at or below this are
+        curvature_eps: History pairs with curvature ⟨y, s⟩ / (|y||s|) at or below this are
             skipped, so the inverse Hessian estimate stays positive definite and
             every step points downhill.
         cell_filter: Cell filter, or one per system (None for position-only
@@ -217,12 +217,22 @@ def lbfgs_step(  # noqa: PLR0915
     alphas: list[torch.Tensor] = []  # list of [S] tensors
     rhos: list[torch.Tensor] = []  # list of [S] tensors, 0 for skipped pairs
 
+    # Shorter steps are round-off of the positions, so their curvature means nothing
+    largest_position = pad(state.positions).abs().amax(dim=(1, 2))  # [S]
+    min_step = 4 * torch.finfo(dtype).eps * largest_position  # [S]
+
     # First loop (from newest to oldest)
     for i in range(cur_history_len - 1, -1, -1):
         s_i = state.s_history[:, i]  # [S, M_ext, 3]
         y_i = state.y_history[:, i]  # [S, M_ext, 3]
         ys = _per_system_vdot(y_i, s_i, ext_mask)  # [S]
-        rho = torch.where(ys > state.curvature_eps, 1.0 / ys, torch.zeros_like(ys))  # [S]
+        y_norm, s_norm = (
+            _per_system_vdot(vec, vec, ext_mask).sqrt() for vec in (y_i, s_i)
+        )  # [S]
+        # relative to |y||s|, as ⟨y, s⟩ of good pairs also vanishes at the minimum
+        is_valid = ys > state.curvature_eps * y_norm * s_norm
+        is_valid &= s_norm > min_step
+        rho = torch.where(is_valid, 1.0 / ys, torch.zeros_like(ys))  # [S]
         alpha = rho * _per_system_vdot(s_i, q, ext_mask)  # [S]
         alphas.append(alpha)
         rhos.append(rho)
@@ -231,14 +241,10 @@ def lbfgs_step(  # noqa: PLR0915
     # Initial H0 scaling: gamma = (s^T y)/(y^T y) from the last pair, if its
     # curvature is positive
     if cur_history_len > 0:
-        s_last = state.s_history[:, -1]  # [S, M_ext, 3]
         y_last = state.y_history[:, -1]  # [S, M_ext, 3]
-        sy = _per_system_vdot(s_last, y_last, ext_mask)  # [S]
         yy = _per_system_vdot(y_last, y_last, ext_mask)  # [S]
-        # yy > 0 wherever sy > 0, by Cauchy-Schwarz
-        gamma_dynamic = torch.where(
-            sy > state.curvature_eps, sy / yy, torch.ones_like(yy)
-        )
+        rho = rhos[0]  # 1 / ⟨y, s⟩ of the last pair, or 0
+        gamma_dynamic = torch.where(rho > 0, 1.0 / (rho * yy), torch.ones_like(yy))
     else:
         gamma_dynamic = torch.ones((n_systems,), device=device, dtype=dtype)  # [S]
 
