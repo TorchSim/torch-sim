@@ -400,28 +400,6 @@ def _log_near_identity(delta: torch.Tensor, eye: torch.Tensor) -> torch.Tensor:
     return 2 * series
 
 
-def _matrix_log_33(T: torch.Tensor) -> torch.Tensor:
-    """Compute log(T) per matrix, even when a batch mixes small and large strains."""
-    unbatched = T.dim() == 2
-    if unbatched:
-        T = T.unsqueeze(0)
-    if T.dim() != 3 or T.shape[1:] != (3, 3):
-        raise ValueError("Input must have shape (3, 3) or (n_systems, 3, 3)")
-
-    eye = torch.eye(3, dtype=T.dtype, device=T.device)
-    delta = T - eye
-    near = (delta.abs().sum(dim=-1) <= 0.25).all(dim=-1)
-    if near.all():
-        out = _log_near_identity(delta, eye)
-    elif not near.any():
-        out = _log_by_eigenvalues(T)
-    else:
-        out = torch.empty_like(T)
-        out[near] = _log_near_identity(delta[near], eye)
-        out[~near] = _log_by_eigenvalues(T[~near])
-    return out.squeeze(0) if unbatched else out
-
-
 @dcite("10.1007/s10659-008-9169-x")
 def _log_by_eigenvalues(T: torch.Tensor) -> torch.Tensor:
     """Compute the logarithm of a batch of 3x3 matrices using their eigenvalues."""
@@ -461,6 +439,28 @@ def _log_by_eigenvalues(T: torch.Tensor) -> torch.Tensor:
         )
 
     return out
+
+
+def _matrix_log_33(T: torch.Tensor) -> torch.Tensor:
+    """Compute log(T) per matrix, even when a batch mixes small and large strains."""
+    unbatched = T.dim() == 2
+    if unbatched:
+        T = T.unsqueeze(0)
+    if T.dim() != 3 or T.shape[1:] != (3, 3):
+        raise ValueError("Input must have shape (3, 3) or (n_systems, 3, 3)")
+
+    eye = torch.eye(3, dtype=T.dtype, device=T.device)
+    delta = T - eye
+    near = (delta.abs().sum(dim=-1) <= 0.25).all(dim=-1)
+    if near.all():
+        out = _log_near_identity(delta, eye)
+    elif not near.any():
+        out = _log_by_eigenvalues(T)
+    else:
+        out = torch.empty_like(T)
+        out[near] = _log_near_identity(delta[near], eye)
+        out[~near] = _log_by_eigenvalues(T[~near])
+    return out.squeeze(0) if unbatched else out
 
 
 def matrix_log_scipy(matrix: torch.Tensor) -> torch.Tensor:
