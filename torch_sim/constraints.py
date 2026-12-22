@@ -727,6 +727,7 @@ class FixSymmetry(SystemConstraint):
     symm_maps: list[torch.Tensor]
     do_adjust_positions: bool
     do_adjust_cell: bool
+    _made_average: SymmetryAverage | None
 
     def __init__(
         self,
@@ -765,7 +766,12 @@ class FixSymmetry(SystemConstraint):
         self.symm_maps = symm_maps
         self.do_adjust_positions = adjust_positions
         self.do_adjust_cell = adjust_cell
-        self._made_average: SymmetryAverage | None = None
+
+    def __setattr__(self, name: str, value: object) -> None:
+        """Drop the average made from operations that are replaced."""
+        super().__setattr__(name, value)
+        if name in {"rotations", "symm_maps"}:
+            self._made_average = None
 
     def _average(self, dtype: torch.dtype) -> SymmetryAverage:
         """The average over the operations of all constrained systems at once.
@@ -950,10 +956,8 @@ class FixSymmetry(SystemConstraint):
     def _count_dof(self, state: SimState, dof: torch.Tensor) -> torch.Tensor:
         """Sum over the constrained atoms' ``dof`` by system, 0 for other systems."""
         average = self._average(state.dtype)
-        by_system = _sum_per_system(dof, average.system, len(self.system_idx))
         counts = torch.zeros(state.n_systems, dtype=torch.long, device=state.device)
-        counts[self.system_idx] = by_system.round().long()
-        return counts
+        return counts.index_add_(0, self.system_idx[average.system], dof)
 
     def get_removed_dof(self, state: SimState) -> torch.Tensor:
         """All but the displacements that keep the symmetry.
@@ -961,7 +965,7 @@ class FixSymmetry(SystemConstraint):
         Their number is the trace of the average over all operations: the mean of
         trace(rotation) times the number of atoms that the operation leaves in place.
         """
-        return self._count_dof(state, 3 - self._average(state.dtype).site_dof)
+        return self._count_dof(state, 3 - self._average(state.dtype).orbit_dof)
 
     def shared_dof(
         self, state: SimState, constraints: Sequence[Constraint]
@@ -976,7 +980,7 @@ class FixSymmetry(SystemConstraint):
         self.check_fixed_atoms(state, constraints)
         average = self._average(state.dtype)
         is_fixed = ~_movable_atoms(state, constraints)[self._atom_idx(state, average)]
-        shared = self._count_dof(state, (3 - average.site_dof) * is_fixed)
+        shared = self._count_dof(state, (3 - average.orbit_dof) * is_fixed)
         for constraint in constraints:
             if isinstance(constraint, FixCom):
                 shared += (3 - self.com_dof(state)) * (
@@ -1012,8 +1016,10 @@ class FixSymmetry(SystemConstraint):
         moved = super().to(device)
         moved.rotations = [r.to(device=device, dtype=dtype) for r in self.rotations]
         moved.symm_maps = [s.to(device=device) for s in self.symm_maps]
-        if self._made_average is not None:
-            moved._made_average = self._made_average.to(device, dtype)  # noqa: SLF001
+        average = self._made_average
+        if average is not None:  # made anew in another dtype, as casts lose digits
+            same_dtype = dtype in {None, average.weights.dtype}
+            moved._made_average = average.to(device) if same_dtype else None  # noqa: SLF001
         return moved
 
     @classmethod

@@ -189,7 +189,7 @@ class SymmetryAverage:
     orbit: torch.Tensor  # first atom equivalent to each atom, (n_atoms,)
     weights: torch.Tensor  # weight of each atom in the average there, (n_atoms, 3, 3)
     carriers: torch.Tensor  # rotation from there to each atom, (n_atoms, 3, 3)
-    site_dof: torch.Tensor  # DOF of symmetric displacements by atom, (n_atoms,)
+    orbit_dof: torch.Tensor  # DOF of all equivalent atoms, on the first one, (n_atoms,)
     rank2: torch.Tensor  # average of rank-2 tensors, (n_systems, 3, 3, 3, 3)
     com_dof: torch.Tensor  # directions of symmetric translations, (n_systems,)
     system: torch.Tensor  # system of each atom, (n_atoms,)
@@ -232,19 +232,24 @@ class SymmetryAverage:
             expected.index_add_(0, maps.flatten(), rotated.reshape(-1, 3))
         rank2 = torch.einsum("oji,okl->iljk", rotations, rotations)[None] / n_ops
         com_dof = rotations.diagonal(dim1=1, dim2=2).sum() / n_ops
+        # integers, as sums of many fractions lose whole DOF to round-off in float32
+        orbit_dof = torch.zeros_like(site_dof).index_add_(0, orbit, site_dof / n_ops)
         average = cls(
             n_atoms=torch.tensor([n_atoms], device=atoms.device),
             orbit=orbit,
             weights=weights / n_ops,
             carriers=carriers,
-            site_dof=site_dof / n_ops,
+            orbit_dof=orbit_dof.round().long(),
             rank2=rank2,
             com_dof=com_dof.round().long()[None],
             system=torch.zeros_like(atoms),
             local_idx=atoms,
         )
-        error = (average.of_vectors(vectors) - expected / n_ops).abs().max()
-        if not error <= 1e3 * torch.finfo(dtype).eps:
+        expected /= n_ops
+        # averaging once more changes nothing if the operations form a group
+        given = torch.stack([vectors, expected])
+        error = max((average.of_vectors(val) - expected).abs().max() for val in given)
+        if not error <= 1e3 * torch.finfo(dtype).eps * rotations.abs().max():
             raise ValueError(
                 f"The {n_ops} symmetry operations don't form a group on the atoms: "
                 f"averages differ by up to {error:.2g} between equivalent atoms"
