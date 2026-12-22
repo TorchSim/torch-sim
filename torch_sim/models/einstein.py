@@ -57,6 +57,7 @@ class EinsteinModel(ModelInterface):
     _lengths: torch.Tensor | None
     _inverse_lengths: torch.Tensor
     requires_fixed_batch = True
+    conserves_momentum = False
 
     def __init__(
         self,

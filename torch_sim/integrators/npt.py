@@ -29,11 +29,11 @@ from torch_sim.integrators.md import (
     _per_atom,
     _randn_for_state,
     _update_from_model,
-    momentum_conserving_dof,
     momentum_step,
     nose_hoover_chain_half_step,
     nose_hoover_chain_init,
     nose_hoover_chain_update_masses,
+    thermostat_dof,
 )
 from torch_sim.integrators.nvt import _vrescale_update
 from torch_sim.models.interface import ModelInterface
@@ -581,7 +581,10 @@ def npt_nose_hoover_init(
         chain_length,
     )
     thermostat = nose_hoover_chain_init(
-        momentum_conserving_dof(state), kT_tensor, t_tau_tensor, chain_length
+        thermostat_dof(state, external_forces=not model.conserves_momentum),
+        kT_tensor,
+        t_tau_tensor,
+        chain_length,
     )
     if isinstance(state, NPTNoseHooverState):
         thermostat = _continue_chain(thermostat, state.thermostat)

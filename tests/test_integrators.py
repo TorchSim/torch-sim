@@ -27,7 +27,8 @@ from torch_sim.integrators.npt import (
     npt_crescale_triclinic_average_step,
 )
 from torch_sim.integrators.nvt import NVTVRescaleState, _ou_step, _vrescale_update
-from torch_sim.models.interface import ModelInterface
+from torch_sim.models.einstein import EinsteinModel
+from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.pair_potential import PairPotentialModel
 from torch_sim.quantities import (
@@ -336,6 +337,51 @@ def test_initialize_momenta(atom_systems: list[int]) -> None:
             zeros = torch.zeros(3, dtype=DTYPE, device=DEVICE)
             assert torch.allclose(momenta[mask].mean(dim=0), zeros, atol=1e-10)
         assert torch.allclose(momenta[mask], expected)
+
+
+@pytest.mark.parametrize("n_atoms", [2, 4])
+@pytest.mark.parametrize("integrator", ["nvt_langevin", "nvt_vrescale"])
+def test_tethered_atoms_are_thermalized(integrator: str, n_atoms: int) -> None:
+    """Tethers thermalize the center of mass, so all 3N DOF get kT and count, also after
+    batches with and without tethers are split and joined."""
+    n_systems, kT, dt = 500, 1.0, 0.1
+    system_idx = torch.arange(n_systems, device=DEVICE).repeat_interleave(n_atoms)
+    sites = ts.SimState(
+        positions=torch.zeros(len(system_idx), 3, dtype=DTYPE, device=DEVICE),
+        masses=torch.ones(len(system_idx), dtype=DTYPE, device=DEVICE),
+        cell=100 * torch.eye(3, dtype=DTYPE, device=DEVICE).repeat(n_systems, 1, 1),
+        pbc=False,
+        atomic_numbers=torch.ones(len(system_idx), dtype=torch.long, device=DEVICE),
+        system_idx=system_idx,
+    )
+    sites.rng = 0
+    gas, tethers = IdealGas(), EinsteinModel(sites, 1.0)
+    model = SumModel(gas, tethers)
+    assert gas.conserves_momentum
+    assert not model.conserves_momentum
+    init_fn, step_fn = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator(integrator)]
+    kwargs = {"gamma": 1.0} if integrator == "nvt_langevin" else {"tau": 1.0}
+    state = sites.clone()
+    noise = torch.randn(
+        state.positions.shape, generator=state.rng, dtype=DTYPE, device=DEVICE
+    )
+    state.positions = noise  # equilibrium, which must last
+    state = init_fn(state=state, model=model, kT=kT)
+    samples = []
+    for step in range(400):
+        state = step_fn(state=state, model=model, dt=dt, kT=kT, **kwargs)
+        if step % 5 == 0:
+            kinetic = state.momenta.square().mean()
+            samples.append(torch.stack((state.positions.square().mean(), kinetic)))
+    means = torch.stack(samples).mean(0).tolist()
+    assert means == pytest.approx([kT, kT], abs=0.04)
+
+    free = init_fn(state=sites[[0, 1]], model=gas, kT=kT)
+    joined = ts.concatenate_states([free, state[[3, 4]]])[[2, 0]]
+    n_free = 3 * n_atoms - 3 * joined.momentum_conserving
+    assert joined.get_number_of_degrees_of_freedom().tolist() == [3 * n_atoms, n_free]
+    resumed = init_fn(state=joined, model=gas, kT=kT)
+    assert resumed.get_number_of_degrees_of_freedom().tolist() == [n_free, n_free]
 
 
 @pytest.mark.parametrize(

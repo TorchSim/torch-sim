@@ -187,7 +187,8 @@ def test_swap_moves_whole_configurations(
     # every attribute of the state is classified, so a new one has to be placed here
     # or in replica_fields (mirroring _REPLICA_FIELDS) before swaps carry it along
     index_fields = {"system_idx", "group_idx", "_rng", "_model_output_keys"}  # global
-    shared = {"atomic_numbers", "masses", "pbc"}  # equal along a ladder
+    # equal along a ladder
+    shared = {"atomic_numbers", "masses", "pbc", "_external_forces"}
     configuration = {"positions", "momenta", "forces", "cell", "energy", "_model_stress"}
     configuration |= {"stress"} if hasattr(state, "stress") else set()
     scoped = type(state)._get_scoped_attributes()

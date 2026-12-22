@@ -20,12 +20,12 @@ from torch_sim.integrators.md import (
     _per_atom,
     _randn_for_state,
     _update_from_model,
-    momentum_conserving_dof,
     momentum_step,
     nose_hoover_chain_half_step,
     nose_hoover_chain_init,
     nose_hoover_chain_update_masses,
     position_step,
+    thermostat_dof,
     velocity_verlet_step,
 )
 from torch_sim.models.interface import ModelInterface
@@ -228,7 +228,10 @@ def nvt_nose_hoover_init(
 
     # 3N - 3 DOF without constraints, matching LAMMPS compute_temp
     chain = nose_hoover_chain_init(
-        momentum_conserving_dof(state), kT_tensor, tau_tensor, chain_length
+        thermostat_dof(state, external_forces=not model.conserves_momentum),
+        kT_tensor,
+        tau_tensor,
+        chain_length,
     )
     if isinstance(state, NVTNoseHooverState):
         chain = _continue_chain(chain, state.chain)

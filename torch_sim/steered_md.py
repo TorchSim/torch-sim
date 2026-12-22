@@ -60,6 +60,7 @@ class _SamplingModel(ModelInterface):
         _require_energy(model)
         self.model = model
         self.requires_fixed_batch = model.requires_fixed_batch
+        self.conserves_momentum = model.conserves_momentum
         self._device = torch.empty(0, device=model.device).device
         self._dtype = model.dtype
 
