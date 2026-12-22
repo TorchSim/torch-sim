@@ -58,7 +58,8 @@ def as_replicas(model: ModelLike) -> list[ModelInterface]:
         )
     if len({id(replica) for replica in models}) < len(models):
         raise ValueError("Each device needs its own model object")
-    for attr in ("dtype", "compute_forces", "compute_stress", "memory_scales_with"):
+    shared = ("dtype", "compute_forces", "compute_stress", "memory_scales_with")
+    for attr in (*shared, "conserves_momentum"):
         if len({getattr(replica, attr) for replica in models}) > 1:
             raise ValueError(f"Model replicas must share their {attr}")
     devices = [_normalized_device(replica.device) for replica in models]

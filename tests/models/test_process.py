@@ -42,6 +42,8 @@ class Cramped(LennardJonesModel):
     """LJ that runs out of memory on more than two systems, and on request fails or
     reports only whether it runs with grad enabled, which LJ needs."""
 
+    conserves_momentum = False  # unlike LJ, so that callers have to ask
+
     def __init__(self) -> None:
         super().__init__(sigma=3.405, epsilon=0.0104, cutoff=2.5 * 3.405, dtype=DTYPE)
 
@@ -302,6 +304,15 @@ def test_out_of_memory_calls_split_and_modes_carry_over() -> None:
     modes = (False, False, False, torch.bfloat16)
     assert model.run_job(model_name, (), modes=modes) == "Cramped"
     state = argon(6)
+    # MD counts all DOF of a model with external forces, in this process and the model's
+    kwargs: dict[str, Any] = {"temperature": 100, "timestep": 0.001, "n_steps": 1}
+    kwargs["integrator"] = ts.Integrator.nve
+    for md_state in (
+        ts.nve_init(state[:2], model, kT=0.01),
+        ts.integrate(state[:2], model, batching=None, **kwargs),
+    ):
+        n_dof = md_state.get_number_of_degrees_of_freedom()
+        assert torch.equal(n_dof, 3 * md_state.n_atoms_per_system)
     with pytest.warns(UserWarning, match="ran out of memory on cpu"):
         props = ts.static(state, model, batching=ts.Batching(max_atoms=1000))
     expected = ts.static(state, make_lj())
