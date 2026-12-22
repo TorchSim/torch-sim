@@ -32,20 +32,40 @@ import io
 import multiprocessing
 import multiprocessing.connection
 import multiprocessing.synchronize
+import operator
 import os
 import pickle  # noqa: S403 (between our own processes)
 import signal
 import threading
 import traceback
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.connection import Connection
 from typing import Any
 
 import torch
+from torch.utils._pytree import tree_flatten, tree_unflatten  # noqa: PLC2701
 
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState
+
+
+def to_device(value: Any, device: torch.device) -> Any:
+    """Move the states and tensors in dicts, lists and tuples to ``device``.
+
+    Containers that hold nothing to move stay the same objects, as a callback may share
+    them with the caller.
+    """
+    if isinstance(value, SimState | torch.Tensor):
+        return value if value.device == device else value.to(device)
+    children, spec = tree_flatten(value, is_leaf=lambda node: node is not value)
+    if len(children) == 1 and children[0] is value:  # not a container
+        return value
+    moved = [to_device(child, device) for child in children]
+    if all(map(operator.is_, moved, children)):
+        return value
+    return tree_unflatten(moved, spec)
 
 
 def _modes(device: torch.device) -> tuple[bool, bool, bool, torch.dtype]:
@@ -138,6 +158,7 @@ def _settings(model: ModelInterface) -> dict[str, Any]:
         "compute_stress": model.compute_stress,
         "memory_scales_with": model.memory_scales_with,
         "requires_fixed_batch": model.requires_fixed_batch,
+        "conserves_momentum": model.conserves_momentum,
         "name": type(model).__name__,
     }
 
@@ -184,8 +205,6 @@ def _execute(model: ModelInterface, message: tuple) -> tuple[str, Any]:
 def _forward(
     model: ModelInterface, state: SimState, kwargs: dict[str, Any]
 ) -> dict[str, torch.Tensor]:
-    from torch_sim._multi_device import to_device
-
     device = torch.device(model.device)
     return model(state.to(device), **to_device(kwargs, device))
 
@@ -386,6 +405,7 @@ class ProcessModel(ModelInterface):
     compute_stress = _setting("compute_stress")
     memory_scales_with = _setting("memory_scales_with")
     requires_fixed_batch = _setting("requires_fixed_batch")
+    conserves_momentum = _setting("conserves_momentum")
 
     def __repr__(self) -> str:
         """The model's name and device, once its process reported them."""
@@ -395,8 +415,6 @@ class ProcessModel(ModelInterface):
 
     def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
         """Evaluate the model in its process, returning outputs on the state's device."""
-        from torch_sim._multi_device import to_device
-
         return to_device(self.run_job(_forward, (state, kwargs)), state.device)
 
     def run_job(
@@ -422,3 +440,23 @@ class ProcessModel(ModelInterface):
         with self._lock:
             self._stop.clear()
             return self._exchange(message, answers, stop)
+
+
+def run_on_each[R](
+    models: Sequence[ModelInterface], job: Callable[..., R], *args: Any
+) -> list[R]:
+    """``job(model, *args)`` of every model, at once for those in processes of their own.
+
+    The job runs where its model does.
+    """
+    processes = [model for model in models if isinstance(model, ProcessModel)]
+    if not processes:
+        return [job(model, *args) for model in models]
+    # threads don't inherit the caller's grad, inference and autocast modes
+    modes = [_modes(model.device) for model in processes]
+    with ThreadPoolExecutor(len(processes)) as pool:
+        futures = [
+            pool.submit(model.run_job, job, args, modes=mode)
+            for model, mode in zip(processes, modes, strict=True)
+        ]
+        return [future.result() for future in futures]

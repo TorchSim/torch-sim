@@ -4,8 +4,10 @@ import contextlib
 import functools
 import gc
 import io
+import math
 import multiprocessing
 import threading
+import weakref
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -16,9 +18,9 @@ import torch
 from ase.build import bulk
 
 import torch_sim as ts
-from tests.conftest import DTYPE
+from tests.conftest import DTYPE, SimulatedGpu
 from torch_sim import _multi_device
-from torch_sim.autobatching import _InFlightBatches
+from torch_sim.autobatching import _InFlightBatches, _materialize
 from torch_sim.constraints import FixAtoms
 from torch_sim.enhanced_sampling import (
     exchange_acceptance,
@@ -990,16 +992,14 @@ def test_single_model_needs_no_model_interface() -> None:
         assert torch.equal(props["potential_energy"], ref["potential_energy"])
 
 
-def test_probe_model_picks_gpu_with_least_free_memory(
+def test_sweep_runs_on_the_gpu_with_least_free_memory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The memory limit is probed on the fullest GPU, or the primary off CUDA."""
+    """The memory limit is looked for on the fullest GPU."""
     free = {torch.device("cuda", 0): 30, torch.device("cuda", 1): 10}
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free[device], 40))
     models = [lj_on("cuda:0"), lj_on("cuda:1")]
-    assert ts.autobatching._probe_model(models) is models[1]
-    cpu_models = [lj(), lj()]
-    assert ts.autobatching._probe_model(cpu_models) is cpu_models[0]
+    assert ts.autobatching._fullest(models) is models[1]
 
 
 def test_to_device_moves_only_what_is_elsewhere() -> None:
@@ -1015,6 +1015,11 @@ def test_to_device_moves_only_what_is_elsewhere() -> None:
     assert moved["tensors"][0].is_meta
     assert moved["n"] == (2, "a")
     assert tensor.device.type == "cpu"
+    # a callback's list stays the caller's own
+    log: list[int] = []
+    moved = _multi_device.to_device({"log": log, "x": tensor}, torch.device("meta"))
+    assert moved["log"] is log
+    assert moved["x"].is_meta
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
@@ -1037,9 +1042,9 @@ def gpus() -> list[str]:
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
-@pytest.mark.parametrize("free_gb", [None, 1], ids=["idle", "nearly_full"])
+@pytest.mark.parametrize("nearly_full", [False, True], ids=["idle", "nearly_full"])
 def test_probed_budget_on_gpus_matches_one_gpu(
-    dtype: torch.dtype, free_gb: int | None
+    *, dtype: torch.dtype, nearly_full: bool
 ) -> None:
     """With the budget probed on real GPUs, the last of them nearly full or not, seeded
     runs on all GPUs match one GPU, and the caller holds no more memory after a second
@@ -1049,13 +1054,12 @@ def test_probed_budget_on_gpus_matches_one_gpu(
         ProcessModel(functools.partial(replica_on, device, dtype)) for device in devices
     ]
     sizes = [(3, 2, 1), (2, 2, 2), (1, 1, 1), (3, 3, 2), (2, 1, 1), (4, 2, 2)]
+    if nearly_full:  # about 200 MB per GPU, of which the last has 128 MB left
+        sizes = [(2 * nx, 2 * ny, 2 * nz) for nx, ny, nz in sizes] * 5 * len(devices)
     state = ar_state(sizes * 2, dtype=dtype)
     state.seed(0)
-    hog = None
-    if free_gb:  # the probe then runs on this GPU
-        free, _total = torch.cuda.mem_get_info(devices[-1])
-        hog = torch.empty(free - free_gb * 2**30, dtype=torch.uint8, device=devices[-1])
-    atol = 1e-10 if dtype == torch.float64 else 1e-4
+    # two float32 runs on one GPU already differ by 2e-4 eV for 576 atoms (nearly_full)
+    atol = 1e-10 if dtype == torch.float64 else 1e-3 if nearly_full else 1e-4
 
     def run(model: Any, batching: ts.Batching) -> tuple[Any, ...]:
         md = ts.integrate(
@@ -1082,6 +1086,11 @@ def test_probed_budget_on_gpus_matches_one_gpu(
 
     one, many = ts.Batching(), ts.Batching()
     expected = run(replica_on(devices[0], dtype), one)
+    hog = None
+    if nearly_full:
+        run(replicas, ts.Batching())  # loads the CUDA libraries, which take memory too
+        free, _total = torch.cuda.mem_get_info(devices[-1])
+        hog = torch.empty(free - 128 * 2**20, dtype=torch.uint8, device=devices[-1])
     allocated = []
     for _round in range(2):
         md, relaxed, props = run(replicas, many)
@@ -1095,8 +1104,13 @@ def test_probed_budget_on_gpus_matches_one_gpu(
         gc.collect()
         allocated.append([torch.cuda.memory_allocated(device) for device in devices])
     assert allocated[1] == allocated[0]
-    if free_gb:
-        assert list(many._probes) == [replicas[-1]]
+    if nearly_full:  # the sweep ran on the GPU with the least free memory
+        swept = [
+            replica
+            for replica in replicas
+            if any(probe.capacity < math.inf for probe in many._probes[replica].values())
+        ]
+        assert swept == [replicas[-1]]
     del hog
     torch.cuda.empty_cache()  # or the GPU stays nearly full for later tests
     for replica in replicas:
@@ -1182,10 +1196,11 @@ def test_gpu_out_of_memory_runs_again_in_chunks(n_devices: int) -> None:
     not (torch.cuda.is_available() or torch.backends.mps.is_available()),
     reason="needs a GPU or MPS",
 )
-def test_final_states_join_on_cpu_when_device_is_full(
+def test_a_device_holds_its_active_batch_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Final states that run out of device memory when joined are joined on the CPU."""
+    """Systems that wait for a batch or for the end of the run are on the CPU, and the
+    result is on the model's device."""
     device = torch.device("cuda:0" if torch.cuda.is_available() else "mps")
     dtype, atol = (torch.float32, 1e-4) if device.type == "mps" else (DTYPE, 1e-10)
     # Warp, which the default neighbor list runs on, doesn't support MPS
@@ -1193,7 +1208,8 @@ def test_final_states_join_on_cpu_when_device_is_full(
     state = ar_state([(2, 1, 1), (1, 1, 1), (2, 2, 1)], dtype=dtype).to(device)
     state.seed(0)
 
-    def run() -> tuple[SimState, SimState]:
+    def run() -> tuple[SimState, SimState, list[dict[str, torch.Tensor]]]:
+        props = ts.static(state.clone(), model, batching=ts.Batching(max_atoms=16))
         md = ts.integrate(
             state.clone(),
             model,
@@ -1211,27 +1227,71 @@ def test_final_states_join_on_cpu_when_device_is_full(
                 convergence_fn=ts.generate_force_convergence_fn(force_tol=0),
                 max_steps=4,
             )
-        return md, relaxed
+        return md, relaxed, props
 
-    expected = run()
-    joined_on: list[set[str]] = []
-    error: Exception = torch.cuda.OutOfMemoryError("CUDA out of memory")
+    *expected, expected_props = run()
+    waiting: list[SimState] = []
 
-    def full_device(states: list[SimState]) -> SimState:
-        joined_on.append({part.device.type for part in states})
-        if joined_on[-1] != {"cpu"}:
-            raise error
+    def join(states: list[SimState]) -> SimState:
+        waiting.extend(states)
         return ts.concatenate_states(states)
 
-    monkeypatch.setattr(ts.runners, "concatenate_states", full_device)
-    for result, ref in zip(run(), expected, strict=True):
+    def materialize(*args: Any) -> SimState:
+        waiting.append(_materialize(*args))
+        return waiting[-1]
+
+    called_on: set[str] = set()
+
+    def called(_model: Any, args: tuple) -> None:
+        called_on.add(args[0].device.type)
+
+    monkeypatch.setattr(ts.runners, "concatenate_states", join)
+    monkeypatch.setattr(ts.autobatching, "_materialize", materialize)
+    with model.register_forward_pre_hook(called):
+        *results, props = run()
+    assert {part.device.type for part in waiting} == {"cpu"}
+    assert len(waiting) > 6
+    assert called_on == {device.type}
+    single = ts.static(state.clone(), model)
+    for system_props, ref, alone in zip(props, expected_props, single, strict=True):
+        assert system_props.keys() == ref.keys() == alone.keys()
+        for key, value in system_props.items():
+            assert value.device == state.device
+            for other in (ref[key], alone[key]):
+                torch.testing.assert_close(value, other, rtol=0, atol=atol)
+    for result, ref in zip(results, expected, strict=True):
         assert result.device == ref.device == state.device
         assert type(result) is type(ref)
         assert_same_states(result, ref, atol=atol)
-    assert joined_on == [{device.type}, {"cpu"}] * 2
-    error = ValueError("broken")  # other errors are not the device's
-    with pytest.raises(ValueError, match="broken"):
-        run()
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() or torch.backends.mps.is_available()),
+    reason="needs a GPU or MPS",
+)
+def test_replica_lets_go_of_a_result_before_the_next_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The result that a replica's process sends with its next request is on the CPU."""
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "mps")
+    model = lj_on(str(device))
+    batches = [(idx, ar_state([(1, 1, 1)], dtype=torch.float32), [idx]) for idx in "abc"]
+    on_device: list[weakref.ref] = []
+
+    def ask(_name: str, done: tuple | None) -> tuple | None:
+        assert done is None or done[2].device.type == "cpu"
+        return batches.pop(0) if batches else None
+
+    def run_batch(_model: Any, batch: SimState, *_args: Any) -> SimState:
+        assert batch.device.type == device.type
+        assert not any(ref() for ref in on_device)
+        result = batch.clone()
+        on_device.append(weakref.ref(result))
+        return result
+
+    monkeypatch.setattr(_multi_device, "ask", ask)
+    _multi_device._serve_batches(model, None, run_batch)
+    assert len(on_device) == 3
 
 
 def check_slices(sliced_from: list[SimState], name: str) -> None:
@@ -1468,44 +1528,37 @@ def test_use_all_workers_when_costs_vary(
 
 @pytest.mark.parametrize(("workers", "probe_size"), [(2, 9), (4, 5)])
 def test_auto_probes_one_balanced_batch(
-    monkeypatch: pytest.MonkeyPatch, workers: int, probe_size: int
+    simulated_gpu: SimulatedGpu, workers: int, probe_size: int
 ) -> None:
-    """One padded probe suffices when equal groups fit in one pass per worker."""
-    probes: list[int] = []
-
-    def measure(state: SimState, _model: Any) -> float:
-        probes.append(state.n_groups)
-        return 0.1
-
-    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _: True)
-    monkeypatch.setattr(ts.autobatching, "_measure_model_memory_forward", measure)
+    """One padded probe per worker suffices when equal groups fit in one pass."""
     state = ar_state([(1, 1, 1)] * 16)
     state.seed(0)  # the probe's copies of a group need streams of their own
     # probed in this process, as it is in a model's own
     policy, models = ts.Batching(), [lj()] * workers
     plan, _ = policy._plan(state, models)
-    assert probes == [probe_size]
+    assert simulated_gpu.tried == [4 * probe_size] * workers
     assert [len(batch) for batch in plan.batches] == [16 // workers] * workers
     # a size that fits is no capacity: larger systems are probed anew, but only once
     larger = ar_state([(2, 1, 1)] * 16)
     larger.seed(0)
     for _ in range(2):
         plan, _ = policy._plan(larger, models)
-        assert probes == [probe_size] * 2
+        assert simulated_gpu.tried[workers:] == [8 * probe_size] * workers
         assert [len(batch) for batch in plan.batches] == [16 // workers] * workers
 
 
-def test_probe_target_is_soft(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_probe_target_is_soft(
+    monkeypatch: pytest.MonkeyPatch, simulated_gpu: SimulatedGpu
+) -> None:
     """A throughput plateau can shrink batches without rejecting a larger group."""
     model = lj()
     state = ar_state([(1, 1, 1)] * 4 + [(3, 1, 1)])
 
-    def measure(*_args: Any, timings: list, **_kwargs: Any) -> int:
-        timings.extend([(4, 60), (8, 98), (16, 100)])
-        return 32
+    def sweep(*_args: Any, **_kwargs: Any) -> tuple[float, list[tuple[float, float]]]:
+        return 32, [(4, 60), (8, 98), (16, 100)]
 
-    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _: True)
-    monkeypatch.setattr(ts.autobatching, "estimate_max_memory_scaler", measure)
+    simulated_gpu.capacity = 20  # too little for the whole input
+    monkeypatch.setattr(ts.autobatching, "_sweep", sweep)
     assert ts.Batching(metric="n_atoms").plan(state, model).batches == (
         (4,),
         (0, 1),

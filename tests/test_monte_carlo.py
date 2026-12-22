@@ -129,7 +129,7 @@ def test_swap_picks_follow_their_own_numbers(ragged_state: ts.SimState) -> None:
     """
     state = ragged_state
     numbers, systems = state.atomic_numbers, state.system_idx
-    grid = torch.linspace(0, 0.999, 200, dtype=state.dtype)
+    grid = torch.linspace(0, 0.999, 200, dtype=state.dtype, device=DEVICE)
 
     def swaps_for(first: torch.Tensor, second: torch.Tensor) -> torch.Tensor:
         uniform = torch.stack((first, second)).expand(state.n_systems, 2)
@@ -385,17 +385,18 @@ def run_swaps(state: ts.SimState, n_steps: int = 30) -> torch.Tensor:
 def test_swap_mc_draws_from_the_state(
     batched_diverse_state: ts.SimState, *, seeded: bool
 ) -> None:
-    """A seeded state fixes a swap run and leaves torch's global generator alone. An
-    unseeded one follows that generator.
+    """A seeded state fixes a swap run and leaves the global generator of its device
+    alone. An unseeded one follows that generator.
     """
+    get_rng_state = (torch.cuda if DEVICE.type == "cuda" else torch).get_rng_state
     state = batched_diverse_state
     if seeded:
         state.seed(42)
     torch.manual_seed(0)
-    global_state = torch.random.get_rng_state()
+    global_state = get_rng_state()
     positions = run_swaps(state)
     assert not torch.equal(positions, state.positions)
-    assert torch.equal(torch.random.get_rng_state(), global_state) == seeded
+    assert torch.equal(get_rng_state(), global_state) == seeded
     torch.manual_seed(0)
     assert torch.equal(run_swaps(state), positions)
     torch.manual_seed(1)
@@ -417,7 +418,7 @@ def test_swap_mc_step_gives_each_decision_its_own_number(
     for _trial in range(n_trials):
         uniform = torch.rand(
             initial.n_systems, 3, dtype=torch.float64, generator=generator
-        )
+        ).to(DEVICE)
         monkeypatch.setattr(
             ts.SimState, "rand", lambda _self, _shape, drawn=uniform: drawn
         )

@@ -10,7 +10,7 @@ import torch
 from ase.build import bulk
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE, IdealGas, make_left_handed, md_init
+from tests.conftest import DEVICE, DTYPE, IdealGas, assert_same, make_left_handed, md_init
 from torch_sim.integrators import NVTNoseHooverState, npt
 from torch_sim.integrators.md import (
     SUZUKI_YOSHIDA_WEIGHTS,
@@ -28,7 +28,8 @@ from torch_sim.integrators.npt import (
     npt_crescale_triclinic_average_step,
 )
 from torch_sim.integrators.nvt import NVTVRescaleState, _ou_step, _vrescale_update
-from torch_sim.models.interface import ModelInterface
+from torch_sim.models.einstein import EinsteinModel
+from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.pair_potential import PairPotentialModel
 from torch_sim.quantities import (
@@ -41,7 +42,9 @@ from torch_sim.units import MetalUnits
 
 DT = torch.tensor(0.001, dtype=DTYPE)
 KT = torch.tensor(300.0, dtype=DTYPE) * MetalUnits.temperature
-MULTI_KT = torch.tensor([300, 10_000], dtype=DTYPE) * MetalUnits.temperature
+MULTI_KT = (
+    torch.tensor([300, 10_000], dtype=DTYPE, device=DEVICE) * MetalUnits.temperature
+)
 PRESSURE = torch.tensor(10.0, dtype=DTYPE) * MetalUnits.pressure
 ZERO_PRESSURE = torch.tensor(0.0, dtype=DTYPE) * MetalUnits.pressure
 LANGEVIN_KWARGS = {"alpha": 40 * DT, "cell_alpha": 40 * DT, "b_tau": 1 / (1000 * DT)}
@@ -102,7 +105,7 @@ def _assert_invariant_conserved(
     # A relative spread can't fail for the negative invariants of bound systems
     assert invariants is not None
     drift = (invariants - invariants[0]).abs().max(dim=0).values
-    assert torch.all(drift < torch.tensor(max_drift, dtype=DTYPE)), drift
+    assert torch.all(drift < torch.tensor(max_drift, dtype=DTYPE, device=DEVICE)), drift
 
 
 @pytest.fixture
@@ -204,6 +207,12 @@ def test_vrescale_kinetic_energy_statistics(dt_over_tau: float, *, seeded: bool)
         assert new.mean().item() == pytest.approx(mean.item(), rel=0.05)
         assert new.var().item() == pytest.approx(var.item(), rel=0.1)
 
+    # no factor can heat a system at rest, whose kinetic energy it would divide by
+    state.momenta[0:2] = 0
+    state = _vrescale_update(state, torch.tensor(1.0, dtype=DTYPE), kT, dt)
+    assert not state.momenta[:2].any()
+    assert state.momenta.isfinite().all()
+
 
 @pytest.mark.parametrize(
     ("init_fn", "step_fn", "tau_kwargs", "step_kwargs"),
@@ -227,8 +236,10 @@ def test_nose_hoover_chain_time_steps(
     step_kwargs: dict[str, torch.Tensor],
 ) -> None:
     """Chains span dt/2 of each step's dt, which may be per-system."""
-    for weights in SUZUKI_YOSHIDA_WEIGHTS.values():  # float32 weights summed to 1 - 1e-7
-        assert sum(weights) == pytest.approx(1, abs=1e-14)
+    for n_weights, weights in SUZUKI_YOSHIDA_WEIGHTS.items():
+        assert sum(weights) == pytest.approx(1, abs=1e-14)  # in float32: 1 - 1e-7
+        if n_weights > 1:  # the errors of third order in dt cancel
+            assert sum(weight**3 for weight in weights) == pytest.approx(0, abs=1e-13)
         assert weights == weights[::-1]  # symmetric, so time reversible
     # 3 systems, so a (3,) dt misbroadcast over the 3 chain links would go unnoticed
     three = ts.concatenate_states([ar_double_sim_state, ar_double_sim_state[0]])
@@ -245,29 +256,27 @@ def test_nose_hoover_chain_time_steps(
             step_fn(sub, dt=dt, **kwargs) for sub, dt in zip(singles, dts, strict=True)
         ]
     for attr in ("positions", "momenta", "cell"):
-        torch.testing.assert_close(
-            getattr(states[0], attr), getattr(states[1], attr), rtol=0, atol=0
-        )
+        assert_same(getattr(states[0], attr), getattr(states[1], attr), attr)
         # each system steps as it would alone with its dt
         for idx, single in enumerate(singles):
-            torch.testing.assert_close(
-                getattr(states[1][idx], attr), getattr(single, attr), rtol=0, atol=0
-            )
+            assert_same(getattr(states[1][idx], attr), getattr(single, attr), attr)
 
 
 def test_nose_hoover_chain_half_step() -> None:
     """A half step is undone by -dt, is the identity at dt=0, and follows kT changes."""
-    n_systems, system_idx = 3, torch.tensor([0, 0, 1, 1, 2, 2])
+    n_systems, system_idx = 3, torch.tensor([0, 0, 1, 1, 2, 2], device=DEVICE)
     gen = torch.Generator().manual_seed(0)
-    P = torch.randn(6, 3, dtype=DTYPE, generator=gen)
+    P = torch.randn(6, 3, dtype=DTYPE, generator=gen).to(DEVICE)
     KE = calc_kinetic_energy(
-        momenta=P, masses=torch.ones(6, dtype=DTYPE), system_idx=system_idx
+        momenta=P, masses=torch.ones(6, dtype=DTYPE, device=DEVICE), system_idx=system_idx
     )
-    kT = torch.tensor([0.01, 0.02, 0.03], dtype=DTYPE)
-    tau = torch.tensor([0.05, 0.1, 0.2], dtype=DTYPE)
-    chain = nose_hoover_chain_init(torch.full((n_systems,), 9), kT, tau, 3)
+    kT = torch.tensor([0.01, 0.02, 0.03], dtype=DTYPE, device=DEVICE)
+    tau = torch.tensor([0.05, 0.1, 0.2], dtype=DTYPE, device=DEVICE)
+    chain = nose_hoover_chain_init(torch.full((n_systems,), 9, device=DEVICE), kT, tau, 3)
     # Q_j = kT·tau², with the first link also scaled by the 9 DOF
-    expected_Q = (kT * tau**2).unsqueeze(-1) * torch.tensor([9.0, 1.0, 1.0], dtype=DTYPE)
+    expected_Q = (kT * tau**2).unsqueeze(-1) * torch.tensor(
+        [9.0, 1.0, 1.0], dtype=DTYPE, device=DEVICE
+    )
     torch.testing.assert_close(chain.masses, expected_Q, rtol=1e-15, atol=0)
     torch.testing.assert_close(
         nose_hoover_chain_update_masses(chain, 2 * kT).masses,
@@ -275,16 +284,18 @@ def test_nose_hoover_chain_half_step() -> None:
         rtol=1e-15,
         atol=0,
     )
-    dts = torch.tensor([0.01, 0.02, 0.03], dtype=DTYPE)
+    dts = torch.tensor([0.01, 0.02, 0.03], dtype=DTYPE, device=DEVICE)
     steps = {"chain_steps": 2, "sy_steps": 3}
     # thermal chain momenta, p_xi ~ sqrt(Q·kT)
-    p_xi = torch.randn(n_systems, 3, dtype=DTYPE, generator=gen)
+    p_xi = torch.randn(n_systems, 3, dtype=DTYPE, generator=gen).to(DEVICE)
     chain = replace(chain, momenta=p_xi * torch.sqrt(chain.masses * kT.unsqueeze(-1)))
     scale, chain_fwd = nose_hoover_chain_half_step(KE, chain, kT, dts, **steps)
     assert not torch.allclose(scale, torch.ones_like(scale))
     P_fwd = P * scale[system_idx, None]
     KE_fwd = calc_kinetic_energy(
-        momenta=P_fwd, masses=torch.ones(6, dtype=DTYPE), system_idx=system_idx
+        momenta=P_fwd,
+        masses=torch.ones(6, dtype=DTYPE, device=DEVICE),
+        system_idx=system_idx,
     )
     scale_back, chain_back = nose_hoover_chain_half_step(
         KE_fwd, chain_fwd, kT, -dts, **steps
@@ -350,6 +361,48 @@ def test_sample_momenta(atom_systems: list[int]) -> None:
             zeros = torch.zeros(3, dtype=DTYPE, device=DEVICE)
             assert torch.allclose(momenta[mask].mean(dim=0), zeros, atol=1e-10)
         assert torch.allclose(momenta[mask], expected)
+
+
+@pytest.mark.parametrize("n_atoms", [2, 4])
+@pytest.mark.parametrize("integrator", ["nvt_langevin", "nvt_vrescale"])
+def test_tethered_atoms_are_thermalized(integrator: str, n_atoms: int) -> None:
+    """Tethers thermalize the center of mass, so all 3N DOF get kT and count, also after
+    batches with and without tethers are split and joined."""
+    n_systems, kT, dt = 500, 1.0, 0.1
+    system_idx = torch.arange(n_systems, device=DEVICE).repeat_interleave(n_atoms)
+    sites = ts.SimState(
+        positions=torch.zeros(len(system_idx), 3, dtype=DTYPE, device=DEVICE),
+        masses=torch.ones(len(system_idx), dtype=DTYPE, device=DEVICE),
+        cell=100 * torch.eye(3, dtype=DTYPE, device=DEVICE).repeat(n_systems, 1, 1),
+        pbc=False,
+        atomic_numbers=torch.ones(len(system_idx), dtype=torch.long, device=DEVICE),
+        system_idx=system_idx,
+    )
+    sites.seed(0)
+    gas, tethers = IdealGas(), EinsteinModel(sites, 1.0)
+    model = SumModel(gas, tethers)
+    assert gas.conserves_momentum
+    assert not model.conserves_momentum
+    init_fn, step_fn = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator(integrator)]
+    kwargs = {"gamma": 1.0} if integrator == "nvt_langevin" else {"tau": 1.0}
+    state = sites.clone()
+    state.positions = state.randn(state.positions.shape)  # equilibrium, which must last
+    state = init_fn(state=state, model=model, kT=kT)
+    samples = []
+    for step in range(400):
+        state = step_fn(state=state, model=model, dt=dt, kT=kT, **kwargs)
+        if step % 5 == 0:
+            kinetic = state.momenta.square().mean()
+            samples.append(torch.stack((state.positions.square().mean(), kinetic)))
+    means = torch.stack(samples).mean(0).tolist()
+    assert means == pytest.approx([kT, kT], abs=0.04)
+
+    free = init_fn(state=sites[[0, 1]], model=gas, kT=kT)
+    joined = ts.concatenate_states([free, state[[3, 4]]])[[2, 0]]
+    n_free = 3 * n_atoms - 3 * joined.momentum_conserving
+    assert joined.get_number_of_degrees_of_freedom().tolist() == [3 * n_atoms, n_free]
+    resumed = init_fn(state=joined, model=gas, kT=kT)
+    assert resumed.get_number_of_degrees_of_freedom().tolist() == [n_free, n_free]
 
 
 @pytest.mark.parametrize(
@@ -540,7 +593,7 @@ def test_nvt_nose_hoover(
     )
 
     assert torch.allclose(
-        temperatures[-1], torch.tensor([305.2103, 331.7976], dtype=DTYPE)
+        temperatures[-1], torch.tensor([305.2054, 331.7184], dtype=DTYPE, device=DEVICE)
     )
     _assert_stable_run(state, energies, temperatures, temp_tol=100.0)
     _assert_invariant_conserved(invariants, max_drift=5e-5)  # 1e-5 here
@@ -581,7 +634,7 @@ def test_npt_nose_hoover(
     )
 
     assert torch.allclose(
-        temperatures[-1], torch.tensor([300.4849, 340.4045], dtype=DTYPE)
+        temperatures[-1], torch.tensor([300.4934, 340.3369], dtype=DTYPE, device=DEVICE)
     )
     # NPT allows more energy and invariant fluctuation than NVT due to volume changes
     _assert_stable_run(state, energies, temperatures, temp_tol=100.0, max_energy_std=2.0)
@@ -609,7 +662,7 @@ def test_npt_nose_hoover_cell_dof(
     assert torch.equal(basis, basis.mT)
     overlap = torch.einsum("kij,lij->kl", basis, basis)
     torch.testing.assert_close(
-        overlap, torch.eye(len(basis), dtype=DTYPE), rtol=0, atol=1e-15
+        overlap, torch.eye(len(basis), dtype=DTYPE, device=DEVICE), rtol=0, atol=1e-15
     )
     exp, _ = _exp_phi1(0.3 * basis)
     torch.testing.assert_close(exp, torch.matrix_exp(0.3 * basis), rtol=0, atol=1e-15)
@@ -690,13 +743,15 @@ def test_npt_nose_hoover_converges_to_equations_of_motion(
     ar_double_sim_state: ts.SimState, smooth_lj_model: PairPotentialModel, cell_dof: Any
 ) -> None:
     """All variables approach an independent solution of the MTK equations as dt^2."""
-    kT = torch.tensor([300.0, 150.0], dtype=DTYPE) * MetalUnits.temperature
-    pressure = torch.tensor([1e3, 2e4], dtype=DTYPE) * MetalUnits.pressure
-    dt, t_tau = torch.tensor([0.2, 2.0], dtype=DTYPE)  # 0.2 is 2 fs
-    b_tau = torch.tensor([10.0, 14.0], dtype=DTYPE)
+    kT = torch.tensor([300.0, 150.0], dtype=DTYPE, device=DEVICE) * MetalUnits.temperature
+    pressure = torch.tensor([1e3, 2e4], dtype=DTYPE, device=DEVICE) * MetalUnits.pressure
+    dt, t_tau = torch.tensor([0.2, 2.0], dtype=DTYPE, device=DEVICE)  # 0.2 is 2 fs
+    b_tau = torch.tensor([10.0, 14.0], dtype=DTYPE, device=DEVICE)
     # a non-symmetric cell, where a row-vector cell update would show
     deform = torch.tensor(
-        [[1.0, 0.03, -0.02], [0.0, 1.01, 0.04], [0.0, 0.0, 0.98]], dtype=DTYPE
+        [[1.0, 0.03, -0.02], [0.0, 1.01, 0.04], [0.0, 0.0, 0.98]],
+        dtype=DTYPE,
+        device=DEVICE,
     )
     ar_double_sim_state.cell = deform @ ar_double_sim_state.cell
     ar_double_sim_state.positions = ar_double_sim_state.positions @ deform.T
@@ -705,10 +760,15 @@ def test_npt_nose_hoover_converges_to_equations_of_motion(
     state = ts.npt_nose_hoover_init(
         ar_double_sim_state, smooth_lj_model, kT=kT, dt=dt, cell_dof=cell_dof, **coupling
     )
-    basis, eye = _cell_basis(state.cell_momentum.shape[1], state), torch.eye(3)
+    basis, eye = (
+        _cell_basis(state.cell_momentum.shape[1], state),
+        torch.eye(3, device=DEVICE),
+    )
     system_idx, masses = state.system_idx, state.masses
     cell_mass = ((state.n_atoms_per_system + 1) * kT * b_tau**2)[:, None]
-    state.cell_momentum = cell_mass * torch.linspace(-3e-3, 4e-3, len(basis))
+    state.cell_momentum = cell_mass * torch.linspace(
+        -3e-3, 4e-3, len(basis), device=DEVICE
+    )
     n_dof = 3.0 * state.n_atoms_per_system - 3
 
     def variables(state: Any) -> list[torch.Tensor]:
@@ -986,7 +1046,10 @@ def test_npt_crescale_default_coupling_is_stable(integrator_name: str) -> None:
 @pytest.mark.parametrize(
     ("tau_p", "compressibility"),
     [
-        (torch.tensor([0.1, 0.05], dtype=DTYPE), torch.tensor([1e-4, 5e-5], dtype=DTYPE)),
+        (
+            torch.tensor([0.1, 0.05], dtype=DTYPE, device=DEVICE),
+            torch.tensor([1e-4, 5e-5], dtype=DTYPE, device=DEVICE),
+        ),
         (0.1, 1e-4),
     ],
     ids=["per_system", "scalar"],
@@ -1013,7 +1076,7 @@ def test_npt_crescale_init_per_system_coupling(
         (tau_p, state.tau_p),
         (compressibility, state.isothermal_compressibility),
     ):
-        expected = torch.as_tensor(value, dtype=DTYPE).expand(
+        expected = torch.as_tensor(value, dtype=DTYPE, device=DEVICE).expand(
             ar_double_sim_state.n_systems
         )
         torch.testing.assert_close(stored, expected)
@@ -1025,8 +1088,8 @@ def test_npt_crescale_init_per_system_coupling(
     # The steps' thermostat tau had the same ``tau or default`` guard. At kT=0 the
     # steps are noise-free, so a batched step with per-system tau matches each system
     # stepped alone with its own tau (to ~2 ulp from batched 3x3 matrix_exp/inverse).
-    taus = torch.tensor([0.1, 0.2], dtype=DTYPE)
-    zero = torch.tensor(0.0, dtype=DTYPE)
+    taus = torch.tensor([0.1, 0.2], dtype=DTYPE, device=DEVICE)
+    zero = torch.tensor(0.0, dtype=DTYPE, device=DEVICE)
     kwargs = {"model": lj_model, "dt": DT, "kT": zero, "external_pressure": zero}
     for step_name in ("triclinic", "triclinic_average", "isotropic"):
         step_fn = getattr(npt, f"npt_crescale_{step_name}_step")
@@ -1111,7 +1174,7 @@ def test_npt_steps_share_a_bare_pressure_across_systems(
         finals.append(state)
     for final in finals[1:]:
         for attr in ("positions", "momenta", "cell"):
-            assert torch.equal(getattr(final, attr), getattr(finals[0], attr)), attr
+            assert_same(getattr(final, attr), getattr(finals[0], attr), attr)
     momenta, streams = state.momenta.clone(), state._rng_streams.clone()
     with pytest.raises(ValueError, match=rf"got {re.escape(str(wrong_shape))}"):
         step_fn(state, lj_model, dt=DT, kT=KT, external_pressure=torch.zeros(wrong_shape))
@@ -1160,7 +1223,7 @@ def test_langevin_friction_of_shape_1_is_shared(
             )
         finals.append(state)
     for attr in ("positions", "momenta", "cell"):
-        assert torch.equal(getattr(finals[0], attr), getattr(finals[1], attr)), attr
+        assert_same(getattr(finals[0], attr), getattr(finals[1], attr), attr)
 
 
 def test_npt_crescale_triclinic_shear(
@@ -1179,6 +1242,7 @@ def test_npt_crescale_triclinic_shear(
             ]
         ],
         dtype=DTYPE,
+        device=DEVICE,
     )
 
     ar_double_sim_state.seed(42)
@@ -1206,14 +1270,14 @@ def test_npt_crescale_triclinic_shear(
     free_model = LennardJonesModel(
         sigma=3.405, epsilon=0.0, device=DEVICE, dtype=DTYPE, compute_stress=True
     )
-    zero_kT = torch.tensor(0.0, dtype=DTYPE)
+    zero_kT = torch.tensor(0.0, dtype=DTYPE, device=DEVICE)
     free_state = ts.npt_crescale_init(
         state=ar_double_sim_state,
         model=free_model,
         dt=DT,
         kT=zero_kT,
         tau_p=10 * DT,
-        isothermal_compressibility=torch.tensor(1.0, dtype=DTYPE),
+        isothermal_compressibility=torch.tensor(1.0, dtype=DTYPE, device=DEVICE),
     )
     free_state.momenta = torch.full_like(free_state.momenta, 1e-9)
 
@@ -1237,16 +1301,16 @@ def test_npt_crescale_triclinic_shear(
 
     # The same crystal in another lattice basis must deform the same way
     basis_change = torch.tensor(
-        [[1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=DTYPE
+        [[1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=DTYPE, device=DEVICE
     )
     shear_strain = torch.tensor(
-        [[1.0, 0.05, 0.0], [0.0, 1.0, 0.02], [0.0, 0.0, 0.97]], dtype=DTYPE
+        [[1.0, 0.05, 0.0], [0.0, 1.0, 0.02], [0.0, 0.0, 0.97]], dtype=DTYPE, device=DEVICE
     )
     deviatoric_pressure = MetalUnits.pressure * torch.diag(
-        torch.tensor([1e4, 0.0, -1e4], dtype=DTYPE)
+        torch.tensor([1e4, 0.0, -1e4], dtype=DTYPE, device=DEVICE)
     ).unsqueeze(0)  # leading dim 1: shared by all systems
     deformations = []
-    for basis in (torch.eye(3, dtype=DTYPE), basis_change):
+    for basis in (torch.eye(3, dtype=DTYPE, device=DEVICE), basis_change):
         crystal = ts.io.atoms_to_state(
             bulk("Ar", "fcc", a=5.26, cubic=True), DEVICE, DTYPE
         )
@@ -1257,7 +1321,7 @@ def test_npt_crescale_triclinic_shear(
             dt=DT,
             kT=zero_kT,
             tau_p=10 * DT,
-            isothermal_compressibility=torch.tensor(1e-2, dtype=DTYPE),
+            isothermal_compressibility=torch.tensor(1e-2, dtype=DTYPE, device=DEVICE),
         )
         crystal.momenta = torch.full_like(crystal.momenta, 1e-9)
         # Shear away from the reference cell, moving the atoms with it
@@ -1297,25 +1361,34 @@ def test_nve_free_particle_timestep(
 ) -> None:
     """Free particles move isotropically with their own system's timestep."""
     n_systems, n_atoms = len(atoms_per_system), sum(atoms_per_system)
-    positions = torch.zeros(n_atoms, 3, dtype=DTYPE)
+    positions = torch.zeros(n_atoms, 3, dtype=DTYPE, device=DEVICE)
     positions[:, 0] = torch.cat(
-        [2.0 * torch.arange(count, dtype=DTYPE) for count in atoms_per_system]
+        [
+            2.0 * torch.arange(count, dtype=DTYPE, device=DEVICE)
+            for count in atoms_per_system
+        ]
     )
     state = ts.SimState(
         positions=positions,
-        masses=torch.ones(n_atoms, dtype=DTYPE),
-        cell=(10.0 * torch.eye(3, dtype=DTYPE)).repeat(n_systems, 1, 1),
+        masses=torch.ones(n_atoms, dtype=DTYPE, device=DEVICE),
+        cell=(10.0 * torch.eye(3, dtype=DTYPE, device=DEVICE)).repeat(n_systems, 1, 1),
         pbc=False,
-        atomic_numbers=torch.full((n_atoms,), 18),
-        system_idx=torch.arange(n_systems).repeat_interleave(
-            torch.tensor(atoms_per_system)
+        atomic_numbers=torch.full((n_atoms,), 18, device=DEVICE),
+        system_idx=torch.arange(n_systems, device=DEVICE).repeat_interleave(
+            torch.tensor(atoms_per_system, device=DEVICE)
         ),
     )
-    free_model = LennardJonesModel(sigma=1.0, epsilon=0.0, dtype=DTYPE, cutoff=3.0)
+    free_model = LennardJonesModel(
+        sigma=1.0, epsilon=0.0, dtype=DTYPE, cutoff=3.0, device=DEVICE
+    )
     state = ts.nve_init(state, free_model, kT=0.0)
     state.momenta = torch.ones_like(state.momenta)
     initial_positions = state.positions.clone()
-    dt = torch.tensor([0.1, 0.2, 0.3][:n_systems], dtype=DTYPE) if per_system_dt else 0.2
+    dt = (
+        torch.tensor([0.1, 0.2, 0.3][:n_systems], dtype=DTYPE, device=DEVICE)
+        if per_system_dt
+        else 0.2
+    )
 
     state = ts.nve_step(state, free_model, dt=dt)
 
@@ -1323,7 +1396,9 @@ def test_nve_free_particle_timestep(
         displacement = [0.1, 0.2, 0.3][system] if per_system_dt else 0.2
         torch.testing.assert_close(
             (state.positions - initial_positions)[state.system_idx == system],
-            torch.full((atoms_per_system[system], 3), displacement, dtype=DTYPE),
+            torch.full(
+                (atoms_per_system[system], 3), displacement, dtype=DTYPE, device=DEVICE
+            ),
         )
     torch.testing.assert_close(state.momenta, torch.ones_like(state.momenta))
 
@@ -1452,7 +1527,7 @@ def test_npt_per_system_dt(
         # on the batched path, and the CPU 3x3 inverse doesn't depend on the batch size
         for idx, single in enumerate(singles):
             for attr in ("positions", "momenta", "cell"):
-                assert torch.equal(getattr(state[idx], attr), getattr(single, attr))
+                assert_same(getattr(state[idx], attr), getattr(single, attr), attr)
 
 
 @pytest.mark.parametrize("cell_dof", ["isotropic", "anisotropic", "triclinic"])
@@ -1565,7 +1640,9 @@ def _cell_batch(n_systems: int, n_atoms: int, cell: torch.Tensor) -> ts.SimState
 @pytest.mark.parametrize("cell_dof", ["isotropic", "anisotropic", "triclinic"])
 def test_npt_langevin_stationary_cell(cell_dof: Any) -> None:
     """A fixed nonzero strain must leave stationary particles exactly in place."""
-    cell = torch.tensor([[2, 0.2, 0.4], [0, 2, 0.3], [0, 0, 1]], dtype=torch.float32)
+    cell = torch.tensor(
+        [[2, 0.2, 0.4], [0, 2, 0.3], [0, 0, 1]], dtype=torch.float32, device=DEVICE
+    )
     gas = _cell_batch(64, 1, cell)
     model = IdealGas(gas.dtype)
     dt = 1e-5
@@ -1588,7 +1665,9 @@ def test_npt_langevin_stationary_cell(cell_dof: Any) -> None:
 def test_npt_langevin_samples_ideal_gas_volumes() -> None:
     """The unconstrained ideal gas samples V**N exp(-PV/kT) dV."""
     n_systems, n_atoms, dt = 256, 4, 0.05
-    gas = _cell_batch(n_systems, n_atoms, torch.eye(3, dtype=DTYPE) * n_atoms ** (1 / 3))
+    gas = _cell_batch(
+        n_systems, n_atoms, torch.eye(3, dtype=DTYPE, device=DEVICE) * n_atoms ** (1 / 3)
+    )
     model = IdealGas()
     state = ts.npt_langevin_init(gas, model, kT=1.0, dt=dt, b_tau=1, cell_alpha=8)
     samples = []

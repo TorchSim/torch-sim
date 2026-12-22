@@ -59,7 +59,8 @@ def get_bravais_type(  # noqa: PLR0911
 
     This function determines the crystal system by analyzing the lattice
     parameters and angles without using spglib. A hexagonal lattice is checked
-    for a trigonal space group when moyopy is available.
+    for a trigonal space group when moyopy is available. Crystals whose axes don't lie
+    along x, y, z as their type's elastic tensor assumes are treated as triclinic.
 
     Args:
         state: SimState object representing the crystal structure
@@ -83,6 +84,12 @@ def get_bravais_type(  # noqa: PLR0911
         torch.arccos(torch.dot(row_vector_cell[0], row_vector_cell[1]) / (a * b))
     )
 
+    # The equation matrices of symmetric crystals assume lattice vectors along x, y, z
+    cosines = row_vector_cell.diagonal().abs() / torch.stack([a, b, c])
+    along_x, along_y, along_z = (
+        torch.rad2deg(torch.arccos(cosines.clamp(max=1))) < angle_tol
+    ).tolist()
+
     # Cubic: a = b = c, alpha = beta = gamma = 90°
     if (
         abs(a - b) < length_tol
@@ -91,7 +98,8 @@ def get_bravais_type(  # noqa: PLR0911
         and abs(beta - 90) < angle_tol
         and abs(gamma - 90) < angle_tol
     ):
-        return BravaisType.CUBIC
+        aligned = along_x and along_y and along_z
+        return BravaisType.CUBIC if aligned else BravaisType.TRICLINIC
 
     # Hexagonal: a = b ≠ c, alpha = beta = 90°, gamma = 120°
     if (
@@ -100,6 +108,8 @@ def get_bravais_type(  # noqa: PLR0911
         and abs(beta - 90) < angle_tol
         and abs(gamma - 120) < angle_tol
     ):
+        if not along_z:
+            return BravaisType.TRICLINIC
         # Trigonal crystals can share this lattice; tell them apart by space group
         try:
             from torch_sim.symmetrize import get_symmetry_datasets
@@ -119,7 +129,7 @@ def get_bravais_type(  # noqa: PLR0911
         and abs(beta - 90) < angle_tol
         and abs(gamma - 90) < angle_tol
     ):
-        return BravaisType.TETRAGONAL
+        return BravaisType.TETRAGONAL if along_z else BravaisType.TRICLINIC
 
     # Orthorhombic: a ≠ b ≠ c, alpha = beta = gamma = 90°
     if (
@@ -129,7 +139,8 @@ def get_bravais_type(  # noqa: PLR0911
         and abs(a - b) > length_tol
         and (abs(b - c) > length_tol or abs(a - c) > length_tol)
     ):
-        return BravaisType.ORTHORHOMBIC
+        aligned = along_x and along_y and along_z
+        return BravaisType.ORTHORHOMBIC if aligned else BravaisType.TRICLINIC
 
     # Monoclinic: a ≠ b ≠ c, alpha = gamma = 90°, beta ≠ 90°
     if (
@@ -137,7 +148,7 @@ def get_bravais_type(  # noqa: PLR0911
         and abs(gamma - 90) < angle_tol
         and abs(beta - 90) > angle_tol
     ):
-        return BravaisType.MONOCLINIC
+        return BravaisType.MONOCLINIC if along_y else BravaisType.TRICLINIC
 
     # Trigonal/Rhombohedral: a = b = c, alpha = beta = gamma ≠ 90°
     if (

@@ -565,7 +565,7 @@ def test_initialize_state_from_state(
     assert torch.equal(state.cell, ar_supercell_sim_state.cell)
 
     as_float32 = ts.initialize_state(
-        [si_double_sim_state, fe_supercell_sim_state], dtype=torch.float32
+        [si_double_sim_state, fe_supercell_sim_state], dtype=torch.float32, device=DEVICE
     )
     assert as_float32.dtype == torch.float32
     assert as_float32.n_systems == 3
@@ -803,6 +803,13 @@ def test_state_set_cell(ti_sim_state: SimState) -> None:
         assert torch.allclose(
             ti_sim_state.positions.cpu(), torch.from_numpy(ase_atoms.positions)
         )
+
+    # slabs as ASE builds them have no third lattice vector
+    slab = ts.io.atoms_to_state(graphene(vacuum=None), DEVICE, DTYPE)
+    slab.positions[:, 2] = 1.0
+    expected = slab.positions * slab.positions.new_tensor([1.1, 1.1, 1.0])
+    slab.set_cell(1.1 * slab.cell, scale_atoms=True)
+    torch.testing.assert_close(slab.positions, expected, rtol=1e-14, atol=1e-14)
 
 
 @pytest.mark.parametrize(
@@ -1300,8 +1307,10 @@ def test_streams_follow_systems(ar_double_sim_state: SimState) -> None:
     before = state._rng_streams.clone()
     _draw(first, first.positions.shape)
     assert torch.equal(state._rng_streams, before)
-    _draw(state, (2,), uniform=True, advance=torch.tensor([True, False]))
-    assert torch.equal(state._rng_streams[:, 1] - before[:, 1], torch.tensor([1, 0]))
+    _draw(state, (2,), uniform=True, advance=torch.tensor([True, False], device=DEVICE))
+    assert torch.equal(
+        state._rng_streams[:, 1] - before[:, 1], torch.tensor([1, 0], device=DEVICE)
+    )
     assert not torch.equal(_draw(state.clone(), shape), noise)
     children = _child_streams(state._rng_streams, 3)
     assert len(torch.unique(children[:, 0])) == 6

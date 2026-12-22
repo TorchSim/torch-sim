@@ -286,7 +286,8 @@ def test_unseeded_runs_follow_the_callers_seed(
 def test_settings_come_from_the_model_process(replicas: list[ProcessModel]) -> None:
     """Runners see the settings of the model the process built."""
     reference = make_lj()
-    for name in ("device", "dtype", "compute_forces", "compute_stress"):
+    names = ("device", "dtype", "compute_forces", "compute_stress", "conserves_momentum")
+    for name in names:
         assert getattr(replicas[0], name) == getattr(reference, name), name
     assert replicas[0].memory_scales_with == reference.memory_scales_with
     assert not replicas[0].requires_fixed_batch
@@ -343,13 +344,14 @@ def test_memory_probe_sends_only_the_extreme_groups(
     assert expected == 12.0  # 12 copies of the cheapest group, which has 8 atoms
     sent: list[SimState] = []
 
-    def run_here(_self: ProcessModel, job: Any, args: tuple) -> Any:
-        sent.append(args[0])
+    def run_here(_self: ProcessModel, job: Any, args: tuple, **_kwargs: Any) -> Any:
+        sent.extend(group for group, _cost in args[0])
         return job(local, *args)
 
     monkeypatch.setattr(ProcessModel, "run_job", run_here)
     assert estimate_max_memory_scaler(state, replicas[0], costs) == expected
-    assert torch.equal(sent[0].positions, state[[1, 4]].positions)
+    for group, idx in zip(sent, [1, 4], strict=True):
+        assert torch.equal(group.positions, state[idx].positions)
 
 
 @pytest.mark.filterwarnings("ignore:.*reached the maximum number of steps")

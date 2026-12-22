@@ -1,6 +1,7 @@
 import contextlib
 import copy
 import math
+import random
 import threading
 import weakref
 from collections import deque
@@ -16,7 +17,7 @@ from ase.build import bulk, graphene
 from ase.neighborlist import neighbor_list
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, SimulatedGpu, assert_same
 from torch_sim.autobatching import (
     _Budget,
     _cuts,
@@ -24,6 +25,7 @@ from torch_sim.autobatching import (
     _FixedBatches,
     _forget_split,
     _InFlightBatches,
+    _margin,
     _n_edges_scalers,
     _pack_bins,
     _split_on_oom,
@@ -197,8 +199,9 @@ def swap(
     initialize: Callable[[ts.SimState, list[int]], ts.SimState] | None = None,
 ) -> tuple[ts.SimState | None, list[ts.SimState]]:
     """Retire converged groups and refill the batch, as optimize does each swap."""
-    remaining, completed = batcher.retire(state, converged)
-    return batcher.refill(state, remaining, initialize=initialize), completed
+    remaining, retired = batcher.retire(state, converged)
+    completed = [] if retired is None else retired.split_groups()
+    return batcher.refill(remaining, initialize=initialize), completed
 
 
 def assert_binned_in_original_order(
@@ -224,16 +227,12 @@ def test_fixed_batches(
     si_sim_state: ts.SimState,
     fe_supercell_sim_state: ts.SimState,
     lj_model: LennardJonesModel,
-    monkeypatch: pytest.MonkeyPatch,
+    simulated_gpu: SimulatedGpu,
     memory_scales_with: MemoryScaling,
     max_memory_scaler: float | None,
 ) -> None:
     """Bins by each state's metric under a given or estimated limit, restoring order."""
-    if max_memory_scaler is None:
-        monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _model: True)
-        monkeypatch.setattr(
-            "torch_sim.autobatching._determine_max_batch_size", lambda *_a, **_k: 50
-        )
+    simulated_gpu.capacity = 260  # one state at a time
     states = [si_sim_state, fe_supercell_sim_state]
     batcher = fixed_batches(
         states, lj_model, max_memory_scaler, metric=memory_scales_with, cutoff=5.0
@@ -244,6 +243,8 @@ def test_fixed_batches(
         for state in states
     ]
     assert_binned_in_original_order(batcher, states)
+    assert len(batcher.batches) == (1 if memory_scales_with == "n_edges" else 2)
+    assert bool(simulated_gpu.tried) == (max_memory_scaler is None)
 
 
 @pytest.mark.parametrize(
@@ -527,83 +528,154 @@ def test_determine_max_batch_size_recognises_oom_variants(
 
 
 @pytest.mark.parametrize(
-    ("max_groups", "expected", "size"), [(10, [9, 1, 2, 3, 5, 8], 5), (4, [1, 2, 3], 3)]
+    ("max_groups", "expected", "size"),
+    [(10, [1, 2, 3, 5, 8], 8), (20, [1, 2, 3, 5, 8], 5), (4, [1, 2, 3], 3)],
 )
-def test_preferred_size_respects_probe_limit_and_oom(
+def test_sweep_ends_below_a_known_failure(
     si_sim_state: ts.SimState,
     lj_model: LennardJonesModel,
-    monkeypatch: pytest.MonkeyPatch,
+    simulated_gpu: SimulatedGpu,
     max_groups: int,
     expected: list[int],
     size: int,
 ) -> None:
-    """A failed balanced probe ends the sweep below it as its failure, which returns
-    the size two steps below, and the atom ceiling holds.
+    """Sizes that cost as much as a failed batch fail untried, which returns the size
+    two steps below, and the atom ceiling holds.
     """
-    attempts = []
-
-    def measure(state: ts.SimState, _model: Any) -> float:
-        attempts.append(state.n_atoms // si_sim_state.n_atoms)
-        if attempts[-1] >= 9:
-            raise torch.cuda.OutOfMemoryError
-        return 0.1
-
-    monkeypatch.setattr(ts.autobatching, "_measure_model_memory_forward", measure)
-    monkeypatch.setattr(ts.autobatching, "_forward_seconds", lambda *_args: 0.5)
     timings: list[tuple[float, float]] = []
     found = _determine_max_batch_size(
         si_sim_state,
         lj_model,
         max_atoms=max_groups * si_sim_state.n_atoms,
-        preferred_size=9,
+        failed_cost=9 * 4,
         timings=timings,
         group_cost=4,
     )
-    assert attempts == expected
+    assert simulated_gpu.tried == [count * si_sim_state.n_atoms for count in expected]
     assert found == size
-    assert timings == [(4 * count, 8 * count) for count in expected if count < 9]
+    assert timings == [(4 * count, 400 * count) for count in expected]
 
 
 @pytest.mark.parametrize(
-    ("n_systems", "n_replicas", "fails_at", "tried", "batches"),
+    ("n_systems", "n_replicas", "capacity", "tried", "batches"),
     [
         # fastest at the capacity of 54, padded to 48.6 copies
-        (400, 1, 100, [445, 1, 2, 3, 5, 8, 13, 21, 34, 54, 86, 138], [48] * 8 + [16]),
-        # 6 fails, 5 fits: two steps below the failure, padded, in rounds of one
-        # batch per replica
-        (10, 2, 6, [6, 1, 2, 3, 5], [1, 2, 2, 1, 2, 2]),
+        (400, 1, 99, [445, 1, 2, 3, 5, 8, 13, 21, 34, 54, 86, 138], [48] * 8 + [16]),
+        # 6 fails on both, 5 fits: two steps below the failure, padded, in rounds of
+        # one batch per replica
+        (10, 2, 5, [6, 6, 1, 2, 3, 5], [1, 2, 2, 1, 2, 2]),
         (10, 1, math.inf, [12], [10]),  # the whole input fits with room to spare
     ],
 )
 def test_probed_plans_use_batches_as_large_as_fit(
     lj_model: LennardJonesModel,
-    monkeypatch: pytest.MonkeyPatch,
+    simulated_gpu: SimulatedGpu,
     n_systems: int,
     n_replicas: int,
-    fails_at: float,
+    capacity: float,
     tried: list[int],
     batches: list[int],
 ) -> None:
     """Plans of equal systems take the fastest probed size up to the padded limit."""
-    attempts: list[int] = []
-
-    def measure(sample: ts.SimState, _model: Any) -> float:
-        attempts.append(sample.n_systems)
-        if attempts[-1] >= fails_at:
-            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
-        return 0.0
-
-    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _model: True)
-    monkeypatch.setattr(ts.autobatching, "_measure_model_memory_forward", measure)
-    # every call takes as long, so larger batches are faster
-    monkeypatch.setattr(ts.autobatching, "_forward_seconds", lambda *_args: 0.01)
+    simulated_gpu.capacity = 4 * capacity
     state = ts.io.atoms_to_state(
         [bulk("Ar", "fcc", a=5.26, cubic=True)] * n_systems, DEVICE, DTYPE
     )
     replicas = [lj_model] + [copy.deepcopy(lj_model) for _ in range(n_replicas - 1)]
     plan, _ = ts.Batching(metric="n_atoms")._plan(state, replicas)
-    assert attempts == tried
+    assert simulated_gpu.tried == [4 * n_copies for n_copies in tried]
     assert [len(batch) for batch in plan.batches] == batches
+
+
+@pytest.mark.parametrize(
+    ("n_replicas", "capacity", "tried", "batches"),
+    [
+        # 24 atoms fit, tried with a margin of one more small system
+        (1, 28, [28], [[0, 1, 2, 3]]),
+        (2, 24, [24, 24], [[0, 3], [1, 2]]),
+        # the 16-atom system alone fits, and the others with each other
+        (1, 20, [32, 16, 4, 8, 12, 20], [[0], [1, 2, 3]]),
+    ],
+)
+def test_probe_tries_the_batch_about_to_run(
+    lj_model: LennardJonesModel,
+    simulated_gpu: SimulatedGpu,
+    n_replicas: int,
+    capacity: int,
+    tried: list[int],
+    batches: list[list[int]],
+) -> None:
+    """Unequal systems that fit in one batch per replica run in one, without a sweep
+    for the limit, whose result later inputs share."""
+    sizes = [3, 1, 1, 1] if n_replicas == 1 else [2, 2, 1, 2]
+    if capacity == 20:
+        sizes = [4, 1, 1, 1]
+    state = ar_supercells(sizes)
+    simulated_gpu.capacity = capacity
+    models = [lj_model] + [copy.deepcopy(lj_model) for _ in range(n_replicas - 1)]
+    policy = ts.Batching(metric="n_atoms")
+    plan, _ = policy._plan(state, models)
+    assert simulated_gpu.tried == tried
+    assert sorted(map(sorted, plan.batches)) == batches
+    policy._plan(state[:3], models)  # no larger than what is known to fit
+    assert simulated_gpu.tried == tried
+
+
+def test_probes_hold_for_inputs_that_are_no_sparser(
+    lj_model: LennardJonesModel, simulated_gpu: SimulatedGpu
+) -> None:
+    """Atoms take memory that the density metric doesn't count, so neither a batch that
+    ran nor a sweep says how many atoms of a sparser input fit."""
+    simulated_gpu.capacity = 40
+    policy = ts.Batching(metric="n_atoms_x_density")
+    n_probes = []
+    for scale, n_systems in ((1, 8), (2, 20), (3, 30), (1, 8), (2.02, 20)):
+        state = ar_supercells([1] * n_systems)
+        state.set_cell(state.cell * scale, scale_atoms=True)
+        batches = policy.plan(state, lj_model).batches
+        assert max(map(len, batches)) * 4 <= simulated_gpu.capacity
+        # one that ran whole does again, also after another one didn't
+        assert (len(batches) == 1) == (n_systems == 8)
+        n_probes.append(len(simulated_gpu.tried))
+        simulated_gpu.tried.clear()
+    assert n_probes[0] == 1
+    assert min(n_probes[1:3]) > 1
+    assert n_probes[3:] == [0, 0]
+
+
+@pytest.mark.parametrize(
+    ("costs", "room", "expected"),
+    [
+        ([4.0] * 14, 56 / 0.9 - 56, [0, 13]),  # rounds up, to 16 of 14 / 0.9 = 15.6
+        ([4.0] * 9, 36 / 0.9 - 36, [0]),  # 9 / 0.9 = 10, however it rounds
+        ([1.0, 5.0, 2.0, 100.0], 7.5, [1, 2, 0]),
+        # a dilute gas can't fill the margin with millions of copies
+        ([1000.0, 1e-6], 111.0, [1]),
+    ],
+)
+def test_probe_margin(costs: list[float], room: float, expected: list[int]) -> None:
+    """The margin of a probed batch holds different groups of the batch."""
+    assert _margin(range(len(costs)), costs, room) == expected
+
+
+def test_packing_leaves_no_replica_idle() -> None:
+    """Each replica gets a batch if there are enough groups, and none is over the
+    limit, for random costs, limits and zero-cost groups."""
+    generator = random.Random(0)  # noqa: S311
+    for _ in range(3000):
+        n_groups, n_workers = generator.randint(1, 14), generator.randint(1, 6)
+        costs = [
+            generator.choice([0.0, 1.0, generator.random(), 3 * generator.random()])
+            for _ in range(n_groups)
+        ]
+        limit = max(*costs, 0.1) * generator.choice([1, 1.3, 2, 10])
+        target = generator.choice([None, limit * generator.random()])
+        bins = _Budget(costs, limit, target, "n_atoms", n_workers).pack()
+        assert len(bins) >= min(n_groups, n_workers)
+        assert sorted(idx for batch in bins for idx in batch) == list(range(n_groups))
+        assert all(
+            sum(costs[idx] for idx in batch) <= limit * (1 + 1e-12) for batch in bins
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
@@ -876,7 +948,6 @@ def test_fixed_batches_restore_original_order_with_multi_system_groups(
 @pytest.fixture
 def probed_n_atoms(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Record the number of atoms of each system whose batch size is probed."""
-    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _model: True)
     probed: list[int] = []
 
     def recording_probe(state: ts.SimState, *_args: Any, **_kwargs: Any) -> int:
@@ -912,8 +983,11 @@ def test_batching_pads_the_probed_limit(
     fe_supercell_sim_state: ts.SimState,
     lj_model: LennardJonesModel,
     probed_n_atoms: list[int],
+    simulated_gpu: SimulatedGpu,
 ) -> None:
-    """The smallest and the largest group are probed and the limit is padded."""
+    """If the input doesn't fit, the smallest and the largest group are probed and the
+    limit is padded."""
+    simulated_gpu.capacity = 256
     state = ts.concatenate_states([si_sim_state, fe_supercell_sim_state])
     policy = ts.Batching(metric="n_atoms", padding=0.8)
 
@@ -924,17 +998,17 @@ def test_batching_pads_the_probed_limit(
     assert budget.limit == pytest.approx(0.8 * 200 * 8)
 
 
-@pytest.mark.parametrize(("identical", "expected"), [(True, [32]), (False, [32, 256])])
+@pytest.mark.parametrize(("identical", "expected"), [(True, [96]), (False, [320])])
 def test_optimize_reuses_the_memory_estimate_of_the_init(
     ar_supercell_sim_state: ts.SimState,
     fe_supercell_sim_state: ts.SimState,
     lj_model: LennardJonesModel,
-    probed_n_atoms: list[int],
+    simulated_gpu: SimulatedGpu,
     *,
     identical: bool,
     expected: list[int],
 ) -> None:
-    """The in-flight autobatcher takes the limit estimated for the init."""
+    """optimize probes once, for the init and the steps."""
     second = ar_supercell_sim_state if identical else fe_supercell_sim_state
     state = ts.initialize_state(
         [ar_supercell_sim_state, second], lj_model.device, lj_model.dtype
@@ -948,23 +1022,18 @@ def test_optimize_reuses_the_memory_estimate_of_the_init(
         batching=ts.Batching(),
     )
 
-    assert probed_n_atoms == expected
+    assert simulated_gpu.tried == expected
 
 
 def test_optimize_estimates_the_init_with_the_settings_of_the_autobatcher(
     ar_supercell_sim_state: ts.SimState,
     lj_model: LennardJonesModel,
     monkeypatch: pytest.MonkeyPatch,
+    simulated_gpu: SimulatedGpu,
 ) -> None:
     """The limit estimated for the init uses the autobatcher's cutoff and growth."""
-    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _model: True)
-    scale_factors: list[float] = []
-
-    def recording_probe(*_args: Any, scale_factor: float, **_kwargs: Any) -> int:
-        scale_factors.append(scale_factor)
-        return 200
-
-    monkeypatch.setattr(ts.autobatching, "_determine_max_batch_size", recording_probe)
+    n_atoms = ar_supercell_sim_state.n_atoms
+    simulated_gpu.capacity = 9 * n_atoms
     # First neighbors only (3.7 A), where the default of 6.0 also counts the second
     cutoff = 4.0
     policy = ts.Batching(metric="n_edges", cutoff=cutoff, scale_factor=2.0, padding=1)
@@ -979,7 +1048,7 @@ def test_optimize_estimates_the_init_with_the_settings_of_the_autobatcher(
     monkeypatch.setattr(ts.Batching, "_budget", capture)
 
     ts.optimize(
-        system=ar_supercell_sim_state,
+        system=[ar_supercell_sim_state] * 20,
         model=lj_model,
         optimizer=ts.Optimizer.fire,
         max_steps=5,
@@ -987,8 +1056,11 @@ def test_optimize_estimates_the_init_with_the_settings_of_the_autobatcher(
     )
 
     metrics = calculate_memory_scalers(ar_supercell_sim_state, "n_edges", cutoff)
-    assert measured == [pytest.approx(200 * metrics[0])]
-    assert scale_factors == [2.0]
+    # all 20 fail, then copies double up to 16, which is two steps above the limit
+    assert simulated_gpu.tried == [
+        n_copies * n_atoms for n_copies in (20, 1, 2, 4, 8, 16)
+    ]
+    assert measured == [pytest.approx(4 * metrics[0])]
 
 
 @pytest.fixture
@@ -1042,18 +1114,24 @@ def test_estimate_max_memory_scaler_keeps_the_metrics_in_float64(
     assert max_metric == metric
 
 
-@pytest.mark.usefixtures("one_system_fits")
 def test_batching_does_not_pad_below_a_group(
     si_sim_state: ts.SimState,
     lj_model: LennardJonesModel,
-    monkeypatch: pytest.MonkeyPatch,
+    simulated_gpu: SimulatedGpu,
 ) -> None:
     """Only one copy fits: the padding must not bring the limit below a group."""
-    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _model: True)
+    simulated_gpu.capacity = si_sim_state.n_atoms
     state = ts.concatenate_states([si_sim_state, si_sim_state])
     policy = ts.Batching(metric="n_atoms", padding=0.9)
 
     assert policy._budget(state, [lj_model]).limit == si_sim_state.n_atoms
+    n_tried = len(simulated_gpu.tried)
+    # nothing to find out if no batch can be smaller
+    plan = ts.Batching().plan(si_sim_state, lj_model)
+    assert len(simulated_gpu.tried) == n_tried
+    # the plan can be used again after the system has shrunk a little
+    si_sim_state.set_cell(si_sim_state.cell * 0.98, scale_atoms=True)
+    assert len(list(plan.split(si_sim_state))) == 1
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
@@ -1203,7 +1281,10 @@ def test_uniform_packing_preserves_order(weight: float, cap: float) -> None:
 
 @pytest.mark.parametrize("dimers", [0, 2])
 def test_edge_probe_bounds_isolated_atoms(
-    lj_model: LennardJonesModel, monkeypatch: pytest.MonkeyPatch, dimers: int
+    lj_model: LennardJonesModel,
+    monkeypatch: pytest.MonkeyPatch,
+    simulated_gpu: SimulatedGpu,
+    dimers: int,
 ) -> None:
     """An edge budget still accounts for the atoms that have no neighbors."""
     single = Atoms("Ar", cell=[10] * 3)
@@ -1215,7 +1296,7 @@ def test_edge_probe_bounds_isolated_atoms(
         probes.append(sample.n_atoms)
         return 4 // sample.n_atoms
 
-    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _: True)
+    simulated_gpu.capacity = 4
     monkeypatch.setattr(ts.autobatching, "_determine_max_batch_size", capacity)
     plan = ts.Batching(metric="n_edges", cutoff=2, padding=1).plan(state, lj_model)
     assert probes == ([1, 2] if dimers else [1])
@@ -1223,22 +1304,19 @@ def test_edge_probe_bounds_isolated_atoms(
 
 
 def test_manual_plan_probe_uses_requested_width(
-    lj_model: LennardJonesModel, monkeypatch: pytest.MonkeyPatch
+    lj_model: LennardJonesModel, simulated_gpu: SimulatedGpu
 ) -> None:
     """Manual partitions probe their largest requested batch with padding."""
-    probes = []
-
-    def measure(sample: ts.SimState, _model: Any) -> float:
-        probes.append(sample.n_atoms)
-        return 0.1
-
-    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _: True)
-    monkeypatch.setattr(ts.autobatching, "_measure_model_memory_forward", measure)
     state = ar_supercells([1] * 16)
     batches = [list(range(14)), [14, 15]]
     plan = ts.Batching(metric="n_atoms").plan(state, lj_model, batches=batches)
-    assert probes == [64]
+    assert simulated_gpu.tried == [64]
     assert list(map(len, plan.batches)) == [14, 2]
+    # a mistake is reported before anything runs
+    for wrong in ([[0, 16]], [[0], [0]], [[0], []], [[0]]):
+        with pytest.raises(ValueError, match=r"in plan|Plan must include"):
+            ts.Batching(metric="n_atoms").plan(state, lj_model, batches=wrong)
+    assert simulated_gpu.tried == [64]
 
 
 def test_batch_cost_inputs(lj_model: LennardJonesModel) -> None:
@@ -1302,7 +1380,7 @@ def test_unseeded_batches_draw_from_the_global_generator(
         )
         assert final._rng_streams is None
         momenta.append(final.momenta)
-    assert torch.equal(momenta[0], momenta[1])
+    assert_same(momenta[0], momenta[1])
     assert not torch.equal(momenta[0], momenta[2])
     # equal systems in different batches don't repeat each other's noise
     first, second = momenta[0].view(2, -1)

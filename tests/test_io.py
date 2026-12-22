@@ -240,6 +240,14 @@ def test_extras_map_export_roundtrip(backend: str) -> None:
     del get_extras(systems[1])[0]["charge"]
     partial = to_state(systems, DEVICE, DTYPE, system_extras_map=sys_map)
     assert partial.system_extras == {}
+    # editing an exported system leaves the state alone
+    before = {key: val.clone() for key, val in state.system_extras.items()}
+    for extras in get_extras(exported[0]):
+        for value in extras.values():
+            if isinstance(value, np.ndarray):
+                value.fill(-1)
+    for key, val in state.system_extras.items():
+        assert torch.equal(val, before[key])
 
 
 @pytest.mark.parametrize(
@@ -414,7 +422,7 @@ def test_export_warns_about_constraints_it_leaves_out() -> None:
     """One warning names the constraints left out, the others are still exported."""
     state = ts.io.atoms_to_state([argon(1), argon(1)], DEVICE, DTYPE)
     state.constraints = [
-        FixSymmetry.from_state(state),
+        FixSymmetry.from_state(state[0]),
         type("CustomFixAtoms", (FixAtoms,), {})(atom_idx=[5]),
         FixCom([0]),
     ]

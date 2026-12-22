@@ -16,23 +16,30 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
 
 import torch
-from torch.utils._pytree import tree_map  # noqa: PLC2701
 
 from torch_sim.autobatching import (
     _FixedBatches,
     _InFlightBatches,
+    _release_cache,
     _RemoteBatches,
     _split_on_oom,
     _SplitOnOOM,
 )
 from torch_sim.models.interface import ModelInterface
-from torch_sim.models.process import ProcessModel, _modes, _Stopped, ask, check_stop
+from torch_sim.models.process import (
+    ProcessModel,
+    _modes,
+    _Stopped,
+    ask,
+    check_stop,
+    to_device,
+)
 from torch_sim.recording._writer import _Recorder
 from torch_sim.state import SimState
 from torch_sim.typing import ModelLike
 
 
-def _normalized_device(device: torch.device | str) -> torch.device:
+def normalized_device(device: torch.device | str) -> torch.device:
     """The device, with an unindexed accelerator resolved to its tensors' index.
 
     That is the current GPU for ``cuda`` and 0 for others such as ``mps``.
@@ -61,7 +68,7 @@ def as_replicas(model: ModelLike) -> list[ModelInterface]:
     for attr in ("dtype", "compute_forces", "compute_stress", "memory_scales_with"):
         if len({getattr(replica, attr) for replica in models}) > 1:
             raise ValueError(f"Model replicas must share their {attr}")
-    devices = [_normalized_device(replica.device) for replica in models]
+    devices = [normalized_device(replica.device) for replica in models]
     accelerators = [device for device in devices if device.type != "cpu"]
     if len(set(accelerators)) < len(accelerators):
         raise ValueError(
@@ -71,15 +78,17 @@ def as_replicas(model: ModelLike) -> list[ModelInterface]:
     return models
 
 
-def on_host[T: SimState](state: T, models: Sequence[ModelInterface]) -> T:
-    """Where batches and settings are sliced from.
+def home_device(
+    models: Sequence[ModelInterface], *, batching: object = True
+) -> torch.device:
+    """Where a run keeps the systems it isn't computing on.
 
-    That is a CPU copy of ``state`` for replicas in processes of their own, which move
-    them to their devices, else ``state`` itself.
+    That is the CPU for a run in batches, so that a GPU only holds its active batch,
+    and for models in processes of their own, which exchange systems through the CPU.
     """
-    if isinstance(models[0], ProcessModel):
-        return state.to(torch.device("cpu"))
-    return state
+    if batching or isinstance(models[0], ProcessModel):
+        return torch.device("cpu")
+    return normalized_device(models[0].device)
 
 
 def seeded[T: SimState](state: T, models: Sequence[ModelInterface]) -> T:
@@ -94,16 +103,6 @@ def seeded[T: SimState](state: T, models: Sequence[ModelInterface]) -> T:
     state = copy.copy(state)
     state.seed()
     return state
-
-
-def to_device(value: Any, device: torch.device) -> Any:
-    """Move the states and tensors in dicts, lists and tuples to ``device``."""
-
-    def move(leaf: Any) -> Any:
-        movable = isinstance(leaf, SimState | torch.Tensor) and leaf.device != device
-        return leaf.to(device) if movable else leaf
-
-    return tree_map(move, value)
 
 
 def _run_jobs(
@@ -188,6 +187,7 @@ def _in_process(
     ):
         warnings.simplefilter("always")
         value = job(split, record, *args)
+    _release_cache(model)  # the caller joins the results on the first replica's device
     samples = {} if record is None else record.samples
     n_failed = split.n_failed if isinstance(split, _SplitOnOOM) else 0
     warned = [(warning.category, str(warning.message)) for warning in caught]
@@ -201,14 +201,17 @@ def _serve_batches[R](
 ) -> None:
     """Run the batches the caller hands out, in a replica's process.
 
-    Each result goes back with the request for the next batch.
+    Each result goes back with the request for the next batch, and waits for that on the
+    CPU.
     """
-    device = _normalized_device(model.device)
+    device = normalized_device(model.device)
     done = None
     while (batch := ask("next", done)) is not None:
         check_stop()  # a batch may hold no step to stop at
         index, state, indices = batch
-        done = index, indices, run_batch(model, state.to(device), indices, record)
+        result = run_batch(model, to_device(state, device), indices, record)
+        done = index, indices, to_device(result, torch.device("cpu"))
+        del result  # or the device holds it during the next batch
 
 
 def map_batches[R](
@@ -219,18 +222,20 @@ def map_batches[R](
     *,
     progress: Callable[[int], None] | None = None,
 ) -> list[R]:
-    """Run each batch once, returning results in batch order on the first device.
+    """Run each batch once, returning results in batch order where the batches come from.
 
     ``progress`` counts the systems of each finished batch.
     """
     if not isinstance(models[0], ProcessModel):
         results = []
+        device = normalized_device(models[0].device)
         for state, indices in batcher:
-            results.append(run_batch(models[0], state, indices, record))
+            result = run_batch(models[0], to_device(state, device), indices, record)
+            results.append(to_device(result, state.device))
+            del result  # or the device holds it during the next batch
             if progress:
                 progress(len(indices))
         return results
-    primary = _normalized_device(models[0].device)
     pending = enumerate(batcher)  # slices each batch as it is handed out
     lock = threading.Lock()
     stored: dict[int, R] = {}
@@ -239,8 +244,7 @@ def map_batches[R](
         done: tuple[int, list[int], R] | None,
     ) -> tuple[int, SimState, list[int]] | None:
         if done is not None:
-            index, indices, result = done
-            stored[index] = to_device(result, primary)
+            index, indices, stored[index] = done
             if progress:
                 progress(len(indices))
         with lock:
@@ -263,8 +267,6 @@ def _serve_in_flight[T: SimState](
 
     Groups join it from the caller's pending ones.
     """
-    batches._device = device = _normalized_device(model.device)  # noqa: SLF001
-    batches._first_batch = batches._first_batch.to(device)  # noqa: SLF001
     states, n_unconverged = run(batches, model, record, progress=progress)
     return states, int(n_unconverged), batches.retired_idx
 
@@ -279,7 +281,8 @@ def run_in_flight[T: SimState](
     """Optimize on each replica, which takes pending groups as its own retire.
 
     Returns:
-        The retired groups in the input order and the number that didn't converge.
+        The retired groups on the CPU, in the input order, and the number that didn't
+        converge.
     """
     if not isinstance(models[0], ProcessModel):
         states, n_unconverged = run(batches, models[0], record, progress=progress)
@@ -295,6 +298,5 @@ def run_in_flight[T: SimState](
     results = _run_jobs(models[: len(batchers)], _serve_in_flight, args, answers, record)
     batches.retired_idx = [idx for _, _, retired in results for idx in retired]
     states = [state for retired, _, _ in results for state in retired]
-    states = to_device(states, _normalized_device(models[0].device))
     n_unconverged = sum(count for _, count, _ in results)
     return batches.restore_original_order(states), n_unconverged

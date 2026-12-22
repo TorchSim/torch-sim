@@ -19,12 +19,12 @@ from torch_sim.integrators.md import (
     _kinetic_energy,
     _per_atom,
     _update_from_model,
-    momentum_conserving_dof,
     momentum_step,
     nose_hoover_chain_half_step,
     nose_hoover_chain_init,
     nose_hoover_chain_update_masses,
     position_step,
+    thermostat_dof,
     velocity_verlet_step,
 )
 from torch_sim.math import _sum_per_system
@@ -228,7 +228,10 @@ def nvt_nose_hoover_init(
 
     # 3N - 3 DOF without constraints, matching LAMMPS compute_temp
     chain = nose_hoover_chain_init(
-        momentum_conserving_dof(state), kT_tensor, tau_tensor, chain_length
+        thermostat_dof(state, external_forces=not model.conserves_momentum),
+        kT_tensor,
+        tau_tensor,
+        chain_length,
     )
     if isinstance(state, NVTNoseHooverState):
         chain = _continue_chain(chain, state.chain)
@@ -391,7 +394,10 @@ def _vrescale_update[T: MDState](
     )
 
     c1 = torch.exp(-dt / tau)
-    c2 = (1 - c1) * KE_new / KE_old / dof
+    # no factor can heat a system at rest: wait until the forces have moved it
+    at_rest = KE_old == 0
+    c2 = (1 - c1) * KE_new / KE_old.masked_fill(at_rest, 1) / dof
+    c2 = c2.masked_fill(at_rest, 0)
     scale = c1 + (c2 * (torch.square(r1) + r2)) + (2 * r1 * torch.sqrt(c1 * c2))
     state.momenta = state.momenta * torch.sqrt(scale)[state.system_idx].unsqueeze(-1)
     return state

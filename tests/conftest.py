@@ -1,8 +1,10 @@
 import contextlib
 import inspect
+import math
 import os
 import warnings
 from collections.abc import Callable, Generator
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
@@ -44,6 +46,33 @@ OPTIMIZERS: dict[str, tuple[Callable, dict[str, Any], Callable]] = {
 }
 
 
+@dataclass
+class SimulatedGpu:
+    """A GPU whose memory fits ``capacity`` atoms, for probing models on the CPU."""
+
+    capacity: float = math.inf
+    tried: list[int] = field(default_factory=list)  # atoms of each probed batch
+
+
+@pytest.fixture
+def simulated_gpu(monkeypatch: pytest.MonkeyPatch) -> SimulatedGpu:
+    """Probe the memory of CPU models as if each was on a GPU of its own."""
+    gpu = SimulatedGpu()
+
+    def measure(sample: ts.SimState, _model: ModelInterface) -> float:
+        gpu.tried.append(sample.n_atoms)
+        if sample.n_atoms > gpu.capacity:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        return 0.0
+
+    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _model: True)
+    monkeypatch.setattr(ts.autobatching, "_measure_model_memory_forward", measure)
+    # every call takes as long, so larger batches are faster
+    monkeypatch.setattr(ts.autobatching, "_forward_seconds", lambda *_args: 0.01)
+    monkeypatch.setattr(ts.autobatching, "_free_memory", lambda _model: 1)
+    return gpu
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--validation-plots",
@@ -59,8 +88,29 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
-DEVICE = torch.device("cpu")
+# e.g. TORCH_SIM_TEST_DEVICE=cuda:0 runs the tests on a GPU
+DEVICE = torch.device(os.getenv("TORCH_SIM_TEST_DEVICE", "cpu"))
 DTYPE = torch.float64
+GPU_ROUND_OFF = 256  # allowed by assert_same, in units of the dtype's machine epsilon
+
+
+def assert_same(
+    actual: Any, expected: Any, name: str | None = None, *, atol: float = 0
+) -> None:
+    """Assert that two computations gave the same tensor or array, NaNs included.
+
+    Exact on the CPU. On a GPU, the neighbor list returns the same pairs in another
+    order on each call, so sums over pairs differ by round-off, also between two
+    identical calls. ``atol`` is allowed on every device.
+    """
+    actual, expected = torch.as_tensor(actual), torch.as_tensor(expected)
+    tol = 0.0
+    if DEVICE.type != "cpu" and actual.is_floating_point():
+        tol = GPU_ROUND_OFF * torch.finfo(actual.dtype).eps
+    msg = None if name is None else lambda default: f"{name}: {default}"
+    torch.testing.assert_close(
+        actual, expected, rtol=tol, atol=max(tol, atol), equal_nan=True, msg=msg
+    )
 
 
 class IdealGas(ModelInterface):

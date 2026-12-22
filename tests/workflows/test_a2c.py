@@ -6,7 +6,7 @@ import torch
 from pymatgen.core import Composition
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, assert_same
 from torch_sim.models.soft_sphere import SoftSphereModel
 from torch_sim.optimizers import CellFireState
 from torch_sim.workflows import a2c
@@ -170,6 +170,8 @@ FRAC_POSITIONS = [[0.1] * 3, [0.2] * 3, [0.4] * 3, [0.6] * 3, [0.8] * 3]
         ({"d_frac": 0.5, "n_min": 1, "n_max": 5}, 15),
         ({"d_frac": 0.5, "n_min": 3, "n_max": 5}, 8),
         ({"d_frac": 0.1, "n_min": 5, "n_max": 10}, 216),
+        # took over a minute as a loop over 64 million pairs of corners
+        ({"d_frac": 0.05, "n_min": 5, "n_max": 10}, 15**3),
         # higher max_coeff admits more compositions
         ({"d_frac": 0.5, "n_min": 1, "n_max": 5, "max_coeff": 1}, 7),
         ({"d_frac": 0.5, "n_min": 1, "n_max": 5, "max_coeff": 2}, 14),
@@ -189,6 +191,19 @@ def test_get_subcells_to_crystallize(
     )
 
     assert len(candidates) == n_candidates
+    # atoms, lower and upper corner of every subcell, ordered by its corners
+    corners = []
+    for ids, lower, upper in candidates:
+        assert (lower < upper).all()
+        inside = [
+            all(low <= x <= high for low, x, high in zip(lower, atom, upper, strict=True))
+            for atom in torch.tensor(FRAC_POSITIONS, dtype=dtype, device=DEVICE)
+        ]
+        assert ids.tolist() == [idx for idx, is_in in enumerate(inside) if is_in]
+        assert kwargs["n_min"] <= len(ids) <= kwargs["n_max"]
+        corners.append(lower.tolist() + upper.tolist())
+    assert corners == sorted(corners)
+    assert len({tuple(corner) for corner in corners}) == n_candidates
 
 
 @pytest.mark.parametrize(
@@ -249,7 +264,7 @@ def test_relaxed_structure(relax_fn: Callable, max_iter: int) -> None:
     # the log starts at the initial energy and ends one step before the final one
     assert logger["energy"].shape == (max_iter, 2)
     torch.testing.assert_close(logger["energy"][0], initial["energy"])
-    assert final_energy == final["energy"].tolist()
+    assert_same(torch.tensor(final_energy, dtype=DTYPE), final["energy"].cpu())
     assert all(energy < initial["energy"][0].item() for energy in final_energy)
     assert final_pressure == pytest.approx(
         (-final["stress"].diagonal(dim1=1, dim2=2).mean(dim=1)).tolist(), rel=1e-12

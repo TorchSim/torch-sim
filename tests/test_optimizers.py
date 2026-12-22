@@ -11,10 +11,11 @@ from ase.build import bulk
 from ase.cluster import Icosahedron
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE, OPTIMIZERS, make_left_handed
+from tests.conftest import DEVICE, DTYPE, OPTIMIZERS, assert_same, make_left_handed
 from torch_sim.constraints import FixSymmetry
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.models.morse import MorseModel
 from torch_sim.optimizers import BFGSState, FireFlavor, FireState, LBFGSState, OptimState
 from torch_sim.optimizers.cell_filters import (
     CellLBFGSState,
@@ -36,10 +37,21 @@ def _relax[T: OptimState](
     raise AssertionError(f"optimization did not converge in {max_steps=}")
 
 
+def _assert_same_state(actual: SimState, expected: SimState) -> None:
+    """Assert that all tensors of two states are the same."""
+    actual_tensors, expected_tensors = (
+        {key: val for key, val in vars(state).items() if isinstance(val, torch.Tensor)}
+        for state in (actual, expected)
+    )
+    assert actual_tensors.keys() == expected_tensors.keys()
+    for name, value in actual_tensors.items():
+        assert_same(value, expected_tensors[name], name)
+
+
 def _perturbed(state: SimState, seed: int = 43) -> SimState:
     """Copy of state with positions displaced by seeded 0.1 A Gaussian noise."""
-    generator = torch.Generator(device=state.device).manual_seed(seed)
-    noise = torch.randn(state.positions.shape, device=state.device, generator=generator)
+    generator = torch.Generator().manual_seed(seed)  # the same noise on every device
+    noise = torch.randn(state.positions.shape, generator=generator).to(state.device)
     perturbed = state.clone()
     perturbed.positions = perturbed.positions + 0.1 * noise
     return perturbed
@@ -312,6 +324,35 @@ def test_lbfgs_skips_negative_curvature_pairs(lj_model: ModelInterface) -> None:
     )
 
 
+def test_lbfgs_keeps_curvature_near_the_minimum() -> None:
+    """L-BFGS relaxes a stiff crystal to tight tolerances.
+
+    The curvature <y, s> vanishes at the minimum, so an absolute cutoff would drop good
+    pairs there: this took over 400 steps instead of 60, with rising forces between.
+    """
+    atoms = bulk("Cu", "fcc", a=3.61, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.03, seed=1)
+    model = MorseModel(
+        sigma=2.55,
+        epsilon=3.429,
+        alpha=1.8,
+        cutoff=6.0,
+        dtype=DTYPE,
+        compute_stress=True,
+        device=DEVICE,
+    )
+    is_converged = ts.generate_force_convergence_fn(1e-8, include_cell_forces=True)
+    relaxed = ts.optimize(
+        atoms,
+        model,
+        optimizer=ts.Optimizer.lbfgs,
+        cell_filter=ts.CellFilter.frechet,
+        convergence_fn=is_converged,
+        max_steps=120,
+    )
+    assert is_converged(relaxed).all()
+
+
 @pytest.mark.parametrize(
     ("init_fn", "step_fn"),
     [
@@ -412,7 +453,7 @@ def test_unit_cell_multi_batch(
     for atoms in (slice(None, n_ar_atoms), slice(n_ar_atoms, None)):
         assert not torch.allclose(state.positions[atoms], multi_state.positions[atoms])
     # identical systems end at the same energy, up to BFGS's batched eigh round-off
-    torch.testing.assert_close(state.energy[0], state.energy[1], rtol=0, atol=energy_atol)
+    assert_same(state.energy[0], state.energy[1], atol=energy_atol)
 
 
 @pytest.mark.parametrize("cell_filter", list(ts.CellFilter))
@@ -625,13 +666,11 @@ def test_fire_nan_velocities_dont_affect_other_systems(
     # System 0 must be identical regardless of system 1's NaN velocities
     sys0 = state_clean.system_idx == 0
     for attr in ("positions", "velocities"):
-        assert torch.equal(
-            getattr(state_mixed, attr)[sys0], getattr(state_clean, attr)[sys0]
-        ), attr
+        assert_same(
+            getattr(state_mixed, attr)[sys0], getattr(state_clean, attr)[sys0], attr
+        )
     for attr in ("dt", "alpha", "n_pos", "cell"):
-        assert torch.equal(
-            getattr(state_mixed, attr)[0], getattr(state_clean, attr)[0]
-        ), attr
+        assert_same(getattr(state_mixed, attr)[0], getattr(state_clean, attr)[0], attr)
 
     # System 1 now takes a first step, which leaves dt, alpha and n_pos unchanged
     if fire_flavor == "ase_fire":
@@ -858,16 +897,9 @@ def test_batch_mixes_cell_filter_settings(
         systems[1].clone(), lj_model, **init_kwargs, **batched[1].cell_filter_kwargs()
     )
 
-    def tensors(state: SimState) -> dict[str, torch.Tensor]:
-        return {
-            key: val for key, val in vars(state).items() if isinstance(val, torch.Tensor)
-        }
-
     # NaN marks unset FIRE velocities and dynamic L-BFGS alpha.
     for actual, expected in ((reinitialized, explicit), (second, singles[1])):
-        torch.testing.assert_close(
-            tensors(actual), tensors(expected), rtol=0, atol=0, equal_nan=True
-        )
+        _assert_same_state(actual, expected)
     batched.cell_factor.requires_grad_()
     ts.state.detach_state_graph(batched)
     assert not batched.cell_factor.requires_grad
@@ -971,8 +1003,8 @@ def test_fire_settings_take_one_value_per_group(
 
     flat, column = relax(values), relax(values.view(2, 1))
     assert column.dt.shape == column.alpha.shape == column.n_pos.shape == (2,)
-    assert torch.equal(column.positions, flat.positions)
-    assert torch.equal(column.dt, flat.dt)
+    assert_same(column.positions, flat.positions)
+    assert_same(column.dt, flat.dt)
     with pytest.raises(
         ValueError, match=rf"{param} must have 2 values.*got shape \(3,\)"
     ):
@@ -1193,7 +1225,7 @@ def test_lbfgs_dynamic_h0_is_a_nan_alpha_not_a_small_alpha(
             assert dynamic_step < 0.19
             assert soft_step == pytest.approx(0.2, rel=1e-12)
     positions = torch.cat([single.positions for single in singles])
-    torch.testing.assert_close(batched.positions, positions, rtol=0, atol=0)
+    assert_same(batched.positions, positions)
 
 
 def test_lbfgs_history_gets_resynced_cell_displacement(lj_model: ModelInterface) -> None:
@@ -1278,7 +1310,12 @@ def test_fixed_cells_in_a_mixed_batch(optimizer: str, dtype: torch.dtype) -> Non
     """Fixed skew and absent cells stay fixed alongside a relaxing crystal, exactly,
     also in float32, where the fixed cells drifted by up to 1e-5 A when recomputed."""
     lj_model = LennardJonesModel(
-        sigma=3.405, epsilon=0.0104, cutoff=2.5 * 3.405, dtype=dtype, compute_stress=True
+        sigma=3.405,
+        epsilon=0.0104,
+        cutoff=2.5 * 3.405,
+        dtype=dtype,
+        compute_stress=True,
+        device=DEVICE,
     )
     crystal = bulk("Ar", "fcc", a=5.0, cubic=True)
     molecule = Atoms("Ar2", positions=[[0, 0, 0], [3.6, 0, 0]])
@@ -1357,7 +1394,7 @@ def test_lbfgs_alpha_mixes_dynamic_and_fixed_h0_through_init(
     positions = torch.cat([single.positions for single in singles])
     # the two kinds take different steps, so the mix isn't trivially one of them
     assert (singles[0].positions - singles[1].positions).abs().max() > 1e-3
-    torch.testing.assert_close(mixed.positions, positions, rtol=0, atol=0)
+    assert_same(mixed.positions, positions)
     gradient = torch.autograd.grad(mixed.positions.sum(), alpha)[0]
     assert gradient[0] == 0
     assert gradient[1].isfinite()

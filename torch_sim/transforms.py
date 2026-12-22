@@ -257,15 +257,14 @@ def minimum_image_displacement(
     if cell is None or not pbc.any():
         return dr
 
-    dr_frac = torch.einsum("ij,...j->...i", torch.linalg.inv(cell), dr)
-    dr_frac -= torch.where(pbc, torch.round(dr_frac), torch.zeros_like(dr_frac))
-    dr = torch.einsum("ij,...j->...i", cell, dr_frac)
+    basis, dual, shifts = _periodic_geometry(cell[None], pbc[None])
+    dr = dr - (dr @ dual[0].mT).round() @ basis[0].mT
+    if shifts is None:  # rounding is exact for orthogonal cells
+        return dr
 
-    # Rounding is only exact for orthogonal cells, so also try the neighboring images
-    offsets = torch.tensor([-1, 0, 1], device=dr.device, dtype=dr.dtype)
-    shifts = torch.cartesian_prod(offsets, offsets, offsets) * pbc
+    # Try the neighboring images one by one, as dr may hold all pairs of atoms
     mic_dr, min_dist = dr, torch.linalg.vector_norm(dr, dim=-1)
-    for shift in shifts @ cell.mT:
+    for shift in shifts[0]:
         image = dr + shift
         dist = torch.linalg.vector_norm(image, dim=-1)
         closer = dist < min_dist
@@ -1013,13 +1012,12 @@ def multiplicative_isotropic_cutoff(
         HOOMD-blue documentation:
         https://hoomd-blue.readthedocs.io/en/latest/hoomd/md/module-pair.html
     """
-    r_c = torch.square(torch.tensor(r_cutoff))
-    r_o = torch.square(torch.tensor(r_onset))
+    r_c, r_o = r_cutoff**2, r_onset**2  # floats keep the precision of dr
 
     def smooth_fn(dr: torch.Tensor) -> torch.Tensor:
         r = torch.square(dr)
         numerator = torch.square(r_c - r) * (r_c + 2 * r - 3 * r_o)
-        denominator = torch.pow(r_c - r_o, 3)
+        denominator = (r_c - r_o) ** 3
         intermediate = torch.where(
             dr < r_cutoff, numerator / denominator, torch.zeros_like(dr)
         )
