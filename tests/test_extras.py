@@ -2,6 +2,7 @@ import pytest
 import torch
 
 import torch_sim as ts
+from tests.conftest import DEVICE
 from torch_sim.state import get_attrs_for_scope
 from torch_sim.units import BaseConstant, UnitConversion
 
@@ -268,7 +269,7 @@ class TestExtrasFromState:
     """Tests for from_state routing of unknown additional_attrs."""
 
     def test_atom_tensor_routes_to_atom_extras(self, si_sim_state: ts.SimState) -> None:
-        charges = torch.randn(si_sim_state.n_atoms)
+        charges = torch.randn(si_sim_state.n_atoms, device=DEVICE)
         new_state = ts.SimState.from_state(si_sim_state, partial_charges=charges)
         assert "partial_charges" in new_state.atom_extras
         assert torch.equal(new_state.partial_charges, charges)
@@ -276,7 +277,7 @@ class TestExtrasFromState:
     def test_system_tensor_routes_to_system_extras(
         self, si_sim_state: ts.SimState
     ) -> None:
-        dipole = torch.randn(si_sim_state.n_systems, 3)
+        dipole = torch.randn(si_sim_state.n_systems, 3, device=DEVICE)
         new_state = ts.SimState.from_state(si_sim_state, dipole=dipole)
         assert "dipole" in new_state._system_extras
         assert torch.equal(new_state.dipole, dipole)

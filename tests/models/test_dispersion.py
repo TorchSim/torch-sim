@@ -9,7 +9,7 @@ import pytest
 import torch
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE, make_left_handed
+from tests.conftest import DEVICE, DTYPE, assert_same, make_left_handed
 from tests.models.conftest import finite_difference_forces, finite_strain_stress
 from torch_sim.models.interface import validate_model_outputs
 from torch_sim.neighbors import torchsim_nl
@@ -140,7 +140,9 @@ def test_d3_forces_and_stress_match_energy_derivatives() -> None:
         part = make_model(compute_forces=flags[0], compute_stress=flags[1])(state)
         assert ("forces" in part, "stress" in part) == flags
         for key, value in part.items():
-            assert torch.equal(value, out[key])
+            # the kernel sums in float32, in another order on each call on a GPU
+            atol = 0 if DEVICE.type == "cpu" else 1e-6 * out[key].abs().max().item()
+            assert_same(value, out[key], key, atol=atol)
 
 
 def test_d3_outputs(d3_model: D3DispersionModel) -> None:

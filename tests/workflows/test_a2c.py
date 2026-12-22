@@ -6,7 +6,7 @@ import torch
 from pymatgen.core import Composition
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, assert_same
 from torch_sim.models.soft_sphere import SoftSphereModel
 from torch_sim.optimizers import CellFireState
 from torch_sim.workflows import a2c
@@ -249,7 +249,7 @@ def test_relaxed_structure(relax_fn: Callable, max_iter: int) -> None:
     # the log starts at the initial energy and ends one step before the final one
     assert logger["energy"].shape == (max_iter, 2)
     torch.testing.assert_close(logger["energy"][0], initial["energy"])
-    assert final_energy == final["energy"].tolist()
+    assert_same(torch.tensor(final_energy, dtype=DTYPE), final["energy"].cpu())
     assert all(energy < initial["energy"][0].item() for energy in final_energy)
     assert final_pressure == pytest.approx(
         (-final["stress"].diagonal(dim1=1, dim2=2).mean(dim=1)).tolist(), rel=1e-12

@@ -12,7 +12,7 @@ import torch
 from ase.build import bulk, graphene, molecule
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, assert_same
 from tests.models.conftest import (
     finite_difference_forces,
     finite_strain_stress,
@@ -254,7 +254,7 @@ def test_electrostatics_forces_and_stress_match_energy_derivatives(
         device=DEVICE, dtype=DTYPE, compute_forces=False, compute_stress=True
     )(state)
     assert set(stress_only) == {"energy", "stress"}
-    assert torch.equal(stress_only["stress"], out["stress"])
+    assert_same(stress_only["stress"], out["stress"])
 
     # outputs are detached and in the model's dtype, whatever the state's graph
     attached = ts.SimState.from_state(state, positions=positions.clone().requires_grad_())
@@ -398,7 +398,7 @@ def test_wire_matches_1d_lattice_sum(
     with torch.no_grad():  # the correction's forces don't need the caller's graph
         out_no_grad = model(state)
     for key, value in out.items():
-        assert torch.equal(out_no_grad[key], value)
+        assert_same(out_no_grad[key], value, key)
 
     # the energy of a charged wire diverges
     state._atom_extras["partial_charges"] = charges + 0.1

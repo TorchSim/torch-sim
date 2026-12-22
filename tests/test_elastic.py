@@ -6,7 +6,13 @@ from ase.build import bulk
 from ase.spacegroup import crystal
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE, MACE_WARNINGS, ignore_import_warnings
+from tests.conftest import (
+    DEVICE,
+    DTYPE,
+    MACE_WARNINGS,
+    assert_same,
+    ignore_import_warnings,
+)
 from torch_sim.elastic import (
     _equation_matrix,
     calculate_elastic_moduli,
@@ -87,7 +93,7 @@ def test_calculate_elastic_tensor_of_a_batch(lj_model: LennardJonesModel) -> Non
     # numpy input runs the same operations on the same values
     np_moduli = calculate_elastic_moduli(elastic_64.cpu().numpy())
     for from_numpy, from_tensor in zip(np_moduli, moduli, strict=True):
-        assert torch.equal(from_numpy, from_tensor.cpu())
+        assert_same(from_numpy, from_tensor.cpu())
     with pytest.raises(ValueError, match=r"C must have shape \(\.\.\., 6, 6\)"):
         calculate_elastic_moduli(elastic_64[:, :3, :3])
 
@@ -431,7 +437,10 @@ def test_copper_elastic_properties(
     # array input gives the same moduli, up to float64 differences between devices
     np_moduli = calculate_elastic_moduli(elastic_tensors.cpu().numpy())
     torch.testing.assert_close(
-        torch.stack(tuple(np_moduli)), torch.stack(tuple(moduli)), rtol=1e-12, atol=0
+        torch.stack(tuple(np_moduli)),
+        torch.stack(tuple(moduli)).cpu(),
+        rtol=1e-12,
+        atol=0,
     )
     # a single tensor gives 0-d moduli
     single = calculate_elastic_moduli(elastic_tensor)

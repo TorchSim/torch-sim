@@ -334,7 +334,12 @@ def test_bxd_places_floors_and_rolls_back(  # noqa: PLR0915
 def test_bxd_rejection_restores_model_outputs() -> None:
     """Rejected trials restore the predictions recordings read, stress included."""
     model = LennardJonesModel(
-        sigma=3.405, epsilon=0.0104, dtype=DTYPE, compute_stress=True, cutoff=8.5
+        sigma=3.405,
+        epsilon=0.0104,
+        dtype=DTYPE,
+        compute_stress=True,
+        cutoff=8.5,
+        device=DEVICE,
     )
     atoms = bulk("Ar", "fcc", a=5.26, cubic=True).repeat(2)
     atoms.rattle(0.3, seed=1)

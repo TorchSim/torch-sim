@@ -6,7 +6,7 @@ import torch
 from ase.build import bulk
 
 import torch_sim as ts
-from tests.conftest import DTYPE, OPTIMIZERS, md_init
+from tests.conftest import DEVICE, DTYPE, OPTIMIZERS, md_init
 from torch_sim.constraints import (
     Constraint,
     FixAtoms,
@@ -39,10 +39,10 @@ def test_fix_com(
     state.constraints = [constraint]
     masses = state.masses.unsqueeze(-1)
     generator = torch.Generator().manual_seed(0)
-    zeros = torch.zeros(2, 3, dtype=DTYPE)
+    zeros = torch.zeros(2, 3, dtype=DTYPE, device=DEVICE)
 
     def per_system(atom_values: torch.Tensor) -> torch.Tensor:
-        sums = torch.zeros(3, atom_values.shape[1], dtype=DTYPE)
+        sums = torch.zeros(3, atom_values.shape[1], dtype=DTYPE, device=DEVICE)
         return sums.index_add(0, state.system_idx, atom_values)
 
     def adjust(method: Callable, proposed: torch.Tensor) -> torch.Tensor:
@@ -59,7 +59,7 @@ def test_fix_com(
         assert torch.all(shift[state.system_idx == 1] == 0)
 
     noise = [
-        torch.randn(state.positions.shape, generator=generator, dtype=DTYPE)
+        torch.randn(state.positions.shape, generator=generator, dtype=DTYPE).to(DEVICE)
         for _ in range(3)
     ]
     initial_com = per_system(masses * state.positions) / per_system(masses)
@@ -187,25 +187,21 @@ def test_state_manipulation_with_constraints(ar_double_sim_state: ts.SimState) -
 
     # Verify FixAtoms constraint indices are correctly mapped
     assert isinstance(first_system.constraints[0], FixAtoms)
-    assert torch.all(first_system.constraints[0].atom_idx == torch.tensor([0, 1]))
+    assert first_system.constraints[0].atom_idx.tolist() == [0, 1]
     assert isinstance(concatenated_state.constraints[0], FixAtoms)
-    assert torch.all(
-        concatenated_state.constraints[0].atom_idx == torch.tensor([0, 1, 32, 33])
-    )
+    assert concatenated_state.constraints[0].atom_idx.tolist() == [0, 1, 32, 33]
 
     # Verify FixCom constraint system masks
     assert isinstance(concatenated_state.constraints[1], FixCom)
-    assert torch.all(
-        concatenated_state.constraints[1].system_idx == torch.tensor([0, 1, 2])
-    )
+    assert concatenated_state.constraints[1].system_idx.tolist() == [0, 1, 2]
 
     # Test constraint propagation after splitting concatenated state
     split_systems = concatenated_state.split()
     assert len(split_systems[0].constraints) == 2
     assert isinstance(split_systems[0].constraints[0], FixAtoms)
-    assert torch.all(split_systems[0].constraints[0].atom_idx == torch.tensor([0, 1]))
+    assert split_systems[0].constraints[0].atom_idx.tolist() == [0, 1]
     assert isinstance(split_systems[1].constraints[0], FixAtoms)
-    assert torch.all(split_systems[1].constraints[0].atom_idx == torch.tensor([0, 1]))
+    assert split_systems[1].constraints[0].atom_idx.tolist() == [0, 1]
     assert len(split_systems[2].constraints) == 1
 
     # Test constraint manipulation with different configurations
@@ -213,9 +209,7 @@ def test_state_manipulation_with_constraints(ar_double_sim_state: ts.SimState) -
     ar_double_sim_state.constraints = [FixCom([0, 1])]
     isolated_system = ar_double_sim_state[0]
     assert isinstance(isolated_system.constraints[0], FixCom)
-    assert torch.all(
-        isolated_system.constraints[0].system_idx == torch.tensor([0], dtype=torch.long)
-    )
+    assert isolated_system.constraints[0].system_idx.tolist() == [0]
 
     # Test concatenation with mixed constraint states
     isolated_system.constraints = []
@@ -223,9 +217,7 @@ def test_state_manipulation_with_constraints(ar_double_sim_state: ts.SimState) -
         [isolated_system, ar_double_sim_state, isolated_system]
     )
     assert isinstance(mixed_concatenated_state.constraints[0], FixCom)
-    assert torch.all(
-        mixed_concatenated_state.constraints[0].system_idx == torch.tensor([1, 2])
-    )
+    assert mixed_concatenated_state.constraints[0].system_idx.tolist() == [1, 2]
 
 
 @pytest.mark.parametrize("optimizer", list(OPTIMIZERS))
@@ -242,7 +234,9 @@ def test_optimizers_respect_constraints(
         sim_state.positions + torch.randn_like(sim_state.positions) * 0.1
     )
     # with unequal masses, forces that sum to zero still move the center of mass
-    sim_state.masses = sim_state.masses * torch.linspace(1, 3, sim_state.n_atoms)
+    sim_state.masses = sim_state.masses * torch.linspace(
+        1, 3, sim_state.n_atoms, device=DEVICE
+    )
     fixed_idx = torch.tensor([0, 2])
     sim_state.constraints = [
         FixAtoms(atom_idx=fixed_idx) if constraint_type == "fix_atoms" else FixCom([0])
@@ -275,7 +269,7 @@ def test_fix_atoms_validation() -> None:
     # Boolean mask conversion
     mask = torch.zeros(10, dtype=torch.bool)
     mask[:3] = True
-    assert torch.all(FixAtoms(atom_mask=mask).atom_idx == torch.tensor([0, 1, 2]))
+    assert FixAtoms(atom_mask=mask).atom_idx.tolist() == [0, 1, 2]
     assert FixAtoms(atom_idx=[]).atom_idx.tolist() == []
 
     # Invalid indices
@@ -407,7 +401,9 @@ def test_multiple_constraints_and_dof(
 ) -> None:
     """Fixed atoms and a fixed center of mass hold together in either order."""
     # with unequal masses, forces that sum to zero still move the center of mass
-    cu_sim_state.masses = cu_sim_state.masses * torch.linspace(1, 3, cu_sim_state.n_atoms)
+    cu_sim_state.masses = cu_sim_state.masses * torch.linspace(
+        1, 3, cu_sim_state.n_atoms, device=DEVICE
+    )
     # Test DOF calculation
     n = cu_sim_state.n_atoms
     assert torch.all(cu_sim_state.get_number_of_degrees_of_freedom() == 3 * n)
@@ -429,7 +425,8 @@ def test_multiple_constraints_and_dof(
     for _ in range(200):
         state = ts.nvt_langevin_step(state, lj_model, dt=DT, kT=KT)
     assert torch.equal(state.positions[0], initial_pos)
-    assert (state.positions[1:] - cu_sim_state.positions[1:]).abs().min() > 1e-4
+    displacements = state.positions[1:] - cu_sim_state.positions[1:]
+    assert displacements.norm(dim=-1).min() > 1e-4  # single components can stay near 0
     final_com = get_centers_of_mass(
         state.positions, state.masses, state.system_idx, state.n_systems
     )
@@ -610,8 +607,8 @@ def test_md_init_samples_momenta_through_constraints(
         cu_sim_state.masses,
         cu_sim_state.system_idx,
         KT,
-        torch.Generator().manual_seed(7),
-        remove_com=torch.tensor([False]),
+        torch.Generator(device=DEVICE).manual_seed(7),
+        remove_com=torch.tensor([False], device=DEVICE),
     )
     torch.testing.assert_close(momenta[2:], raw[2:], rtol=0, atol=0)
 
@@ -650,7 +647,7 @@ def test_count_degrees_of_freedom_multi_system(
     """count_degrees_of_freedom only changes the systems a constraint targets."""
     n_atoms_per_system = mixed_double_sim_state.n_atoms_per_system
     constraint_list = make_constraints(int(n_atoms_per_system[0]))
-    expected_dof = 3 * n_atoms_per_system - torch.tensor(removed_dof)
+    expected_dof = 3 * n_atoms_per_system - torch.tensor(removed_dof, device=DEVICE)
     dof = count_degrees_of_freedom(mixed_double_sim_state, constraint_list)
     assert torch.equal(dof, expected_dof)
 
@@ -711,7 +708,9 @@ def test_cell_optimization_with_constraints(
     sim_state = ar_supercell_sim_state
     sim_state.positions += torch.randn_like(sim_state.positions) * 0.05
     # with unequal masses, forces that sum to zero still move the center of mass
-    sim_state.masses = sim_state.masses * torch.linspace(1, 3, sim_state.n_atoms)
+    sim_state.masses = sim_state.masses * torch.linspace(
+        1, 3, sim_state.n_atoms, device=DEVICE
+    )
     fixed_idx = [0, 1]
     is_fix_atoms = constraint_type == "fix_atoms"
     sim_state.constraints = [
@@ -751,9 +750,9 @@ def test_batched_constraints(ar_double_sim_state: ts.SimState) -> None:
     combined = ts.concatenate_states([s1, s2])
     assert len(combined.constraints) == 2
     assert isinstance(combined.constraints[0], FixAtoms)
-    assert torch.all(combined.constraints[0].atom_idx == torch.tensor([0, 1]))
+    assert combined.constraints[0].atom_idx.tolist() == [0, 1]
     assert isinstance(combined.constraints[1], FixCom)
-    assert torch.all(combined.constraints[1].system_idx == torch.tensor([1]))
+    assert combined.constraints[1].system_idx.tolist() == [1]
 
 
 def test_constraints_with_non_pbc(lj_model: LennardJonesModel) -> None:
@@ -762,20 +761,25 @@ def test_constraints_with_non_pbc(lj_model: LennardJonesModel) -> None:
         positions=torch.tensor(
             [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
             dtype=DTYPE,
+            device=DEVICE,
         ),
-        masses=torch.ones(4, dtype=DTYPE) * 39.948,
-        cell=torch.eye(3, dtype=DTYPE).unsqueeze(0) * 10.0,
+        masses=torch.ones(4, dtype=DTYPE, device=DEVICE) * 39.948,
+        cell=torch.eye(3, dtype=DTYPE, device=DEVICE).unsqueeze(0) * 10.0,
         pbc=False,
-        atomic_numbers=torch.full((4,), 18, dtype=torch.long),
-        system_idx=torch.zeros(4, dtype=torch.long),
+        atomic_numbers=torch.full((4,), 18, dtype=torch.long, device=DEVICE),
+        system_idx=torch.zeros(4, dtype=torch.long, device=DEVICE),
     )
     state.constraints = [FixCom([0])]
     initial = get_centers_of_mass(
         state.positions, state.masses, state.system_idx, state.n_systems
     )
-    md_state = ts.nve_init(state, lj_model, kT=torch.tensor(100.0, dtype=DTYPE))
+    md_state = ts.nve_init(
+        state, lj_model, kT=torch.tensor(100.0, dtype=DTYPE, device=DEVICE)
+    )
     for _ in range(100):
-        md_state = ts.nve_step(md_state, lj_model, dt=torch.tensor(0.001, dtype=DTYPE))
+        md_state = ts.nve_step(
+            md_state, lj_model, dt=torch.tensor(0.001, dtype=DTYPE, device=DEVICE)
+        )
     final = get_centers_of_mass(
         md_state.positions, md_state.masses, md_state.system_idx, md_state.n_systems
     )
@@ -843,7 +847,7 @@ def test_system_constraint_update_and_select() -> None:
     system_mask = torch.tensor([True, False, True])
     updated_constraint = constraint.select_constraint(atom_mask, system_mask)
     assert updated_constraint is not None
-    assert torch.all(updated_constraint.system_idx == torch.tensor([0, 1]))
+    assert updated_constraint.system_idx.tolist() == [0, 1]
 
     # every constrained system is renumbered to 0, an unconstrained one gives None
     split = FixCom([2, 0]).split(torch.tensor([5, 1, 4]))
@@ -858,7 +862,7 @@ def test_atom_indexed_constraint_update_and_select() -> None:
     system_mask = torch.ones(2, dtype=torch.bool)
     updated_constraint = constraint.select_constraint(atom_mask, system_mask)
     assert updated_constraint is not None
-    assert torch.all(updated_constraint.atom_idx == torch.tensor([0, 1, 4, 7]))
+    assert updated_constraint.atom_idx.tolist() == [0, 1, 4, 7]
 
     # atoms are renumbered from the first one of their system and keep their order,
     # systems without fixed atoms give None
@@ -895,7 +899,7 @@ def test_constraint_atom_idx_remapped_on_reordered_slice(
 
     assert constraint.atom_idx.item() == expected_atom_idx
 
-    forces = torch.ones(sliced.n_atoms, 3, dtype=DTYPE)
+    forces = torch.ones(sliced.n_atoms, 3, dtype=DTYPE, device=DEVICE)
     constraint.adjust_forces(sliced, forces)
     assert torch.all(forces[expected_atom_idx] == 0.0)
     assert torch.all(forces[:expected_atom_idx] == 1.0)
@@ -941,10 +945,10 @@ def test_merge_constraints(mixed_double_sim_state: ts.SimState) -> None:
     assert isinstance(fix_atoms, FixAtoms)
     assert isinstance(fix_com, FixCom)
     # atom indices of the second state are offset by the atoms of the first
-    expected_atom_indices = torch.tensor([0, 1, 2 + n_atoms_s1, 3 + n_atoms_s1])
-    assert torch.all(fix_atoms.atom_idx == expected_atom_indices)
+    expected_atom_indices = [0, 1, 2 + n_atoms_s1, 3 + n_atoms_s1]
+    assert fix_atoms.atom_idx.tolist() == expected_atom_indices
     # one COM system per state
-    assert torch.all(fix_com.system_idx == torch.tensor([0, 1]))
+    assert fix_com.system_idx.tolist() == [0, 1]
 
     # three states
     merged_constraints = merge_constraints(
@@ -952,10 +956,14 @@ def test_merge_constraints(mixed_double_sim_state: ts.SimState) -> None:
         torch.tensor([n_atoms_s1, n_atoms_s2, n_atoms_s1]),
     )
     fix_atoms = next(c for c in merged_constraints if isinstance(c, FixAtoms))
-    expected_atom_indices = torch.tensor(
-        [0, 1, 2 + n_atoms_s1, 3 + n_atoms_s1, 0 + n_atoms_s1 + n_atoms_s2]
-    )
-    assert torch.all(fix_atoms.atom_idx == expected_atom_indices)
+    expected_atom_indices = [
+        0,
+        1,
+        2 + n_atoms_s1,
+        3 + n_atoms_s1,
+        0 + n_atoms_s1 + n_atoms_s2,
+    ]
+    assert fix_atoms.atom_idx.tolist() == expected_atom_indices
 
 
 @pytest.mark.parametrize(
@@ -983,9 +991,17 @@ def test_fix_symmetry_system_idx_remapped_on_reordered_slice(
     """
     state = mixed_double_sim_state  # 2 systems
     # distinct rotations (identity, -identity) to tell the systems apart
-    rot0, rot1 = torch.eye(3, dtype=DTYPE)[None], -torch.eye(3, dtype=DTYPE)[None]
-    symm_maps = [torch.arange(int(n_atoms))[None] for n_atoms in state.n_atoms_per_system]
-    state.constraints = [FixSymmetry([rot0, rot1], symm_maps, torch.tensor([0, 1]))]
+    rot0, rot1 = (
+        torch.eye(3, dtype=DTYPE, device=DEVICE)[None],
+        -torch.eye(3, dtype=DTYPE, device=DEVICE)[None],
+    )
+    symm_maps = [
+        torch.arange(int(n_atoms), device=DEVICE)[None]
+        for n_atoms in state.n_atoms_per_system
+    ]
+    state.constraints = [
+        FixSymmetry([rot0, rot1], symm_maps, torch.tensor([0, 1], device=DEVICE))
+    ]
 
     sliced = state[[1, 0]]
     assert len(sliced.constraints) == 1
@@ -1034,7 +1050,7 @@ class TestConstraintToDeviceDtype:
 
         c = new_state.constraints[0]
         assert isinstance(c, FixAtoms)
-        assert torch.equal(c.atom_idx, indices)
+        assert c.atom_idx.tolist() == indices.tolist()
         # dtype change should not affect integer indices, but the constraint
         # object must be a distinct copy
         assert c is not ar_supercell_sim_state.constraints[0]

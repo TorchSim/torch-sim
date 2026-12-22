@@ -825,14 +825,15 @@ def test_recording_with_model(
         assert set(system_props) == {"energy"}
         assert isinstance(system_props["energy"], torch.Tensor)
         assert system_props["energy"].shape == (1,)
-        assert system_props["energy"] == pytest.approx(49.4150)
+        assert system_props["energy"].item() == pytest.approx(49.4150)
 
         with TorchSimTrajectory(filename, mode="r") as trajectory:
             file_energy = trajectory.get_array("energy")[0]
-        expected = lj_model(si_double_sim_state[sys_idx])["energy"]
+        recorded = system_props["energy"].cpu()
+        expected = lj_model(si_double_sim_state[sys_idx])["energy"].cpu()
         np.testing.assert_allclose(file_energy, expected)
-        np.testing.assert_allclose(system_props["energy"], expected)
-        np.testing.assert_allclose(system_props["energy"], file_energy)
+        np.testing.assert_allclose(recorded, expected)
+        np.testing.assert_allclose(recorded, file_energy)
 
 
 def test_get_atoms_importerror(
@@ -908,7 +909,7 @@ def assert_last_frames_match(traj_files: list[str], final_state: SimState) -> No
         with TorchSimTrajectory(traj_file, mode="r") as traj:
             last_positions = torch.tensor(traj.get_array("positions")[-1])
         torch.testing.assert_close(
-            last_positions.to(dtype=final_state.dtype), system.positions
+            last_positions.to(dtype=final_state.dtype), system.positions.cpu()
         )
 
 

@@ -246,10 +246,10 @@ def test_serial_sum_model_overwrites_noncanonical_outputs(
 
     n_systems = si_double_sim_state.n_systems
     torch.testing.assert_close(
-        output["energy"], torch.full((n_systems,), 3.0, dtype=DTYPE)
+        output["energy"], torch.full((n_systems,), 3.0, dtype=DTYPE, device=DEVICE)
     )
     torch.testing.assert_close(
-        output["label"], torch.full((n_systems, 3), 2.0, dtype=DTYPE)
+        output["label"], torch.full((n_systems, 3), 2.0, dtype=DTYPE, device=DEVICE)
     )
 
 
@@ -327,7 +327,12 @@ class FlawedModel(_ToyModel):
         super().__init__()
         self.flaw = flaw
         self.lj_model = LennardJonesModel(
-            sigma=2.0, epsilon=0.01, cutoff=5.0, dtype=DTYPE, compute_stress=True
+            sigma=2.0,
+            epsilon=0.01,
+            cutoff=5.0,
+            dtype=DTYPE,
+            compute_stress=True,
+            device=DEVICE,
         )
         self._compute_forces = self._compute_stress = True
 
@@ -371,5 +376,6 @@ def test_validate_model_outputs_accepts_valid_models() -> None:
             dtype=DTYPE,
             compute_forces=False,
             retain_graph=retain_graph,
+            device=DEVICE,
         )
         validate_model_outputs(energy_only, DEVICE, DTYPE)
