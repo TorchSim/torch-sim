@@ -35,9 +35,6 @@ docs/reference/torch_sim.*
 coverage.xml
 .coverage*
 
-# test cache (compiled models, etc.)
-tests/.cache/
-
 # physical validation data and plots
 tests/physical_validation_data/
 
