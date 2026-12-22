@@ -15,7 +15,6 @@ import heapq
 import logging
 import math
 import operator
-import threading
 import time
 import warnings
 import weakref
@@ -23,14 +22,14 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, fields
 from itertools import accumulate, chain, compress, pairwise
-from typing import Any, get_args
+from typing import Any, Self, get_args
 
 import torch
 
 import torch_sim as ts
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
-from torch_sim.models.process import ask, run_on_each
+from torch_sim.models.process import run_on_each
 from torch_sim.neighbors import torchsim_nl
 from torch_sim.quantities import cell_volume
 from torch_sim.state import (
@@ -569,19 +568,19 @@ def _forget_split(model: ModelInterface) -> None:
         model.ceiling = model.failed_cost = math.inf
 
 
-def _warn_of_splits(models: Iterable[ModelInterface]) -> None:
+def _warn_of_splits(model: ModelInterface) -> None:
     """Tell the caller of a runner that model calls ran out of memory and were split."""
-    failed = [model for model in models if type(model) is _SplitOnOOM and model.n_failed]
-    if not failed:
+    if type(model) is not _SplitOnOOM or not model.n_failed:
         return
-    n_failed = sum(model.n_failed for model in failed)
-    devices = ", ".join(sorted({str(model.device) for model in failed}))
+    n_failed = model.n_failed
     msg = (
-        f"{n_failed} model call{'s' * (n_failed > 1)} ran out of memory on {devices}. "
+        f"{n_failed} model call{'s' * (n_failed > 1)} ran out of memory on "
+        f"{model.device}. "
         "Their systems, and those of later calls that large, were evaluated in "
         "chunks. Smaller batches avoid the failed calls."
     )
-    warnings.warn(msg, stacklevel=3)
+    # from _run_jobs, which map_batches or run_in_flight calls for the runner
+    warnings.warn(msg, stacklevel=5)
     logger.warning(msg)
 
 
@@ -624,22 +623,19 @@ def estimate_max_memory_scaler(
         max_metric = estimate_max_memory_scaler(state, model, metrics)
     """
     values = torch.as_tensor(metric_values, dtype=torch.float64).tolist()
-    capacity, _ = _sweep(
-        state, model, values, max_atoms=max_atoms, scale_factor=scale_factor
+    ((capacity, _),) = _sweep(
+        state, [model], values, max_atoms=max_atoms, scale_factor=scale_factor
     )
     return capacity
 
 
 def _sweep(
     state: SimState,
-    model: ModelInterface,
+    models: Sequence[ModelInterface],
     costs: list[float],
-    *,
-    max_atoms: int,
-    scale_factor: float,
-    failed_cost: float = math.inf,
-) -> tuple[float, list[tuple[float, float]]]:
-    """The largest total cost found to fit, and (cost, cost per second) of the tries."""
+    **settings: float,
+) -> list[tuple[float, list[tuple[float, float]]]]:
+    """The largest total cost found to fit, and (cost, cost per second), of each model."""
     if len(costs) != state.n_groups:
         raise ValueError(
             f"Expected one metric value per optimizer group ({state.n_groups}), "
@@ -651,12 +647,7 @@ def _sweep(
     offsets = _group_system_offsets(state)
     extremes = sorted({costs.index(min(costs)), costs.index(max(costs))})
     groups = [(state[_systems_of_groups([idx], offsets)], costs[idx]) for idx in extremes]
-    settings = {
-        "max_atoms": max_atoms,
-        "scale_factor": scale_factor,
-        "failed_cost": failed_cost,
-    }
-    return run_on_each([model], _sweep_groups, groups, settings)[0]
+    return run_on_each(models, _sweep_groups, groups, settings)
 
 
 def _sweep_groups(
@@ -671,11 +662,6 @@ def _sweep_groups(
         )
         capacity = min(capacity, size * cost)
     return capacity, timings
-
-
-def _free_memory(model: ModelInterface) -> int:
-    """Free bytes on the model's GPU, read where the model runs."""
-    return torch.cuda.mem_get_info(model.device)[0]
 
 
 def _materialize[T: SimState](
@@ -699,14 +685,6 @@ def _require_reorderable_model(model: ModelInterface) -> None:
 
 def _can_probe(model: ModelInterface) -> bool:
     return torch.device(model.device).type == "cuda"
-
-
-def _fullest(models: Sequence[ModelInterface]) -> ModelInterface:
-    """The replica whose GPU has the least free memory."""
-    if len(models) == 1:
-        return models[0]
-    free = run_on_each(models, _free_memory)
-    return models[free.index(min(free))]
 
 
 type _Metric = MemoryScaling | Callable[[SimState], Sequence[float] | torch.Tensor]
@@ -735,10 +713,10 @@ class Batching:
     With no limit, the groups are split into one batch per replica of about equal
     cost. On CUDA every replica first tries a model call on the costliest of them,
     enlarged by some of its groups for a margin of ``1 - padding``. If one runs out of
-    memory, copies of the cheapest and of the costliest group are tried on the replica
-    with the least free memory to find the limit. What was found is kept for later runs
-    with this object and the same models, except for inputs with larger or sparser
-    batches than it covers. Create a new object to probe again.
+    memory, all try copies of the cheapest and of the costliest group to find the limit
+    of the replica with the least room. What was found is kept for later runs with this
+    object and the same models, except for inputs with larger or sparser batches than it
+    covers. Create a new object to probe again.
 
     A model call that still runs out of memory in a run is evaluated in chunks, and the
     runner warns.
@@ -756,7 +734,7 @@ class Batching:
     )
 
     def __getstate__(self) -> tuple:
-        """Pickle the settings, not the probe results of models in this process."""
+        """Pickle the settings, not the probe results."""
         return tuple(getattr(self, f.name) for f in fields(self) if f.init)
 
     def __setstate__(self, values: tuple) -> None:
@@ -875,8 +853,7 @@ class Batching:
             return padded, None  # one batch per replica
         sparsest = max(map(operator.truediv, atoms, costs))
         # the padding also covers systems that expanded a little since the sweep
-        swept = [probe for probe in probes if sparsest * self.padding <= probe.sparsest]
-        if not swept:
+        if any(sparsest * self.padding > probe.sparsest for probe in probes):
             small = n_atoms <= self.max_probe_atoms
             if small and all(
                 run_on_each(models, _batch_fits, _padded_batch(state, heaviest, extra))
@@ -884,19 +861,18 @@ class Batching:
                 for probe in probes:
                     probe.fits.append((padded, n_atoms))
                 return padded, None
-            fullest = _fullest(models)
-            probe = self._probes[fullest][metric]
-            probe.capacity, probe.timings = _sweep(
+            swept = _sweep(
                 state,
-                fullest,
+                models,
                 costs,
                 max_atoms=self.max_probe_atoms,
                 scale_factor=self.scale_factor,
                 failed_cost=padded if small else math.inf,
             )
-            probe.sparsest = sparsest
-            swept = [probe]
-        probe = min(swept, key=operator.attrgetter("capacity"))
+            for probe, (capacity, timings) in zip(probes, swept, strict=True):
+                probe.capacity, probe.timings = capacity, timings
+                probe.sparsest = sparsest
+        probe = min(probes, key=operator.attrgetter("capacity"))
         # the padded limit, which packing applies, may cut the target
         eligible = [item for item in probe.timings if item[0] <= probe.capacity]
         best = max((rate for _, rate in eligible), default=0.0)
@@ -1149,27 +1125,20 @@ class _InFlightBatches[T: SimState]:
     Attributes:
         costs (list[float]): Cost of each optimizer group.
         limit (float): Cost limit of a batch.
-        n_devices (int): Number of devices that share the groups.
         current_idx (list[int]): Groups in the current batch, in batch order.
         current_costs (list[float]): Their costs.
         retired_idx (list[int]): Retired groups, in retirement order.
     """
 
-    def __init__(self, state: T, budget: _Budget, *, n_devices: int = 1) -> None:
+    def __init__(self, state: T, budget: _Budget) -> None:
         """Admit the first batch of ``state``'s groups.
 
         Args:
             state: All the groups to run, which batches are sliced from.
             budget: Their costs and the limit of a batch.
-            n_devices: Number of devices that share the groups, through replicas of
-                this object. A first batch then holds about ``1 / n_devices`` of the
-                total cost, so that every device gets groups.
         """
-        self.n_devices = n_devices
         self._target = budget.target
         self._batched = state
-        # Replicas on other devices share the pending groups under this lock.
-        self._lock = threading.Lock()
         self.costs = budget.costs
         self.limit = budget.limit
         self._group_offsets = _group_system_offsets(state)
@@ -1180,41 +1149,28 @@ class _InFlightBatches[T: SimState]:
         self.current_costs: list[float] = []
         self.current_idx: list[int] = []
         self.retired_idx: list[int] = []
-        (self._first_batch,) = self._admit_groups(n_devices)
+        (self._first_batch,) = self._admit_groups()
         logger.info("starting with %d group(s) in first batch", len(self.current_idx))
 
     def system_indices(self, group_ids: Sequence[int]) -> list[int]:
         """The indices of the groups' systems in the bound state, group by group."""
         return _systems_of_groups(group_ids, self._group_offsets)
 
-    def _admit_groups(self, n_devices: int = 1) -> list[T]:
+    def _admit_groups(self) -> list[T]:
         """Add pending groups to the batch while they fit, returning them as a state."""
         total = _total(self.current_costs)
         new_idx: list[int] = []
-        # Only the first batches take a share of the pending groups, which leaves the
-        # other devices at least a group each. Later swaps fill available room.
-        share, max_groups = math.inf, len(self._pending)
-        if n_devices > 1:
-            share = sum(self.costs[idx] for idx in self._pending) / n_devices
-            max_groups = (
-                len(self._pending) - n_devices + 1
-                if share
-                else math.ceil(len(self._pending) / n_devices)
-            )
-        with self._lock:  # replicas pop the shared pending groups one batch at a time
-            while self._pending:
-                cost = self.costs[self._pending[0]]
-                if self._target and self.current_idx and total + cost > self._target:
-                    break
-                if total + cost > self.limit or (
-                    new_idx and (len(new_idx) >= max_groups or total + cost / 2 > share)
-                ):
-                    break
-                group_id = self._pending.popleft()
-                total += cost
-                self.current_costs.append(cost)
-                self.current_idx.append(group_id)
-                new_idx.append(group_id)
+        while self._pending:
+            cost = self.costs[self._pending[0]]
+            if self._target and self.current_idx and total + cost > self._target:
+                break
+            if total + cost > self.limit:
+                break
+            group_id = self._pending.popleft()
+            total += cost
+            self.current_costs.append(cost)
+            self.current_idx.append(group_id)
+            new_idx.append(group_id)
         if not new_idx:
             return []
         return [
@@ -1226,34 +1182,35 @@ class _InFlightBatches[T: SimState]:
             )
         ]
 
-    def _replica(self, n_devices: int) -> "_InFlightBatches[T]":
-        """The batch of another device, which admits this object's pending groups.
+    def _replicas(self, first_batches: Iterable[Iterable[int]]) -> list[Self]:
+        """One batch per device, which all admit groups from the same pending ones."""
+        replicas = []
+        for first in first_batches:
+            replica = copy.copy(self)
+            replica.current_idx, replica.current_costs = [], []
+            replica.retired_idx = []
+            replica._pending = deque(first)  # noqa: SLF001
+            (replica._first_batch,) = replica._admit_groups()  # noqa: SLF001
+            replicas.append(replica)
+        started = {idx for replica in replicas for idx in replica.current_idx}
+        pending = deque(idx for idx in range(len(self.costs)) if idx not in started)
+        for replica in replicas:
+            replica._pending = pending  # noqa: SLF001
+        return replicas
 
-        Replicas share the bound state and the queue of pending groups, so each device
-        takes groups as its own converge. Group indices stay those of the bound
-        state, while each replica tracks its own batch and completed groups. The
-        pending groups are still to be shared among ``n_devices``, this one included.
-        """
-        replica = copy.copy(self)
-        replica.current_costs, replica.current_idx = [], []
-        replica.retired_idx = []
-        (replica._first_batch,) = replica._admit_groups(n_devices)  # noqa: SLF001
-        return replica
-
-    def _admit_for(
-        self, current_idx: list[int], current_costs: list[float]
-    ) -> tuple[list[int], list[float], T | None, bool]:
-        """Admit groups to the batch that a replica's process holds now.
+    def _admit_for(self, kept: list[int]) -> tuple[tuple[list[int], list[T]], bool]:
+        """Admit groups to the running batch, which kept some of its groups.
 
         Returns:
-            The new groups, their costs, their systems if any fit, and whether groups
-            are still pending.
+            The new groups with their systems, if any fit, and whether groups are
+            still pending.
         """
-        before = len(current_idx)
-        self.current_idx, self.current_costs = list(current_idx), list(current_costs)
+        stays = set(kept)
+        self.retired_idx += [idx for idx in self.current_idx if idx not in stays]
+        self.current_idx = list(kept)
+        self.current_costs = [self.costs[idx] for idx in kept]
         arrivals = self._admit_groups()
-        new_idx, new_costs = self.current_idx[before:], self.current_costs[before:]
-        return new_idx, new_costs, arrivals[0] if arrivals else None, bool(self._pending)
+        return (self.current_idx[len(kept) :], arrivals), bool(self._pending)
 
     def start(self, initialize: Callable[[T, list[int]], T] | None = None) -> T:
         """The first batch, with its groups initialized."""
@@ -1345,28 +1302,23 @@ class _InFlightBatches[T: SimState]:
         return _sorted_by_index(self.retired_idx, completed_states)
 
 
-class _RemoteBatches[T: SimState](_InFlightBatches[T]):
-    """The batch of a replica in a process of its own.
+class _RunningBatch[T: SimState](_InFlightBatches[T]):
+    """An in-flight batch where the model runs, maybe in a process of its own.
 
-    It admits groups from the pending ones of the caller's batch, which it asks for
-    them.
+    Only ``source`` admits groups. The run tells it which groups it kept and sets
+    ``admitted`` to those that join them.
     """
 
     def __init__(self, source: _InFlightBatches[T]) -> None:
         self._group_offsets = source._group_offsets  # noqa: SLF001
+        self._first_batch = vars(source).pop("_first_batch")  # the run holds it now
         self.current_idx = list(source.current_idx)
-        self.current_costs = list(source.current_costs)
-        self.retired_idx = []
-        self._first_batch = source._first_batch  # noqa: SLF001
-        self._drained = False  # set once the caller has no groups left to hand out
+        self.current_costs, self.retired_idx = [], []
+        self.admitted: tuple[list[int], list[T]] = [], []
+        self.pending = True  # whether the source may still have groups to admit
 
-    def _admit_groups(self, n_devices: int = 1) -> list[T]:  # noqa: ARG002
-        if self._drained:  # pending groups never come back
-            return []
-        new_idx, new_costs, arrivals, pending = ask(
-            "admit", self.current_idx, self.current_costs
-        )
-        self._drained = not pending
+    def _admit_groups(self) -> list[T]:
+        new_idx, arrivals = self.admitted
+        self.admitted = [], []
         self.current_idx += new_idx
-        self.current_costs += new_costs
-        return [] if arrivals is None else [arrivals]
+        return arrivals
