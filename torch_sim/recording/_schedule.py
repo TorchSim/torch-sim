@@ -1,7 +1,8 @@
 """Typed quantities and step selection. No files are opened here."""
 
+import contextlib
 import functools
-import importlib
+import operator
 import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -45,17 +46,16 @@ class Quantity(Generic[State_contra]):  # noqa: UP046
             )
         if callable(self.source):
             object.__setattr__(self, "__doc__", self.source.__doc__)
+            module = getattr(self.source, "__module__", None)
+            object.__setattr__(self, "__module__", module)
 
     def __reduce_ex__(self, protocol: Any) -> Any:
         # A quantity defined with a decorator holds the name of its function, which a
         # pickle would look the function up by, so it pickles by that name instead.
-        module = getattr(self.source, "__module__", None)
-        path = getattr(self.source, "__qualname__", "")
-        named: Any = sys.modules.get(module or "")
-        for name in path.split("."):
-            named = getattr(named, name, None)
-        if named is self:
-            return _named, (module, path)
+        name = getattr(self.source, "__qualname__", "")
+        with contextlib.suppress(AttributeError):
+            if operator.attrgetter(name)(sys.modules.get(self.__module__)) is self:
+                return name
         return super().__reduce_ex__(protocol)
 
     def __call__(
@@ -154,25 +154,14 @@ class Schedule(Generic[State_contra]):  # noqa: UP046
             )
 
 
-def _named(module: str, path: str) -> Any:
-    """The object at a dotted path in a module, which this imports if need be."""
-    return functools.reduce(getattr, path.split("."), importlib.import_module(module))
-
-
-@dataclass(frozen=True)
-class _Every:
-    """Whether a step is a multiple of an interval, as a predicate that pickles."""
-
-    interval: int
-
-    def __call__(self, step: int) -> bool:
-        return step % self.interval == 0
+def _is_multiple(interval: int, step: int) -> bool:
+    return step % interval == 0
 
 
 def _periodic(interval: int) -> Callable[[int], bool]:
     if not isinstance(interval, int) or isinstance(interval, bool) or interval <= 0:
         raise ValueError(f"Expected a positive integer step interval, got {interval!r}")
-    return _Every(interval)
+    return functools.partial(_is_multiple, interval)
 
 
 def every[S: SimState](

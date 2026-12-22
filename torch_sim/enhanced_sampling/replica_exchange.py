@@ -51,9 +51,9 @@ References:
        B 84, 321-350 (2022).
 """
 
+import functools
 import typing
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -292,66 +292,53 @@ def parallel_tempering(
         raise ValueError(
             f"exchange_interval must be a positive integer, got {exchange_interval}"
         )
-    return _TemperingInit(integrator), _TemperingStep(integrator, exchange_interval)
+    base_init, base_step = INTEGRATOR_REGISTRY[integrator]
+    # partials of module-level functions pickle, to run in a model's process
+    init = functools.partial(_tempering_init, integrator)
+    step = functools.partial(_tempering_step, integrator, exchange_interval)
+    # runners read the signature of what these wrap
+    vars(init)["__wrapped__"], vars(step)["__wrapped__"] = base_init, base_step
+    return init, step
 
 
-@dataclass(frozen=True)
-class _TemperingInit:
-    """The init of parallel tempering, which pickles to run in a model's process."""
-
-    integrator: Integrator
-
-    @property
-    def __wrapped__(self) -> Callable[..., Any]:  # noqa: PLW3201 (read by inspect)
-        """The integrator's init, whose signature runners read."""
-        return INTEGRATOR_REGISTRY[self.integrator][0]
-
-    def __call__(
-        self, *, state: SimState, model: ModelInterface, **kwargs: Any
-    ) -> SimState:
-        """Initialize the integrator and the replica extras."""
-        base_init = self.__wrapped__
-        state_cls = typing.get_type_hints(base_init)["return"]
-        return _init(base_init, state_cls, state, model, **kwargs)
+def _tempering_init(
+    integrator: Integrator, *, state: SimState, model: ModelInterface, **kwargs: Any
+) -> SimState:
+    base_init, _ = INTEGRATOR_REGISTRY[integrator]
+    state_cls = typing.get_type_hints(base_init)["return"]
+    return _init(base_init, state_cls, state, model, **kwargs)
 
 
-@dataclass(frozen=True)
-class _TemperingStep:
-    """The step of parallel tempering, which pickles to run in a model's process."""
-
-    integrator: Integrator
-    exchange_interval: int
-
-    @property
-    def __wrapped__(self) -> Callable[..., Any]:  # noqa: PLW3201 (read by inspect)
-        """The integrator's step, whose signature runners read."""
-        return INTEGRATOR_REGISTRY[self.integrator][1]
-
-    def __call__(
-        self, *, state: MDState, model: ModelInterface, **kwargs: Any
-    ) -> MDState:
-        """Step, then try exchanges where they are due."""
-        state = self.__wrapped__(state=state, model=model, **kwargs)
-        steps = state.system_extras[STEP] + 1
-        state.system_extras[STEP] = steps
-        due = steps % self.exchange_interval == 0
-        if not bool(due.any()):
-            return state
-        position, _ = _ladder_layout(state)
-        parity = (steps // self.exchange_interval - 1) % 2
-        has_next = torch.cat(
-            [state.group_idx[1:] == state.group_idx[:-1], torch.zeros_like(due[:1])]
-        )
-        pressure = kwargs.get("external_pressure")
-        if pressure is not None:
-            pressure = torch.as_tensor(pressure, device=state.device, dtype=state.dtype)
-        return _exchange(
-            state,
-            _replica_temperatures(kwargs["kT"], state),
-            due & has_next & (position % 2 == parity),
-            pressure,
-            _REPLICA_FIELDS[self.integrator],
-        )
+def _tempering_step(
+    integrator: Integrator,
+    exchange_interval: int,
+    *,
+    state: MDState,
+    model: ModelInterface,
+    **kwargs: Any,
+) -> MDState:
+    _, base_step = INTEGRATOR_REGISTRY[integrator]
+    state = base_step(state=state, model=model, **kwargs)
+    steps = state.system_extras[STEP] + 1
+    state.system_extras[STEP] = steps
+    due = steps % exchange_interval == 0
+    if not bool(due.any()):
+        return state
+    position, _ = _ladder_layout(state)
+    parity = (steps // exchange_interval - 1) % 2
+    has_next = torch.cat(
+        [state.group_idx[1:] == state.group_idx[:-1], torch.zeros_like(due[:1])]
+    )
+    pressure = kwargs.get("external_pressure")
+    if pressure is not None:
+        pressure = torch.as_tensor(pressure, device=state.device, dtype=state.dtype)
+    return _exchange(
+        state,
+        _replica_temperatures(kwargs["kT"], state),
+        due & has_next & (position % 2 == parity),
+        pressure,
+        _REPLICA_FIELDS[integrator],
+    )
 
 
 def _init(

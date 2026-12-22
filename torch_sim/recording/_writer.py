@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import copy
-import functools
 import os
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Generic, Literal, NamedTuple
@@ -43,15 +41,6 @@ class Recording(Generic[State_contra]):  # noqa: UP046
     coerce_to_float32: bool = True
     coerce_to_int32: bool = False
     metadata: Mapping[str, object] | None = None
-
-    def __reduce__(self) -> tuple:
-        """Pickle with plain metadata, as a mapping proxy doesn't pickle."""
-        values = {
-            item.name: getattr(self, item.name) for item in fields(self) if item.init
-        }
-        if self.metadata is not None:
-            values["metadata"] = dict(self.metadata)
-        return functools.partial(type(self), **values), ()
 
     def __post_init__(self) -> None:
         if self.metadata is not None:
@@ -268,18 +257,6 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
                     )
                     for idx in indices
                 ]
-
-    def _detached(self) -> _Recorder[State_contra]:
-        """A copy for a replica's process, with files, a stack and samples of its own."""
-        if self.plan.stateful:
-            raise ValueError(
-                "Stateful quantities accumulate in this process, so a model in a "
-                "process of its own can't drive them"
-            )
-        detached = copy.copy(self)
-        detached._stack, detached._indices = ExitStack(), {}  # noqa: SLF001
-        detached.files, detached.samples = [], {}
-        return detached
 
     def finish_system(self, index: int, state: State_contra, step: int) -> None:
         """Flush off-grid quantities for a system retiring from an optimizer batch."""
