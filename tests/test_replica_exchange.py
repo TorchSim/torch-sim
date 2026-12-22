@@ -197,7 +197,8 @@ def test_swap_moves_whole_configurations(
         "_rng_streams",
         "_model_output_keys",
     }  # global
-    shared = {"atomic_numbers", "masses", "pbc"}  # equal along a ladder
+    # equal along a ladder
+    shared = {"atomic_numbers", "masses", "pbc", "_external_forces"}
     configuration = {"positions", "momenta", "forces", "cell", "energy", "_model_stress"}
     configuration |= {"stress"} if hasattr(state, "stress") else set()
     scoped = type(state)._get_scoped_attributes()

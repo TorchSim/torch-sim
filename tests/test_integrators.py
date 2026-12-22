@@ -3,7 +3,7 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 import torch
@@ -28,7 +28,8 @@ from torch_sim.integrators.npt import (
     npt_crescale_triclinic_average_step,
 )
 from torch_sim.integrators.nvt import NVTVRescaleState, _ou_step, _vrescale_update
-from torch_sim.models.interface import ModelInterface
+from torch_sim.models.einstein import EinsteinModel
+from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.pair_potential import PairPotentialModel
 from torch_sim.quantities import (
@@ -360,6 +361,108 @@ def test_sample_momenta(atom_systems: list[int]) -> None:
             zeros = torch.zeros(3, dtype=DTYPE, device=DEVICE)
             assert torch.allclose(momenta[mask].mean(dim=0), zeros, atol=1e-10)
         assert torch.allclose(momenta[mask], expected)
+
+
+@pytest.mark.parametrize("n_atoms", [2, 4])
+@pytest.mark.parametrize("integrator", ["nvt_langevin", "nvt_vrescale"])
+def test_tethered_atoms_are_thermalized(integrator: str, n_atoms: int) -> None:
+    """Tethers thermalize the center of mass, so all 3N DOF get kT and count, also after
+    batches with and without tethers are split and joined."""
+    n_systems, kT, dt = 500, 1.0, 0.1
+    system_idx = torch.arange(n_systems, device=DEVICE).repeat_interleave(n_atoms)
+    sites = ts.SimState(
+        positions=torch.zeros(len(system_idx), 3, dtype=DTYPE, device=DEVICE),
+        masses=torch.ones(len(system_idx), dtype=DTYPE, device=DEVICE),
+        cell=100 * torch.eye(3, dtype=DTYPE, device=DEVICE).repeat(n_systems, 1, 1),
+        pbc=False,
+        atomic_numbers=torch.ones(len(system_idx), dtype=torch.long, device=DEVICE),
+        system_idx=system_idx,
+    )
+    sites.seed(0)
+    gas, tethers = IdealGas(), EinsteinModel(sites, 1.0)
+    model = SumModel(gas, tethers)
+    assert gas.conserves_momentum
+    assert not model.conserves_momentum
+    init_fn, step_fn = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator(integrator)]
+    kwargs = {"gamma": 1.0} if integrator == "nvt_langevin" else {"tau": 1.0}
+    state = sites.clone()
+    state.positions = state.randn(state.positions.shape)  # equilibrium, which must last
+    state = init_fn(state=state, model=model, kT=kT)
+    samples = []
+    for step in range(400):
+        state = step_fn(state=state, model=model, dt=dt, kT=kT, **kwargs)
+        if step % 5 == 0:
+            kinetic = state.momenta.square().mean()
+            samples.append(torch.stack((state.positions.square().mean(), kinetic)))
+    means = torch.stack(samples).mean(0).tolist()
+    assert means == pytest.approx([kT, kT], abs=0.04)
+
+    free = init_fn(state=sites[[0, 1]], model=gas, kT=kT)
+    joined = ts.concatenate_states([free, state[[3, 4]]])[[2, 0]]
+    n_free = 3 * n_atoms - 3 * joined.momentum_conserving
+    assert joined.get_number_of_degrees_of_freedom().tolist() == [3 * n_atoms, n_free]
+    resumed = init_fn(state=joined, model=gas, kT=kT)
+    assert resumed.get_number_of_degrees_of_freedom().tolist() == [n_free, n_free]
+
+
+@pytest.mark.parametrize(
+    "integrator", ["nve", "nvt_vrescale", "nvt_nose_hoover", "npt_nose_hoover"]
+)
+def test_resumed_runs_recount_dof(integrator: str) -> None:
+    """Runs that continue with another model or constraint count the DOF they now have,
+    also in the chains of their thermostats."""
+
+    class TetheredGas(IdealGas):
+        """Atoms tied to where they start."""
+
+        conserves_momentum = False
+        sites = torch.arange(24, dtype=DTYPE, device=DEVICE).view(8, 3)
+
+        def forward(self, state: ts.SimState, **_kw: object) -> dict[str, torch.Tensor]:
+            """Return linear forces, all other outputs stay zero."""
+            forces = 0.1 * (self.sites - state.positions)
+            return super().forward(state) | {"forces": forces}
+
+    state = ts.SimState(
+        positions=TetheredGas.sites.clone(),
+        masses=torch.full((8,), 40.0, dtype=DTYPE, device=DEVICE),
+        cell=100 * torch.eye(3, dtype=DTYPE, device=DEVICE).repeat(2, 1, 1),
+        pbc=True,
+        atomic_numbers=torch.full((8,), 18, device=DEVICE),
+        system_idx=torch.arange(2, device=DEVICE).repeat_interleave(4),
+    )
+    state.seed(0)
+    free, tethered = IdealGas(), TetheredGas()
+    # a sum follows changes of the models in it
+    tethers = TetheredGas()
+    tethers.conserves_momentum = True
+    summed = SumModel(free, tethers)
+    tethers.conserves_momentum = False
+
+    kwargs: dict[str, Any] = {"integrator": ts.Integrator(integrator), "n_steps": 3}
+    if integrator.startswith("npt"):
+        kwargs["external_pressure"] = 0.0
+
+    def run(state: ts.SimState, model: ModelInterface, n_dof: int) -> MDState:
+        """Run a few steps and check the DOF that the state and its chain count."""
+        state = ts.integrate(state, model, temperature=300, timestep=0.001, **kwargs)
+        assert state.get_number_of_degrees_of_freedom().tolist() == [n_dof] * 2
+        if "nose_hoover" in integrator:
+            chain = state.chain if integrator.startswith("nvt") else state.thermostat
+            assert chain.degrees_of_freedom.tolist() == [n_dof] * 2
+        return state
+
+    def net_momenta(state: MDState) -> torch.Tensor:
+        return state.momenta.view(2, 4, 3).sum(dim=1).norm(dim=1)
+
+    state = run(state, tethered, 12)
+    assert (net_momenta(state) > 1e-3).all()
+    state = run(state, free, 9)
+    assert (net_momenta(state) < 1e-12).all()
+    state = run(state, summed, 12)
+    state = run(state, free, 9)
+    state.constraints = [ts.constraints.FixAtoms(atom_idx=[0, 1, 4, 5])]
+    run(state, free, 6)
 
 
 @pytest.mark.parametrize(
@@ -1619,22 +1722,46 @@ def test_npt_langevin_stationary_cell(cell_dof: Any) -> None:
     assert torch.equal(state.positions, before.positions)
 
 
-def test_npt_langevin_samples_ideal_gas_volumes() -> None:
-    """The unconstrained ideal gas samples V**N exp(-PV/kT) dV."""
+@pytest.mark.filterwarnings("ignore:Constraints are present in the system")
+@pytest.mark.parametrize(
+    ("constraint", "cell_dof"),
+    [
+        (None, "isotropic"),
+        ("FixAtoms", "isotropic"),
+        ("FixAtoms", "anisotropic"),
+        ("FixAtoms", "triclinic"),
+        ("FixCom", "isotropic"),
+    ],
+)
+def test_npt_langevin_samples_ideal_gas_volumes(
+    constraint: str | None, cell_dof: Literal["isotropic", "anisotropic", "triclinic"]
+) -> None:
+    """An ideal gas with N_f degrees of freedom samples V**(N_f/3) exp(-PV/kT) dV."""
     n_systems, n_atoms, dt = 256, 4, 0.05
     gas = _cell_batch(
         n_systems, n_atoms, torch.eye(3, dtype=DTYPE, device=DEVICE) * n_atoms ** (1 / 3)
     )
+    system_idx = torch.arange(n_systems, device=DEVICE)
+    n_free = torch.full_like(system_idx, n_atoms)
+    if constraint == "FixAtoms":  # the first 0 to 3 atoms, depending on the system
+        n_free -= system_idx % n_atoms
+        fixed = torch.arange(n_atoms, device=DEVICE) < (n_atoms - n_free)[:, None]
+        gas.constraints = [ts.constraints.FixAtoms(atom_mask=fixed.flatten())]
+    elif constraint == "FixCom":
+        n_free -= 1
+        gas.constraints = [ts.constraints.FixCom(system_idx)]
     model = IdealGas()
-    state = ts.npt_langevin_init(gas, model, kT=1.0, dt=dt, b_tau=1, cell_alpha=8)
+    state = ts.npt_langevin_init(
+        gas, model, kT=1.0, dt=dt, b_tau=1, cell_alpha=8, cell_dof=cell_dof
+    )
     samples = []
     for step in range(600):
         ts.npt_langevin_step(state, model, dt=dt, kT=1.0, external_pressure=1.0)
         if step >= 200 and step % 10 == 0:
             samples.append(state.volume)
     # Independent chains, not time steps, determine the standard error.
-    means = torch.stack(samples).mean(dim=0)
-    assert (means.mean() - (n_atoms + 1)).abs() < 4.5 * means.std() / math.sqrt(n_systems)
+    errors = torch.stack(samples).mean(dim=0) - (n_free + 1)
+    assert errors.mean().abs() < 4.5 * errors.std() / math.sqrt(n_systems)
 
 
 class _ElasticCell(ModelInterface):

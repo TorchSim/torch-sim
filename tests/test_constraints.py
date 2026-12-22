@@ -13,6 +13,7 @@ from torch_sim.constraints import (
     FixAtoms,
     FixCom,
     FixSymmetry,
+    SystemConstraint,
     count_degrees_of_freedom,
     merge_constraints,
     validate_constraints,
@@ -314,6 +315,48 @@ def test_constraint_validation_errors(
             system_idx=ar_supercell_sim_state.system_idx,
             _constraints=[FixAtoms(atom_idx=[0, 0, 1])],
         )
+
+    # two of a type would both remove the center-of-mass DOF
+    with pytest.raises(ValueError, match="Several FixCom constraints act on the same"):
+        cu_sim_state.constraints = [FixCom([0]), FixCom([0])]
+
+    class Restraint(SystemConstraint):
+        """A user's constraint, of which several may act on a system."""
+
+        def get_removed_dof(self, state: ts.SimState) -> torch.Tensor:
+            return torch.zeros_like(state.n_atoms_per_system)
+
+        def adjust_positions(
+            self, state: ts.SimState, new_positions: torch.Tensor
+        ) -> None:
+            pass
+
+        def adjust_forces(self, state: ts.SimState, forces: torch.Tensor) -> None:
+            pass
+
+    cu_sim_state.constraints = [Restraint([0]), Restraint([0])]
+    assert len(cu_sim_state.constraints) == 2
+
+
+def test_fixed_atoms_must_respect_fixed_symmetry(cu_sim_state: ts.SimState) -> None:
+    """Symmetrization would average the zero displacement of a fixed atom with those of
+    its equivalent atoms, so all or none of them are fixed."""
+    state = ts.concatenate_states([cu_sim_state, cu_sim_state])
+    symmetry = FixSymmetry.from_state(state)
+    state.constraints = [symmetry, FixAtoms(atom_idx=[4, 5, 6, 7])]  # all of system 1
+    partly_fixed = FixAtoms(atom_idx=[0, 1, 2, 3, 5])
+    orders: list[list[Constraint]]
+    orders = [[symmetry, partly_fixed], [partly_fixed, symmetry]]
+    for constraints in orders:
+        with pytest.raises(ValueError, match=r"keep the symmetry of systems \[1\]"):
+            state.constraints = constraints
+    with pytest.raises(ValueError, match="FixAtoms has indices from 0 to 100"):
+        state.constraints = [symmetry, FixAtoms(atom_idx=[0, 100])]
+    # free to leave the symmetric positions
+    state.constraints = [
+        partly_fixed,
+        FixSymmetry.from_state(state, adjust_positions=False),
+    ]
 
 
 def test_system_constraint_validation_with_unbatched_cell(

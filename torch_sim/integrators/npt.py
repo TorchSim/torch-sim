@@ -12,6 +12,7 @@ import torch
 import torch_sim as ts
 import torch_sim.math as tsm
 from torch_sim._duecredit import dcite
+from torch_sim.constraints import _dof_per_system
 from torch_sim.integrators.md import (
     EnergyArg,
     MDState,
@@ -29,11 +30,11 @@ from torch_sim.integrators.md import (
     _kinetic_energy,
     _per_atom,
     _update_from_model,
-    momentum_conserving_dof,
     momentum_step,
     nose_hoover_chain_half_step,
     nose_hoover_chain_init,
     nose_hoover_chain_update_masses,
+    thermostat_dof,
 )
 from torch_sim.integrators.nvt import _vrescale_update
 from torch_sim.models.interface import ModelInterface
@@ -202,12 +203,14 @@ def _strain_force(
     excess P does the work V·P:(δU·U⁻¹) on it. With δU = L(ε, δε), the Fréchet
     derivative of the exponential, the force is the symmetric part of V·L(ε, P)·U⁻¹.
     For a diagonal ε its diagonal is that of V·P.
-    The kinetic pressure adds N·kT to the diagonal and changing variables from volume
-    to log volume adds another kT. ``external_pressure`` is a shared or batched stress.
+    The kinetic pressure adds N_f/3·kT to the diagonal, with N_f the degrees of freedom
+    that constraints leave, and changing variables from volume to log volume adds another
+    kT. ``external_pressure`` is a shared or batched stress.
     """
     n_cell_dof = state.cell_positions.shape[1]
     work = -(state.stress + external_pressure)
-    thermal = (state.n_atoms_per_system + 1) * kT
+    n_dof = _dof_per_system(state, state.constraints).to(state.dtype)
+    thermal = (n_dof / 3 + 1) * kT
     if n_cell_dof < 6:
         force = state.volume[:, None] * work.diagonal(dim1=-2, dim2=-1) + thermal[:, None]
         if n_cell_dof == 1:
@@ -354,14 +357,16 @@ def npt_langevin_step(
 
         \mathbf{F}_\varepsilon = V\,L\bigl(\boldsymbol{\varepsilon},
             -\boldsymbol{\sigma} - \mathbf{P}_{\text{ext}}\bigr)\,
-            e^{-\boldsymbol{\varepsilon}} + (N+1) k_B T\,\mathbf{I}
+            e^{-\boldsymbol{\varepsilon}} + (N_f/3+1) k_B T\,\mathbf{I}
 
     Here :math:`L` is the Fréchet derivative of the matrix exponential. For diagonal
     strain only the diagonal of the pressure excess contributes.
 
-    With scaled particle coordinates the volume measure is :math:`V^N dV` (Eq. 9
-    of [4]_). Since :math:`\ln(V/V_0) = \mathrm{tr}\,\boldsymbol{\varepsilon}`,
-    this becomes :math:`V^{N+1} d\ln V`. The remaining, traceless log-strain
+    :math:`N_f` counts the degrees of freedom that constraints leave, 3N without any.
+    With scaled particle coordinates the volume measure is :math:`V^{N_f/3} dV` (Eq. 9
+    of [4]_ for :math:`N_f = 3N`). Since
+    :math:`\ln(V/V_0) = \mathrm{tr}\,\boldsymbol{\varepsilon}`,
+    this becomes :math:`V^{N_f/3+1} d\ln V`. The remaining, traceless log-strain
     coordinates have a flat measure for both flexible cell modes.
 
     **Particle scaling:**
@@ -588,7 +593,10 @@ def npt_nose_hoover_init(
         chain_length,
     )
     thermostat = nose_hoover_chain_init(
-        momentum_conserving_dof(state), kT_tensor, t_tau_tensor, chain_length
+        thermostat_dof(state, external_forces=not model.conserves_momentum),
+        kT_tensor,
+        t_tau_tensor,
+        chain_length,
     )
     if isinstance(state, NPTNoseHooverState):
         thermostat = _continue_chain(thermostat, state.thermostat)

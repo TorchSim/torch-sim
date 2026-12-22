@@ -361,6 +361,10 @@ class PairForcesModel(ModelInterface):
 
     Energies are returned as zeros since there is no underlying energy function.
 
+    Only a half list gives both atoms of a pair opposite forces. With a full list the
+    forces may not add up to zero, so ``conserves_momentum`` is False and MD keeps the
+    center-of-mass motion.
+
     Example::
 
         from torch_sim.models.particle_life import particle_life_pair_force
@@ -410,6 +414,7 @@ class PairForcesModel(ModelInterface):
         self.neighbor_list_fn = neighbor_list_fn
         self.cutoff = cutoff
         self.reduce_to_half_list = reduce_to_half_list
+        self.conserves_momentum = reduce_to_half_list
 
     def forward(self, state: SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
         """Compute forces from a direct pair force function.

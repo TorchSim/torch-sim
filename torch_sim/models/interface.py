@@ -80,6 +80,11 @@ class ModelInterface(torch.nn.Module, ABC):
             for models that have a fixed number of neighbors. "n_atoms_x_density" uses
             atom count multiplied by number density and is better for models with
             radial cutoffs. Defaults to "n_atoms_x_density".
+        conserves_momentum (bool): Whether the forces on each system add up to zero, as
+            they do if the energy doesn't change when the system is translated. Set it to
+            False for external potentials such as walls and tethers. NVE, V-Rescale
+            and Nose-Hoover then keep the center-of-mass motion, and its 3 degrees of
+            freedom count towards temperatures. Defaults to True.
 
     Examples:
         ```py
@@ -102,6 +107,7 @@ class ModelInterface(torch.nn.Module, ABC):
     _compute_forces: bool
     # True for models with parameters or history bound to an ordered batch.
     requires_fixed_batch: bool = False
+    conserves_momentum: bool = True
 
     @property
     def md_biases(self) -> tuple[RMSDBiasModel, ...]:
@@ -263,6 +269,11 @@ class SumModel(ModelInterface):
         return tuple(
             dict.fromkeys(bias for model in self._children() for bias in model.md_biases)
         )
+
+    @property
+    def conserves_momentum(self) -> bool:  # ty: ignore[incompatible-property-override]
+        """Whether the forces of every child model add up to zero."""
+        return all(model.conserves_momentum for model in self._children())
 
     def _children(self) -> list[ModelInterface]:
         """Return child models with proper typing for static analysis."""

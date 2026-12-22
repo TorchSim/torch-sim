@@ -12,13 +12,16 @@ from ase.stress import full_3x3_to_voigt_6_stress, voigt_6_to_full_3x3_stress
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE
-from torch_sim.constraints import FixCom, FixSymmetry
+from torch_sim.constraints import Constraint, FixAtoms, FixCom, FixSymmetry
+from torch_sim.integrators.md import sample_momenta
+from torch_sim.integrators.nve import NVEState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.optimizers.cell_filters import deform_grad
 from torch_sim.optimizers.fire import fire_init, fire_step
 from torch_sim.optimizers.lbfgs import lbfgs_init, lbfgs_step
 from torch_sim.symmetrize import get_symmetry_datasets
+from torch_sim.units import MetalUnits
 
 
 pytest.importorskip("moyopy")
@@ -28,6 +31,7 @@ SPACEGROUPS = {"fcc": 225, "hcp": 194, "diamond": 227, "bcc": 229, "p6bar": 174}
 MAX_STEPS = 30
 SYMPREC = 0.01
 REPEATS = 2
+KT = torch.tensor(300 * MetalUnits.temperature, dtype=DTYPE)
 
 
 def make_structure(name: str, repeats: int = REPEATS) -> Atoms:
@@ -244,7 +248,9 @@ class TestFixSymmetryCreation:
         assert constraint.rotations[0].shape[0] == n_ops
         assert constraint.symm_maps[0].shape == (n_ops, REPEATS**3)
         assert constraint.symm_maps[1].shape == (n_ops, 2 * REPEATS**3)
-        assert torch.all(constraint.get_removed_dof(state) == 0)
+        # symmetry holds every atom of these crystals in place
+        n_dof = 3 * state.n_atoms_per_system
+        assert constraint.get_removed_dof(state).tolist() == n_dof.tolist()
 
     def test_p1_identity_is_noop(self) -> None:
         """P1 structure has 1 op and symmetrization is a no-op for forces and stress."""
@@ -332,6 +338,51 @@ class TestFixSymmetryCreation:
         with pytest.raises(RuntimeError, match="singular or ill-conditioned"):
             constraint.adjust_cell(state, new_cell)
 
+    def test_cell_steps_are_limited_per_system(self) -> None:
+        """One system's large or broken cell step leaves the others' steps alone."""
+        state = make_state("fcc", "hcp", "diamond")
+        constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
+        scales = torch.tensor([1.5, 1.1, 0.5], dtype=DTYPE, device=DEVICE)
+        new_cell = state.cell * scales[:, None, None]
+        constraint.adjust_cell(state, new_cell)
+        limited = torch.tensor([1.25, 1.1, 0.75], dtype=DTYPE, device=DEVICE)
+        expected = state.cell * limited[:, None, None]
+        torch.testing.assert_close(new_cell, expected, rtol=0, atol=1e-13)
+        new_cell[1, 0, 0] = torch.inf
+        with pytest.raises(RuntimeError, match=r"systems \[1\]"):
+            constraint.adjust_cell(state, new_cell)
+
+    def test_operations_must_form_a_group(self) -> None:
+        """Averages over other sets of operations would leave no symmetry."""
+        state = make_state("hcp")
+        full = FixSymmetry.from_state(state, symprec=SYMPREC)
+        full.adjust_forces(state, torch.ones_like(state.positions))
+        partial = FixSymmetry([full.rotations[0][1:]], [full.symm_maps[0][1:]])
+        # the same for operations that are assigned later
+        full.rotations, full.symm_maps = partial.rotations, partial.symm_maps
+        # no atom changes place here, but a 90 degree rotation needs the other three
+        rotations = torch.eye(3, dtype=DTYPE, device=DEVICE).repeat(2, 1, 1)
+        rotations[1, :2, :2] = rotations.new_tensor([[0, -1], [1, 0]])
+        single_atom = ts.io.atoms_to_state(bulk("Po", "sc", a=3.3), DEVICE, DTYPE)
+        symm_map = torch.zeros(2, 1, dtype=torch.long, device=DEVICE)
+        for crystal_state, constraint in (
+            (state, partial),
+            (state, full),
+            (single_atom, FixSymmetry([rotations], [symm_map])),
+        ):
+            with pytest.raises(ValueError, match="don't form a group"):
+                constraint.adjust_forces(
+                    crystal_state, torch.ones_like(crystal_state.positions)
+                )
+
+    def test_operations_must_match_the_atoms(self) -> None:
+        """Operations of another crystal are rejected when they are attached."""
+        state = make_state("fcc", "hcp")
+        constraint = FixSymmetry.from_state(state, symprec=SYMPREC)
+        constraint.system_idx = constraint.system_idx.flip(0)
+        with pytest.raises(ValueError, match=r"maps \[8, 16\] atoms .* \[16, 8\]"):
+            state.constraints = [constraint]
+
     def test_init_mismatched_lengths_raises(self) -> None:
         """Mismatched rotations/symm_maps lengths raise ValueError."""
         rots = [torch.eye(3).unsqueeze(0)]
@@ -351,6 +402,221 @@ class TestFixSymmetryCreation:
         expected = data.clone()
         getattr(constraint, method)(state, data)
         assert torch.equal(data, expected)
+
+
+class TetherModel(ModelInterface):
+    """Springs that tie every atom to a site, also in states with constraints."""
+
+    conserves_momentum = False
+
+    def __init__(self, sites: torch.Tensor, spring_constant: float) -> None:
+        super().__init__()
+        self._device, self._dtype = sites.device, sites.dtype
+        self._compute_forces, self._compute_stress = True, False
+        self.sites, self.spring_constant = sites.clone(), spring_constant
+
+    def forward(self, state: ts.SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
+        """Return the spring energies and forces."""
+        forces = self.spring_constant * (self.sites - state.positions)
+        atom_energies = forces.square().sum(-1) / (2 * self.spring_constant)
+        energy = torch.zeros(state.n_systems, dtype=self.dtype, device=self.device)
+        energy.index_add_(0, state.system_idx, atom_energies)
+        return {"energy": energy, "forces": forces}
+
+
+def make_free_state() -> ts.SimState:
+    """Crystals of 6, 6, 4 and 9 atoms whose symmetry leaves 1, 9, 2 and 9 displacements
+    free, and their centers of mass 0, 3, 1 and 3 directions to move in."""
+    rutile = crystal(
+        ["Ti", "O"],
+        [(0, 0, 0), (0.3, 0.3, 0)],
+        spacegroup=136,
+        cellpar=[4.6, 4.6, 2.95, 90, 90, 90],
+    )
+    # repeated below, so that translations are its only symmetry
+    translated = Atoms(
+        ["Si", "Ge", "Si"],
+        scaled_positions=[[0.1, 0.2, 0.3], [0.4, 0.3, 0.6], [0.7, 0.85, 0.05]],
+        cell=[4.0, 5.0, 6.0, 80, 95, 105],
+        pbc=True,
+    )
+    wurtzite = bulk("ZnO", "wurtzite", a=3.25, c=5.2)
+    return ts.io.atoms_to_state(
+        [rutile, translated.repeat((2, 1, 1)), wurtzite, translated.repeat((1, 3, 1))],
+        DEVICE,
+        DTYPE,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_batch_matches_average_over_operations(dtype: torch.dtype) -> None:
+    """A mixed batch in any order gets each system's plain average over its operations."""
+    state = ts.concatenate_states([make_state("p6bar", "hcp"), make_free_state()])
+    every = FixSymmetry.from_state(state, symprec=SYMPREC)
+    order = [4, 0, 5, 2, 1]  # system 3 is unconstrained
+    constraint = FixSymmetry(
+        [every.rotations[idx] for idx in order],
+        [every.symm_maps[idx] for idx in order],
+        torch.tensor(order, device=DEVICE),
+    ).to(dtype=dtype)
+    state = state.to(dtype=dtype)
+    generator = torch.Generator().manual_seed(0)
+    vectors, stress = (
+        torch.randn(shape, generator=generator, dtype=dtype).to(DEVICE)
+        for shape in (state.positions.shape, state.cell.shape)
+    )
+    expected_vectors, expected_stress = vectors.clone(), stress.clone()
+    for sys_idx in order:
+        atoms = state.system_idx == sys_idx
+        lattice = state.row_vector_cell[sys_idx]
+        summed = torch.zeros_like(vectors[atoms])
+        total = torch.zeros_like(lattice)
+        rotations = every.rotations[sys_idx].to(dtype)
+        for frac_rot, symm_map in zip(rotations, every.symm_maps[sys_idx], strict=True):
+            # row vectors in Cartesian coordinates
+            rotation = torch.linalg.inv(lattice) @ frac_rot.mT @ lattice
+            summed[symm_map] += vectors[atoms] @ rotation
+            total += rotation.mT @ stress[sys_idx] @ rotation
+        expected_vectors[atoms] = summed / len(rotations)
+        expected_stress[sys_idx] = total / len(rotations)
+    atol = 50 * torch.finfo(dtype).eps
+    given = vectors.clone()
+    constraint.adjust_forces(state, vectors)
+    constraint.adjust_stress(state, stress)
+    torch.testing.assert_close(vectors, expected_vectors, rtol=0, atol=atol)
+    torch.testing.assert_close(stress, expected_stress, rtol=0, atol=atol)
+
+    # a round trip to the other dtype doesn't leave the round-off of float32
+    other = torch.float32 if dtype == torch.float64 else torch.float64
+    again = given.clone()
+    constraint.to(dtype=other).to(dtype=dtype).adjust_forces(state, again)
+    torch.testing.assert_close(again, expected_vectors, rtol=0, atol=atol)
+
+    # slices, single systems and merged batches keep the averages made above
+    state.constraints = [constraint]
+    singles = state.split()
+    for part, systems in (
+        (state[[1, 3, 4]], [1, 3, 4]),
+        (state[[4, 2]], [4, 2]),
+        (singles[5], [5]),
+        (ts.concatenate_states([state[[0, 5]], singles[2], singles[3]]), [0, 5, 2, 3]),
+        (ts.concatenate_states([singles[idx] for idx in (4, 3, 1)]), [4, 3, 1]),
+    ):
+        (kept,) = part.constraints
+        assert isinstance(kept, FixSymmetry)
+        assert kept._made_average is not None
+        atoms = torch.cat([(state.system_idx == idx).nonzero()[:, 0] for idx in systems])
+        forces = given[atoms]
+        kept.adjust_forces(part, forces)
+        torch.testing.assert_close(forces, expected_vectors[atoms], rtol=0, atol=atol)
+        removed = kept.get_removed_dof(part)
+        assert torch.equal(removed, constraint.get_removed_dof(state)[systems])
+
+
+@pytest.mark.filterwarnings("ignore:Constraints are present in the system")
+@pytest.mark.parametrize("fix_com", [False, True])
+@pytest.mark.parametrize("fix_atoms", [False, True])
+def test_dof_are_the_rank_of_the_constraints(*, fix_com: bool, fix_atoms: bool) -> None:
+    """DOF count the independent momenta that all constraints together let through."""
+    state = make_free_state()
+    n_systems, sizes = state.n_systems, state.n_atoms_per_system.tolist()
+    symmetry = FixSymmetry.from_state(state, symprec=SYMPREC)
+    constraints: list[Constraint] = [symmetry]
+    if fix_com:
+        constraints.append(FixCom(list(range(n_systems))))
+    if fix_atoms:  # Ti in rutile, Si in the first triclinic crystal, Zn in wurtzite
+        numbers = state.atomic_numbers
+        is_fixed = (numbers == 22) | (numbers == 14) | (numbers == 30)
+        is_fixed &= state.system_idx < 3
+        constraints.append(FixAtoms(atom_mask=is_fixed))
+    state.constraints = constraints
+
+    def ranks(state_cls: type[ts.MDState]) -> list[int]:
+        units = torch.eye(3 * max(sizes), dtype=DTYPE, device=DEVICE)
+        columns = []
+        for unit in units:  # one momentum per system at a time
+            momenta = torch.cat([unit[: 3 * size].view(-1, 3) for size in sizes])
+            columns.append(sample_momenta(state, KT, state_cls, momenta))
+        projected = torch.stack(columns).split(sizes, dim=1)
+        return [torch.linalg.matrix_rank(val.flatten(1)).item() for val in projected]
+
+    if not (fix_com or fix_atoms):
+        assert ranks(ts.MDState) == [1, 9, 2, 9]
+    assert symmetry.com_dof(state).tolist() == [0, 3, 1, 3]
+    if fix_com and fix_atoms:  # the free atoms of these crystals only move together
+        with pytest.raises(ValueError, match=r"remove all of them in systems \[1, 2\]"):
+            state.get_number_of_degrees_of_freedom()
+        state = state[[0, 3]]
+        sizes = state.n_atoms_per_system.tolist()
+    dof = state.get_number_of_degrees_of_freedom().tolist()
+    assert dof == ranks(ts.MDState)
+    conserving = NVEState.from_state(
+        state,
+        momenta=state.positions,
+        forces=state.positions,
+        energy=state.cell[:, 0, 0],
+    )
+    assert conserving.get_number_of_degrees_of_freedom().tolist() == ranks(NVEState)
+
+
+def test_dof_of_many_atoms_in_float32() -> None:
+    """Fractional DOF per atom, here 2/3, don't add up to wrong counts in float32."""
+    rotation = torch.tensor([[0.0, -1, 0], [1, -1, 0], [0, 0, 1]], device=DEVICE)
+    mirror = torch.tensor([[0.0, -1, 0], [-1, 0, 0], [0, 0, 1]], device=DEVICE)
+    turns = [torch.linalg.matrix_power(rotation, n_turns) for n_turns in range(3)]
+    # each orbit has 3 atoms on mirrors, numbered by the turns that lead to them
+    turn, n_orbits = torch.arange(3, device=DEVICE), 10_000
+    orbit_maps = [(turn + shift) % 3 for shift in range(3)]
+    orbit_maps += [(-turn - shift) % 3 for shift in range(3)]
+    first_atoms = 3 * torch.arange(n_orbits, device=DEVICE)[:, None]
+    symm_map = torch.stack([(first_atoms + idx).flatten() for idx in orbit_maps])
+    rotations = torch.stack([*turns, *(mirror @ turn for turn in turns)])
+    ones = torch.ones(3 * n_orbits, device=DEVICE)
+    state = ts.SimState(
+        positions=torch.zeros(len(ones), 3, device=DEVICE),
+        masses=ones,
+        cell=torch.eye(3, device=DEVICE)[None],
+        pbc=True,
+        atomic_numbers=ones.long(),
+    )
+    state.constraints = [FixSymmetry([rotations], [symm_map])]
+    assert state.get_number_of_degrees_of_freedom().tolist() == [2 * n_orbits]
+
+
+def test_dof_need_whole_orbits_fixed() -> None:
+    """Without position symmetrization FixAtoms may break the symmetry, but then the
+    two constraints share no well-defined degrees of freedom."""
+    state = make_free_state()
+    symmetry = FixSymmetry.from_state(state, symprec=SYMPREC, adjust_positions=False)
+    state.constraints = [symmetry, FixAtoms(atom_idx=[0])]
+    with pytest.raises(ValueError, match=r"symmetry of systems \[0\]"):
+        state.get_number_of_degrees_of_freedom()
+
+
+@pytest.mark.parametrize("integrator", ["nvt_langevin", "nvt_vrescale"])
+def test_free_mode_is_thermalized(integrator: str) -> None:
+    """Rutile's only symmetric mode gets kT/2 of potential energy and reads 300 K."""
+    n_systems = 400
+    single = make_free_state()[0]
+    symmetry = FixSymmetry.from_state(single, symprec=SYMPREC)
+    state = ts.concatenate_states([single] * n_systems)
+    state.seed(0)
+    dt = 0.002 * MetalUnits.time
+    model = TetherModel(state.positions, spring_constant=5)
+    state.constraints = [
+        FixSymmetry(symmetry.rotations * n_systems, symmetry.symm_maps * n_systems)
+    ]
+    kwargs = {"gamma": 0.1 / dt} if integrator == "nvt_langevin" else {"tau": 10 * dt}
+    init_fn, step_fn = ts.integrators.INTEGRATOR_REGISTRY[ts.Integrator(integrator)]
+    md_state = init_fn(state=state, model=model, kT=KT)
+    potential, temperature = [], []
+    for step in range(300):
+        md_state = step_fn(state=md_state, model=model, dt=dt, kT=KT, **kwargs)
+        if step >= 100 and step % 5 == 0:
+            potential.append(md_state.energy.mean() / (KT / 2))
+            temperature.append(md_state.calc_temperature().mean() / 300)
+    assert torch.stack(potential).mean().item() == pytest.approx(1, abs=0.15)
+    assert torch.stack(temperature).mean().item() == pytest.approx(1, abs=0.15)
 
 
 class TestFixSymmetryComparisonWithASE:

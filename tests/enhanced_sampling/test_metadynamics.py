@@ -536,6 +536,14 @@ def test_nvt_with_wall_and_rmsd_bias(ethanol_state: ts.SimState) -> None:
         (1 + step // 2, step % 2 == 0) for step in [*range(6), *range(5, 11)]
     ]
     assert bias.n_steps == 10
+    # The wall takes up momentum, which the molecule and its bias would conserve.
+    for forces, conserved in ((model, 0), (SumModel(lj_model, bias), 3)):
+        n_dof = 3 * final.n_atoms - conserved
+        vrescale = ts.nvt_vrescale_init(final, forces, kT=0.026)
+        assert vrescale.get_number_of_degrees_of_freedom().item() == n_dof
+        nose_hoover = ts.nvt_nose_hoover_init(final, forces, kT=0.026, dt=0.01)
+        assert nose_hoover.get_number_of_degrees_of_freedom().item() == n_dof
+        assert nose_hoover.chain.degrees_of_freedom.item() == n_dof
     for name in ("positions", "momenta", "energy", "forces"):
         assert_same(getattr(resumed, name), getattr(final, name), name)
 
