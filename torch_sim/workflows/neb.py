@@ -247,7 +247,7 @@ class _NEBModel(ModelInterface):
         super().__init__()
         if not model.compute_forces:
             raise ValueError("NEB needs a model that computes forces.")
-        self.model = model
+        self.model = self.probed_as = model
         self._device, self._dtype = model.device, model.dtype
         self._compute_forces, self._compute_stress = True, model.compute_stress
         self._memory_scales_with = model.memory_scales_with

@@ -137,11 +137,11 @@ def _configure_batches_iterator(
     if batching is None:
         return [(state, [])]
     _require_reorderable_model(models[0])
-    if isinstance(batching, BatchPlan):
-        return _FixedBatches(state, batching, model=models[0])
     if isinstance(batching, Batching):
-        return _FixedBatches(state, *batching._plan(state, models))  # noqa: SLF001
-    raise TypeError(f"Expected batching=None, Batching or BatchPlan, got {batching}")
+        batching = batching.plan(state, models)
+    if isinstance(batching, BatchPlan):
+        return _FixedBatches(state, batching)
+    raise TypeError(f"Expected batching=None, Batching or BatchPlan, got {batching!r}")
 
 
 # State types each registered optimizer's init returns, without and with a cell filter
@@ -1228,9 +1228,11 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         convergence_fn (Callable | None): Condition for convergence, should return a
             boolean tensor of length n_systems. Defaults to an energy convergence
             with ``energy_tol=1e-3``. It gets the state and the energies before the
-            last step. The systems of a resumed state are also checked before they
-            step, on energies and forces from this model, so those that converged in
-            the earlier run take no further step.
+            last step. With a built-in optimizer, the systems of a resumed state are
+            also checked before they step, on energies and forces from this model, so
+            those that converged in the earlier run take no further step. With
+            trajectory files, which continue its step count, this needs a step that
+            is a multiple of ``steps_between_swaps``.
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
             (one filename per input system) or ``in_memory`` (read its ``results``).
         batching: Settings for dynamic replacement of converged groups.
@@ -1315,7 +1317,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         if not isinstance(batching, Batching | None):
             raise TypeError(
                 "optimize takes batching=None or Batching: it refills batches "
-                "dynamically and cannot use a fixed plan"
+                f"dynamically and can't use a fixed plan, got a {type(batching).__name__}"
             )
         if isinstance(optimizer, Optimizer):
             resume = _resumes_optimizer_state(initial_state, optimizer, optimizer_kwargs)
@@ -1414,9 +1416,10 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
             # The energies and forces may be another model's or older than the
             # positions, and decide whether the systems step at all.
             _update_optimizer_state(state, model)
-        # convergence can't be judged without a step
-        has_stepped = state._last_energy.isfinite().cpu()  # noqa: SLF001
-        checked[indices] = torch.where(has_stepped, -1, step[indices])
+        # Convergence can't be judged without a step, nor on outputs that may be
+        # another model's.
+        judge = state._last_energy.isfinite().cpu() & refresh  # noqa: SLF001
+        checked[indices] = torch.where(judge, -1, step[indices])
         if record:
             previous = record.steps_at_open
             fresh = [
@@ -1446,7 +1449,8 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
             budget = min(int(until_check.min()), max_steps - int(active.max()))
             for _ in range(budget):
                 check_stop()
-                last_energy = state.energy
+                # a step may update it in place, and its graph holds memory
+                last_energy = state.energy.detach().clone()
                 state = step_fn(state=state, model=model)
                 active += 1
                 if record:
@@ -1461,7 +1465,9 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
         exceeded = _any_per_group(out_of_steps, state)[state.group_idx]
         converged = torch.zeros_like(exceeded)
         if due.any():
-            converged = convergence_fn(state, state._last_energy) & due.to(device)  # noqa: SLF001
+            converged = convergence_fn(state, state._last_energy)  # noqa: SLF001
+            # members whose files end at different steps are due at different times
+            converged &= _any_per_group(due, state)[state.group_idx]
         # stays on the device
         n_unconverged += _any_per_group(exceeded & ~converged, state).sum()
         # Rebind and delete, or the device holds the last batch while others join it.

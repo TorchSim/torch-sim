@@ -104,13 +104,13 @@ def _run_jobs(  # noqa: C901
     if not isinstance(models[0], ProcessModel):
         model = _split_on_oom(models[0])
         steps, reply = job(model, record, *args[0]), None
-        while True:
-            try:
-                request = steps.send(reply)
-            except StopIteration as done:
-                _warn_of_splits(model)
-                return [done.value]
-            reply = answers[0](request)
+        try:
+            while True:
+                reply = answers[0](steps.send(reply))
+        except StopIteration as done:
+            return [done.value]
+        finally:
+            _warn_of_splits(model)
 
     if record and record.plan.stateful:
         raise ValueError(

@@ -1,6 +1,7 @@
 import copy
 import math
 import pickle  # noqa: S403
+import typing
 import weakref
 from collections.abc import Callable
 from dataclasses import replace
@@ -16,6 +17,7 @@ from ase.neighborlist import neighbor_list
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE, SimulatedGpu, ar_state, assert_same
 from torch_sim.autobatching import (
+    _Budget,
     _cuts,
     _determine_max_batch_size,
     _InFlightBatches,
@@ -31,6 +33,7 @@ from torch_sim.autobatching import (
 from torch_sim.constraints import FixAtoms
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.state import detach_state_graph
+from torch_sim.typing import MemoryScaling
 
 
 def ar_supercells(sizes: list[int]) -> ts.SimState:
@@ -115,6 +118,33 @@ def test_calculate_memory_scalers(
         calculate_memory_scalers(state, "invalid_metric")  # ty: ignore[invalid-argument-type]
 
 
+def test_costs_default_to_the_metric_of_the_model(lj_model: LennardJonesModel) -> None:
+    """Without a metric the model's own counts, and edges up to 6 Å."""
+    state = ar_supercells([1, 2])
+    for metric in typing.get_args(MemoryScaling):
+        lj_model._memory_scales_with = metric
+        costs = ts.Batching(limit=1e6)._budget(state, [lj_model]).costs
+        assert costs == calculate_memory_scalers(state, metric, 6.0)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"max_atoms": 4, "metric": "n_atoms"},
+        {"max_atoms": 4, "limit": 4},
+        {"limit": math.nan},
+        {"padding": 0},
+        {"padding": 1.1},
+        {"scale_factor": 1},
+        {"max_probe_atoms": 0},
+    ],
+)
+def test_invalid_settings(settings: dict[str, Any]) -> None:
+    """Settings that conflict or make no sense raise at once."""
+    with pytest.raises(ValueError, match=r"alone|finite and positive|Invalid probe"):
+        ts.Batching(**settings)
+
+
 def test_edge_costs_match_ase(lj_model: LennardJonesModel, benzene_atoms: Atoms) -> None:
     """Edges are those of ASE for hcp, whose cell catches row/column mixups, and a
     molecule. Budgets charge an isolated atom as well."""
@@ -185,21 +215,24 @@ def test_plans_batch_whole_groups(
         assert torch.equal(batch.positions, state[system_indices].positions)
 
 
-def test_plan_without_a_limit_outlives_a_shrinking_cell(
-    lj_model: LennardJonesModel,
-) -> None:
-    """Nothing is probed on the CPU, so a plan has no limit that costs could outgrow."""
-    state = ar_supercells([1, 2])
-    plan = ts.Batching().plan(state, lj_model)
+def test_plan_outlives_a_shrinking_cell(lj_model: LennardJonesModel) -> None:
+    """A plan made for one chunk of an NPT run holds for the next, whose systems may cost
+    more than the limit."""
+    state = ar_supercells([1, 1])
+    (cost, _) = calculate_memory_scalers(state, "n_atoms_x_density")
+    policy = ts.Batching(metric="n_atoms_x_density", limit=1.01 * cost)
+    plan = policy.plan(state, lj_model)
     state.set_cell(state.cell * 0.98, scale_atoms=True)
-    assert [indices for _, indices in plan.split(state)] == [[0, 1]]
+    with pytest.raises(ValueError, match="group 0 exceeds the limit"):
+        policy.plan(state, lj_model)
+    assert [indices for _, indices in plan.split(state)] == [[0], [1]]
 
 
 def test_plans_of_your_own_batches(
     lj_model: LennardJonesModel, simulated_gpu: SimulatedGpu
 ) -> None:
-    """Your own batches are probed at the size of the largest, and checked when planned
-    and again on every use."""
+    """Your own batches are probed at the size of the largest and checked when planned,
+    and on every use for the layout of the groups."""
     state = ar_supercells([1] * 16)
     policy = ts.Batching(metric="n_atoms")
     batches = [list(range(14)), [15, 14]]
@@ -215,13 +248,10 @@ def test_plans_of_your_own_batches(
     for wrong in ([[0, 16]], [range(16), [0]], [range(16), []], [[0]]):
         with pytest.raises(ValueError, match=r"in plan|Plan must include"):
             policy.plan(state, lj_model, batches=wrong)
-    for system, changes, match in (
-        (state[:3], {}, "layout has changed"),
-        (state, {"limit": 55}, "exceeds the limit"),
-        (state, {"limit": math.nan}, "exceeds the limit"),
-    ):
-        with pytest.raises(ValueError, match=match):
-            ts.static(system, lj_model, batching=replace(plan, **changes))
+    with pytest.raises(ValueError, match="batch exceeds the limit: 56"):
+        ts.Batching(max_atoms=55).plan(state, lj_model, batches=batches)
+    with pytest.raises(ValueError, match="layout has changed"):
+        ts.static(state[:3], lj_model, batching=plan)
 
 
 def test_custom_metric(lj_model: LennardJonesModel) -> None:
@@ -252,6 +282,7 @@ def test_in_flight_batches_restore_whole_groups(
         torch.tensor(group_sizes, device=DEVICE)
     )
     state.constraints = [FixAtoms([0, 2, 4, 7, 10])]
+    state.system_extras["energy"] = torch.ones(12, device=DEVICE, requires_grad=True)
     with pytest.raises(ValueError, match="Optimizer group 4 exceeds the limit 3"):
         ts.Batching(max_atoms=3)._budget(state, [lj_model])
     budget = ts.Batching(max_atoms=limit)._budget(state, [lj_model])
@@ -276,6 +307,7 @@ def test_in_flight_batches_restore_whole_groups(
         ]
         remaining, retired = batcher.retire(batch, converged)
         if retired is not None:
+            assert not retired.energy.requires_grad  # or it keeps its graph in memory
             completed += retired.split_groups()
         assert batcher.retired_idx[len(batcher.retired_idx) - len(done) :] == done
         assert len(batcher.retired_idx) == len(completed)
@@ -361,6 +393,7 @@ def test_is_oom() -> None:
         # Warp / nvalchemiops allocator (used by ORB v3 neighbor lists)
         RuntimeError("Failed to allocate 2556 bytes on device 'cuda:0'"),
         RuntimeError("Reason=cudaErrorMemoryAllocation:out of memory"),
+        RuntimeError("RESOURCE_EXHAUSTED: Out of memory while trying to allocate"),
     ):
         assert _is_oom(error)
     assert not _is_oom(RuntimeError("shape mismatch in einsum"))
@@ -425,9 +458,9 @@ def test_probed_plans(
     n_replicas = settings.pop("n_replicas", 1)
     models = [lj_model] + [copy.deepcopy(lj_model) for _ in range(n_replicas - 1)]
     policy = ts.Batching(metric="n_atoms", **settings)
-    assert list(map(len, policy._plan(state, models)[0].batches)) == batches
+    assert list(map(len, policy._budget(state, models).pack())) == batches
     assert simulated_gpu.tried == [4 * size for size in tried]
-    policy._plan(state[: len(sizes) - 1 or 1], models)  # later inputs share the result
+    policy._budget(state[: len(sizes) - 1 or 1], models)  # later inputs share the result
     assert simulated_gpu.tried == [4 * size for size in tried]
 
 
@@ -445,6 +478,17 @@ def test_probed_batches_stop_where_speed_saturates(
     assert policy.plan(state, lj_model).batches == ((4,), (0, 1), (2, 3))
     in_flight = _InFlightBatches(state, policy._budget(state, [lj_model]))
     assert in_flight.start().n_atoms == 8
+
+
+def test_group_above_the_target_joins_a_batch() -> None:
+    """It doesn't hold up those behind it until a batch is empty, unless the limit
+    leaves no room."""
+    for limit, current in ((16, [1, 2]), (15, [1])):
+        budget = _Budget([4, 4, 12, 4], limit, target=8, n_workers=1)
+        batcher = _InFlightBatches(ar_supercells([1, 1, 3, 1]), budget)
+        remaining, _retired = batcher.retire(batcher.start(), torch.tensor([True, False]))
+        batcher.refill(remaining)
+        assert batcher.current_idx == current
 
 
 @pytest.mark.parametrize(
@@ -493,11 +537,6 @@ def test_probes_hold_for_inputs_that_are_no_sparser(
         assert bool(simulated_gpu.tried) == probes
     # pickles without its probe results
     assert pickle.loads(pickle.dumps(policy)) == policy  # noqa: S301
-    # a plan can be used again after its only system has shrunk a little
-    single = state[0]
-    plan = policy.plan(single, lj_model)
-    single.set_cell(single.cell * 0.98, scale_atoms=True)
-    assert len(list(plan.split(single))) == 1
 
 
 @pytest.mark.parametrize(
@@ -695,13 +734,13 @@ def test_split_calls_match_whole_ones() -> None:
     state.group_idx = torch.tensor([0, 0, 1, 1, 2])
     state.masses = 1 + state.atom_extras["tag"]  # LJ reads neither
     state.atomic_numbers = 1 + torch.arange(state.n_atoms).flip(0)
-    expected = CrampedLJ(math.inf)(state, offset=3)
+    expected = CrampedLJ(math.inf)(state)
 
     model: Any = CrampedLJ(16)
     model._memory_scales_with = "n_edges"  # which are slow to count, so not used
     splitter: Any = _split_on_oom(model)
     assert isinstance(splitter, CrampedLJ)  # step functions check the type
-    output = splitter(state, offset=3)
+    output = splitter(state)
     # all 33 atoms fail, then the 17 of the first two groups
     assert model.served == [[0, 0], [0, 0], [0]]
     assert len(model.failed) == splitter.n_failed == 2
@@ -711,6 +750,10 @@ def test_split_calls_match_whole_ones() -> None:
     for key, value in output.items():
         assert not value.requires_grad
         torch.testing.assert_close(value, expected[key].detach(), rtol=0, atol=1e-12)
+    # which arguments hold a value per system isn't known, so the caller sees the error
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        splitter(state, offset=torch.arange(state.n_atoms))
+    weakref.ref(splitter)  # as for the probes of a batched run within a step
     splitter.retain_graph = True  # set on the model
     assert model.retain_graph
     assert splitter(state)["energy"].requires_grad
@@ -746,7 +789,27 @@ def test_split_finds_the_largest_chunks_that_fit(
         splitter(tagged(state))
         assert list(map(len, model.served)) == expected
     assert splitter.n_failed == n_failed
+    # memory may have been short for a moment only
+    model.capacity = math.inf
+    for _ in range(1200):
+        splitter(state)
+    model.served.clear()
+    splitter(state)
+    assert list(map(len, model.served)) == [calls[-1]]
     assert _cuts([0.3, 0.1, 0.2], ceiling=0.3) == [0, 1, 3]  # although 0.1 + 0.2 > 0.3
+
+
+def test_split_of_sparse_systems_leaves_dense_ones_whole() -> None:
+    """Memory grows with atoms too, so a failed call of molecules, which have few
+    neighbors, doesn't split later calls of crystals that take as much memory."""
+    box, crystal = Atoms("Ar", cell=[20] * 3, pbc=True), bulk("Ar", "fcc", a=5.26)
+    device = torch.device("cpu")
+    model = CrampedLJ(16)
+    splitter: Any = _split_on_oom(model)
+    splitter(tagged(ts.io.atoms_to_state([box] * 24, device, DTYPE)))
+    model.served.clear()
+    splitter(tagged(ts.io.atoms_to_state([crystal] * 12, device, DTYPE)))
+    assert max(map(len, model.served)) >= 6
 
 
 @pytest.mark.parametrize(

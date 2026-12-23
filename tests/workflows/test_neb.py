@@ -16,7 +16,7 @@ from ase.mep.neb import ImprovedTangentMethod, NEBState
 from ase.optimize import FIRE
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, SimulatedGpu
 from torch_sim.constraints import Constraint, FixAtoms, FixCom
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
@@ -510,6 +510,15 @@ def test_run_neb_batches_bands_one_after_another() -> None:
         props["potential_energy"] for props in ts.static(in_turn, model, batching=binning)
     ]
     assert torch.equal(torch.cat(energies), in_turn.energy)
+
+
+def test_run_neb_probes_a_model_once(simulated_gpu: SimulatedGpu) -> None:
+    """Later calls with the same settings and model reuse what the first found."""
+    policy, model = ts.Batching(metric="n_atoms"), DoubleWellModel()
+    for idx in range(2):
+        simulated_gpu.tried.clear()
+        run_neb(*endpoints(8, 10), model, n_images=2, fmax=0.1, batching=policy)
+        assert bool(simulated_gpu.tried) == (idx == 0)
 
 
 def test_run_neb_freezes_converged_bands() -> None:

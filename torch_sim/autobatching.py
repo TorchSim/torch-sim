@@ -52,7 +52,7 @@ logger = logging.getLogger(__name__)
 # raises "CUDA out of memory", cuequivariance raises "out of memory", and
 # Warp-based neighbor lists (e.g. the nvalchemiops kernels used by ORB v3) raise
 # "Failed to allocate <n> bytes".
-_OOM_ERROR_MESSAGES = ("out of memory", "Failed to allocate")
+_OOM_ERROR_MESSAGES = ("out of memory", "failed to allocate")
 
 # Atoms per neighbor-list pass when computing n_edges scalers. Alchemiops holds
 # fixed-width buffers of ~4.4 KiB per atom at a 6 A cutoff, so this caps the
@@ -112,7 +112,7 @@ def _forward_seconds(sample: SimState, model: ModelInterface) -> float:
 def _is_oom(error: Exception) -> bool:
     """Whether an error reports exhausted device memory, by its type or its message."""
     return isinstance(error, torch.cuda.OutOfMemoryError) or any(
-        msg in str(error) for msg in _OOM_ERROR_MESSAGES
+        msg in str(error).lower() for msg in _OOM_ERROR_MESSAGES
     )
 
 
@@ -393,9 +393,10 @@ class _SplitOnOOM:
     the larger part, the ceiling, are split up front. That may be half of what fits, so
     a later call is cut halfway from the ceiling to the cost that failed if that takes
     fewer chunks. A chunk that runs raises the ceiling. One that fails is cut at the
-    ceiling, or lowers it to its own even cut if it cost no more. Costs are in the
-    model's memory metric, with atoms times density standing in for edges, which are
-    slow to count on every call.
+    ceiling, or lowers it to its own even cut if it cost no more. The cost that failed
+    grows a little with every split call, as memory may have been short for a moment
+    only. Costs are atoms, plus atoms times density unless the model's memory scales
+    with atoms alone, which stands in for edges as those are slow to count on every call.
 
     Chunks hold what models read: the base state's tensors, groups and extras. Outputs
     are joined if their first dimension is a chunk's number of atoms or systems in
@@ -403,10 +404,11 @@ class _SplitOnOOM:
     dropped. A single group is tried once more on a GPU, where earlier calls may have
     left the cache in pieces, and raises if it runs out of memory again. So does a
     model whose memory doesn't shrink with the state, such as one that pads every call
-    to the largest it has seen.
+    to the largest it has seen, and a call with other arguments, which may hold a value
+    per system.
     """
 
-    __slots__ = ("_model", "ceiling", "failed_cost", "n_failed")
+    __slots__ = ("__weakref__", "_model", "ceiling", "failed_cost", "n_failed")
 
     def __init__(self, model: ModelInterface) -> None:
         self._model = model
@@ -428,6 +430,8 @@ class _SplitOnOOM:
 
     def __call__(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
         """The model's output, joined from chunks if it wouldn't fit in one call."""
+        if kwargs:
+            return self._model(state, **kwargs)
         costs = None
         if self.ceiling < math.inf and state.n_groups > 1:
             costs = self._costs(state)
@@ -435,9 +439,10 @@ class _SplitOnOOM:
             halfway = _cuts(costs, (self.ceiling + self.failed_cost) / 2)
             cuts = min(_cuts(costs, self.ceiling), halfway, key=len)
             if len(cuts) > 2:
-                return self._in_chunks(state, cuts, kwargs)
+                self.failed_cost *= 1.002
+                return self._in_chunks(state, cuts)
         try:
-            output = self._model(state, **kwargs)
+            output = self._model(state)
         except Exception as error:
             # one group can only be tried again, which helps where a cache is emptied
             on_gpu = torch.device(self._model.device).type == "cuda"
@@ -450,9 +455,8 @@ class _SplitOnOOM:
         # Past the handler nothing refers to the failed call's tensors any more.
         _release_cache(self._model)  # cached blocks may be too small for what comes next
         if state.n_groups == 1:
-            return self._model(state, **kwargs)
-        cuts = self._cuts_of_failed(costs or self._costs(state))
-        return self._in_chunks(state, cuts, kwargs)
+            return self._model(state)
+        return self._in_chunks(state, self._cuts_of_failed(costs or self._costs(state)))
 
     def _cuts_of_failed(self, costs: list[float]) -> list[int]:
         self.n_failed += 1
@@ -471,12 +475,14 @@ class _SplitOnOOM:
         return cuts
 
     def _costs(self, state: SimState) -> list[float]:
-        by_atoms = getattr(self._model, "memory_scales_with", None) == "n_atoms"
-        return _costs(state, "n_atoms" if by_atoms else "n_atoms_x_density")
+        atoms = _costs(state, "n_atoms")
+        if getattr(self._model, "memory_scales_with", None) == "n_atoms":
+            return atoms
+        density = _costs(state, "n_atoms_x_density")
+        # at 50 atoms per nm^3, as in many solids, neighbors cost as much as atoms
+        return [cost + scaler / 50 for cost, scaler in zip(atoms, density, strict=True)]
 
-    def _in_chunks(
-        self, state: SimState, cuts: list[int], kwargs: dict[str, Any]
-    ) -> dict[str, torch.Tensor]:
+    def _in_chunks(self, state: SimState, cuts: list[int]) -> dict[str, torch.Tensor]:
         # what models read, without the history of an optimizer
         state = SimState.from_state(state)
         system_offsets = _group_system_offsets(state)
@@ -493,7 +499,7 @@ class _SplitOnOOM:
             outputs.append(
                 {
                     key: val if retain_graph else val.detach()
-                    for key, val in self(chunk, **kwargs).items()
+                    for key, val in self(chunk).items()
                     if isinstance(val, torch.Tensor)
                     and val.ndim
                     and val.shape[0] in sizes
@@ -708,28 +714,16 @@ class Batching:
 
         models = as_replicas(model)
         _require_reorderable_model(models[0])
-        plan, costs = self._plan(state, models, batches)
-        plan._check(costs)  # noqa: SLF001
-        return plan
-
-    def _plan(
-        self,
-        state: SimState,
-        models: Sequence[ModelInterface],
-        batches: Sequence[Sequence[int]] | None = None,
-    ) -> "tuple[BatchPlan, list[float]]":
-        """The unchecked plan and the group costs it was made with."""
         if batches is not None:
             _check_cover(batches, state.n_groups)
         budget = self._budget(state, models, batches)
-        plan = BatchPlan(
-            tuple(map(tuple, budget.pack() if batches is None else batches)),
-            tuple(_group_system_offsets(state)),
-            budget.limit,
-            budget.metric,
-            self.cutoff,
-        )
-        return plan, budget.costs
+        if batches is None:
+            batches = budget.pack()
+        else:
+            largest = max(_total(budget.costs[idx] for idx in batch) for batch in batches)
+            if largest > budget.limit:
+                raise ValueError(f"Planned batch exceeds the limit: {largest}")
+        return BatchPlan(tuple(map(tuple, batches)), tuple(_group_system_offsets(state)))
 
     def _budget(
         self,
@@ -747,9 +741,10 @@ class Batching:
                 limit, target = self._probed(state, models, metric, costs, batches)
         if max(costs) > limit:
             raise ValueError(
-                f"Optimizer group {costs.index(max(costs))} exceeds the limit {limit}"
+                f"Optimizer group {costs.index(max(costs))} exceeds the limit {limit} "
+                f"with its cost of {max(costs)}"
             )
-        return _Budget(costs, limit, target, metric, len(models))
+        return _Budget(costs, limit, target, len(models))
 
     def _probed(
         self,
@@ -765,9 +760,10 @@ class Batching:
         load = max(loads)
         if max(map(len, bins)) == 1:
             return load / self.padding, None  # single groups can't be split further
+        # wrappers live for one run, the model they wrap for longer
+        keys = [getattr(model, "probed_as", model) for model in models]
         probes = [
-            self._probes.setdefault(model, {}).setdefault(metric, _Probe())
-            for model in models
+            self._probes.setdefault(key, {}).setdefault(metric, _Probe()) for key in keys
         ]
         heaviest = bins[loads.index(load)]
         extra = _margin(heaviest, costs, load / self.padding - load)
@@ -860,9 +856,6 @@ class BatchPlan:
 
     batches: tuple[tuple[int, ...], ...]
     offsets: tuple[int, ...]
-    limit: float
-    metric: _Metric
-    cutoff: float
 
     def split[T: SimState](self, state: T) -> Iterator[tuple[T, list[int]]]:
         """Yield each batch of ``state`` and the indices of its systems in ``state``.
@@ -876,19 +869,13 @@ class BatchPlan:
                     results[idx] = result
 
         Random draws of an unseeded state depend on its batches. Call ``state.seed``
-        first for draws that don't.
+        first for draws that don't. Only the runners split model calls that run out of
+        memory.
 
         Raises:
-            ValueError: If the group layout or costs no longer fit the plan.
+            ValueError: If the group layout has changed since planning.
         """
         return iter(_FixedBatches(state, self))
-
-    def _check(self, costs: list[float]) -> None:
-        """Raise unless the batches hold every group once, within the limit."""
-        _check_cover(self.batches, len(costs))
-        largest = max(_total(costs[idx] for idx in batch) for batch in self.batches)
-        if not largest <= self.limit:  # or it isn't a number
-            raise ValueError(f"Planned batch exceeds the limit: {largest}")
 
 
 @dataclass(slots=True)
@@ -896,7 +883,6 @@ class _Budget:
     costs: list[float]
     limit: float
     target: float | None
-    metric: _Metric
     n_workers: int  # replicas that share the batches
 
     def pack(self) -> list[list[int]]:
@@ -967,41 +953,20 @@ class _FixedBatches[T: SimState](_Batches[T]):
     """The fixed batches of one static or integrate run, sliced on request.
 
     Attributes:
-        costs (list[float]): Cost of each optimizer group.
         batches (list[list[int]]): Optimizer groups of each batch.
     """
 
-    def __init__(
-        self,
-        state: T,
-        plan: BatchPlan,
-        costs: list[float] | None = None,
-        *,
-        model: ModelInterface | None = None,
-    ) -> None:
-        """Bind a plan's batches to ``state``.
-
-        Args:
-            state: The state the batches are sliced from.
-            plan: The groups of each batch.
-            costs: The cost of each group, by default computed with the plan's metric.
-            model: Counts edges on its device, by default on the state's.
-
-        Raises:
-            ValueError: If the group layout or the costs no longer fit the plan.
-        """
+    def __init__(self, state: T, plan: BatchPlan) -> None:
+        """Bind a plan's batches to ``state``, whose group layout must match."""
         super().__init__(state)
         if tuple(self._group_offsets) != plan.offsets:
             raise ValueError("Group layout has changed since planning")
-        self.costs = costs or _costs(state, plan.metric, plan.cutoff, model)
-        plan._check(self.costs)  # noqa: SLF001
         self.batches = list(map(list, plan.batches))
         logger.info(
-            "%d group(s) across %d system(s) → %d batch(es), limit=%.3g",
+            "%d group(s) across %d system(s) → %d batch(es)",
             state.n_groups,
             state.n_systems,
             len(self.batches),
-            plan.limit,
         )
 
     def __iter__(self) -> Iterator[tuple[T, list[int]]]:
@@ -1045,9 +1010,11 @@ class _InFlightBatches[T: SimState](_Batches[T]):
         n_before = len(self.current_idx)
         total = _total(self.costs[idx] for idx in self.current_idx)
         while self._pending:
-            total += self.costs[self._pending[0]]
+            cost = self.costs[self._pending[0]]
+            total += cost
+            # a group above the target would otherwise wait for an empty batch
             if total > self.limit or (
-                self._target and self.current_idx and total > self._target
+                self._target and self.current_idx and total > self._target >= cost
             ):
                 break
             self.current_idx.append(self._pending.popleft())

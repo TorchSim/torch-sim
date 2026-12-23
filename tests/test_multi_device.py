@@ -620,7 +620,7 @@ def test_batches_come_in_rounds_of_equal_work(
     costs: list[float], n_workers: int, limit: float, expected: list[list[int]]
 ) -> None:
     """Each replica gets as many batches of about equal work, so none idles at the end."""
-    bins = _Budget(costs, limit, None, "n_atoms", n_workers).pack()
+    bins = _Budget(costs, limit, None, n_workers).pack()
     assert sorted(bins) == expected
 
 

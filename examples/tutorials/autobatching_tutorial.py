@@ -107,7 +107,7 @@ assert len(properties) == state.n_systems
 """
 ## Reusing a plan
 
-For `static` and `integrate`, pass a fixed plan to keep batch membership and order. The plan stores group indices and limits. It checks group layout and costs again on each use. You can also choose the groups explicitly. Each group ID must appear exactly once.
+For `static` and `integrate`, pass a fixed plan to keep batch membership and order. The plan stores group indices and checks on each use that the group layout is the same. It doesn't check costs again, so it stays valid when cells and positions change during MD. You can also choose the groups explicitly. Each group ID must appear exactly once.
 """
 
 # %%
