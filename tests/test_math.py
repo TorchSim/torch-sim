@@ -264,19 +264,41 @@ class TestLogM33:
         log_rotation = fm.matrix_log_scipy(rotation)
         torch.testing.assert_close(log_rotation, generator.float(), atol=1e-4, rtol=0)
 
-    def test_nearly_degenerate(self) -> None:
-        """_matrix_log_33 matches scipy on a nearly defective Jordan-like matrix."""
-        eps = 1e-6
-        M = torch.tensor(
-            [[1.0, 1.0, eps], [0.0, 1.0, 1.0], [0.0, 0.0, 1.0]],
-            dtype=DTYPE,
+    @pytest.mark.parametrize(
+        "matrix",
+        [
+            [[1, 1, 1e-6], [0, 1, 1], [0, 0, 1]],
+            [[1.1, 0.125, 0], [0, 1.100007, 0.125], [0, 0, 1.100014]],
+        ],
+    )
+    def test_nearly_degenerate(self, matrix: list[list[float]]) -> None:
+        """Repeated and closely spaced eigenvalues in a sheared cell match scipy."""
+        mat = torch.tensor(matrix, dtype=torch.float64, device=device)
+        ref = scipy.linalg.logm(mat.cpu().numpy())
+        result = fm._matrix_log_33(mat)
+        assert_allclose(result.cpu().numpy(), ref, rtol=0, atol=1e-13)
+        batch = torch.stack([mat, 2 * torch.eye(3, dtype=mat.dtype, device=device)])
+        torch.testing.assert_close(
+            fm._matrix_log_33(batch)[0], result, rtol=0, atol=1e-13
+        )
+
+    def test_small_deformations(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A stretch and a scaled rotation at the cutoff match SciPy without fallback."""
+
+        def unexpected_scipy(_matrix: torch.Tensor) -> None:
+            pytest.fail("Small deformations should not fall back to SciPy")
+
+        monkeypatch.setattr(fm, "matrix_log_scipy", unexpected_scipy)
+        mats = torch.tensor(
+            [
+                [[0.75, 0, 0], [0, 1, 0], [0, 0, 1.25]],
+                [[1, -0.25, 0], [0.25, 1, 0], [0, 0, 1]],
+            ],
+            dtype=torch.float64,
             device=device,
         )
-        M_logm = fm._matrix_log_33(M)
-        scipy_logm = scipy.linalg.logm(M.detach().cpu().numpy())
-        torch.testing.assert_close(
-            M_logm, torch.tensor(scipy_logm, dtype=DTYPE, device=device)
-        )
+        ref = np.stack([scipy.linalg.logm(mat) for mat in mats.cpu().numpy()])
+        assert_allclose(fm.matrix_log_33(mats).cpu().numpy(), ref, rtol=0, atol=1e-14)
 
     @pytest.mark.filterwarnings("ignore:logm result may be inaccurate")  # scipy ref
     @pytest.mark.parametrize("scale", [1e-3, 1.0, 1e3])
