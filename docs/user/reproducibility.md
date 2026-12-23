@@ -53,7 +53,7 @@ sim_state = ts.initialize_state(atoms, device, dtype)
 sim_state.seed(42)
 ```
 
-An integer seeds the systems in their current order. One distinct integer per system, as in `sim_state.seed([3, 1, 4])`, gives each system a stream that doesn't depend on that order. Methods you write yourself are covered by the same seed if they draw with `state.randn(shape)` and `state.rand(shape)`, where `shape[0]` is the number of atoms or of systems.
+An integer seeds the systems in their current order. One distinct integer per system, as in `sim_state.seed([3, 1, 4])`, gives each system a stream that doesn't depend on that order. Methods you write yourself are covered by the same seed if they draw with `state.randn(shape)` and `state.rand(shape)`, where `shape[0]` is the number of atoms or of systems. `state.unseed()` drops the streams, which copies of a system can't share.
 
 ### Deterministic vs stochastic integrators in TorchSim
 

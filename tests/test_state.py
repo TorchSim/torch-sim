@@ -4,10 +4,12 @@ import typing
 import numpy as np
 import pytest
 import torch
+import warp as wp
 from ase.build import graphene
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE, make_left_handed
+from torch_sim._philox import philox, to_uniform
 from torch_sim.integrators import MDState
 from torch_sim.integrators.md import nose_hoover_chain_init
 from torch_sim.integrators.npt import NPTLangevinState, NPTNoseHooverState
@@ -22,10 +24,8 @@ from torch_sim.state import (
     _copies,
     _draw,
     _normalize_system_indices,
-    _philox,
     _slice_system_range,
     _split_constraints,
-    _uniform,
     get_attrs_for_scope,
 )
 
@@ -1061,6 +1061,26 @@ def test_invalid_draws_raise(si_sim_state: SimState) -> None:
         si_sim_state.randn((si_sim_state.n_atoms + 1, 3))
     with pytest.raises(AttributeError, match=r"state\.seed\(42\)"):
         setattr(si_sim_state, "rng", 42)  # noqa: B010 (a type error as written)
+    with pytest.raises(AttributeError, match=r"state\.seed\(42\)"):
+        _ = si_sim_state.rng
+
+
+@wp.kernel(enable_backward=False)
+@typing.no_type_check
+def evaluate_philox(
+    low: wp.uint64, high: wp.uint64, key: wp.uint64, out: wp.array(dtype=wp.vec4ui)
+) -> None:
+    """The words of one counter."""
+    out[0] = philox(low, high, key)
+
+
+@wp.kernel(enable_backward=False)
+@typing.no_type_check
+def evaluate_uniforms(n_bits: int, out: wp.array(dtype=wp.float64)) -> None:
+    """The smallest and the largest uniform."""
+    none, every = wp.uint32(0), ~wp.uint32(0)
+    out[0] = to_uniform(none, none, n_bits)
+    out[1] = to_uniform(every, every, n_bits)
 
 
 @pytest.mark.parametrize(
@@ -1081,9 +1101,10 @@ def test_invalid_draws_raise(si_sim_state: SimState) -> None:
     ],
 )
 def test_philox_known_answers(low: int, high: int, key: int, expected: list[int]) -> None:
-    """Philox4x32-10 on int64 tensors reproduces the reference outputs."""
-    inputs = torch.tensor([[low], [high], [key]], dtype=torch.uint64).to(torch.int64)
-    assert torch.cat(_philox(*inputs)).tolist() == expected
+    """Philox4x32-10 reproduces the reference outputs."""
+    out = wp.empty(1, dtype=wp.vec4ui, device="cpu")
+    wp.launch(evaluate_philox, 1, [low, high, key, out], device="cpu")
+    assert out.numpy()[0].tolist() == expected
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -1105,8 +1126,10 @@ def test_seeded_draws_are_standard_and_never_repeat(
     if dtype == torch.float64:  # 23 random bits repeat by chance
         assert len(normals.unique()) == normals.numel()
     # the extreme words stay strictly inside (0, 1), where the logarithm is finite
-    words = torch.tensor([0, 0xFFFFFFFF])
-    low, high = _uniform(words, words, dtype).tolist()
+    extremes = wp.empty(2, dtype=wp.float64, device="cpu")
+    n_bits = 52 if dtype == torch.float64 else 23
+    wp.launch(evaluate_uniforms, 1, [n_bits, extremes], device="cpu")
+    low, high = wp.to_torch(extremes).to(dtype).tolist()
     assert 0 < low < high < 1
 
 
@@ -1144,6 +1167,9 @@ def test_copies_of_seeded_systems_get_their_own_streams(
         ts.concatenate_states([second, second])
     with pytest.raises(ValueError, match="different _rng_streams"):
         ts.concatenate_states([unseeded, second])
+    dropped = second.clone()
+    dropped.unseed()
+    assert ts.concatenate_states([unseeded, dropped, dropped])._rng_streams is None
     copies = _copies(state, 3)
     assert torch.equal(copies.positions, state.positions.repeat(3, 1))
     # copy by copy, each system's children depend on its own stream and position only

@@ -22,6 +22,7 @@ import torch
 from torch.utils._pytree import tree_flatten, tree_unflatten  # noqa: PLC2701
 
 import torch_sim as ts
+from torch_sim._philox import fill_children, fill_draws, run_kernel
 from torch_sim.math import _sum_per_system
 from torch_sim.typing import Coerced, StateLike, SystemExtras
 
@@ -50,6 +51,8 @@ _CANONICAL_MODEL_KEYS = frozenset({"energy", "forces", "stress"})
 # the type it has once set.
 DEFERRED: Any = None
 
+_NO_RNG = "SimState has no rng: seed a state with state.seed(42)"
+
 # SimState class attribute naming the fields of each scope
 SCOPE_SETS = {
     "per-atom": "_atom_attributes",
@@ -60,41 +63,6 @@ SCOPE_SETS = {
 
 
 # === Per-system random streams ===
-# Philox4x32-10 (Salmon et al., SC'11) on int64 tensors holding 32-bit words: the
-# product of two 32-bit words fits a wrapping int64 multiply, its high word is p >> 32
-_MASK = 0xFFFFFFFF
-_PHILOX_MUL = (0xD2511F53, 0xCD9E8D57)
-_PHILOX_WEYL = (0x9E3779B9, 0xBB67AE85)
-
-
-def _philox(
-    low: torch.Tensor, high: torch.Tensor, key: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Four random 32-bit words from the halves of a 128-bit counter and a 64-bit key."""
-    (c0, c1), (c2, c3), (k0, k1) = (
-        (half & _MASK, (half >> 32) & _MASK) for half in (low, high, key)
-    )
-    for _ in range(10):
-        p0, p1 = c0 * _PHILOX_MUL[0], c2 * _PHILOX_MUL[1]
-        # Only the low 32 bits of the unmasked low products and keys reach the masks
-        c0, c1, c2, c3 = (
-            ((p1 >> 32) ^ c1 ^ k0) & _MASK,
-            p1,
-            ((p0 >> 32) ^ c3 ^ k1) & _MASK,
-            p0,
-        )
-        k0, k1 = k0 + _PHILOX_WEYL[0], k1 + _PHILOX_WEYL[1]
-    return c0, c1 & _MASK, c2, c3 & _MASK
-
-
-def _uniform(high: torch.Tensor, low: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """Uniforms (k + 1/2) 2^-b strictly inside (0, 1) from the top b bits of two words.
-
-    b is 52 for float64 and 23 for float32, since one more bit rounds the largest to 1.
-    """
-    if dtype == torch.float64:
-        return (((high << 20) | (low >> 12)).to(dtype) + 0.5) * 2.0**-52
-    return ((high >> 9).to(dtype) + 0.5) * 2.0**-23
 
 
 def _child_streams(streams: torch.Tensor, count: int) -> torch.Tensor:
@@ -102,12 +70,9 @@ def _child_streams(streams: torch.Tensor, count: int) -> torch.Tensor:
 
     Children depend on the parent's position, which stays unchanged.
     """
-    key, counter = streams.unbind(1)
-    # draws leave the upper half of the counter at zero
-    children = (1 << 32) + torch.arange(count, device=streams.device)[:, None]
-    low, high, _, _ = _philox(counter, children, key)
-    keys = ((high << 32) | low).flatten()
-    return torch.stack((keys, torch.zeros_like(keys)), 1)
+    shape = (count, len(streams), 2)
+    children = run_kernel(fill_children, shape, torch.int64, streams)
+    return children.flatten(0, 1).to(streams.device)
 
 
 def _starts(counts: torch.Tensor) -> torch.Tensor:
@@ -142,19 +107,14 @@ def _draw(
     key, counter = streams.unbind(1)
     width = math.prod(shape[1:])
     n_blocks = (width + 1) // 2  # each block gives two values
-    local_idx = torch.arange(n_rows, device=device) - _starts(counts)[system_idx]
-    blocks = (counter[system_idx] + local_idx * n_blocks)[:, None]
-    blocks = blocks + torch.arange(n_blocks, device=device)
-    words = _philox(blocks, torch.zeros_like(blocks), key[system_idx, None])
-    first = _uniform(*words[:2], state.dtype)
-    second = _uniform(*words[2:], state.dtype)
-    if not uniform:  # Box-Muller, using both outputs
-        radius, angle = torch.sqrt(-2 * torch.log(first)), 2 * math.pi * second
-        first, second = radius * torch.cos(angle), radius * torch.sin(angle)
+    n_bits = 52 if state.dtype == torch.float64 else 23  # one more rounds up to 1
+    inputs = streams, system_idx, _starts(counts), n_bits, uniform
+    values = run_kernel(fill_draws, (n_rows, n_blocks, 2), torch.float64, *inputs)
     # Assign rather than add in place: split states share the parent's tensor
     counter = counter + counts * n_blocks * advance
     state._rng_streams = torch.stack((key, counter), 1)  # noqa: SLF001
-    return torch.stack((first, second), -1).flatten(1)[:, :width].reshape(shape)
+    values = values.to(state.dtype).to(device)
+    return values.flatten(1)[:, :width].reshape(shape)
 
 
 # Appended to group-layout errors: how to build valid groups from arbitrary labels
@@ -351,8 +311,8 @@ class SimState:
         a restart from a saved state. An integer seeds the systems in their current
         order. One seed per system makes each stream independent of the order. Without
         a seed, one is drawn from torch's global generator. An unseeded state draws
-        from that generator directly, which is faster, noticeably so for cheap
-        potentials, but depends on the batches and devices of a run. Seeded states
+        from that generator directly, which is faster, but depends on the batches and
+        devices of a run. Seeded states
         draw in float32 or float64.
         """
         given: Any = int(torch.randint(2**62, (1,))) if seed is None else seed
@@ -367,6 +327,10 @@ class SimState:
             raise ValueError("Provide one distinct seed per system")
         parents = torch.tensor([(key, 0) for key in seeds], device=self.device)
         self._rng_streams = _child_streams(parents, count)
+
+    def unseed(self) -> None:
+        """Drop the random streams, e.g. to concatenate copies, which can't share them."""
+        self._rng_streams = DEFERRED
 
     def randn(self, shape: Sequence[int]) -> torch.Tensor:
         """Standard normal numbers on the state's device, in its dtype.
@@ -392,8 +356,8 @@ class SimState:
             else:
                 extras[name] = value
             return
-        if name == "rng":
-            raise AttributeError("SimState has no rng: seed a state with state.seed(42)")
+        if name == "rng":  # would otherwise be set and then ignored
+            raise AttributeError(_NO_RNG)
         if name == "pbc":
             value = torch.as_tensor(
                 [value] * 3 if isinstance(value, bool) else value, device=self.device
@@ -596,7 +560,9 @@ class SimState:
         # Raise AttributeError so that Python's getattr(obj, name, default),
         # hasattr(obj, name), and other descriptor-protocol machinery work correctly.
         raise AttributeError(
-            f"'{type(self).__name__}' has no attribute or extra '{name}'"
+            _NO_RNG
+            if name == "rng"
+            else f"'{type(self).__name__}' has no attribute or extra '{name}'"
         )
 
     def _extras_holding(self, name: str) -> dict[str, Any] | None:
@@ -1719,7 +1685,7 @@ def _copies[T: SimState](state: T, count: int) -> T:
     """
     streams = state._rng_streams  # noqa: SLF001
     state = copy.copy(state)
-    state._rng_streams = DEFERRED  # noqa: SLF001
+    state.unseed()
     copies = concatenate_states([state] * count)
     if streams is not None:
         copies._rng_streams = _child_streams(streams, count)  # noqa: SLF001
