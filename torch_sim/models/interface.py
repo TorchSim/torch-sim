@@ -172,13 +172,21 @@ class ModelInterface(torch.nn.Module, ABC):
         """
         return getattr(self, "_memory_scales_with", "n_atoms_x_density")
 
+    def __call__(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+        """Run :meth:`forward` and copy its outputs, as it may reuse its buffers."""
+        return {
+            key: value.clone() if isinstance(value, torch.Tensor) else value
+            for key, value in super().__call__(state, **kwargs).items()
+        }
+
     @abstractmethod
     def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
         """Calculate energies, forces, and stresses for a atomistic system.
 
         This is the main computational method that all model implementations must provide.
         It takes atomic positions and system information as input and returns a dictionary
-        containing computed physical properties.
+        containing computed physical properties. Call the model itself to run it: that
+        copies the outputs, so this method may return the same tensors on every call.
 
         Args:
             state (SimState): Simulation state containing:
@@ -199,7 +207,7 @@ class ModelInterface(torch.nn.Module, ABC):
         Examples:
             ```py
             # Compute energies and forces with a model
-            output = model.forward(state)
+            output = model(state)
 
             energy = output["energy"]
             forces = output["forces"]
@@ -557,14 +565,14 @@ def _validate_outputs(  # noqa: C901, PLR0915
         og_retain_graph = model.__dict__.get("retain_graph")
         model.__dict__["retain_graph"] = True
         try:
-            _check_output_detached(model.forward(sim_state), model)
+            _check_output_detached(model(sim_state), model)
         finally:
             if og_retain_graph is None:
                 del model.__dict__["retain_graph"]
             else:
                 model.__dict__["retain_graph"] = og_retain_graph
 
-    model_output = model.forward(sim_state)
+    model_output = model(sim_state)
 
     if check_detached and (keeps_graph or not getattr(model, "retain_graph", False)):
         _check_output_detached(model_output, model)
@@ -580,7 +588,7 @@ def _validate_outputs(  # noqa: C901, PLR0915
     atom_start, single_runs = 0, []
     for sys_idx, atoms in enumerate((si_atoms, mg_atoms, fe_atoms)):
         single_state = _modify(ts.io.atoms_to_state([atoms], device, dtype))
-        single_output = model.forward(single_state)
+        single_output = model(single_state)
         single_runs.append((single_state, single_output))
         name, n_atoms = atoms.get_chemical_formula(), len(atoms)
         _check_shapes(single_output, name, 1, n_atoms, output_keys)
@@ -601,7 +609,7 @@ def _validate_outputs(  # noqa: C901, PLR0915
     shifted_state = si_state.clone()
     lattice_vec = shifted_state.cell[0, :, 0]  # column convention
     shifted_state.positions[0] = shifted_state.positions[0] + 3 * lattice_vec
-    shifted_output = model.forward(shifted_state)
+    shifted_output = model(shifted_state)
     for key in output_keys:
         shifted, unshifted = shifted_output[key], si_model_output[key]
         if not torch.allclose(shifted, unshifted, atol=VALIDATE_ATOL):
@@ -611,4 +619,4 @@ def _validate_outputs(  # noqa: C901, PLR0915
     # Non-periodic molecule (benzene), whose stress is left unchecked
     benzene_state = _modify(ts.io.atoms_to_state([molecule("C6H6")], device, dtype))
     benzene_keys = [key for key in output_keys if key != "stress"]
-    _check_shapes(model.forward(benzene_state), "C6H6", 1, 12, benzene_keys)
+    _check_shapes(model(benzene_state), "C6H6", 1, 12, benzene_keys)

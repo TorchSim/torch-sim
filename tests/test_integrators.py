@@ -10,7 +10,15 @@ import torch
 from ase.build import bulk
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE, IdealGas, assert_same, make_left_handed, md_init
+from tests.conftest import (
+    DEVICE,
+    DTYPE,
+    IdealGas,
+    assert_same,
+    make_left_handed,
+    md_init,
+    reuse_outputs,
+)
 from torch_sim.integrators import NVTNoseHooverState, initialize_momenta, npt
 from torch_sim.integrators.md import (
     SUZUKI_YOSHIDA_WEIGHTS,
@@ -1595,7 +1603,9 @@ def test_npt_per_system_dt(
 def test_npt_langevin_step(
     ar_double_sim_state: ts.SimState, lj_model: LennardJonesModel, cell_dof: Any
 ) -> None:
-    """Strain force, cell and drift match closed forms at a finite strain and stress."""
+    """Strain force, cell, drift and kick match closed forms at a finite strain and
+    stress, also for a model that reuses the buffers of its outputs."""
+    reuse_outputs(lj_model)
     ar_double_sim_state.rng = 300
     dt = 0.02
     kT = torch.tensor([KT, 3 * KT], dtype=DTYPE, device=DEVICE)  # per system
@@ -1638,9 +1648,14 @@ def test_npt_langevin_step(
     strain = state.cell_positions + dt**2 * force / (2 * state.cell_masses[:, None])
     old_cell, old_positions = state.cell[state.system_idx], state.positions
     drift = dt * (state.velocities + dt * state.forces / (2 * state.masses[:, None]))
+    half_kicked = state.momenta + dt * state.forces / 2
 
     state = ts.npt_langevin_step(state, lj_model, dt=dt, kT=kT, external_pressure=target)
     tol = 64 * torch.finfo(DTYPE).eps  # a few 3x3 products and solves
+    momenta, forces = half_kicked + dt * state.forces / 2, state.forces.clone()
+    torch.testing.assert_close(state.momenta, momenta, rtol=0, atol=tol)
+    lj_model(ar_double_sim_state)  # which the returned state must not see
+    assert_same(state.forces, forces)
     torch.testing.assert_close(state.cell_positions, strain, rtol=tol, atol=tol)
     if cell_dof == "triclinic":
         assert state.cell_positions[:, 3:].abs().min() > 1e-6  # the cells did tilt

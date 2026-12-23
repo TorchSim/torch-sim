@@ -86,7 +86,7 @@ def test_wall_energy_and_forces(
     params["skewness"] = torch.nan
     with pytest.raises(ValueError, match="Wall parameters"):
         LoxodynamicsWallModel(encoder, descriptor, **params)
-    out = wall(water_state)
+    out = wall.forward(water_state)
     violation = max(sigma + offset - skew_value * (latent - mu), 0.0)
     assert out["energy"].item() == pytest.approx(kappa * violation**2, rel=1e-12)
     assert out["PE_custom"] is out["energy"]
