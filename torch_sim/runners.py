@@ -9,6 +9,7 @@ import typing
 import warnings
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
+from itertools import chain
 from typing import Any, ClassVar, Literal
 
 import numpy as np
@@ -21,7 +22,6 @@ from torch_sim.autobatching import (
     Batching,
     BatchPlan,
     _any_per_group,
-    _FixedBatches,
     _forget_split,
     _InFlightBatches,
     _require_reorderable_model,
@@ -130,17 +130,17 @@ def _initial_state(
     return ts.initialize_state(system, home, model.dtype)
 
 
-def _configure_batches_iterator(
+def _batch_plan(
     state: SimState, models: list[ModelInterface], batching: _Batching
-) -> _FixedBatches[Any] | list[tuple[SimState, list[int]]]:
-    """The batches to run, or the whole state as one, with no system indices."""
+) -> BatchPlan | None:
+    """The plan to run, or None for the whole state as one batch."""
     if batching is None:
-        return [(state, [])]
+        return None
     _require_reorderable_model(models[0])
     if isinstance(batching, Batching):
         batching = batching.plan(state, models)
     if isinstance(batching, BatchPlan):
-        return _FixedBatches(state, batching)
+        return batching
     raise TypeError(f"Expected batching=None, Batching or BatchPlan, got {batching!r}")
 
 
@@ -799,7 +799,8 @@ def integrate[T: SimState](
             _check_targets(kTs, step_kwargs.get("external_pressure"))
         if step_func is npt_langevin_step:
             step_func = _npt_langevin_step
-        batch_iterator = _configure_batches_iterator(initial_state, models, batching)
+        plan = _batch_plan(initial_state, models, batching)
+        batches = plan.split(initial_state) if plan else [(initial_state, [])]
 
         record = (
             stack.enter_context(trajectory.open(initial_state.n_systems))
@@ -830,13 +831,14 @@ def integrate[T: SimState](
             pbar=not isinstance(model, ProcessModel) and pbar,
         )
         final_states = _multi_device.map_batches(
-            models, batch_iterator, run_batch, record, progress
+            models, batches, run_batch, record, progress
         )
 
-    if isinstance(batch_iterator, _FixedBatches):
-        order = [idx for batch in batch_iterator.batches for idx in batch]
+    if plan:
+        order = list(chain.from_iterable(plan.batches))
         if order != sorted(order):
-            final_states = batch_iterator.restore_original_order(final_states)
+            groups = chain.from_iterable(state.split_groups() for state in final_states)
+            final_states = _sorted_by_index(order, groups)
     logger.info("integrate: complete")
     return _join(final_states, model.device, given)
 
@@ -1615,7 +1617,8 @@ def static(
             raise ValueError("static records step 0 only, so every schedule must be due")
         state = _initial_state(system, model, trajectory, batching)
         logger.info("static: n_systems=%d", state.n_systems)
-        batch_iterator = _configure_batches_iterator(state, models, batching)
+        plan = _batch_plan(state, models, batching)
+        batches = plan.split(state) if plan else [(state, [])]
 
         if trajectory is None:
             predictions = []
@@ -1631,9 +1634,7 @@ def static(
             stack, pbar if batching else False, total=state.n_systems, desc="Static"
         )
         run_batch = functools.partial(_evaluate_batch, home=state.device)
-        results = _multi_device.map_batches(
-            models, batch_iterator, run_batch, record, progress
-        )
+        results = _multi_device.map_batches(models, batches, run_batch, record, progress)
         original_indices = [idx for indices, _ in results for idx in indices]
         device = normalized_device(model.device)
         all_props = [

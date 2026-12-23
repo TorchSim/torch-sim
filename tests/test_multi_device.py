@@ -28,7 +28,7 @@ import torch_sim as ts
 from tests.conftest import DTYPE, ar_state, assert_same_files, assert_same_states
 from tests.test_batched_runs import assert_same_run
 from torch_sim import _multi_device
-from torch_sim.autobatching import _Budget, estimate_max_memory_scaler
+from torch_sim.autobatching import _Budget, _sweep
 from torch_sim.constraints import FixAtoms
 from torch_sim.enhanced_sampling import (
     exchange_acceptance,
@@ -520,7 +520,7 @@ def test_process_model_reports_its_models_settings(
         assert getattr(model, name) == value, name
     assert run_on_each([model], num_threads) == [torch.get_num_threads()] == [1]
     with pytest.raises((ValueError, RuntimeError)) as caught:  # nothing to probe
-        estimate_max_memory_scaler(ar_state([(1, 1, 1)]), model, [1.0])
+        _sweep(ar_state([(1, 1, 1)]), [model], [1.0], max_atoms=4)
     assert "in _sweep_groups" in str(caught.value.__cause__)
 
 
@@ -626,7 +626,7 @@ def test_batches_come_in_rounds_of_equal_work(
     costs: list[float], n_workers: int, limit: float, expected: list[list[int]]
 ) -> None:
     """Each replica gets as many batches of about equal work, so none idles at the end."""
-    bins = _Budget(costs, limit, None, n_workers).pack()
+    bins = _Budget(costs, limit, n_workers).pack()
     assert sorted(bins) == expected
 
 

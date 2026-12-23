@@ -17,7 +17,6 @@ from ase.neighborlist import neighbor_list
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE, SimulatedGpu, ar_state, assert_same
 from torch_sim.autobatching import (
-    _Budget,
     _cuts,
     _determine_max_batch_size,
     _InFlightBatches,
@@ -28,7 +27,6 @@ from torch_sim.autobatching import (
     _RunningBatch,
     _split_on_oom,
     calculate_memory_scalers,
-    estimate_max_memory_scaler,
 )
 from torch_sim.constraints import FixAtoms
 from torch_sim.models.lennard_jones import LennardJonesModel
@@ -401,7 +399,7 @@ def test_is_oom() -> None:
 @pytest.mark.parametrize(
     ("sizes", "settings", "capacity", "tried", "batches"),
     [
-        # the largest size that fits is the fastest, 54 copies, padded to 48.6
+        # 138 copies fail, 54 are two steps below, padded to 48.6
         (
             [1] * 400,
             {},
@@ -455,33 +453,6 @@ def test_probed_plans(
     assert simulated_gpu.tried == [4 * size for size in tried]
     policy._budget(state[: len(sizes) - 1 or 1], models)  # later inputs share the result
     assert simulated_gpu.tried == [4 * size for size in tried]
-
-
-def test_probed_batches_stop_where_speed_saturates(
-    lj_model: LennardJonesModel,
-    simulated_gpu: SimulatedGpu,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Batches are as small as is nearly as fast, except for a larger system."""
-    simulated_gpu.capacity = 20
-    monkeypatch.setattr(  # as many atoms per second from 8 atoms on
-        ts.autobatching, "_forward_seconds", lambda sample, _: max(sample.n_atoms, 8)
-    )
-    state, policy = ar_supercells([1, 1, 1, 1, 3]), ts.Batching(metric="n_atoms")
-    assert policy.plan(state, lj_model).batches == ((4,), (0, 1), (2, 3))
-    in_flight = _InFlightBatches(state, policy._budget(state, [lj_model]))
-    assert in_flight.start().n_atoms == 8
-
-
-def test_group_above_the_target_joins_a_batch() -> None:
-    """It doesn't hold up those behind it until a batch is empty, unless the limit
-    leaves no room."""
-    for limit, current in ((16, [1, 2]), (15, [1])):
-        budget = _Budget([4, 4, 12, 4], limit, target=8, n_workers=1)
-        batcher = _InFlightBatches(ar_supercells([1, 1, 3, 1]), budget)
-        remaining, _retired = batcher.retire(batcher.start(), torch.tensor([True, False]))
-        batcher.refill(remaining)
-        assert batcher.current_idx == current
 
 
 @pytest.mark.parametrize(
@@ -547,19 +518,17 @@ def test_probe_margin(costs: list[float], room: float, expected: list[int]) -> N
     assert _margin(range(len(costs)), costs, room) == expected
 
 
-def test_estimate_max_memory_scaler(
+def test_probes_copy_whole_groups(
     lj_model: LennardJonesModel, simulated_gpu: SimulatedGpu
 ) -> None:
-    """Copies of the cheapest and of the costliest group bound the metric, in float64."""
+    """The input is tried with a margin, then copies of the cheapest and the costliest
+    group, whichever leaves less room, up to the cost that failed."""
     state = ar_supercells([2, 2, 3, 3, 5, 5])  # 4 atoms per cell
     state.group_idx = torch.tensor([0, 0, 1, 1, 2, 2])
     simulated_gpu.capacity = 80
-    costliest = 399.74264818149237  # rounded down by float32
-    metrics = [300, 350, costliest]
-    assert estimate_max_memory_scaler(state, lj_model, metrics) == costliest
-    assert simulated_gpu.tried == [16, 32, 48, 80, 128, 40, 80, 120]
-    with pytest.raises(ValueError, match=r"one metric value per optimizer group \(3\)"):
-        estimate_max_memory_scaler(state, lj_model, [1.0] * 6)
+    plan = ts.Batching(metric="n_atoms").plan(state, lj_model)
+    assert simulated_gpu.tried == [96, 16, 32, 48, 80, 40, 80]
+    assert plan.batches == ((2,), (1, 0))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
@@ -795,7 +764,8 @@ def test_split_finds_the_largest_chunks_that_fit(
 
 def test_split_of_sparse_systems_leaves_dense_ones_whole() -> None:
     """Memory grows with atoms too, so a failed call of molecules, which have few
-    neighbors, doesn't split later calls of crystals that take as much memory."""
+    neighbors, doesn't split later calls of crystals that take as much memory. Models
+    whose memory scales with atoms alone are cut by atoms."""
     box, crystal = Atoms("Ar", cell=[20] * 3, pbc=True), bulk("Ar", "fcc", a=5.26)
     device = torch.device("cpu")
     model = CrampedLJ(16)
@@ -804,6 +774,13 @@ def test_split_of_sparse_systems_leaves_dense_ones_whole() -> None:
     model.served.clear()
     splitter(tagged(ts.io.atoms_to_state([crystal] * 12, device, DTYPE)))
     assert max(map(len, model.served)) >= 6
+
+    mixed = tagged(ts.io.atoms_to_state([crystal] * 8 + [box] * 16, device, DTYPE))
+    for metric, served in (("n_atoms_x_density", [10, 14]), ("n_atoms", [12, 12])):
+        cramped: Any = CrampedLJ(16)
+        cramped._memory_scales_with = metric
+        _split_on_oom(cramped)(mixed)
+        assert list(map(len, cramped.served)) == served
 
 
 @pytest.mark.parametrize(

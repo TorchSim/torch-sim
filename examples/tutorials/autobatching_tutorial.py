@@ -63,13 +63,11 @@ Different simulation models have different memory scaling characteristics:
 All systems in this tutorial have the same density, so both metrics order them the same
 way and we use the simpler `"n_atoms"`.
 
-The runners use the memory scaler to determine the maximum batch size for
-your model. Generally this max memory metric is roughly fixed for a given model and
-hardware, assuming you choose the right scaling metric.
+The runners batch by the metric that the model names in `memory_scales_with`. How much
+of it fits is roughly fixed for a given model and hardware.
 """
 
 # %%
-from torch_sim.autobatching import estimate_max_memory_scaler
 from mace.calculators.foundations_models import mace_mp
 from torch_sim.models.mace import MaceModel
 
@@ -77,19 +75,11 @@ from torch_sim.models.mace import MaceModel
 mace = mace_mp(model="small", device="cpu", return_raw_model=True)
 mace_model = MaceModel(model=copy.deepcopy(mace), device=device)
 
-probe_memory = device.type == "cuda" and not SMOKE_TEST
-if probe_memory:
-    max_memory_metric = estimate_max_memory_scaler(
-        state, mace_model, metric_values=atom_metric
-    )
-    print(f"Max memory metric: {max_memory_metric}")
-
-
 # %% [markdown]
 """
 ## One policy for all runners
 
-When you supply replicas, TorchSim splits independent optimizer groups across devices automatically. With one model, pass `batching=ts.Batching()` to enable automatic batching. On CUDA, each GPU first tries a model call on the largest batch the run would need if every GPU got just one, plus a margin. If that fits, the run uses those batches. Otherwise TorchSim searches for the largest batch that fits, measures warmed throughput on the way and targets the smallest tested size within 5% of the best observed rate. Only the active batch is on a GPU, while waiting and finished systems are in CPU memory. The estimate covers model forwards. Leave room for optimizer state, especially dense BFGS Hessians. If you only need the final structures and predictions, pass `keep_optimizer_state=False` to `ts.optimize` to release history as groups finish and avoid padding all Hessians to the largest system. This discards the history required to resume the optimizer.
+When you supply replicas, TorchSim splits independent optimizer groups across devices automatically. With one model, pass `batching=ts.Batching()` to enable automatic batching. On CUDA, each GPU first tries a model call on the largest batch the run would need if every GPU got just one, plus a margin. If that fits, the run uses those batches. Otherwise each GPU tries larger and larger batches of up to `max_probe_atoms` atoms until one fails, and uses the size two tries below it. The lowest limit applies to all. Only the active batch is on a GPU, while waiting and finished systems are in CPU memory. The estimate covers model forwards. Leave room for optimizer state, especially dense BFGS Hessians. If you only need the final structures and predictions, pass `keep_optimizer_state=False` to `ts.optimize` to release history as groups finish and avoid padding all Hessians to the largest system. This discards the history required to resume the optimizer.
 
 An explicit limit skips probing. The same policy works for static prediction, MD and optimization. Use `max_atoms` for atom counts or `metric="n_edges", edge_cutoff=6, max_cost=...` for a neighbor budget. Automatic edge calibration charges at least one unit per atom to account for isolated atoms. A callable metric receives a state and returns a sequence or 1D tensor with one nonnegative cost per optimizer group. The runners call it with a state on the CPU.
 

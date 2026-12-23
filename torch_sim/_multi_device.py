@@ -9,14 +9,13 @@ import copy
 import functools
 import warnings
 from collections import deque
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from concurrent.futures import Future, as_completed
 from typing import Any
 
 import torch
 
 from torch_sim.autobatching import (
-    _FixedBatches,
     _InFlightBatches,
     _release_cache,
     _RunningBatch,
@@ -244,7 +243,7 @@ def _run_batches[R](
 
 def map_batches[R](
     models: Sequence[ModelInterface],
-    batcher: _FixedBatches | Sequence[tuple[SimState, list[int]]],
+    batches: Iterable[tuple[SimState, list[int]]],
     run_batch: Callable[[ModelInterface, SimState, list[int], Any], R],
     record: _Recorder | None,
     progress: Callable[[int], object] | None,
@@ -253,7 +252,7 @@ def map_batches[R](
 
     ``progress`` counts the systems of each finished batch.
     """
-    pending = enumerate(batcher)  # slices each batch as it is handed out
+    pending = enumerate(batches)  # slices each batch as it is handed out
     results: dict[int, R] = {}
 
     def next_batch(done: tuple[int, list[int], R] | None) -> tuple | None:
