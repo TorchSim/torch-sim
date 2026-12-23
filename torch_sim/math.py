@@ -383,30 +383,27 @@ def _process_matrix_log_case(
     return _matrix_log_case3(T_sub, eig[:, 0:1], eig[:, 1:2], eig[:, 2:3], num_tol)
 
 
-@dcite("10.1007/s10659-008-9169-x")
-def _matrix_log_33(T: torch.Tensor) -> torch.Tensor:
-    """Compute the logarithm of 3x3 matrix T based on its eigenvalue structure.
+@dcite("10.1137/1.9780898717778")
+def _log_near_identity(delta: torch.Tensor, eye: torch.Tensor) -> torch.Tensor:
+    """Gregory series for log(I + delta) when ||delta||_inf <= 1/4.
 
-    The logarithm of this matrix is known exactly as given the in the references.
-    Supports both single matrix (3, 3) and batched input (n_systems, 3, 3).
-
-    Args:
-        T: The matrix whose logarithm is to be computed, shape (3, 3) or (n_systems, 3, 3)
-
-    Returns:
-        The logarithm of T, same shape as input
-
-    References:
-        - https://link.springer.com/article/10.1007/s10659-008-9169-x
+    Reference:
+        Higham (2008), Functions of Matrices, Section 11.3, Eq. (11.16)
     """
+    # X = (T + I)^-1 (T - I) has norm at most 1/7, so the tail after X^17 is < 1e-17
+    x = torch.linalg.solve_ex(2 * eye + delta, delta).result
+    x2 = x @ x
+    series = term = x
+    for power in range(3, 18, 2):
+        term = term @ x2
+        series = series + term / power
+    return 2 * series
+
+
+@dcite("10.1007/s10659-008-9169-x")
+def _log_by_eigenvalues(T: torch.Tensor) -> torch.Tensor:
+    """Compute the logarithm of a batch of 3x3 matrices using their eigenvalues."""
     num_tol = 1e-16 if T.dtype == torch.float64 else 1e-8
-
-    unbatched = T.dim() == 2
-    if unbatched:
-        T = T.unsqueeze(0)
-    if T.dim() != 3 or T.shape[1:] != (3, 3):
-        raise ValueError("Input must have shape (3, 3) or (n_systems, 3, 3)")
-
     eigenvalues = torch.linalg.eigvals(T)
 
     # Check for complex eigenvalues - require scipy fallback
@@ -441,6 +438,28 @@ def _matrix_log_33(T: torch.Tensor) -> torch.Tensor:
             n_distinct, T[idx_t], sorted_eig[idx_t], num_tol
         )
 
+    return out
+
+
+def _matrix_log_33(T: torch.Tensor) -> torch.Tensor:
+    """Compute log(T) per matrix, even when a batch mixes small and large strains."""
+    unbatched = T.dim() == 2
+    if unbatched:
+        T = T.unsqueeze(0)
+    if T.dim() != 3 or T.shape[1:] != (3, 3):
+        raise ValueError("Input must have shape (3, 3) or (n_systems, 3, 3)")
+
+    eye = torch.eye(3, dtype=T.dtype, device=T.device)
+    delta = T - eye
+    near = (delta.abs().sum(dim=-1) <= 0.25).all(dim=-1)
+    if near.all():
+        out = _log_near_identity(delta, eye)
+    elif not near.any():
+        out = _log_by_eigenvalues(T)
+    else:
+        out = torch.empty_like(T)
+        out[near] = _log_near_identity(delta[near], eye)
+        out[~near] = _log_by_eigenvalues(T[~near])
     return out.squeeze(0) if unbatched else out
 
 
@@ -494,8 +513,8 @@ def matrix_log_33(
     Returns:
         The matrix logarithm of the input matrix
 
-    This function attempts to use the exact formula for 3x3 matrices first,
-    and falls back to scipy implementation if that fails.
+    For matrices close to the identity, use a truncated Gregory series. For other
+    matrices, use the eigenvalue formulas with a SciPy fallback.
     """
     matrix = matrix.to(torch.float64)  # double precision for stability
     try:
