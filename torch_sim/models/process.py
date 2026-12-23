@@ -106,14 +106,13 @@ def result_of(reply: Future[bytes]) -> Any:
     return pickle.loads(reply.result())  # noqa: S301 (from our own process)
 
 
-def _start_process(n_threads: int, stop: Event) -> None:
+def _start_process(stop: Event) -> None:
     global _stop  # noqa: PLW0603
     _stop = stop
     # Ctrl-C reaches every process of the terminal's group: the caller stops the job
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     # a killed caller can't end the process, which would hold its device
     threading.Thread(target=_exit_with_caller, daemon=True).start()
-    torch.set_num_threads(n_threads)
 
 
 def _exit_with_caller() -> None:
@@ -140,10 +139,13 @@ def _work(request: bytes) -> bytes:
         raise
 
 
-def _build(_: None, make_model: Callable[[], ModelInterface]) -> dict[str, Any]:
+def _build(
+    _: None, make_model: Callable[[], ModelInterface], n_threads: int
+) -> dict[str, Any]:
     """Build the process's model and return its settings."""
     global _model  # noqa: PLW0603
     model = make_model()
+    torch.set_num_threads(n_threads)  # after imports, which may set their own
     if model.md_biases or getattr(model, "retain_graph", False):
         raise ValueError(
             "A model with MD biases or a retained graph can't run in a process of its "
@@ -182,9 +184,9 @@ class ProcessModel(ModelInterface):
             max_workers=1,
             mp_context=context,
             initializer=_start_process,
-            initargs=(torch.get_num_threads(), self.stop),
+            initargs=(self.stop,),
         )
-        self._built = self.submit(_build, (make_model,))
+        self._built = self.submit(_build, (make_model, torch.get_num_threads()))
 
     def close(self) -> None:
         """End the model's process, once a run in another thread has stopped.

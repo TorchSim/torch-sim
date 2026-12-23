@@ -29,7 +29,7 @@ from torch_sim.integrators.md import (
 )
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import SimState, _first_atoms
+from torch_sim.state import SimState, _starts
 from torch_sim.typing import PerAtomArg
 
 
@@ -382,11 +382,9 @@ def _vrescale_update[T: MDState](
     # Value 0 of each system's 3 N normals is r1, and the squares of values 1 to
     # dof - 1 sum to r2 ~ chi-square(dof - 1), as dof <= 3 N
     noise = state.randn(state.momenta.shape)
-    first_atom = _first_atoms(state)
-    local = (
-        torch.arange(state.n_atoms, device=state.device) - first_atom[state.system_idx]
-    )
-    value_idx = 3 * local[:, None] + torch.arange(3, device=state.device)
+    first_atom = _starts(state.n_atoms_per_system)
+    value_idx = torch.arange(noise.numel(), device=state.device).view_as(noise)
+    value_idx -= 3 * first_atom[state.system_idx, None]
     used = (value_idx >= 1) & (value_idx < dof[state.system_idx, None])
     r1 = noise[first_atom, 0]
     r2 = _sum_per_system(

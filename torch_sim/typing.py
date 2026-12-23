@@ -149,5 +149,4 @@ StateLike = Union[
 # A model, or one ``ProcessModel`` replica of it per device
 ModelLike = Union["ModelInterface", Sequence["ModelInterface"]]
 
-
 MemoryScaling = Literal["n_atoms_x_density", "n_atoms", "n_edges"]

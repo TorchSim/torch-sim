@@ -36,8 +36,7 @@ def test_unbiased_steps_match_integrate(
         water_state = nvt_langevin_init(water_state, model, kT=0.03)
         water_state.forces = torch.zeros_like(water_state.forces)
         water_state.energy = torch.zeros_like(water_state.energy)
-    if start != "ase_atoms":  # an ASE input is unseeded and draws from torch
-        water_state.seed(3)
+    water_state.seed(3)
     input_state = water_state.clone()
     system = molecule("H2O") if start == "ase_atoms" else water_state
     torch.manual_seed(0)
@@ -64,18 +63,13 @@ def test_unbiased_steps_match_integrate(
         returned = returned.final_state
     # the caller's state is copied, not advanced or reseeded
     assert torch.equal(water_state.positions, input_state.positions)
-    seeded = start != "ase_atoms"
-    assert (water_state._rng_streams is not None) == seeded
-    if seeded:
-        assert torch.equal(water_state._rng_streams, input_state._rng_streams)
+    assert torch.equal(water_state._rng_streams, input_state._rng_streams)
 
     torch.manual_seed(0)
     expected = ts.integrate(
         system, model, integrator=ts.Integrator.nvt_langevin, n_steps=12, **settings
     )
-    assert (returned._rng_streams is not None) == seeded
-    if seeded:  # both runs left the stream at the same position
-        assert not torch.equal(returned._rng_streams, input_state._rng_streams)
+    if start != "ase_atoms":  # an ASE input is unseeded and draws from torch
         assert torch.equal(returned._rng_streams, expected._rng_streams)
     energy = state_log.states[0].energy.item()
     assert energy == pytest.approx(0.36, rel=10 * torch.finfo(dtype).eps)

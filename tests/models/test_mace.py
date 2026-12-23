@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import random
+import time
 import traceback
+import urllib.error
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import torch
 
 import torch_sim as ts
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 from tests.conftest import DEVICE, DTYPE, MACE_WARNINGS, ignore_import_warnings
 from tests.models.conftest import (
-    download_with_retry,
     make_model_calculator_consistency_test,
     make_validate_model_outputs_test,
 )
@@ -33,20 +40,35 @@ pytestmark = [
     *warning_marks,
 ]
 
+MAX_RETRIES = 3
+RETRY_DELAY = 45 + random.randint(0, 15)  # noqa: S311
+
+
+def _download_with_retry(fn: Callable, **kwargs: Any) -> Any:
+    """Call ``fn(**kwargs)``, retrying with growing delays on download errors."""
+    for attempt in range(MAX_RETRIES):
+        try:
+            return fn(**kwargs)
+        except (RuntimeError, urllib.error.HTTPError):
+            if attempt == MAX_RETRIES - 1:
+                raise
+            time.sleep(RETRY_DELAY * (attempt + 1))
+    return None
+
 
 @pytest.fixture(scope="session")
 def raw_mace_mp() -> torch.nn.Module:
-    return download_with_retry(mace_mp, model="small", return_raw_model=True)
+    return _download_with_retry(mace_mp, model="small", return_raw_model=True)
 
 
 @pytest.fixture(scope="session")
 def raw_mace_off() -> torch.nn.Module:
-    return download_with_retry(mace_off, model="small", return_raw_model=True)
+    return _download_with_retry(mace_off, model="small", return_raw_model=True)
 
 
 @pytest.fixture(scope="session")
 def raw_mace_omol() -> torch.nn.Module:
-    return download_with_retry(mace_omol, model="extra_large", return_raw_model=True)
+    return _download_with_retry(mace_omol, model="extra_large", return_raw_model=True)
 
 
 @pytest.fixture

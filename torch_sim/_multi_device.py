@@ -67,14 +67,14 @@ def home_device(model: ModelInterface, *, batching: bool) -> torch.device:
     return normalized_device(model.device)
 
 
-def seeded[T: SimState](state: T, models: Sequence[ModelInterface]) -> T:
-    """``state``, with a random stream per system for replicas in processes of their own.
+def seeded[T: SimState](state: T, model: ModelInterface) -> T:
+    """``state``, with a random stream per system for a model in a process of its own.
 
-    Their processes draw from generators of their own, which the caller's
+    Such processes draw from generators of their own, which the caller's
     ``torch.manual_seed`` doesn't reach. The caller's state stays unseeded, and so does
     the one the run returns.
     """
-    if not isinstance(models[0], ProcessModel) or state._rng_streams is not None:  # noqa: SLF001
+    if not isinstance(model, ProcessModel) or state._rng_streams is not None:  # noqa: SLF001
         return state
     state = copy.copy(state)
     state.seed()
@@ -124,6 +124,8 @@ def _run_jobs(  # noqa: C901
     )
     results: dict[int, Any] = {}
     errors: list[BaseException] = []
+    for model in models:
+        model.stop.clear()  # which a failed run leaves set
     while calls or running:
         try:  # noqa: PLW0717
             if not calls:
@@ -136,12 +138,15 @@ def _run_jobs(  # noqa: C901
                 calls.append((idx, _advance, ((run, idx), answers[idx](value))))
             idx, function, values = calls.popleft()
             running[models[idx].submit(function, values)] = idx
-        except BaseException as error:  # noqa: BLE001 (also an interrupt, raised below)
+        except BaseException as error:  # also an interrupt, raised below
+            if errors and isinstance(error, KeyboardInterrupt):
+                raise  # again, as a model may hang and never stop
             errors.append(error)
             for model in models:
                 model.stop.set()
-    for model in models:
-        model.stop.clear()
+    for model in models if errors else ():
+        with contextlib.suppress(Exception):  # a model whose process has ended
+            model.run_job(_close, (run,))
     warned: dict[tuple[type[Warning], str], None] = {}  # once, whichever replicas warned
     for _, samples, caught in results.values():
         warned |= dict.fromkeys(caught)
@@ -169,6 +174,12 @@ def _begin(
     """Run a job in a model's process until it asks its caller for something."""
     _waiting[key] = _in_process(model, job, record, *args)
     return _advance(model, key, None)
+
+
+def _close(_model: ModelInterface, run: int) -> None:
+    """End the jobs of a run that still wait for a reply, which closes their files."""
+    for key in [key for key in _waiting if key[0] == run]:
+        _waiting.pop(key).close()
 
 
 def _advance(

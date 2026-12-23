@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import itertools
-import random
 import typing
-import urllib.error
-from time import sleep
 
 import pytest
 import torch
@@ -21,31 +18,6 @@ if typing.TYPE_CHECKING:
 
     from torch_sim.models.interface import ModelInterface
     from torch_sim.state import SimState
-
-
-def download_with_retry[Result](
-    fn: Callable[..., Result], **kwargs: typing.Any
-) -> Result:
-    """Retry transient model downloads, respecting the server's backoff."""
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            return fn(**kwargs)
-        except (RuntimeError, urllib.error.HTTPError) as error:
-            delay = (45 + random.randint(0, 15)) * attempt  # noqa: S311
-            if isinstance(error, urllib.error.HTTPError):
-                error.close()
-                if attempt == 3 or (error.code != 429 and error.code < 500):
-                    # Older pytest caches a failed fixture on pytest.fail, but
-                    # retries an HTTPError on every parameterized case.
-                    pytest.fail(str(error))
-                retry_after = error.headers.get("Retry-After", "")
-                if retry_after.isdigit():
-                    delay = max(delay, int(retry_after))
-            elif attempt == 3:
-                raise
-            sleep(delay)
 
 
 def dummy_z(n_pairs: int) -> torch.Tensor:
