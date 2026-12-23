@@ -20,7 +20,6 @@ Before diving into autobatching, let's understand how memory usage is estimated:
 """
 
 # %%
-import copy
 import os
 
 import torch
@@ -73,9 +72,8 @@ from torch_sim.autobatching import estimate_max_memory_scaler
 from mace.calculators.foundations_models import mace_mp
 from torch_sim.models.mace import MaceModel
 
-# Keep the original weights on CPU for the multi-device example below.
-mace = mace_mp(model="small", device="cpu", return_raw_model=True)
-mace_model = MaceModel(model=copy.deepcopy(mace), device=device)
+mace = mace_mp(model="small", return_raw_model=True)
+mace_model = MaceModel(model=mace, device=device)
 
 probe_memory = device.type == "cuda" and not SMOKE_TEST
 if probe_memory:
@@ -107,7 +105,7 @@ assert len(properties) == state.n_systems
 """
 ## Reusing a plan
 
-For `static` and `integrate`, pass a fixed plan to keep batch membership and order. The plan stores group indices and limits. It checks group layout and costs again on each use. You can also choose the groups explicitly. Each group ID must appear exactly once.
+For `static` and `integrate`, pass a fixed plan to keep batch membership and order. The plan stores group indices and checks on each use that the group layout is the same. It doesn't check costs again, so it stays valid when cells and positions change during MD. You can also choose the groups explicitly. Each group ID must appear exactly once.
 """
 
 # %%
@@ -128,7 +126,7 @@ assert md_state.n_systems == state.n_systems
 """
 ## Optimization
 
-Optimization replaces converged groups during the run, so it takes a policy instead of a fixed plan. Each worker initializes new groups on its own device. A custom optimizer should keep its settings and convergence decisions independent across groups.
+Optimization replaces converged groups during the run, so it takes a policy instead of a fixed plan. A custom optimizer should keep its settings and convergence decisions independent across groups.
 """
 
 # %%

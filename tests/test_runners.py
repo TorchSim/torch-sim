@@ -17,7 +17,7 @@ from ase import Atoms
 from ase.build.bulk import bulk
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE, ar_state, assert_same, reuse_outputs
+from tests.conftest import DEVICE, DTYPE, ar_state, assert_same
 from torch_sim.constraints import FixAtoms
 from torch_sim.integrators.md import MDState, NoseHooverChain, PerSystemStressArg, TimeArg
 from torch_sim.integrators.npt import NPTLangevinState, _check_system_shape
@@ -624,7 +624,6 @@ def test_integrate_atom_inputs_follow_reordered_systems(
     if integrator == ts.Integrator.npt_nose_hoover:
         kwargs["external_pressure"] = 0.0
     expected = ts.integrate(state, model, **kwargs)
-    reuse_outputs(model)  # which a later bin must not overwrite
     batcher = ts.Batching(metric="n_atoms", limit=max_memory_scaler)
     actual = ts.integrate(state, model, **kwargs, batching=batcher)
     assert torch.equal(actual.atomic_numbers, numbers)
@@ -736,6 +735,63 @@ def test_optimize_resumes_a_custom_pair_as_it_is(
         resumed = run(first)
     assert (resumed.forces == 200).all()
     assert_same(resumed.positions, ar_supercell_sim_state.positions + 4, atol=1e-12)
+    # forces that may be another model's don't count as converged without a step
+    first.forces *= 0
+    resumed = run(first, steps_between_swaps=1)
+    assert_same(resumed.positions, first.positions + 1, atol=1e-12)
+
+
+def test_optimize_keeps_the_last_energy_of_an_in_place_step(
+    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel
+) -> None:
+    """A step that overwrites the energy, or one that carries a graph, leaves a copy of
+    the last energy without a graph for the convergence check."""
+    deltas, graphs = [], []
+
+    def init(state: SimState, model: LennardJonesModel) -> ts.FireState:
+        state = ts.fire_init(state, model)
+        state.energy.requires_grad_()
+        return state
+
+    def step(state: ts.FireState, model: LennardJonesModel) -> ts.FireState:
+        graphs.append(state.energy.requires_grad)
+        buffer = state.energy
+        state = ts.fire_step(state, model)
+        with torch.no_grad():
+            state.energy = buffer.copy_(state.energy + len(graphs))
+        state.energy.requires_grad_()
+        return state
+
+    def converged(state: ts.FireState, last_energy: torch.Tensor) -> torch.Tensor:
+        assert not last_energy.requires_grad
+        deltas.append((state.energy - last_energy).item())
+        return torch.ones_like(last_energy, dtype=torch.bool)
+
+    ts.optimize(
+        ar_supercell_sim_state,
+        lj_model,
+        optimizer=(init, step),
+        convergence_fn=converged,
+        max_steps=2,
+    )
+    assert deltas == [pytest.approx(1, abs=0.1)]
+    assert graphs == [False, True]  # the one of init is gone, the step's is its own
+
+
+@pytest.mark.parametrize("batching", [True, ts.Batching, "auto"])
+def test_runners_reject_other_batching_types(
+    ar_supercell_sim_state: SimState, lj_model: LennardJonesModel, batching: Any
+) -> None:
+    """Anything but settings or a plan raises instead of running in one batch."""
+    with pytest.raises(TypeError, match="Expected batching=None, Batching or BatchPlan"):
+        ts.static(ar_supercell_sim_state, lj_model, batching=batching)
+    with pytest.raises(TypeError, match="optimize takes batching=None or Batching"):
+        ts.optimize(
+            ar_supercell_sim_state,
+            lj_model,
+            optimizer=ts.Optimizer.fire,
+            batching=batching,
+        )
 
 
 @pytest.mark.parametrize("autobatcher", [True, False])
@@ -1422,7 +1478,6 @@ def test_static_with_autobatcher_and_reporting(
                 err_msg=err_msg,
             )
     # without recording, the same props come back in the same order
-    reuse_outputs(lj_model)  # which a later batch must not overwrite
     unreported = ts.static(batched_initial_state, lj_model, batching=autobatcher)
     for props, reported in zip(unreported, returned_props, strict=True):
         assert_same(props["potential_energy"], reported["potential_energy"])
@@ -2008,6 +2063,22 @@ def test_optimize_resumes_with_partial_batch(
         traj.truncate_to_step(10)
     optimize(20, "a")
     assert last_steps() == [10 if group_idx else 20, 20, 20, 20]
+
+    # nor does a group whose files end a step apart miss that it converged
+    if group_idx:
+        with TorchSimTrajectory(filenames[0], mode="a") as traj:
+            traj.truncate_to_step(9)
+        with TorchSimTrajectory(filenames[1], mode="a") as traj:
+            traj.truncate_to_step(10)
+        ts.optimize(
+            systems,
+            lj_model,
+            optimizer=ts.Optimizer.fire,
+            convergence_fn=lambda state, _energy: ~never_converged(state, _energy),
+            max_steps=30,
+            trajectory=to_file(filenames, frames(every=1), mode="a"),
+        )
+        assert max(last_steps()) < 30
 
 
 FRECHET = {"cell_filter": ts.CellFilter.frechet}

@@ -266,6 +266,13 @@ def test_out_of_memory_model_calls_run_again_in_chunks(
     assert model.n_failed == n_failed
     warned = [(str(entry.message).split(" model")[0], entry.filename) for entry in caught]
     assert warned == [(str(n_failed), __file__)]
+    # a run that fails in the end, as one system alone doesn't fit, still warns
+    model.capacity = 150
+    with (
+        pytest.warns(UserWarning, match="ran out of memory on cpu"),
+        pytest.raises(RuntimeError, match="out of memory"),
+    ):
+        run_in_batches(runner, state, model, files)
 
 
 def test_optimize_frees_the_batch_before_a_swap(monkeypatch: pytest.MonkeyPatch) -> None:
