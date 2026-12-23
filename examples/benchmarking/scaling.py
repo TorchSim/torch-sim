@@ -83,7 +83,7 @@ model = MaceModel(
     dtype=torch.float64,
     enable_cueq=False,
 )
-batching = ts.Batching(metric="n_atoms_x_density", limit=400_000)
+batching = ts.Batching(metric="n_atoms_x_density", max_cost=400_000)
 
 log.info("=== Static benchmark ===")
 time_runs(

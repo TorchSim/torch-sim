@@ -121,7 +121,7 @@ def test_costs_default_to_the_metric_of_the_model(lj_model: LennardJonesModel) -
     state = ar_supercells([1, 2])
     for metric in typing.get_args(MemoryScaling):
         lj_model._memory_scales_with = metric
-        costs = ts.Batching(limit=1e6)._budget(state, lj_model).costs
+        costs = ts.Batching(max_cost=1e6)._budget(state, lj_model).costs
         assert costs == calculate_memory_scalers(state, metric, 6.0)
 
 
@@ -129,17 +129,16 @@ def test_costs_default_to_the_metric_of_the_model(lj_model: LennardJonesModel) -
     "settings",
     [
         {"max_atoms": 4, "metric": "n_atoms"},
-        {"max_atoms": 4, "limit": 4},
-        {"limit": math.nan},
-        {"padding": 0},
-        {"padding": 1.1},
-        {"scale_factor": 1},
+        {"max_atoms": 4, "max_cost": 4},
+        {"max_cost": math.nan},
+        {"memory_fraction": 0},
+        {"memory_fraction": 1.1},
         {"max_probe_atoms": 0},
     ],
 )
 def test_invalid_settings(settings: dict[str, Any]) -> None:
     """Settings that conflict or make no sense raise at once."""
-    with pytest.raises(ValueError, match=r"alone|finite and positive|Invalid probe"):
+    with pytest.raises(ValueError, match=r"alone|finite and positive|memory_fraction"):
         ts.Batching(**settings)
 
 
@@ -154,7 +153,7 @@ def test_edge_costs_match_ase(lj_model: LennardJonesModel, benzene_atoms: Atoms)
     state = ts.io.atoms_to_state(systems, DEVICE, DTYPE)
     expected = [len(neighbor_list("i", atoms, 5.0)) for atoms in systems]
     assert calculate_memory_scalers(state, "n_edges", 5.0) == expected
-    policy = ts.Batching(metric="n_edges", limit=1e6, cutoff=5.0)
+    policy = ts.Batching(metric="n_edges", max_cost=1e6, edge_cutoff=5.0)
     assert policy._budget(state, lj_model).costs == [*expected[:2], 1]
 
 
@@ -218,7 +217,7 @@ def test_plan_outlives_a_shrinking_cell(lj_model: LennardJonesModel) -> None:
     more than the limit."""
     state = ar_supercells([1, 1])
     (cost, _) = calculate_memory_scalers(state, "n_atoms_x_density")
-    policy = ts.Batching(metric="n_atoms_x_density", limit=1.01 * cost)
+    policy = ts.Batching(metric="n_atoms_x_density", max_cost=1.01 * cost)
     plan = policy.plan(state, lj_model)
     state.set_cell(state.cell * 0.98, scale_atoms=True)
     with pytest.raises(ValueError, match="group 0 exceeds the limit"):
@@ -256,15 +255,15 @@ def test_custom_metric(lj_model: LennardJonesModel) -> None:
     """A custom metric gives one finite nonnegative cost per group, which add up to the
     limit in packing and in dispatch alike."""
     state = ar_supercells([1] * 18)
-    policy = ts.Batching(metric=lambda batch: [0.1] * batch.n_groups, limit=0.6)
+    policy = ts.Batching(metric=lambda batch: [0.1] * batch.n_groups, max_cost=0.6)
     plan = policy.plan(state, lj_model)  # while sum([0.1] * 6) > 0.6
     assert list(map(len, plan.batches)) == [6, 6, 6]
     costs = torch.ones(18)
     for wrong in (costs[:, None], costs[:3], [-1, *costs[1:]], costs * math.inf):
         with pytest.raises(ValueError, match="cost"):
             replace(policy, metric=lambda _, wrong=wrong: wrong).plan(state, lj_model)
-    with pytest.raises(ValueError, match="requires an explicit limit"):
-        replace(policy, limit=None)
+    with pytest.raises(ValueError, match="requires max_cost"):
+        replace(policy, max_cost=None)
 
 
 @pytest.mark.parametrize("limit", [4, 5, 8])
@@ -393,15 +392,9 @@ def test_is_oom() -> None:
         ([1] * 10, {}, math.inf, [12], [10]),  # all fit with room to spare
         ([1] * 2, {}, 1, [3, 1, 2], [1, 1]),  # not padded below a group
         ([1], {}, 0, [], [1]),  # nothing to find out if no batch can be smaller
-        # sizes grow by one when rounding stalls, up to the ceiling
-        (
-            [1] * 9,
-            {"scale_factor": 1.1, "max_probe_atoms": 20},
-            math.inf,
-            [1, 2, 3, 4, 5],
-            [4, 4, 1],
-        ),
-        ([1] * 9, {"scale_factor": 2, "padding": 1}, 7, [9, 1, 2, 4, 8], [2] * 4 + [1]),
+        # the whole input and 8 copies have more atoms than may be tried
+        ([1] * 9, {"max_probe_atoms": 20}, math.inf, [1, 2, 3, 5], [4, 4, 1]),
+        ([1] * 9, {"memory_fraction": 1}, 7, [9, 1, 2, 3, 5, 8], [3, 3, 3]),
         # 6 cells fit, tried with a margin of one more small system
         ([3, 1, 1, 1], {}, 7, [7], [4]),
         # the largest system alone fits, and the others with each other
@@ -488,7 +481,7 @@ def test_probes_hold_for_inputs_that_are_no_sparser(
     for scale, n_systems, probes in (
         (1, 8, True),
         (2, 20, True),
-        (2.02, 20, False),  # the padding covers systems that expanded a little
+        (2.02, 20, False),  # the margin covers systems that expanded a little
         (3, 30, True),
         (1, 8, False),
     ):

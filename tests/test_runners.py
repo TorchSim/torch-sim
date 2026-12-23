@@ -499,7 +499,7 @@ def test_integrate_per_system_kwargs_follow_their_systems(
         return step_fn(state, model, **kwargs)
 
     init_kwargs: dict[str, Any] = {"tau_p": tau_p} if "crescale" in integrator else {}
-    batcher = ts.Batching(metric="n_atoms", limit=max_memory_scaler)
+    batcher = ts.Batching(metric="n_atoms", max_cost=max_memory_scaler)
     final = ts.integrate(
         state,
         lj_model,
@@ -624,7 +624,7 @@ def test_integrate_atom_inputs_follow_reordered_systems(
     if integrator == ts.Integrator.npt_nose_hoover:
         kwargs["external_pressure"] = 0.0
     expected = ts.integrate(state, model, **kwargs)
-    batcher = ts.Batching(metric="n_atoms", limit=max_memory_scaler)
+    batcher = ts.Batching(metric="n_atoms", max_cost=max_memory_scaler)
     actual = ts.integrate(state, model, **kwargs, batching=batcher)
     assert torch.equal(actual.atomic_numbers, numbers)
     assert torch.equal(actual.momenta, expected.momenta)
@@ -1441,7 +1441,7 @@ def test_static_with_autobatcher_and_reporting(
 
     # Atom counts: 4, 8, 8, 4, so systems are batched like [4,4], [8], [8] and the
     # groups of 4, 8 and 12 atoms like [12], [8, 4], a bin that reverses their order
-    autobatcher = ts.Batching(metric="n_atoms", limit=max_memory_scaler)
+    autobatcher = ts.Batching(metric="n_atoms", max_cost=max_memory_scaler)
 
     trajectory_files = [
         tmp_path / f"static_merged_reorder_{idx}.h5md"

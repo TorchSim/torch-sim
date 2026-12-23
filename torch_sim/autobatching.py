@@ -57,6 +57,9 @@ _OOM_ERROR_MESSAGES = ("out of memory", "failed to allocate")
 # pass at about 1 GiB however large the state is.
 _N_EDGES_MAX_ATOMS_PER_CHUNK = 250_000
 
+# How many times more copies each try of a memory probe runs than the last
+_PROBE_GROWTH = 1.6
+
 
 def _pack_bins(weights: Sequence[float], max_volume: float) -> list[list[int]]:
     """Pack item indices into bins whose weights sum to at most ``max_volume``.
@@ -155,7 +158,6 @@ def _determine_max_batch_size(
     state: SimState,
     model: ModelInterface,
     max_atoms: int = 500_000,
-    scale_factor: float = 1.6,
     *,
     group_cost: float = 1.0,
     failed_cost: float = math.inf,
@@ -163,7 +165,7 @@ def _determine_max_batch_size(
 ) -> int:
     """The largest number of copies of ``state`` that fit in GPU memory.
 
-    Tries 1 copy, then ``scale_factor`` times more each time, until one runs out of
+    Tries 1 copy, then ``_PROBE_GROWTH`` times more each time, until one runs out of
     memory or exceeds ``max_atoms``. After a failure it returns the size two steps
     below it as a safety margin, otherwise the largest size tried.
 
@@ -171,7 +173,6 @@ def _determine_max_batch_size(
         state: Group to replicate.
         model: Model to run.
         max_atoms: Most atoms to try.
-        scale_factor: Growth of the number of copies per try.
         group_cost: Cost of one copy of ``state``.
         failed_cost: Cost of a batch that ran out of memory. Sizes that cost as much
             count as failures without a try.
@@ -186,7 +187,7 @@ def _determine_max_batch_size(
     while (cost := sizes[-1] * group_cost) < failed_cost and _fits(
         model, _copies(state, sizes[-1]), cost, timings
     ):
-        next_size = max(round(sizes[-1] * scale_factor), sizes[-1] + 1)
+        next_size = round(sizes[-1] * _PROBE_GROWTH)
         if next_size * state.n_atoms > max_atoms:
             return sizes[-1]
         sizes.append(next_size)
@@ -547,8 +548,7 @@ def estimate_max_memory_scaler(
     model: ModelInterface,
     metric_values: Sequence[float] | torch.Tensor,
     *,
-    max_atoms: int = 500_000,
-    scale_factor: float = 1.6,
+    max_probe_atoms: int = 500_000,
 ) -> float:
     """Estimate the largest total memory metric of a batch that fits in GPU memory.
 
@@ -561,8 +561,7 @@ def estimate_max_memory_scaler(
         model: Model to run, on a GPU.
         metric_values: One metric value per optimizer group (one per system by
             default), e.g. from :func:`calculate_memory_scalers`.
-        max_atoms: Most atoms to try in one batch.
-        scale_factor: Growth of the number of copies per try.
+        max_probe_atoms: Most atoms to try in one batch.
 
     Returns:
         float: Largest metric total found to fit, two tries below an out-of-memory
@@ -574,7 +573,7 @@ def estimate_max_memory_scaler(
         max_metric = estimate_max_memory_scaler(state, model, metrics)
     """
     costs = torch.as_tensor(metric_values, dtype=torch.float64).tolist()
-    return _sweep(state, model, costs, max_atoms=max_atoms, scale_factor=scale_factor)[0]
+    return _sweep(state, model, costs, max_atoms=max_probe_atoms)[0]
 
 
 def _sweep(
@@ -583,7 +582,6 @@ def _sweep(
     costs: list[float],
     *,
     max_atoms: int,
-    scale_factor: float,
     failed_cost: float = math.inf,
 ) -> tuple[float, list[tuple[float, float]]]:
     """The largest total cost found to fit, and (cost, cost per second) of the tries."""
@@ -604,7 +602,6 @@ def _sweep(
             state[_systems_of_groups([idx], offsets)].to(model.device),
             model,
             max_atoms=max_atoms,
-            scale_factor=scale_factor,
             group_cost=costs[idx],
             failed_cost=failed_cost,
             timings=timings,
@@ -640,18 +637,18 @@ class _Probe:
 class Batching:
     """Reusable settings for running systems in batches.
 
-    Set max_atoms for an atom budget, or limit for a budget in units of metric.
+    Set max_atoms for an atom budget, or max_cost for a budget in units of metric.
     A custom metric returns a sequence or 1D tensor of nonnegative costs, one per
-    optimizer group, for a state that runners keep on the CPU. ``n_edges`` charges at
-    least one unit per atom, so even isolated atoms consume capacity. A group is never
-    split.
+    optimizer group, for a state that runners keep on the CPU. ``n_edges`` counts
+    neighbors within edge_cutoff Å and charges at least one unit per atom, so even
+    isolated atoms consume capacity. A group is never split.
 
-    With no limit, all groups run in one batch. On CUDA a model call on that batch is
-    tried first, enlarged by some of its groups for a margin of ``1 - padding``. If it
-    runs out of memory, copies of the cheapest and of the costliest group are tried to
-    find the limit. What was found is kept for later runs with this object and the same
-    model, except for inputs with larger or sparser batches than it covers. Create a new
-    object to probe again.
+    With neither, all groups run in one batch. On CUDA a model call on that batch is
+    tried first, enlarged by some of its groups so that it takes only memory_fraction of
+    what fits. If it runs out of memory, copies of the cheapest and of the costliest
+    group are tried to find the limit. What was found is kept for later runs with this
+    object and the same model, except for inputs with larger or sparser batches than it
+    covers. Create a new object to probe again.
 
     A model call that still runs out of memory in a run is evaluated in chunks, and the
     runner warns.
@@ -659,10 +656,9 @@ class Batching:
 
     max_atoms: int | None = None
     metric: _Metric | None = None
-    limit: float | None = None
-    cutoff: float = 6.0
-    scale_factor: float = 1.6
-    padding: float = 0.9
+    max_cost: float | None = None
+    edge_cutoff: float = 6.0
+    memory_fraction: float = 0.9
     max_probe_atoms: int = 500_000
     _probes: weakref.WeakKeyDictionary[ModelInterface, dict[_Metric, _Probe]] = field(
         default_factory=weakref.WeakKeyDictionary, init=False, repr=False, compare=False
@@ -676,20 +672,18 @@ class Batching:
     def __post_init__(self) -> None:
         """Reject conflicting capacity units and invalid parameters."""
         if self.max_atoms is not None and (
-            self.limit is not None or self.metric is not None
+            self.max_cost is not None or self.metric is not None
         ):
-            raise ValueError("Use max_atoms alone or specify metric and limit")
-        for limit in (self.max_atoms, self.limit):
+            raise ValueError("Use max_atoms alone or specify metric and max_cost")
+        for limit in (self.max_atoms, self.max_cost):
             if limit is not None and not 0 < limit < math.inf:
-                raise ValueError(f"The limit must be finite and positive, got {limit}")
-        if (
-            not 0 < self.padding <= 1
-            or self.scale_factor <= 1
-            or self.max_probe_atoms < 1
-        ):
-            raise ValueError("Invalid probe padding, scale factor or atom count")
-        if callable(self.metric) and self.limit is None:
-            raise ValueError("A custom metric requires an explicit limit")
+                raise ValueError(
+                    f"max_atoms and max_cost must be finite and positive, got {limit}"
+                )
+        if not 0 < self.memory_fraction <= 1 or self.max_probe_atoms < 1:
+            raise ValueError("Expected 0 < memory_fraction <= 1 and max_probe_atoms >= 1")
+        if callable(self.metric) and self.max_cost is None:
+            raise ValueError("A custom metric requires max_cost")
 
     def plan(
         self,
@@ -719,8 +713,8 @@ class Batching:
     ) -> "_Budget":
         metric, limit, target = "n_atoms", self.max_atoms, None
         if limit is None:
-            metric, limit = self.metric or model.memory_scales_with, self.limit
-        costs = _costs(state, metric, self.cutoff, model)
+            metric, limit = self.metric or model.memory_scales_with, self.max_cost
+        costs = _costs(state, metric, self.edge_cutoff, model)
         if limit is None:
             limit = math.inf
             if _can_probe(model):
@@ -745,11 +739,12 @@ class Batching:
         loads = [_total(costs[idx] for idx in batch) for batch in bins]
         load = max(loads)
         if max(map(len, bins)) == 1:
-            return load / self.padding, None  # single groups can't be split further
+            # single groups can't be split further
+            return load / self.memory_fraction, None
         key = getattr(model, "probed_as", model)  # as wrappers live for one run
         probe = self._probes.setdefault(key, {}).setdefault(metric, _Probe())
         heaviest = bins[loads.index(load)]
-        extra = _margin(heaviest, costs, load / self.padding - load)
+        extra = _margin(heaviest, costs, load / self.memory_fraction - load)
         padded = load + _total(costs[idx] for idx in extra)
         atoms = _costs(state, "n_atoms")
         n_atoms = int(sum(atoms[idx] for idx in [*heaviest, *extra]))
@@ -757,8 +752,8 @@ class Batching:
         if any(padded <= cost and n_atoms <= ran for cost, ran in probe.fits):
             return padded, None
         sparsest = max(map(operator.truediv, atoms, costs))
-        # the padding also covers systems that expanded a little since the sweep
-        if sparsest * self.padding > probe.sparsest:
+        # the margin also covers systems that expanded a little since the sweep
+        if sparsest * self.memory_fraction > probe.sparsest:
             small = n_atoms <= self.max_probe_atoms
             if small and _fits(model, _padded_batch(state, heaviest, extra)):
                 probe.fits.append((padded, n_atoms))
@@ -768,7 +763,6 @@ class Batching:
                 model,
                 costs,
                 max_atoms=self.max_probe_atoms,
-                scale_factor=self.scale_factor,
                 failed_cost=padded if small else math.inf,
             )
             probe.sparsest = sparsest
@@ -776,7 +770,7 @@ class Batching:
         eligible = [item for item in probe.timings if item[0] <= probe.capacity]
         best = max((rate for _, rate in eligible), default=0.0)
         fast = [cost for cost, rate in eligible if rate >= best * 0.95]
-        return max(probe.capacity * self.padding, *costs), min(fast, default=None)
+        return max(probe.capacity * self.memory_fraction, *costs), min(fast, default=None)
 
 
 def _margin(batch: Sequence[int], costs: Sequence[float], room: float) -> list[int]:
