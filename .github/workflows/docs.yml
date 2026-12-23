@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install pandoc
         # from GitHub releases: the runner's apt mirror at times serves it at ~100 kB/s
@@ -29,13 +29,15 @@ jobs:
           echo "8f8f67fdd540b6519326b0ac49d5c55c5d5d15e43920e80a086e02c8aff83268  pandoc.tar.gz" | sha256sum -c -
           sudo tar xzf pandoc.tar.gz --strip-components 1 -C /usr/local && rm pandoc.tar.gz
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         id: python
         with:
           python-version: '3.12'
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v8.2.0
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          prune-cache: true # or downloaded wheels, several GB, are cached too
 
       - name: Install dependencies
         id: install

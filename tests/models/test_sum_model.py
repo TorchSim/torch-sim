@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, reuse_outputs
 from tests.models.conftest import make_validate_model_outputs_test
 from torch_sim.models.interface import (
     ModelInterface,
@@ -354,8 +354,11 @@ class FlawedModel(_ToyModel):
 def test_validate_model_outputs_rejects_flawed_models(flaw_name: str) -> None:
     """Each interface violation raises its own validator error."""
     flaw, match = FLAWS[flaw_name]
+    model = FlawedModel(flaw)
+    if "pbc" in flaw_name:  # also if the outputs to compare share a buffer
+        reuse_outputs(model)
     with pytest.raises(ValueError, match=match):
-        validate_model_outputs(FlawedModel(flaw), DEVICE, DTYPE)
+        validate_model_outputs(model, DEVICE, DTYPE)
 
 
 def test_validate_model_outputs_accepts_valid_models() -> None:

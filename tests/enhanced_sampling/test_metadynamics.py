@@ -58,7 +58,7 @@ def test_wall_energy_and_forces(
     radii = state.positions.new_tensor(radius)
     wall = _wall(radius=radii, k_wall=k_wall, beta=beta, center=center)
     radii.zero_()  # validated parameters are snapshots
-    out = wall(state)
+    out = wall.forward(state)
 
     positions = state.positions.clone().requires_grad_()
     center_t = state.positions.new_tensor(center or [0.0, 0.0, 0.0]).reshape(-1, 3)
@@ -79,7 +79,7 @@ def test_wall_limits(ethanol_state: ts.SimState) -> None:
     """Probe the center, interior, saturated force and softplus switch."""
     wall = _wall(radius=10, k_wall=0.5, beta=20)
     atom = _states("H")
-    output = wall(atom)
+    output = wall.forward(atom)
     atom.store_model_extras(output)
     assert atom.system_extras["log_fermi_wall_energy"] is output["energy"]
     inside = wall(ethanol_state)
