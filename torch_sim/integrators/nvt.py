@@ -18,7 +18,6 @@ from torch_sim.integrators.md import (
     _init_md_state,
     _kinetic_energy,
     _per_atom,
-    _randn_for_state,
     _update_from_model,
     momentum_step,
     nose_hoover_chain_half_step,
@@ -28,8 +27,9 @@ from torch_sim.integrators.md import (
     thermostat_dof,
     velocity_verlet_step,
 )
+from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import SimState
+from torch_sim.state import SimState, _starts
 from torch_sim.typing import PerAtomArg
 
 
@@ -45,7 +45,7 @@ def _ou_step[T: MDState](
     c1 = _per_atom(torch.exp(-gamma * dt), state)
     kT = _per_atom(kT, state)
     c2 = torch.sqrt(kT * (1 - torch.square(c1))).unsqueeze(-1)
-    noise = _randn_for_state(state, state.momenta.shape)
+    noise = state.randn(state.momenta.shape)
     new_momenta = (
         c1.unsqueeze(-1) * state.momenta
         + c2 * torch.sqrt(state.masses).unsqueeze(-1) * noise
@@ -63,8 +63,8 @@ def nvt_langevin_init(
     """Initialize an NVT Langevin state with the model's energy and forces.
 
     Momenta are sampled from a Maxwell-Boltzmann distribution at ``kT`` unless
-    ``state`` already has them. To seed the RNG set ``state.rng = seed`` before
-    calling.
+    ``state`` already has them. Call ``state.seed(seed)`` first to seed
+    the random numbers.
 
     Args:
         state: SimState with positions, masses, cell, pbc and other state variables
@@ -204,8 +204,8 @@ def nvt_nose_hoover_init(
 
     A ``state`` that is already an ``NVTNoseHooverState``, e.g. the result of an
     earlier run, keeps the positions and momenta of its chain, so the run continues
-    as if it had not been interrupted. To seed the RNG set ``state.rng = seed``
-    before calling.
+    as if it had not been interrupted. Call ``state.seed(seed)`` first to
+    seed the random numbers.
 
     Args:
         state: Initial system state as SimState
@@ -379,9 +379,17 @@ def _vrescale_update[T: MDState](
     KE_old = dof * state.calc_kT() / 2
     KE_new = dof * kT / 2
 
-    r1 = _randn_for_state(state, (state.n_systems,))
-    # Sample Gamma((dof - 1)/2, 1/2) via _standard_gamma so we can seed it
-    r2 = torch._standard_gamma((dof - 1) / 2, generator=state.rng) * 2  # noqa: SLF001
+    # Value 0 of each system's 3 N normals is r1, and the squares of values 1 to
+    # dof - 1 sum to r2 ~ chi-square(dof - 1), as dof <= 3 N
+    noise = state.randn(state.momenta.shape)
+    first_atom = _starts(state.n_atoms_per_system)
+    value_idx = torch.arange(noise.numel(), device=state.device).view_as(noise)
+    value_idx -= 3 * first_atom[state.system_idx, None]
+    used = (value_idx >= 1) & (value_idx < dof[state.system_idx, None])
+    r1 = noise[first_atom, 0]
+    r2 = _sum_per_system(
+        torch.where(used, noise.square(), 0).sum(1), state.system_idx, state.n_systems
+    )
 
     c1 = torch.exp(-dt / tau)
     # no factor can heat a system at rest: wait until the forces have moved it
@@ -402,8 +410,8 @@ def nvt_vrescale_init(
     """Initialize an NVT state for canonical sampling through velocity rescaling.
 
     Momenta are sampled from a Maxwell-Boltzmann distribution at ``kT`` unless
-    ``state`` already has them. To seed the RNG set ``state.rng = seed`` before
-    calling.
+    ``state`` already has them. Call ``state.seed(seed)`` first to seed
+    the random numbers.
 
     Args:
         state: SimState with positions, masses, cell, pbc and other state variables

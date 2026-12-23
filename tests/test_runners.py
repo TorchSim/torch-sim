@@ -1,5 +1,6 @@
 import functools
 import io
+import itertools
 import sys
 import typing
 from collections.abc import Callable
@@ -311,11 +312,8 @@ DETERMINISTIC_INTEGRATORS = (
 @pytest.mark.parametrize(
     ("integrator", "autobatched", "final_temperature"),
     [
-        *((integrator, False, 80) for integrator in ts.Integrator),
+        *itertools.product(ts.Integrator, [False, True], [80]),
         *((integrator, False, 120) for integrator in DETERMINISTIC_INTEGRATORS),
-        # an autobatcher seeds its later batches anew on every call, so there only
-        # integrators that draw no noise continue the same run
-        *((integrator, True, 80) for integrator in DETERMINISTIC_INTEGRATORS),
     ],
 )
 def test_integrate_continues_its_own_state(
@@ -341,7 +339,7 @@ def test_integrate_continues_its_own_state(
 
     def run(*chunks: tuple[int, int | list[int]]) -> SimState:
         state = ar_double_sim_state.clone()
-        state.rng = 0
+        state.seed(0)
         for n_steps, temperature in chunks:
             state = ts.integrate(
                 state,
@@ -836,11 +834,11 @@ def test_integrate_with_autobatcher(
         )
         assert_moved_in_order(final_states, ar_fe_ar_states)
 
-    # Replicas in different batches get different noise, reproducibly for a seed
+    # Seeded replicas get different noise, which doesn't depend on their batches
     replicas = ts.initialize_state(
         [ar_supercell_sim_state] * 2, lj_model.device, lj_model.dtype
     )
-    replicas.rng = 7
+    replicas.seed(7)
     one_per_batch = BinningAutoBatcher(
         model=lj_model, memory_scales_with="n_atoms", max_memory_scaler=40
     )
@@ -852,13 +850,14 @@ def test_integrate_with_autobatcher(
             n_steps=5,
             temperature=300.0,
             timestep=0.001,
-            autobatcher=one_per_batch,
+            autobatcher=autobatcher,
         ).positions
-        for _ in range(2)
+        for autobatcher in (one_per_batch, one_per_batch, False)
     ]
     n_atoms = ar_supercell_sim_state.n_atoms
     assert not torch.equal(runs[0][:n_atoms], runs[0][n_atoms:])
-    torch.testing.assert_close(runs[0], runs[1])
+    for positions in runs[1:]:
+        torch.testing.assert_close(positions, runs[0], rtol=0, atol=1e-12)
 
 
 @pytest.mark.parametrize("group_idx", [None, [0, 1, 1]])
@@ -1270,7 +1269,7 @@ def test_report_model_properties(
 ) -> None:
     """Report each system's raw predictions, even off cadence, with one call per step."""
     state = ts.concatenate_states([ar_supercell_sim_state, si_sim_state])
-    state.rng = 536
+    state.seed(536)
     files = [tmp_path / f"model_{idx}.h5" for idx in range(state.n_systems)]
     calls = 0
 
@@ -1855,7 +1854,7 @@ def test_in_memory_results_match_files(
     log = in_memory(*schedules)
     for plan in (to_file(files, *schedules, coerce_to_float32=False), log):
         state = ts.initialize_state(cells, DEVICE, DTYPE)
-        state.rng = 0
+        state.seed(0)
         runs[runner](state, lj_model, trajectory=plan)
     assert len(log.results) == len(files)
     for file, result in zip(files, log.results, strict=True):

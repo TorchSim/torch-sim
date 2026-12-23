@@ -91,9 +91,12 @@ def test_interpolate_path_builds_one_group_per_band() -> None:
     final = ts.concatenate_states(
         [make_state([[1.0, 0.0, 0.0]]), make_state([[0.0, 1.0, 3.0], [2.0, 0, 6.0]])]
     )
+    for end in (initial, final):  # images are copies, which can't share a stream
+        end.seed(0)
 
     bands = interpolate_path(initial, final, n_images=2)
 
+    assert bands._rng_streams is None
     assert bands.group_idx.tolist() == [0] * 4 + [1] * 4
     assert bands.n_atoms_per_system.tolist() == [1] * 4 + [2] * 4
     # fractions of 1/3 are inexact, so this also checks they are taken in float64

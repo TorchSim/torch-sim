@@ -8,6 +8,8 @@ import copy
 import functools
 import importlib
 import itertools
+import math
+import operator
 import types
 import typing
 from collections import defaultdict
@@ -15,12 +17,13 @@ from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
+import numpy as np
 import torch
-from torch._prims_common import DeviceLikeType
 
 import torch_sim as ts
+from torch_sim._philox import fill_children, fill_draws, run_kernel
 from torch_sim.math import _sum_per_system
-from torch_sim.typing import Coerced, PRNGLike, StateLike, SystemExtras
+from torch_sim.typing import Coerced, StateLike, SystemExtras
 
 
 if TYPE_CHECKING:
@@ -47,6 +50,8 @@ _CANONICAL_MODEL_KEYS = frozenset({"energy", "forces", "stress"})
 # the type it has once set.
 DEFERRED: Any = None
 
+_NO_RNG = "SimState has no rng: seed a state with state.seed(42)"
+
 # SimState class attribute naming the fields of each scope
 SCOPE_SETS = {
     "per-atom": "_atom_attributes",
@@ -56,41 +61,59 @@ SCOPE_SETS = {
 }
 
 
-def coerce_prng(rng: PRNGLike, device: DeviceLikeType | None) -> torch.Generator:
-    """Coerce an int seed or existing Generator into a ``torch.Generator``.
+# === Per-system random streams ===
 
-    Args:
-        rng: An int seed, an existing ``torch.Generator``, or None to draw a seed
-            from torch's global generator.
-        device: Target device for the returned generator.
 
-    Returns:
-        A ``torch.Generator`` on *device*.
+def _child_streams(streams: torch.Tensor, count: int) -> torch.Tensor:
+    """``count`` new streams for each of ``streams``, copy by copy.
+
+    Children depend on the parent's position, which stays unchanged.
     """
-    device = torch.device("cpu" if device is None else device)
-    if isinstance(rng, torch.Generator):
-        # Resolve aliases only on a mismatch. "cuda" means the current GPU
-        # and "cpu:0" denotes the same device as "cpu".
-        if rng.device == device or rng.device == torch.empty(0, device=device).device:
-            return rng
-        # generator states are device-specific, so seed the new generator from a draw
-        # of a copy of the old one, leaving the old one untouched
-        source = torch.Generator(device=rng.device)
-        source.set_state(rng.get_state())
-        seed = int(torch.randint(2**62, (1,), generator=source, device=rng.device))
-        return torch.Generator(device=device).manual_seed(seed)
+    shape = (count, len(streams), 2)
+    children = run_kernel(fill_children, shape, torch.int64, streams)
+    return children.flatten(0, 1).to(streams.device)
 
-    if isinstance(rng, int):
-        generator = torch.Generator(device=device)
-        generator.manual_seed(rng)
-        return generator
 
-    if rng is None:
-        # Seed from torch's global generator, so torch.manual_seed() controls it
-        seed = int(torch.randint(2**62, (1,)))
-        return torch.Generator(device=device).manual_seed(seed)
+def _starts(counts: torch.Tensor) -> torch.Tensor:
+    """Index of the first of each of the runs of ``counts`` entries."""
+    return counts.cumsum(0) - counts
 
-    raise ValueError(f"Invalid rng type: {type(rng)}")
+
+def _draw(
+    state: "SimState",
+    shape: Sequence[int],
+    *,
+    uniform: bool = False,
+    advance: torch.Tensor | int = 1,
+) -> torch.Tensor:
+    """Normals or uniforms, see :meth:`SimState.randn`.
+
+    Only the streams of the systems in ``advance`` move past the values drawn.
+    """
+    n_rows, device = shape[0], state.device
+    if n_rows not in {state.n_atoms, state.n_systems}:
+        raise ValueError(f"Draws need one row per atom or system, got shape {shape}")
+    if (streams := state._rng_streams) is None:  # noqa: SLF001
+        sample = torch.rand if uniform else torch.randn
+        return sample(shape, device=device, dtype=state.dtype)
+    if state.dtype not in {torch.float32, torch.float64}:  # see _uniform
+        raise TypeError(f"Seeded states draw in float32 or float64, not {state.dtype}")
+    if n_rows == state.n_atoms:
+        system_idx, counts = state.system_idx, state.n_atoms_per_system
+    else:
+        system_idx = torch.arange(n_rows, device=device)
+        counts = torch.ones_like(system_idx)
+    key, counter = streams.unbind(1)
+    width = math.prod(shape[1:])
+    n_blocks = (width + 1) // 2  # each block gives two values
+    n_bits = 52 if state.dtype == torch.float64 else 23  # one more rounds up to 1
+    inputs = streams, system_idx, _starts(counts), n_bits, uniform
+    values = run_kernel(fill_draws, (n_rows, n_blocks, 2), torch.float64, *inputs)
+    # Assign rather than add in place: split states share the parent's tensor
+    counter = counter + counts * n_blocks * advance
+    state._rng_streams = torch.stack((key, counter), 1)  # noqa: SLF001
+    values = values.to(state.dtype).to(device)
+    return values.flatten(1)[:, :width].reshape(shape)
 
 
 # Appended to group-layout errors: how to build valid groups from arbitrary labels
@@ -249,7 +272,7 @@ class SimState:
     _constraints: list["Constraint"] = field(default_factory=list)
     _system_extras: dict[str, torch.Tensor] = field(default_factory=dict)
     _atom_extras: dict[str, torch.Tensor] = field(default_factory=dict)
-    _rng: PRNGLike = field(default=None, repr=False)
+    _rng_streams: torch.Tensor = field(default=DEFERRED, repr=False)
     _model_output_keys: frozenset[str] = field(default=frozenset(), repr=False)
 
     if TYPE_CHECKING:
@@ -265,7 +288,6 @@ class SimState:
             system_idx: torch.Tensor | None = None,
             group_idx: torch.Tensor | None = None,
             _constraints: list[Constraint] = ...,
-            _rng: PRNGLike = None,
             **kwargs: Any,
         ) -> None: ...
 
@@ -275,21 +297,52 @@ class SimState:
         "atomic_numbers",
         "system_idx",
     }
-    _system_attributes: ClassVar[set[str]] = {"cell", "pbc", "group_idx"}
+    _system_attributes: ClassVar[set[str]] = {"cell", "pbc", "group_idx", "_rng_streams"}
     _group_attributes: ClassVar[set[str]] = set()
-    _global_attributes: ClassVar[set[str]] = {"_rng", "_model_output_keys"}
+    _global_attributes: ClassVar[set[str]] = {"_model_output_keys"}
     # per-system and per-group settings whose writes __setattr__ checks
     _sized_attributes: ClassVar[dict[str, str]] = {}
 
-    @property
-    def rng(self) -> torch.Generator:
-        """Lazily initialized per-state RNG on the state's device."""
-        self._rng = coerce_prng(self._rng, self.device)
-        return self._rng
+    def seed(self, seed: int | Sequence[int] | None = None) -> None:
+        """Give each system its own random stream, which all its random draws follow.
 
-    @rng.setter
-    def rng(self, value: PRNGLike) -> None:
-        self._rng = value
+        A seeded system draws the same numbers in any batch, on any device and after
+        a restart from a saved state. An integer seeds the systems in their current
+        order. One seed per system makes each stream independent of the order. Without
+        a seed, one is drawn from torch's global generator. An unseeded state draws
+        from that generator directly, which is faster, but depends on the batches and
+        devices of a run. Seeded states
+        draw in float32 or float64.
+        """
+        given: Any = int(torch.randint(2**62, (1,))) if seed is None else seed
+        single = np.ndim(given) == 0
+        # integers of any type, such as numpy's or a tensor's, as signed 64-bit ones
+        seeds = [
+            (operator.index(val) + 2**63) % 2**64 - 2**63
+            for val in ([given] if single else given)
+        ]
+        count = self.n_systems if single else 1
+        if len(seeds) * count != self.n_systems or len(set(seeds)) < len(seeds):
+            raise ValueError("Provide one distinct seed per system")
+        parents = torch.tensor([(key, 0) for key in seeds], device=self.device)
+        self._rng_streams = _child_streams(parents, count)
+
+    def unseed(self) -> None:
+        """Drop the random streams, e.g. to concatenate copies, which can't share them."""
+        self._rng_streams = DEFERRED
+
+    def randn(self, shape: Sequence[int]) -> torch.Tensor:
+        """Standard normal numbers on the state's device, in its dtype.
+
+        ``shape[0]`` is the number of atoms or of systems. After :meth:`seed` each
+        row comes from the stream of its system, otherwise all come from torch's
+        global generator. Integrators and Monte Carlo moves draw their noise here.
+        """
+        return _draw(self, shape)
+
+    def rand(self, shape: Sequence[int]) -> torch.Tensor:
+        """Uniform numbers in [0, 1) on the state's device, drawn like :meth:`randn`."""
+        return _draw(self, shape, uniform=True)
 
     def __setattr__(self, name: str, value: object) -> None:  # noqa: C901
         """Coerce pbc and system_idx on every assignment.
@@ -302,6 +355,8 @@ class SimState:
             else:
                 extras[name] = value
             return
+        if name == "rng":  # would otherwise be set and then ignored
+            raise AttributeError(_NO_RNG)
         if name == "pbc":
             value = torch.as_tensor(
                 [value] * 3 if isinstance(value, bool) else value, device=self.device
@@ -407,6 +462,13 @@ class SimState:
             )
 
         n_systems = len(torch.unique_consecutive(self.system_idx))
+        streams = self._rng_streams
+        if streams is not None and len(set(streams[:, 0].tolist())) != n_systems:
+            raise ValueError(
+                "Systems need distinct random streams, but copies of a seeded system "
+                "share one. Seed the combined state instead, or give each copy a "
+                "seed of its own first"
+            )
 
         if self.cell.ndim != 3:
             self.cell = self.cell.unsqueeze(0)
@@ -497,7 +559,9 @@ class SimState:
         # Raise AttributeError so that Python's getattr(obj, name, default),
         # hasattr(obj, name), and other descriptor-protocol machinery work correctly.
         raise AttributeError(
-            f"'{type(self).__name__}' has no attribute or extra '{name}'"
+            _NO_RNG
+            if name == "rng"
+            else f"'{type(self).__name__}' has no attribute or extra '{name}'"
         )
 
     def _extras_holding(self, name: str) -> dict[str, Any] | None:
@@ -749,7 +813,7 @@ class SimState:
 
     @staticmethod
     def _clone_attr(value: object) -> object:
-        """Clone one attribute value, preserving RNG generator state.
+        """Clone one attribute value.
 
         Tensors are cloned rather than deep-copied, also inside extras and dataclasses:
         a deep copy of a view, as ``split`` returns, copies the memory of all systems.
@@ -760,10 +824,6 @@ class SimState:
             return {key: SimState._clone_attr(val) for key, val in value.items()}
         if is_dataclass(value):
             return _map_tensor_fields(value, torch.clone)
-        if isinstance(value, torch.Generator):
-            cloned_generator = torch.Generator(device=value.device)
-            cloned_generator.set_state(value.get_state())
-            return cloned_generator
         return copy.deepcopy(value)
 
     def clone(self) -> Self:
@@ -1128,8 +1188,6 @@ def _state_to_device[T: SimState](
     for attr_name, attr_value in attrs.items():
         if isinstance(attr_value, torch.Tensor):
             attrs[attr_name] = move(attr_value)
-        elif isinstance(attr_value, torch.Generator):
-            attrs[attr_name] = coerce_prng(attr_value, device)
         elif attr_name in {"_system_extras", "_atom_extras"}:
             attrs[attr_name] = {key: move(val) for key, val in attr_value.items()}
         else:
@@ -1497,10 +1555,9 @@ def _pop_states[T: SimState](state: T, pop_indices: torch.Tensor) -> tuple[T, li
 def _atom_indices(state: SimState, system_indices: torch.Tensor) -> torch.Tensor:
     """Atom indices of the selected systems in the requested order."""
     n_atoms_per_system = state.n_atoms_per_system
-    first_atom = n_atoms_per_system.cumsum(0) - n_atoms_per_system
     counts = n_atoms_per_system[system_indices]
     # each selected atom's offset from its position in the output
-    shift = first_atom[system_indices] - (counts.cumsum(0) - counts)
+    shift = _starts(n_atoms_per_system)[system_indices] - _starts(counts)
     atom_indices = torch.repeat_interleave(shift, counts)
     atom_indices += torch.arange(len(atom_indices), device=state.device)
     return atom_indices
@@ -1582,6 +1639,21 @@ def _shared_setting(attr_name: str, values: Sequence[Any]) -> Any:
     return values[0]
 
 
+def _copies[T: SimState](state: T, count: int) -> T:
+    """``count`` copies of ``state`` as one state, copy by copy.
+
+    Copies of a seeded state may not share its random streams, so each gets children
+    of them.
+    """
+    streams = state._rng_streams  # noqa: SLF001
+    state = copy.copy(state)
+    state.unseed()
+    copies = concatenate_states([state] * count)
+    if streams is not None:
+        copies._rng_streams = _child_streams(streams, count)  # noqa: SLF001
+    return copies
+
+
 def concatenate_states[T: SimState](  # noqa: C901, PLR0915
     states: Sequence[T], device: torch.device | None = None
 ) -> T:
@@ -1614,10 +1686,10 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
 
     # Global properties come from the first state, so they must agree across states
     concatenated = {
-        attr_name: value
-        if attr_name == "_rng"
-        else _shared_setting(attr_name, [getattr(state, attr_name) for state in states])
-        for attr_name, value in get_attrs_for_scope(first_state, "global")
+        attr_name: _shared_setting(
+            attr_name, [getattr(state, attr_name) for state in states]
+        )
+        for attr_name, _ in get_attrs_for_scope(first_state, "global")
     }
 
     per_atom_tensors = defaultdict(list)
@@ -1673,7 +1745,7 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
     for prop, tensors in per_system_tensors.items():
         if prop == "_model_stress" and any(value is None for value in tensors):
             continue  # optional stress cache, absent when any model omitted stress
-        if isinstance(tensors[0], torch.Tensor):
+        if all(isinstance(value, torch.Tensor) for value in tensors):
             if prop in padded_attrs:
                 padded = _pad_optimizer_tensors(tensors, has_cell_dofs=has_cell_dofs)
                 concatenated[prop] = torch.cat(padded, dim=0)
@@ -1690,7 +1762,7 @@ def concatenate_states[T: SimState](  # noqa: C901, PLR0915
                     and val.ndim
                 },
             )
-        else:  # Non-tensor attributes such as the cell filter are shared settings
+        else:  # Shared settings such as the cell filter, or whether states are seeded
             concatenated[prop] = _shared_setting(prop, tensors)
 
     for prop, tensors in per_group_tensors.items():

@@ -92,7 +92,6 @@ from .md import (
     MDState,
     PressureArg,
     TimeArg,
-    initialize_momenta,
     momentum_step,
     position_step,
     velocity_verlet_step,

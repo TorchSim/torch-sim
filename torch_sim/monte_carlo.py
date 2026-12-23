@@ -2,20 +2,18 @@
 
 This module provides functionality for performing Monte Carlo simulations,
 particularly focused on swap Monte Carlo for atomic systems. It includes
-implementations of the Metropolis criterion, swap generation, and utility
-functions for handling permutations in batched systems.
+implementations of the Metropolis criterion and swap generation for batched systems.
 
 The `swap_mc_init` and `swap_mc_step` functions can be used with `integrate`.
 
 Example::
 
-    import torch
     import torch_sim as ts
 
-    rng = torch.Generator(device=initial_state.device).manual_seed(42)
+    initial_state.seed(42)
     mc_state = ts.swap_mc_init(initial_state, model)
     for _ in range(1000):
-        mc_state = ts.swap_mc_step(mc_state, model, kT=0.1, rng=rng)  # kT in eV
+        mc_state = ts.swap_mc_step(mc_state, model, kT=0.1)  # kT in eV
 """
 
 from dataclasses import dataclass, field
@@ -25,7 +23,7 @@ import torch
 
 from torch_sim.constraints import FixAtoms, FixCom, _movable_atoms
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import SimState
+from torch_sim.state import SimState, _starts
 
 
 @dataclass(kw_only=True)
@@ -62,17 +60,28 @@ class SwapMCState(SimState):
             )
 
 
-def generate_swaps(state: SimState, rng: torch.Generator | None = None) -> torch.Tensor:
+def _pick(mask: torch.Tensor, uniform: torch.Tensor) -> torch.Tensor:
+    """Column of one True entry per row of ``mask``, each equally likely.
+
+    ``uniform`` holds one number in [0, 1) per row.
+    """
+    # the largest float below 1 times a count stays below the count, so no clamp
+    rank = (uniform * mask.sum(dim=1)).long()
+    return (mask.cumsum(dim=1) <= rank[:, None]).sum(dim=1, keepdim=True)
+
+
+def generate_swaps(state: SimState, uniform: torch.Tensor | None = None) -> torch.Tensor:
     """Generate atom swaps for a given batched system.
 
-    Generates proposed swaps between atoms of different types within the same system.
-    The function ensures that swaps only occur between atoms with different atomic
-    numbers, neither of them held by ``FixAtoms``.
+    Proposes one swap per system: a movable atom, any with equal probability, and a
+    movable atom of another type, again any with equal probability. Atoms held by
+    ``FixAtoms`` are not movable. The reverse swap is as likely, as detailed balance
+    under :func:`metropolis_criterion` requires.
 
     Args:
         state (SimState): The simulation state
-        rng (torch.Generator | None, optional): Random number generator for
-            reproducibility. Defaults to None.
+        uniform (torch.Tensor | None): Numbers in [0, 1) that pick the two atoms, with
+            shape [n_systems, 2]. Drawn with ``state.rand`` by default.
 
     Returns:
         torch.Tensor: A tensor of proposed swaps with shape [n_systems, 2],
@@ -87,8 +96,8 @@ def generate_swaps(state: SimState, rng: torch.Generator | None = None) -> torch
             raise ValueError(f"Swap moves cannot satisfy {constraint}")
     movable = _movable_atoms(state)
 
-    system_lengths = state.system_idx.bincount()
-    system_starts = system_lengths.cumsum(dim=0) - system_lengths
+    system_lengths = state.n_atoms_per_system
+    system_starts = _starts(system_lengths)
     # Pad the ragged systems to [n_systems, max_length], masking padding and fixed atoms
     local_idx = torch.arange(int(system_lengths.max()), device=state.device)
     global_idx = (system_starts.unsqueeze(1) + local_idx).clamp(max=state.n_atoms - 1)
@@ -103,72 +112,40 @@ def generate_swaps(state: SimState, rng: torch.Generator | None = None) -> torch
             f"{unswappable.nonzero().flatten().tolist()}"
         )
 
-    first_index = torch.multinomial(
-        candidates.float(), 1, replacement=False, generator=rng
-    )
+    if uniform is None:
+        uniform = state.rand((state.n_systems, 2))
+    first_index = _pick(candidates, uniform[:, 0])
     first_type = padded_types.gather(1, first_index)
     # The second atom must be in the same system with a different type
-    weights = (candidates & (padded_types != first_type)).float()
-    second_index = torch.multinomial(weights, 1, replacement=False, generator=rng)
+    second_index = _pick(candidates & (padded_types != first_type), uniform[:, 1])
     zeroed_swaps = torch.concatenate([first_index, second_index], dim=1)
     return zeroed_swaps + system_starts.unsqueeze(1)
-
-
-def swaps_to_permutation(swaps: torch.Tensor, n_atoms: int) -> torch.Tensor:
-    """Convert atom swap pairs to a full permutation tensor.
-
-    Creates a permutation tensor that represents the result of applying the specified
-    swaps to the system.
-
-    Args:
-        swaps (torch.Tensor): Tensor of shape [n_swaps, 2] containing pairs of indices
-            to swap
-        n_atoms (int): Total number of atoms in the system
-
-    Returns:
-        torch.Tensor: Permutation tensor of shape [n_atoms] where permutation[i]
-            contains the index of the atom that should be moved to position i
-    """
-    permutation = torch.arange(n_atoms, device=swaps.device)
-
-    for swap in swaps:
-        permutation[swap] = permutation[swap.flip(0)]
-    return permutation
 
 
 def metropolis_criterion(
     energy_new: torch.Tensor,
     energy_old: torch.Tensor,
     kT: float | torch.Tensor,
-    rng: torch.Generator | None = None,
+    uniform: torch.Tensor,
 ) -> torch.Tensor:
     """Apply the Metropolis acceptance criterion for Monte Carlo moves.
 
-    Determines whether proposed moves should be accepted or rejected based on
-    the energy difference and system temperature, following the Boltzmann distribution.
+    Accepts each move with probability min(1, exp(-ΔE/kT)).
 
     Args:
         energy_new (torch.Tensor): New energy after proposed move of shape [batch_size]
         energy_old (torch.Tensor): Old energy before proposed move of shape [batch_size]
         kT (float | torch.Tensor): Temperature in energy units, shared or one per
             system
-        rng (torch.Generator | None, optional): Random number generator for
-            reproducibility. Defaults to None.
+        uniform (torch.Tensor): One number in [0, 1) per move of shape [batch_size],
+            which decides the move
 
     Returns:
         torch.Tensor: Boolean tensor of shape [batch_size] indicating acceptance (True)
             or rejection (False) for each move
-
-    Notes:
-        The acceptance probability follows min(1, exp(-ΔE/kT)) according to the
-        standard Metropolis algorithm.
     """
     kT = torch.as_tensor(kT, device=energy_new.device, dtype=energy_new.dtype)
-    p_acceptance = torch.clamp(torch.exp(-(energy_new - energy_old) / kT), max=1.0)
-    random_values = torch.rand(
-        p_acceptance.shape, generator=rng, device=p_acceptance.device
-    )
-    return random_values < p_acceptance
+    return uniform < torch.exp(-(energy_new - energy_old) / kT)
 
 
 def swap_mc_init(
@@ -211,22 +188,21 @@ def swap_mc_step[T: SwapMCState](
     model: ModelInterface,
     *,
     kT: float | torch.Tensor,
-    rng: torch.Generator | None = None,
 ) -> T:
     """Perform a single swap Monte Carlo step.
 
     Proposes atom swaps, evaluates the energy change, and uses the Metropolis
     criterion to determine whether to accept the move. Rejected moves are reversed.
     The energy, the model's extras and, if the state stores them, forces and stress
-    are those of the configuration each system ends up in.
+    are those of the configuration each system ends up in. Swaps and acceptance draw
+    with ``state.rand`` like the MD integrators: call ``state.seed(seed)`` first for
+    moves that are reproducible and don't depend on how the systems are batched.
 
     Args:
         model: Energy model that takes a SimState and returns a dict containing
             'energy' as a key
         state: The current Monte Carlo state
         kT: Temperature in energy units, shared or one per system
-        rng: Optional torch.Generator to drive all randomness for this step.
-            Prefer passing a persistent generator across steps for reproducibility.
 
     Returns:
         SwapMCState: Updated Monte Carlo state after applying the step
@@ -241,14 +217,18 @@ def swap_mc_step[T: SwapMCState](
     Raises:
         ValueError: If :func:`generate_swaps` cannot propose a swap for every system
     """
-    permutation = swaps_to_permutation(generate_swaps(state, rng=rng), state.n_atoms)
+    uniform = state.rand((state.n_systems, 3))
+    swaps = generate_swaps(state, uniform[:, :2])
+    # one swap per system, so no atom is in two of them
+    permutation = torch.arange(state.n_atoms, device=state.device)
+    permutation[swaps] = swaps.flip(1)
 
     positions_old, energies_old = state.positions, state.energy.clone()
     state.set_constrained_positions(positions_old[permutation])
     model_output = model(state)
     energies_new = model_output["energy"]
 
-    accepted = metropolis_criterion(energies_new, energies_old, kT, rng=rng)
+    accepted = metropolis_criterion(energies_new, energies_old, kT, uniform[:, 2])
     # accepted systems take the swapped positions and the model's outputs for them,
     # rejected ones keep their previous configuration
 

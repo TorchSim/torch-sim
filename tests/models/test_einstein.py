@@ -18,9 +18,7 @@ def sites() -> ts.SimState:
     atoms = Atoms(
         "HHe", positions=[[0.1, 0, 0], [1, 0, 0]], masses=[1, 2], cell=[10] * 3, pbc=True
     )
-    state = ts.initialize_state(atoms, dtype=torch.float64)
-    state.rng = 42
-    return state
+    return ts.initialize_state(atoms, dtype=torch.float64)
 
 
 @pytest.mark.parametrize("batched", [False, True])
@@ -78,6 +76,7 @@ def test_einstein_free_energy_and_sampling(sites: ts.SimState, *, periodic: bool
     sites.cell *= 0.02
     sites.pbc[:] = periodic
     state = ts.concatenate_states([sites, sites])
+    state.seed(42)
     model = EinsteinModel(state, 1.0, reference_energy=1.0, compute_forces=False)
     assert set(model(state)) == {"energy"}
     thermal = 300 * MetalUnits.temperature
@@ -105,7 +104,10 @@ def test_einstein_free_energy_and_sampling(sites: ts.SimState, *, periodic: bool
     assert sample.dtype == state.dtype
     assert sample.positions.isfinite().all()
     assert not torch.equal(sample.positions, state.positions)
+    # a sample leaves the streams of a seeded state in place, so the next one repeats it
     assert torch.equal(sample.positions, model.sample(state, 300).positions)
+    # the two copies of the sites draw their own displacements
+    assert not torch.equal(sample.positions[:2], sample.positions[2:])
     assert torch.equal(state.positions, model.sites)
     assert bool(((sample.positions - state.positions).abs() < 0.1).all()) == periodic
 

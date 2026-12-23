@@ -144,7 +144,4 @@ StateLike = Union[
     list["SimState"],
 ]
 
-# Type alias accepted by coerce_prng
-PRNGLike = int | torch.Generator | None
-
 MemoryScaling = Literal["n_atoms_x_density", "n_atoms", "n_edges"]

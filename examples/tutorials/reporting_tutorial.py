@@ -133,7 +133,7 @@ from torch_sim.recording import to_file
 
 
 lj_model = LennardJonesModel(device=state.device, dtype=state.dtype)
-state.rng = 42
+state.seed(42)
 thermo = every(10, qty.temperature, qty.kinetic_energy, qty.potential_energy)
 structures = frames(every=20, velocities=True)
 plan = to_file("md.h5", structures, thermo, metadata={"temperature_K": 300})

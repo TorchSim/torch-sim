@@ -36,6 +36,7 @@ from torch_sim.neighbors import torchsim_nl
 from torch_sim.quantities import cell_volume
 from torch_sim.state import (
     SimState,
+    _copies,
     _select_systems,
     _slice_system_range,
     _split_constraints,
@@ -270,7 +271,7 @@ def determine_max_batch_size(
 
     try:
         for sys_idx, n_systems in enumerate(sizes):
-            concat_state = ts.concatenate_states([state] * n_systems)
+            concat_state = _copies(state, n_systems)
 
             try:
                 measure_model_memory_forward(concat_state, model)
@@ -707,20 +708,6 @@ class BinningAutoBatcher[T: SimState]:
         self._bin_system_idx = [
             _systems_of_groups(index_bin, offsets) for index_bin in self.index_bins
         ]
-        # Later batches get their own seeds, so replicas don't replay one stream
-        parent_rng = torch.Generator(device=batched.device)
-        parent_rng.set_state(batched.rng.get_state())
-        self._bin_seeds: list[int | None] = [
-            None,
-            *(
-                int(
-                    torch.randint(
-                        2**62, (1,), generator=parent_rng, device=batched.device
-                    )
-                )
-                for _ in self.index_bins[1:]
-            ),
-        ]
         self.current_state_bin = 0
 
         logger.info(
@@ -749,8 +736,6 @@ class BinningAutoBatcher[T: SimState]:
             return None, []
         system_indices = self._bin_system_idx[self.current_state_bin]
         state = self._batched[system_indices]
-        if (bin_seed := self._bin_seeds[self.current_state_bin]) is not None:
-            state.rng = bin_seed
         self.current_state_bin += 1
         logger.info(
             "BinningAutoBatcher: returning batch %d/%d with %d system(s), "

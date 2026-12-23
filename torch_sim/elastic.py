@@ -597,8 +597,11 @@ def calculate_elastic_tensor(
             f"bravais_type must have {n_systems} values, got {len(bravais_types)}"
         )
 
-    # plain states: optimizer or MD attributes play no role in the static calculation
-    systems = SimState.from_state(state).split()
+    # plain states: optimizer or MD attributes play no role in the static calculation,
+    # and neither do random streams, which the deformed copies of a system would share
+    plain = SimState.from_state(state)
+    plain.unseed()
+    systems = plain.split()
     deformations = [
         get_elementary_deformations(
             system,
