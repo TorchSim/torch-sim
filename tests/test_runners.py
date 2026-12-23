@@ -17,7 +17,7 @@ from ase import Atoms
 from ase.build.bulk import bulk
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE, ar_state, assert_same
+from tests.conftest import DEVICE, DTYPE, ar_state, assert_same, reuse_outputs
 from torch_sim.constraints import FixAtoms
 from torch_sim.integrators.md import MDState, NoseHooverChain, PerSystemStressArg, TimeArg
 from torch_sim.integrators.npt import NPTLangevinState, _check_system_shape
@@ -624,6 +624,7 @@ def test_integrate_atom_inputs_follow_reordered_systems(
     if integrator == ts.Integrator.npt_nose_hoover:
         kwargs["external_pressure"] = 0.0
     expected = ts.integrate(state, model, **kwargs)
+    reuse_outputs(model)  # which a later bin must not overwrite
     batcher = ts.Batching(metric="n_atoms", limit=max_memory_scaler)
     actual = ts.integrate(state, model, **kwargs, batching=batcher)
     assert torch.equal(actual.atomic_numbers, numbers)
@@ -1421,6 +1422,7 @@ def test_static_with_autobatcher_and_reporting(
                 err_msg=err_msg,
             )
     # without recording, the same props come back in the same order
+    reuse_outputs(lj_model)  # which a later batch must not overwrite
     unreported = ts.static(batched_initial_state, lj_model, batching=autobatcher)
     for props, reported in zip(unreported, returned_props, strict=True):
         assert_same(props["potential_energy"], reported["potential_energy"])

@@ -312,7 +312,9 @@ def reuse_outputs(model: ModelInterface) -> None:
 
     def reusing(state: ts.SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
         return {
-            key: buffers.setdefault((key, len(val)), val).copy_(val)
+            key: buffers.setdefault(key, val.new_empty(1000, *val.shape[1:]))[
+                : len(val)
+            ].copy_(val)
             for key, val in forward(state, **kwargs).items()
         }
 

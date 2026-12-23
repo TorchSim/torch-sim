@@ -1223,17 +1223,6 @@ def to_device(value: Any, device: torch.device) -> Any:
     return tree_unflatten(moved, spec)
 
 
-def _snapshot_predictions(state: SimState) -> None:
-    """Keep predictions before another bin reuses the model's output buffers."""
-    # Copy just predictions, not the entire state (e.g. a dense optimizer Hessian).
-    for name in (*_CANONICAL_MODEL_KEYS, "_model_forces", "_model_stress"):
-        if isinstance(value := vars(state).get(name), torch.Tensor):
-            vars(state)[name] = value.clone()
-    for extras in (state.atom_extras, state.system_extras):
-        for key in extras.keys() & state._model_output_keys:  # noqa: SLF001
-            extras[key] = extras[key].clone()
-
-
 def detach_state_graph[T: SimState](state: T) -> T:
     """Detach any autograd-graph-carrying tensors and extras on a state, in place.
 
