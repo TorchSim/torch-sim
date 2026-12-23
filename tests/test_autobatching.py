@@ -615,7 +615,8 @@ def test_batches_draw_noise_of_their_own(
         if seeded:
             state.seed(731)
         torch.manual_seed(global_seed)
-        before = torch.get_rng_state()
+        generator = torch.cuda if DEVICE.type == "cuda" else torch
+        before = generator.get_rng_state()
         final = ts.integrate(
             state,
             lj_model,
@@ -625,7 +626,7 @@ def test_batches_draw_noise_of_their_own(
             timestep=0.001,
             batching=ts.Batching(max_atoms=max_atoms),
         )
-        assert torch.equal(before, torch.get_rng_state()) == seeded
+        assert torch.equal(before, generator.get_rng_state()) == seeded
         assert (final._rng_streams is not None) == seeded
         return final.momenta
 
