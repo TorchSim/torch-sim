@@ -335,10 +335,14 @@ def test_replica_failure_surfaces(
     assert RUNS["integrate"](state[:3], pool).n_systems == 3
 
 
-def fail_first_or_later(_model: Any, _record: None, role: str) -> Generator:
-    """Fail at once as "first", or as "later" once the caller stops the job."""
+def fail_first_or_later(_model: Any, _record: None, role: str, running: str) -> Generator:
+    """Fail as "later" once the caller stops the job, or as "first" while that runs."""
     if role == "first":
+        while not os.path.isfile(running):
+            check_stop()
+            time.sleep(0.001)
         raise ValueError("first")
+    open(running, "wb").close()
     try:
         for _ in range(10_000_000):  # not forever if nothing stops it
             check_stop()
@@ -348,10 +352,11 @@ def fail_first_or_later(_model: Any, _record: None, role: str) -> Generator:
 
 
 def test_first_failure_is_raised_with_later_ones_as_notes(
-    pool: list[ProcessModel],
+    pool: list[ProcessModel], tmp_path: Path
 ) -> None:
     """The failure that stopped the others is raised, whichever replica it came from."""
-    args, answers = [("later",), ("first",)], [lambda _request: None] * 2
+    running = f"{tmp_path}/running"
+    args, answers = [("later", running), ("first", running)], [lambda _request: None] * 2
     with pytest.raises(ValueError, match="first") as error:
         _multi_device._run_jobs(pool[:2], fail_first_or_later, args, answers, None)
     assert error.value.__notes__[-1] == (
