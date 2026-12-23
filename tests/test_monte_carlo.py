@@ -8,7 +8,7 @@ import torch
 from pymatgen.core import Structure
 
 import torch_sim as ts
-from tests.conftest import DEVICE
+from tests.conftest import DEVICE, reuse_outputs
 from torch_sim.constraints import Constraint, FixAtoms, FixCom, FixSymmetry
 from torch_sim.integrators import MDState
 from torch_sim.models.interface import ModelInterface
@@ -249,6 +249,7 @@ def test_monte_carlo_integration(
 ) -> None:
     """Swap MC permutes positions within systems and tracks the outputs it accepts."""
     model = _SpeciesFieldModel()
+    reuse_outputs(model)
     rng = torch.Generator(device=DEVICE).manual_seed(42)
     mc_state = swap_mc_init(state=batched_diverse_state, model=model)
     assert isinstance(mc_state, SwapMCState)
@@ -292,6 +293,7 @@ def test_monte_carlo_integration(
                 getattr(mc_state, key), fresh[key], rtol=1e-12, atol=1e-12, msg=key
             )
         assert hasattr(mc_state, "forces") == bool(hybrid)
+        mc_state.store_model_extras(fresh)  # as an MD step before the next swap does
         accepted = ts.math._sum_per_system(
             (permutation != identity).long(), system_idx, mc_state.n_systems
         )
