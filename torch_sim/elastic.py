@@ -599,7 +599,9 @@ def calculate_elastic_tensor(
 
     # plain states: optimizer or MD attributes play no role in the static calculation,
     # and neither do random streams, which the deformed copies of a system would share
-    systems = SimState.from_state(state, _rng_streams=None).split()
+    plain = SimState.from_state(state)
+    plain.unseed()
+    systems = plain.split()
     deformations = [
         get_elementary_deformations(
             system,
