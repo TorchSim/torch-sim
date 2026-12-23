@@ -175,8 +175,12 @@ def test_replicas_match_a_model_in_this_process(
     }.get(runner, {})
     schedules = frames(every=2), every(3, qty.max_force)
     metadata = {"label": "argon"}  # held in a mapping that doesn't pickle
+    replicas = pool if n_replicas > 1 else pool[0]
+    batching: Any = ts.Batching(max_atoms=48)
+    if runner != "optimize":  # the same batches for both, however many replicas
+        batching = batching.plan(state, replicas)
     results, filenames = [], []
-    for model in (Replica(), pool if n_replicas > 1 else pool[0]):
+    for model in (Replica(), replicas):
         name = type(model).__name__
         files = [tmp_path / f"{name}_{idx}.h5" for idx in range(state.n_systems)]
         result: Any = state
@@ -186,15 +190,15 @@ def test_replicas_match_a_model_in_this_process(
                 result = RUNS[runner](
                     result,
                     model,
-                    batching=ts.Batching(max_atoms=48),
+                    batching=batching,
                     trajectory=to_file(files, *schedules, mode=mode, metadata=metadata),
                     pbar={"disable": False, "file": bar},
                     **first_kwargs if mode == "w" else {},
                 )
         results.append(result)
         filenames.append(files)
-    # Which replica takes a waiting system as others converge depends on timing, and a
-    # system's last bits on the systems that share its batch.
+    # A system's last bits depend on the systems that share its batch, which in optimize
+    # depend on timing, as any replica may take a waiting system.
     atol = 1e-12 if runner == "optimize" else 0
     assert_same_run(results[1], results[0], atol)
     assert_same_files(filenames[1], filenames[0], atol)
@@ -241,6 +245,7 @@ def test_parallel_tempering_matches_a_model_in_this_process(
     )
     ladders.seed(0)
     walker = per_system(replica_walker, name="walker")
+    plan = ts.Batching(max_atoms=50).plan(ladders, pool)
     results, samples = [], []
     for model in (Replica(), pool):
         run_on_each(pool, Replica.set_up)
@@ -254,7 +259,7 @@ def test_parallel_tempering_matches_a_model_in_this_process(
                 ),
                 n_steps=8,
                 temperature=temperatures,
-                batching=ts.Batching(max_atoms=50).plan(ladders, model),
+                batching=plan,
                 trajectory=log,
             )
         )
@@ -290,7 +295,8 @@ def test_unseeded_runs_follow_the_callers_seed(pool: list[ProcessModel]) -> None
             torch.manual_seed(0)
             result = run(state, models)
             assert state._rng_streams is result._rng_streams is None
-            assert_same_states(result, expected, atol=0)
+            # not to the last bit, which depends on the systems in a batch
+            assert_same_states(result, expected, atol=1e-12)
     # optimizers draw nothing, so they leave the generator alone, here with a system
     # for one of two replicas
     before = torch.get_rng_state()

@@ -196,7 +196,13 @@ def assert_same_states(state: ts.SimState, expected: ts.SimState, atol: float) -
     for name in ("positions", "momenta", "cell", "energy", "forces", "stress"):
         if hasattr(expected, name):
             actual, ref = getattr(state, name), getattr(expected, name)
-            torch.testing.assert_close(actual, ref, rtol=0, atol=atol, msg=name)
+            torch.testing.assert_close(
+                actual,
+                ref,
+                rtol=0,
+                atol=atol,
+                msg=lambda msg, name=name: f"{name}: {msg}",
+            )
 
 
 def _make_simstate_fixture(name: str) -> Callable[[], ts.SimState]:
