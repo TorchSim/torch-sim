@@ -7,8 +7,9 @@ import logging
 import sys
 import typing
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from itertools import chain
 from typing import Any, ClassVar, Literal
 
 import numpy as np
@@ -20,7 +21,6 @@ from torch_sim.autobatching import (
     Batching,
     BatchPlan,
     _any_per_group,
-    _FixedBatches,
     _forget_split,
     _InFlightBatches,
     _require_reorderable_model,
@@ -117,17 +117,17 @@ def _initial_state(
     return ts.initialize_state(system, home, model.dtype)
 
 
-def _configure_batches_iterator(
+def _batch_plan(
     state: SimState, model: ModelInterface, batching: _Batching
-) -> _FixedBatches[Any] | list[tuple[SimState, list[int]]]:
-    """The batches to run, or the whole state as one, with no system indices."""
+) -> BatchPlan | None:
+    """The plan to run, or None for the whole state as one batch."""
     if batching is None:
-        return [(state, [])]
+        return None
     _require_reorderable_model(model)
     if isinstance(batching, Batching):
         batching = batching.plan(state, model)
     if isinstance(batching, BatchPlan):
-        return _FixedBatches(state, batching)
+        return batching
     raise TypeError(f"Expected batching=None, Batching or BatchPlan, got {batching!r}")
 
 
@@ -518,7 +518,7 @@ def _progress_bar(
 
 def _map_batches[R](
     model: ModelInterface,
-    batches: _FixedBatches | list[tuple[SimState, list[int]]],
+    batches: Iterable[tuple[SimState, list[int]]],
     run_batch: Callable[[ModelInterface, SimState, list[int], Any], R],
     record: _Recorder | None,
     progress: Callable[[int], object] | None,
@@ -804,7 +804,8 @@ def integrate[T: SimState](
             _check_targets(kTs, step_kwargs.get("external_pressure"))
         if step_func is npt_langevin_step:
             step_func = _npt_langevin_step
-        batch_iterator = _configure_batches_iterator(initial_state, model, batching)
+        plan = _batch_plan(initial_state, model, batching)
+        batches = plan.split(initial_state) if plan else [(initial_state, [])]
 
         record = (
             stack.enter_context(trajectory.open(initial_state.n_systems))
@@ -833,12 +834,13 @@ def integrate[T: SimState](
             stop_when=stop_when,
             pbar=pbar,
         )
-        final_states = _map_batches(model, batch_iterator, run_batch, record, progress)
+        final_states = _map_batches(model, batches, run_batch, record, progress)
 
-    if isinstance(batch_iterator, _FixedBatches):
-        order = [idx for batch in batch_iterator.batches for idx in batch]
+    if plan:
+        order = list(chain.from_iterable(plan.batches))
         if order != sorted(order):
-            final_states = batch_iterator.restore_original_order(final_states)
+            groups = chain.from_iterable(state.split_groups() for state in final_states)
+            final_states = _sorted_by_index(order, groups)
     logger.info("integrate: complete")
     return _join(final_states, model.device)
 
@@ -1597,7 +1599,8 @@ def static(
             raise ValueError("static records step 0 only, so every schedule must be due")
         state = _initial_state(system, model, trajectory, batching)
         logger.info("static: n_systems=%d", state.n_systems)
-        batch_iterator = _configure_batches_iterator(state, model, batching)
+        plan = _batch_plan(state, model, batching)
+        batches = plan.split(state) if plan else [(state, [])]
 
         if trajectory is None:
             predictions = []
@@ -1613,7 +1616,7 @@ def static(
             stack, pbar if batching else False, total=state.n_systems, desc="Static"
         )
         run_batch = functools.partial(_evaluate_batch, home=state.device)
-        results = _map_batches(model, batch_iterator, run_batch, record, progress)
+        results = _map_batches(model, batches, run_batch, record, progress)
         original_indices = [idx for indices, _ in results for idx in indices]
         device = normalized_device(model.device)
         all_props = [

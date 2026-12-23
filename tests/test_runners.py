@@ -1547,6 +1547,11 @@ def test_failed_runs_close_trajectory_files(
             "out of memory",
             False,
         ),
+        "optimize_optimizer": (
+            functools.partial(ts.optimize, optimizer="fire"),  # ty: ignore[invalid-argument-type]
+            "must be key from Optimizer",
+            True,
+        ),
         "optimize_no_steps_per_swap": (
             functools.partial(
                 ts.optimize, optimizer=ts.Optimizer.fire, steps_between_swaps=0
@@ -1574,7 +1579,7 @@ def test_failed_runs_close_trajectory_files(
         ),
         "static_write": (ts.static, "out of memory", False),
     }
-    errors = (RuntimeError, ValueError)
+    errors = (RuntimeError, TypeError, ValueError)
     for name, (run, match, in_setup) in runs.items():
         if name == "static_write":
             monkeypatch.setattr(TorchSimTrajectory, "write_state", out_of_memory)
