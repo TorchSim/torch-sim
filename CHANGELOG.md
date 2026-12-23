@@ -10,6 +10,9 @@
 * `state.to_atoms()` and `ts.io.state_to_atoms` keep the momenta of MD states, so ASE no longer reports zero kinetic energy by @jstaveteig in [#689](https://github.com/TorchSim/torch-sim/pull/689)
 * `TorchSimTrajectory.get_atoms` sets the momenta of frames saved with velocities by @janosh in [#689](https://github.com/TorchSim/torch-sim/pull/689)
 
+### 🚀 Performance
+* `matrix_log_33` takes the logarithm of matrices near the identity with a series instead of an eigendecomposition, so the Fréchet cell filter's matrix logs on GPU no longer slow down with batch size. Relaxations with MACE on an A100 are 14% faster, and the logs are more accurate. (@jstaveteig in [#690](https://github.com/TorchSim/torch-sim/pull/690))
+
 ## v0.8.0
 
 This release removes the PyTables dependency and with it the critical vulnerability CVE-2026-134019. It adds typed trajectory recording, parallel tempering, metadynamics, crystal free energies, structure and diffusion analysis, and Nosé-Hoover NPT for anisotropic and triclinic cells. It also contains many breaking changes: `TrajectoryReporter` is replaced by recording plans, optimizer settings move to the init functions, and `integrate` and `optimize` no longer take `init_kwargs`. See Breaking Changes below for migration notes.
