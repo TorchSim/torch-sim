@@ -608,6 +608,7 @@ def test_quantities_pickle_by_name(monkeypatch: pytest.MonkeyPatch) -> None:
     imported yet."""
     data = pickle.dumps(qty.potential_energy)
     monkeypatch.delitem(sys.modules, qty.__name__)
+    monkeypatch.setattr(ts.recording, "quantities", qty)  # the import replaces it too
     loaded = pickle.loads(data)  # noqa: S301
     assert loaded is sys.modules[qty.__name__].potential_energy
     assert loaded is not qty.potential_energy
