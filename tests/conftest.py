@@ -306,6 +306,21 @@ def make_left_handed(state: ts.SimState) -> ts.SimState:
     return left
 
 
+def reuse_outputs(model: ModelInterface) -> None:
+    """Make ``model`` return the same tensors on every call, as compiled ones may."""
+    forward, buffers = model.forward, {}
+
+    def reusing(state: ts.SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+        return {
+            key: buffers.setdefault(key, val.new_empty(1000, *val.shape[1:]))[
+                : len(val)
+            ].copy_(val)
+            for key, val in forward(state, **kwargs).items()
+        }
+
+    model.forward = reusing
+
+
 def md_init(init_fn: Callable[..., Any], **kwargs: Any) -> Any:
     """Call an integrator init, leaving out dt where it takes none (e.g. nve_init)."""
     if "dt" not in inspect.signature(init_fn).parameters:

@@ -80,7 +80,6 @@ from torch_sim.state import (
     DEFERRED,
     SimState,
     _atom_indices,
-    _snapshot_predictions,
     concatenate_states,
     detach_state_graph,
     normalized_device,
@@ -503,10 +502,9 @@ def _integrate_batch[T: SimState](
             record(state, step, final=stop or step == initial_step + n_steps - 1)
         if stop:
             break
-    if system_indices:  # the state waits for those of the other batches
-        _snapshot_predictions(state)
-        if not getattr(model, "retain_graph", False):
-            detach_state_graph(state)  # or it keeps the batch's memory
+    # the state waits for those of the other batches, its graph would keep their memory
+    if system_indices and not getattr(model, "retain_graph", False):
+        detach_state_graph(state)
     return state
 
 
@@ -1448,7 +1446,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
             budget = min(int(until_check.min()), max_steps - int(active.max()))
             for _ in range(budget):
                 check_stop()
-                last_energy = state.energy.clone()  # models may reuse output buffers
+                last_energy = state.energy
                 state = step_fn(state=state, model=model)
                 active += 1
                 if record:
@@ -1551,16 +1549,12 @@ def _evaluate_batch(
     model_outputs = model(batch_state)
     if system_indices:
         record.select(system_indices)
-        # A model may overwrite these buffers on its next call, and a graph it
-        # doesn't mean to keep would hold the batch's memory. Copy once per batch
-        # before splitting the predictions into per-system views.
-        keep_graph = getattr(model, "retain_graph", False)
-        model_outputs = {
-            key: (value if keep_graph else value.detach()).clone()
-            if isinstance(value, torch.Tensor)
-            else value
-            for key, value in model_outputs.items()
-        }
+        # a graph the model doesn't mean to keep would hold the batch's memory
+        if not getattr(model, "retain_graph", False):
+            model_outputs = {
+                key: value.detach() if isinstance(value, torch.Tensor) else value
+                for key, value in model_outputs.items()
+            }
     static_state = StaticState.from_state(
         state=batch_state,
         energy=model_outputs["energy"],

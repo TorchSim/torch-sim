@@ -38,7 +38,6 @@ from torch_sim.state import (
     _copies,
     _select_systems,
     _slice_system_range,
-    _snapshot_predictions,
     _split_constraints,
     detach_state_graph,
 )
@@ -488,12 +487,12 @@ class _SplitOnOOM:
             start, stop = system_offsets[first], system_offsets[last]
             chunk = _slice_system_range(state, start, stop, atom_offsets, [])
             sizes = (chunk.n_atoms, chunk.n_systems)
-            # Copy, as the next call may reuse the model's buffers, and drop a graph
-            # the model doesn't mean to keep, which would hold every chunk's memory.
-            # An earlier chunk may have moved the ceiling, which can split this one.
+            # Drop a graph the model doesn't mean to keep, which would hold every
+            # chunk's memory. An earlier chunk may have moved the ceiling, which can
+            # split this one.
             outputs.append(
                 {
-                    key: (val if retain_graph else val.detach()).clone()
+                    key: val if retain_graph else val.detach()
                     for key, val in self(chunk, **kwargs).items()
                     if isinstance(val, torch.Tensor)
                     and val.ndim
@@ -1128,9 +1127,6 @@ class _InFlightBatches[T: SimState](_Batches[T]):
         if arrivals is None:
             return remaining
         if initialize:
-            if remaining is not None:
-                # Initializing arrivals may overwrite the surviving model outputs.
-                _snapshot_predictions(remaining)
             arrivals = initialize(
                 arrivals, self.system_indices(self.current_idx[n_before:])
             )
