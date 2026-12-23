@@ -364,15 +364,15 @@ class SimState:
         old = self.__dict__.get(name)
         if not isinstance(old, torch.Tensor):
             if is_dataclass(value):  # e.g. a NoseHooverChain
-                for field in fields(value):
-                    tensor = getattr(value, field.name)
+                for attr in fields(value):
+                    tensor = getattr(value, attr.name)
                     if (
                         isinstance(tensor, torch.Tensor)
                         and tensor.ndim
                         and len(tensor) != n_values
                     ):
                         raise ValueError(
-                            f"{name}.{field.name} must have {n_values} entries"
+                            f"{name}.{attr.name} must have {n_values} entries"
                         )
             return value
         if isinstance(value, torch.Tensor):

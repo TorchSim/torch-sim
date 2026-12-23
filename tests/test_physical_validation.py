@@ -108,7 +108,7 @@ NPT_INTEGRATORS = [
 DATA_DIR = Path(__file__).parent / "physical_validation_data"
 PLOTS_DIR = DATA_DIR / "plots"
 
-RunData = dict[str, NDArray[np.floating] | float | int | str]
+RunData = dict[str, Any]
 
 torch.set_num_threads(4)
 
@@ -138,8 +138,7 @@ def _save_run_data(data: RunData, label: str) -> Path:
     """Save run data to a .npz file and return the path."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     path = DATA_DIR / f"{label}.npz"
-    # ty matches **data against savez(allow_pickle=), which no RunData key is named
-    np.savez(path, **data)  # ty: ignore[invalid-argument-type]
+    np.savez(path, **data)
     return path
 
 
@@ -472,14 +471,13 @@ def _check_ensemble(
     label: str = "Ensemble",
 ) -> None:
     """Check the Boltzmann weight ratio of two state points within threshold sigma."""
-    kwargs = {"filename": plot_path} if plot_path else {}
     quantiles = physical_validation.ensemble.check(
         data_low,
         data_high,
         total_energy=True,
         data_is_uncorrelated=True,
         verbosity=0,
-        **kwargs,
+        filename=plot_path,
     )
     _check_sigmas(
         integrator_name,
@@ -512,15 +510,12 @@ def test_ke_distribution(integrator_name: str, request: pytest.FixtureRequest) -
 
     ensemble = "npt" if integrator_name in NPT_INTEGRATORS else "nvt"
     if ensemble == "npt":  # KE check uses the NVT builder at the mean volume
-        volumes = run_data["volumes"]
-        assert isinstance(volumes, np.ndarray)
-        run_data = {**run_data, "volume": float(np.mean(volumes))}
+        run_data = run_data | {"volume": float(np.mean(run_data["volumes"]))}
     data = _build_simulation_data(run_data, temperature)
     plot_path = _get_plot_path(request, f"{integrator_name}_{ensemble}_ke")
 
-    kwargs = {"filename": plot_path} if plot_path else {}
-    d_mean, d_width = physical_validation.kinetic_energy.distribution(
-        data, strict=False, verbosity=0, **kwargs
+    d_mean, d_width = physical_validation.kinetic_energy.distribution(  # ty: ignore[not-iterable] (a pair unless strict)
+        data, strict=False, verbosity=0, filename=plot_path
     )
     _check_sigmas(
         integrator_name,
