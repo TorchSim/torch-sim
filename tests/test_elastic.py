@@ -68,6 +68,8 @@ def test_calculate_elastic_tensor_of_a_batch(lj_model: LennardJonesModel) -> Non
     batch = ts.concatenate_states(states)
     batch.seed(0)  # the deformed copies of a system don't share its random stream
     elastic_64 = calculate_elastic_tensor(batch, lj_model, bravais_type=bravais_types)
+    with pytest.raises(ValueError, match="exceeds the limit 1 "):
+        calculate_elastic_tensor(batch, lj_model, batching=ts.Batching(max_atoms=1))
     assert elastic_64.shape == (3, 6, 6)
     for system_idx, (state, bravais_type) in enumerate(
         zip(states, bravais_types, strict=True)

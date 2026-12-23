@@ -650,7 +650,7 @@ def test_fire_nan_velocities_dont_affect_other_systems(
     """Injecting NaN velocities into one system must not alter another's trajectory.
 
     Regression: _ase_fire_step used ``if nan_velocities.any()`` to skip force
-    transformation AND FIRE mixing for ALL systems. When the InFlightAutoBatcher
+    transformation AND FIRE mixing for ALL systems. When an in-flight batch
     swaps in a new state (NaN velocities from fire_init), retained systems got
     skipped FIRE mixing and untransformed forces. This test clones a state,
     injects NaN into one copy's system 1, and verifies system 0 is identical.

@@ -185,7 +185,7 @@ print(volume_per_atom(final))
 """
 ## Results in memory
 
-`in_memory` takes the same schedules except `frames` and keeps the samples on the CPU instead of writing files. After the run, `results` holds one dictionary per system, in input order also with an autobatcher. Each entry has the sampled `steps` and their `values`. Running the same plan again replaces them.
+`in_memory` takes the same schedules except `frames` and keeps the samples on the CPU instead of writing files. After the run, `results` holds one dictionary per system, in input order also with batching. Each entry has the sampled `steps` and their `values`. Running the same plan again replaces them.
 """
 
 # %%

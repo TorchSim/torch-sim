@@ -10,55 +10,26 @@
 """
 # Understanding Autobatching
 
-This tutorial provides a detailed guide to using TorchSim's autobatching features,
-which help you efficiently process large collections of simulation states on GPUs
-without running out of memory.
+Use the same batching settings for `integrate`, `optimize` and `static`. Pass `batching=ts.Batching()` to turn batching on.
 
-This is an intermediate tutorial. Autobatching is automatically handled by the
-`integrate`, `optimize`, and `static` functions, you don't need to worry about it
-unless:
-- you want to manually optimize the batch size for your model
-- you want to develop advanced or custom workflows
+Static calculations and MD keep groups together in fixed batches. Optimization can replace converged groups during the run. The automatic memory probe requires CUDA, so the examples below also show how to set an explicit budget.
 
-## Introduction
-
-Simulating many molecular systems on GPUs can be challenging when the total number of
-atoms exceeds available GPU memory. The `ts.autobatching` module solves this by:
-
-1. Automatically determining optimal batch sizes based on GPU memory constraints
-2. Providing two complementary strategies: binning and in-flight
-3. Efficiently managing memory resources during large-scale simulations
-
-Let's explore how to use these powerful features!
-
-
-This next cell can be ignored, it only exists to allow the tutorial to run
-in CI on a CPU. Using the AutoBatcher is generally not supported on CPUs.
-"""
-
-# %%
-import torch_sim as ts
-
-
-# skip the GPU memory probe so the tutorial runs on CPU
-ts.autobatching.determine_max_batch_size = lambda *args, **kwargs: 3  # ty: ignore[invalid-assignment]
-
-
-# %% [markdown]
-"""
 ## Understanding Memory Requirements
 
 Before diving into autobatching, let's understand how memory usage is estimated:
 """
 
 # %%
+import os
+
 import torch
+import torch_sim as ts
 from torch_sim.autobatching import calculate_memory_scalers
 from ase.build import bulk
-from torch_sim.units import MetalUnits
 
 
 torch.manual_seed(0)  # for reproducible random displacements and momenta
+SMOKE_TEST = os.getenv("CI") is not None
 
 # batch five 16-atom fcc Cu supercells, we choose a small number for fast testing but
 # this can be as large as you want
@@ -66,7 +37,7 @@ cu_atoms = bulk("Cu", "fcc", a=3.61, cubic=True).repeat((2, 2, 1))
 many_cu_atoms = [cu_atoms] * 5
 
 # Can be replaced with any SimState object
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 state = ts.initialize_state(many_cu_atoms, device=device, dtype=torch.float64)
 
 # Calculate memory scaling factor based on atom count
@@ -91,191 +62,117 @@ Different simulation models have different memory scaling characteristics:
 All systems in this tutorial have the same density, so both metrics order them the same
 way and we use the simpler `"n_atoms"`.
 
-The autobatchers will use the memory scaler to determine the maximum batch size for
-your model. Generally this max memory metric is roughly fixed for a given model and
-hardware, assuming you choose the right scaling metric.
+The runners batch by the metric that the model names in `memory_scales_with`. How much
+of it fits is roughly fixed for a given model and hardware.
 """
 
 # %%
-from torch_sim.autobatching import estimate_max_memory_scaler
 from mace.calculators.foundations_models import mace_mp
 from torch_sim.models.mace import MaceModel
 
-# Initialize your model
 mace = mace_mp(model="small", return_raw_model=True)
 mace_model = MaceModel(model=mace, device=device)
 
-max_memory_metric = estimate_max_memory_scaler(
-    state, mace_model, metric_values=atom_metric
-)
-print(f"Max memory metric: {max_memory_metric}")
-
-
 # %% [markdown]
 """
-This is a verbose way to determine the max memory metric, we'll see a simpler way
-shortly.
+## One policy for all runners
 
-## BinningAutoBatcher: Fixed Batching Strategy
+On CUDA, `ts.Batching()` without a limit first tries a model call on the whole input, plus a margin. If that fits, everything runs in one batch. Otherwise TorchSim tries larger and larger batches of up to `max_probe_atoms` atoms until one fails, and uses the size two tries below it. Only the active batch is on a GPU, while waiting and finished systems are in CPU memory. The estimate covers model forwards. Leave room for optimizer state, especially dense BFGS Hessians. If you only need the final structures and predictions, pass `keep_optimizer_state=False` to `ts.optimize` to release history as groups finish and avoid padding all Hessians to the largest system. This discards the history required to resume the optimizer.
 
-Now on to the exciting part, autobatching! The `BinningAutoBatcher` groups states into
-batches with a binpacking algorithm, ensuring that we minimize the total number of
-batches while maximizing the GPU utilization of each batch. This approach is ideal for
-scenarios where all states need to be processed the same number of times, such as
-batched integration.
+An explicit limit skips probing. The same policy works for static prediction, MD and optimization. Use `max_atoms` for atom counts or `metric="n_edges", edge_cutoff=6, max_cost=...` for a neighbor budget. Automatic edge calibration charges at least one unit per atom to account for isolated atoms. A callable metric receives a state and returns a sequence or 1D tensor with one nonnegative cost per optimizer group. The runners call it with a state on the CPU.
 
-### Basic Usage
-"""
-
-# %% Initialize the batcher, the max memory scaler will be computed automatically
-batcher = ts.BinningAutoBatcher(model=mace_model, memory_scales_with="n_atoms")
-
-# Load a single batched state or a list of states, it returns the max memory scaler
-max_memory_scaler = batcher.load_states(state)
-print(f"Max memory scaler: {max_memory_scaler}")
-
-
-# we define a simple function to process the batch, this could be
-# any integrator or optimizer
-def process_batch(batch):
-    batch.positions += torch.randn_like(batch.positions) * 0.01
-    return batch
-
-
-processed_batches = [process_batch(batch) for batch, _indices in batcher]
-
-# Restore original order of states
-final_states = batcher.restore_original_order(processed_batches)
-
-
-# %% [markdown]
-"""
-If you don't specify `max_memory_scaler`, the batcher will automatically estimate the
-maximum safe batch size through test runs on your GPU. However, the max memory scaler
-is typically fixed for a given model and simulation setup. To avoid calculating it
-every time, which is a bit slow, you can calculate it once and then include it in the
-`BinningAutoBatcher` constructor, as the next example does.
-
-### Example: NVT Langevin Dynamics
-
-Here's a real example running a few steps of NVT dynamics at 300 K on each batch. The
-low-level integrator functions take `kT` and `dt` in internal units, hence the
-`MetalUnits` factors:
-"""
-
-# %% Initialize nvt langevin integrator
-kT = 300 * MetalUnits.temperature
-nvt_state = ts.nvt_langevin_init(state, mace_model, kT=kT)
-
-# Initialize the batcher, reusing the max memory scaler computed above
-batcher = ts.BinningAutoBatcher(
-    model=mace_model,
-    memory_scales_with="n_atoms",
-    max_memory_scaler=max_memory_scaler,
-)
-batcher.load_states(nvt_state)
-
-print(f"There are {len(batcher.index_bins)} bins")
-print(f"The indices of the states in each bin are: {batcher.index_bins}")
-
-finished_states = []
-for batch, _indices in batcher:
-    for _ in range(5):
-        batch = ts.nvt_langevin_step(batch, mace_model, dt=0.001 * MetalUnits.time, kT=kT)
-    finished_states.append(batch)
-
-# Restore original order
-restored_states = batcher.restore_original_order(finished_states)
-
-
-# %% [markdown]
-"""
-## InFlightAutoBatcher: Dynamic Batching Strategy
-
-The `InFlightAutoBatcher` optimizes GPU utilization by dynamically removing
-converged states and adding new ones. This is ideal for processes like geometry
-optimization where different states may converge at different rates.
-
-The `InFlightAutoBatcher` is more complex than the `BinningAutoBatcher` because
-it requires the batch to be dynamically updated. The swapping logic is handled internally,
-but the user must regularly provide a convergence tensor indicating which systems in
-the state have converged.
-
-### Usage
+No metric predicts memory exactly, so a batch within the limit can still be too large for the device. When a model call runs out of memory, the runners evaluate that batch in chunks and split later calls up front. They then try somewhat larger chunks when that would take fewer calls, so a few more calls may fail before the chunk size settles. The run continues and ends with a warning, since each failed call costs time and smaller batches avoid it. Results change only as far as the model's outputs depend on which systems share a batch, typically in the last digits. A single optimizer group that doesn't fit still raises, and so does a model whose memory doesn't shrink with the batch, such as one compiled to pad every call to the largest batch it has seen. On CUDA, a system that only just fits can also fail because the memory PyTorch keeps cached is fragmented, which setting `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in the environment before the first CUDA call usually avoids.
 """
 
 # %%
-# add some random displacements to each system so there is something to relax
-state.positions = state.positions + torch.randn_like(state.positions) * 0.05
-fire_state = ts.fire_init(
-    state=state, model=mace_model, cell_filter=ts.CellFilter.frechet
-)
-
-batcher = ts.InFlightAutoBatcher(
-    model=mace_model,
-    memory_scales_with="n_atoms",
-    max_memory_scaler=40,  # two of the 16-atom systems at a time
-    max_iterations=100,  # Optional: maximum convergence attempts per state
-)
-batcher.load_states(fire_state)
-
-# Define a convergence function that checks that the force on each atom and, since the
-# cell relaxes too, the cell forces are less than 5e-1
-convergence_fn = ts.generate_force_convergence_fn(5e-1, include_cell_forces=True)
-
-# Process states until all are complete
-all_converged_states, convergence_tensor = [], None
-while True:
-    # swap converged states for new ones and collect them
-    fire_state, converged_states = batcher.next_batch(fire_state, convergence_tensor)
-    all_converged_states.extend(converged_states)
-    if fire_state is None:
-        break
-
-    # optimize the batch, we stagger the steps to avoid state processing overhead
-    for _ in range(10):
-        fire_state = ts.fire_step(state=fire_state, model=mace_model)
-
-    # Check which states have converged
-    convergence_tensor = convergence_fn(fire_state, None)
-    print(f"Systems in current batch: {batcher.current_idx}")
-
-# Restore original order
-final_states = batcher.restore_original_order(all_converged_states)
-assert len(final_states) == state.n_systems  # all states were processed
-
+policy = ts.Batching(max_atoms=32)
+plan = policy.plan(state, mace_model)
+print(f"Groups per batch: {plan.batches}")
+properties = ts.static(state, mace_model, batching=plan)
+assert len(properties) == state.n_systems
 
 # %% [markdown]
 """
-## Tracking Original Indices
+## Reusing a plan
 
-Both batchers can return the original indices of states, which is useful for
-tracking the progress of individual states. This is especially critical when
-recording trajectories, as each system keeps its own output file.
+For `static` and `integrate`, pass a fixed plan to keep batch membership and order. The plan stores group indices and checks on each use that the group layout is the same. It doesn't check costs again, so it stays valid when cells and positions change during MD. You can also choose the groups explicitly. Each group ID must appear exactly once.
 """
 
-# %% Initialize batcher
-batcher = ts.BinningAutoBatcher(
-    model=mace_model, memory_scales_with="n_atoms", max_memory_scaler=40
+# %%
+custom = policy.plan(state, mace_model, batches=[[4, 0], [1, 3], [2]])
+state.seed(42)
+md_state = ts.integrate(
+    state,
+    mace_model,
+    integrator=ts.Integrator.nvt_langevin,
+    temperature=300,
+    n_steps=5,
+    timestep=0.001,
+    batching=custom,
 )
-batcher.load_states(state)
-
-for _batch, indices in batcher:
-    print(f"Processing states with original indices: {indices}")
-
+assert md_state.n_systems == state.n_systems
 
 # %% [markdown]
 """
-## Conclusion
+## Optimization
 
-TorchSim's autobatching provides powerful tools for GPU-efficient simulation of
-multiple systems:
+Optimization replaces converged groups during the run, so it takes a policy instead of a fixed plan. A custom optimizer should keep its settings and convergence decisions independent across groups.
+"""
 
-1. Use `BinningAutoBatcher` for simpler workflows with fixed iteration counts
-2. Use `InFlightAutoBatcher` for optimization problems with varying convergence
-   rates
-3. Let the library handle memory management automatically, or specify limits manually
+# %%
+relaxed = ts.optimize(
+    state,
+    mace_model,
+    optimizer=ts.Optimizer.fire,
+    batching=policy,
+    max_steps=10 if SMOKE_TEST else 100,
+)
+assert relaxed.n_systems == state.n_systems
 
-By leveraging these tools, you can efficiently process thousands of states on a single
-GPU without running out of memory!
+# %% [markdown]
+"""
+## Datasets larger than memory
+
+The runners take a loaded state or a list of structures. To work through a dataset that does not fit in memory, load it in chunks and pass each chunk to the runner with the same `ts.Batching` object. That object remembers what it measured and probes again only for a chunk with larger or sparser batches than it has tried. A call finishes its last groups without taking new ones from the next chunk, so make a chunk tens of batches large. Structures that only exist once earlier ones have finished have to wait for the next call.
+"""
+
+# %%
+from itertools import batched
+
+# stands in for structures read lazily from disk
+structures = (cu_atoms.repeat((1, 1, 1 + idx % 2)) for idx in range(6))
+n_relaxed = 0
+for chunk in batched(structures, 3):
+    relaxed_chunk = ts.optimize(
+        list(chunk),
+        mace_model,
+        optimizer=ts.Optimizer.fire,
+        batching=policy,
+        max_steps=10 if SMOKE_TEST else 100,
+    )
+    n_relaxed += relaxed_chunk.n_systems  # save this chunk's results here
+assert n_relaxed == 6
+
+# %% [markdown]
+"""
+## Custom loops
+
+The runners also drive algorithms of your own. `ts.integrate` and `ts.optimize` accept an `(init, step)` pair of functions in place of a built-in integrator or optimizer, so a step can do more than one kind of move, for example a Monte Carlo swap every few MD steps. `ts.optimize` retires a group once `convergence_fn` is true for all of its systems, so your own criterion decides when a group leaves the batch. It calls the step as `step(state=state, model=model)` and reads `state.energy`. Returned states that are not optimizer states need the default `keep_optimizer_state=True`.
+
+For a computation that is not a simulation, plan the batches and split the state yourself. Each batch comes with the indices of its systems in the input.
+"""
+
+# %%
+volumes = torch.empty(state.n_systems, dtype=state.dtype, device=state.device)
+for batch, system_indices in plan.split(state):
+    volumes[system_indices] = torch.linalg.det(batch.cell).abs()
+print(f"Cell volumes: {volumes.tolist()}")
+
+# %% [markdown]
+"""
+## Random numbers
+
+By default, stochastic integrators draw each batch's noise from PyTorch's global generator. Call `state.seed(42)` before a run to keep independent random streams through regrouping and restarts. Each system then draws the same numbers in any batch. Identical noise does not guarantee identical model outputs or trajectories.
+
+A recording passed as `trajectory` uses one file per system. Quantities declared `stateful` and `stop_when` need one fixed batch, so they reject batching.
 """

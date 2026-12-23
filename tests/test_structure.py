@@ -155,9 +155,7 @@ def test_recorded_with_autobatcher(lj_model: LennardJonesModel) -> None:
         temperature=500,
         timestep=0.004,
         trajectory=log,
-        autobatcher=ts.BinningAutoBatcher(
-            lj_model, memory_scales_with="n_atoms", max_memory_scaler=len(argon)
-        ),
+        batching=ts.Batching(max_atoms=len(argon)),
     )
     for state, result in zip(states.split(), log.results, strict=True):
         frames = ts.concatenate_states([state] * 4)

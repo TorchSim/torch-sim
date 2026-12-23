@@ -1,6 +1,7 @@
 # ruff: noqa: PT011
 import itertools
 from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 import pytest
@@ -8,6 +9,7 @@ import torch
 from ase import Atoms
 from ase.geometry import wrap_positions as ase_wrap_positions
 from ase.neighborlist import neighbor_list
+from torch.overrides import TorchFunctionMode
 
 import torch_sim as ts
 import torch_sim.transforms as tst
@@ -764,6 +766,35 @@ def test_build_naive_neighborhood_mixed_pbc(
 
     # Verify no shifts along non-periodic axes
     assert (shifts_idx[:, ~pbc[0]] == 0).all()
+
+
+def test_build_naive_neighborhood_builds_only_needed_shifts() -> None:
+    """A thin cell needs many shifts, which take no memory for the large ones."""
+    sizes: list[int] = []
+
+    class RecordSizes(TorchFunctionMode):
+        def __torch_function__(  # noqa: PLW3201
+            self, func: Callable, types: Any, args: Any = (), kwargs: Any = None
+        ) -> Any:
+            result = func(*args, **(kwargs or {}))
+            if isinstance(result, torch.Tensor):
+                sizes.append(result.numel())
+            return result
+
+    thin, large = torch.tensor([3.0, 10, 10]).diag(), torch.eye(3) * 10
+    n_atoms = torch.tensor([4, 4, 4])
+    with RecordSizes():
+        tst.build_naive_neighborhood(
+            torch.rand(12, 3),
+            torch.stack([thin, large, large]),
+            torch.ones(3, 3, dtype=torch.bool),
+            cutoff=5.0,
+            n_atoms=n_atoms,
+            self_interaction=False,
+        )
+    # shifts of -2 to 2 along the thin axis and -1 to 1 along the others
+    n_rows = 5 * 3 * 3 + 2 * 3**3
+    assert max(sizes) == n_rows * 4 * 4 * 3
 
 
 def test_build_naive_neighborhood_single_atom() -> None:

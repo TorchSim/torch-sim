@@ -223,7 +223,7 @@ def swap_mc_step[T: SwapMCState](
     permutation = torch.arange(state.n_atoms, device=state.device)
     permutation[swaps] = swaps.flip(1)
 
-    positions_old, energies_old = state.positions, state.energy.clone()
+    positions_old, energies_old = state.positions, state.energy
     state.set_constrained_positions(positions_old[permutation])
     model_output = model(state)
     energies_new = model_output["energy"]

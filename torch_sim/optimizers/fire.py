@@ -275,7 +275,7 @@ def _ase_fire_step[T: "FireState | CellFireState"](
     max_step, eps = state.max_step, _eps(state.dtype)
 
     # NaN velocities mark systems/groups that haven't stepped yet, including ones swapped
-    # in by an autobatcher; reduce without a GPU-syncing Python branch
+    # in when batching; reduce without a GPU-syncing Python branch
     nan_velocities = state.velocities.isnan().any(dim=1).to(torch.int32)
     is_first_step_system = _sum_per_system(
         nan_velocities, state.system_idx, n_systems

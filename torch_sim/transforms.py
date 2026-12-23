@@ -626,7 +626,8 @@ def build_naive_neighborhood(
 
     Args:
         positions (torch.Tensor): A tensor of shape (n_total_atoms, 3)
-            representing the positions of atoms.
+            representing the positions of atoms, wrapped into their cells along
+            periodic axes.
         cell (torch.Tensor): A tensor of shape (n_systems, 3, 3)
             representing the unit cell matrices.
         pbc (torch.Tensor): A tensor of shape (n_systems, 3) indicating
@@ -656,39 +657,33 @@ def build_naive_neighborhood(
     pbc = pbc.view(-1, 3).to(torch.bool)
     batch_positions, batch_mask, offsets = _pad_batched_positions(positions, n_atoms)
 
-    # --- compute lattice shifts ---
+    # --- lattice shifts that each system needs, one row per system and shift ---
     lattice_shifts = _calculate_n2_lattice_shifts(cell, pbc, cutoff)  # (n_shifts, 3)
+    n_repeats = get_number_of_cell_repeats(cutoff, cell, pbc)  # 0 along open axes
+    needed = (lattice_shifts.abs() <= n_repeats[:, None]).all(dim=-1)
+    system_idx, shift_idx = needed.nonzero(as_tuple=True)  # sorted by system, then shift
+    lattice_shifts = lattice_shifts[shift_idx]
+    cart_shifts = torch.einsum("ri,rij->rj", lattice_shifts.to(dtype), cell[system_idx])
+    row_positions = batch_positions[system_idx]  # (n_rows, n_max, 3)
 
-    # Cartesian shifts per system: (n_systems, n_shifts, 3)
-    cart_shifts = torch.matmul(lattice_shifts.to(dtype), cell)
-
-    # shifted positions: (n_systems, n_shifts, n_max, 3)
-    shifted = cart_shifts.unsqueeze(-2) + batch_positions.unsqueeze(1)
-
-    # pairwise distances: (n_systems, n_shifts, n_max, n_max)
-    diff = batch_positions.unsqueeze(1).unsqueeze(3) - shifted.unsqueeze(2)
+    # pairwise distances: (n_rows, n_max, n_max)
+    shifted = cart_shifts[:, None] + row_positions
+    diff = row_positions[:, :, None] - shifted[:, None]
     dist = torch.sqrt((diff * diff).sum(dim=-1))
 
-    # --- build criterion mask ---
-    criterion = dist < cutoff
+    # --- build criterion mask, without padded atoms ---
+    row_mask = batch_mask[system_idx]
+    criterion = (dist < cutoff) & row_mask[:, :, None] & row_mask[:, None]
     if not self_interaction:  # drop each atom's pairing with its own unshifted image
         zero_shift = (lattice_shifts == 0).all(dim=-1)[:, None, None]
         is_self = torch.eye(batch_positions.shape[1], dtype=torch.bool, device=device)
         criterion = criterion & ~(zero_shift & is_self)
 
-    # a shift is valid for a system only if its non-zero components are along
-    # periodic axes. shift_ok: (n_systems, n_shifts)
-    shift_ok = ((lattice_shifts == 0).unsqueeze(0) | pbc.unsqueeze(1)).all(dim=-1)
-    criterion = criterion & shift_ok[:, :, None, None]
-
-    # mask out padded atoms, pair_mask: (n_systems, 1, n_max, n_max)
-    pair_mask = (batch_mask.unsqueeze(-2) & batch_mask.unsqueeze(-1)).unsqueeze(1)
-    criterion = criterion & pair_mask
-
     # --- extract edges, with local atom indices converted to global ones ---
-    config_idx, shift_idx, atom_idx, neighbor_idx = criterion.nonzero(as_tuple=True)
-    mapping = torch.stack([atom_idx, neighbor_idx]) + offsets[config_idx]
-    return mapping, config_idx, lattice_shifts[shift_idx].to(dtype)
+    row_idx, atom_idx, neighbor_idx = criterion.nonzero(as_tuple=True)
+    system_mapping = system_idx[row_idx]
+    mapping = torch.stack([atom_idx, neighbor_idx]) + offsets[system_mapping]
+    return mapping, system_mapping, lattice_shifts[row_idx].to(dtype)
 
 
 def ravel_3d(idx_3d: torch.Tensor, shape: torch.Tensor) -> torch.Tensor:

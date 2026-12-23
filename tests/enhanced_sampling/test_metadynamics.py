@@ -298,9 +298,9 @@ def test_rmsd_restart_on_another_device() -> None:
     torch.save(bias.state_dict(), buffer)
     buffer.seek(0)
     restored = _bias(dtype=dtype)
-    restored.load_state_dict(
-        torch.load(buffer, map_location=OTHER_DEVICE, weights_only=True)
-    )
+    # weights_only is passed, as torch.load warns if an import has set its override
+    saved = torch.load(buffer, map_location=OTHER_DEVICE, weights_only=True)
+    restored.load_state_dict(saved)
     probe = _perturbed(base, 9).to(dtype=dtype)
     assert_close(restored(probe), bias(probe), rtol=0, atol=0)
 
@@ -559,18 +559,16 @@ def test_bias_requires_original_batch(
     )
     # Dataclass models can be unhashable. The guard must not traverse modules().
     monkeypatch.setattr(type(model), "__hash__", None)
-    batcher = ts.BinningAutoBatcher(
-        model, memory_scales_with="n_atoms", max_memory_scaler=25
-    )
+    batcher = ts.Batching(max_atoms=25)
     batch = _states("H2O", "CH3CH2OH")
     with pytest.raises(ValueError, match="autobatch"):
-        _nvt(batch, model, n_steps=0, autobatcher=batcher)
-    for state, autobatch in ((batch, False), (_states("H2O"), True)):
+        _nvt(batch, model, n_steps=0, batching=batcher)
+    for state, autobatch in ((batch, None), (_states("H2O"), ts.Batching())):
         with pytest.raises(ValueError, match="original system order"):
             ts.optimize(
                 state,
                 model,
                 optimizer=ts.Optimizer.fire,
                 max_steps=0,
-                autobatcher=autobatch,
+                batching=autobatch,
             )

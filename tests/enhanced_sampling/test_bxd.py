@@ -212,9 +212,13 @@ def test_bxd_stop_and_release(
     assert type(released) is MDState
     assert torch.equal(released.momenta, boxed.momenta)
     assert torch.equal(released._rng_streams, boxed._rng_streams)
-    with pytest.raises(ValueError, match="autobatcher=False"):
+    with pytest.raises(ValueError, match="batching=None"):
         _bxd(
-            boxed, harmonic_model, n_steps=10, stop_when=lambda _: True, autobatcher=True
+            boxed,
+            harmonic_model,
+            n_steps=10,
+            stop_when=lambda _: True,
+            batching=ts.Batching(),
         )
 
 
@@ -388,10 +392,8 @@ def test_bxd_batched_matches_single_systems() -> None:
 
     # No thermal noise at 0 K. Only the friction differs between systems.
     wall = LogFermiWallModel(100, k_wall=0.1, beta=10, device=DEVICE)
-    batcher = ts.BinningAutoBatcher(
-        wall, memory_scales_with="n_atoms", max_memory_scaler=9
-    )
+    batcher = ts.Batching(max_atoms=9)
     settings.update(n_steps=1, gamma=batch.positions.new_tensor([0, 100, 5]))
     expected = _bxd(batch, wall, **settings)
-    actual = _bxd(batch, wall, autobatcher=batcher, **settings)
+    actual = _bxd(batch, wall, batching=batcher, **settings)
     assert torch.equal(actual.momenta, expected.momenta)

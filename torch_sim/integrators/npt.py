@@ -1,6 +1,7 @@
 """Implementations of NPT integrators."""
 
 import math
+import os
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -74,14 +75,19 @@ def _check_system_shape(
 
 
 def _warn_if_constrained(state: SimState, integrator_name: str) -> None:
-    """Warn about constraints in NPT, from public inits so ts.integrate's caller shows."""
+    """Warn about constraints in NPT, attributed to the first caller outside torch_sim.
+
+    That is the caller of ts.integrate or of a public init, however many TorchSim
+    frames lie between.
+    """
     if state.constraints:
         msg = (
             "Constraints are present in the system. Make sure they are compatible "
             f"with {integrator_name} dynamics. We recommend not using constraints "
             "with NPT dynamics for now."
         )
-        warnings.warn(msg, UserWarning, stacklevel=4)
+        package = os.path.dirname(os.path.dirname(__file__))
+        warnings.warn(msg, UserWarning, skip_file_prefixes=(package + os.sep,))
 
 
 @dataclass(kw_only=True)
