@@ -123,6 +123,28 @@ def test_random_packed_structure(
 @pytest.mark.parametrize(
     "packer", [a2c.random_packed_structure, a2c.random_packed_structure_multi]
 )
+@pytest.mark.parametrize("seed", [1, None])
+def test_random_packed_structure_seed(packer: Callable, seed: int | None) -> None:
+    """A seed repeats the structure, None draws a new one from the global generator."""
+    cell = torch.eye(3, device=DEVICE, dtype=DTYPE) * 5.0
+    first, second = (
+        packer(
+            Composition("Cu4"),
+            cell,
+            seed=seed,
+            auto_diameter=True,
+            max_iter=1,
+            device=DEVICE,
+            dtype=DTYPE,
+        )[0].positions
+        for _ in range(2)
+    )
+    assert torch.equal(first, second) == (seed is not None)
+
+
+@pytest.mark.parametrize(
+    "packer", [a2c.random_packed_structure, a2c.random_packed_structure_multi]
+)
 def test_random_packed_structure_requires_diameter(packer: Callable) -> None:
     """Random packing without a diameter or auto_diameter raises instead of failing."""
     with pytest.raises(ValueError, match="auto_diameter=True"):

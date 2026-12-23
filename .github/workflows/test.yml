@@ -19,7 +19,7 @@ jobs:
       models: ${{ steps.select.outputs.models }}
     steps:
       - name: Check out repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 2 # the PR merge commit and its base parent
 
@@ -51,15 +51,17 @@ jobs:
 
     steps:
       - name: Check out repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.version.python }}
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v8.2.0
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          prune-cache: true # or downloaded wheels, several GB, are cached too
 
       - name: Install torch_sim
         run: |
@@ -92,15 +94,17 @@ jobs:
 
     steps:
       - name: Check out repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.version.python }}
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v8.2.0
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          prune-cache: true # or downloaded wheels, several GB, are cached too
 
       - name: Install torch_sim with model dependencies
         run: |

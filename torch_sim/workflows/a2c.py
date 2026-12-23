@@ -188,7 +188,7 @@ def random_packed_structure(
     composition: Composition,
     cell: torch.Tensor,
     *,
-    seed: int = 42,
+    seed: int | None = 42,
     diameter: float | None = None,
     auto_diameter: bool = False,
     max_iter: int = 100,
@@ -206,7 +206,8 @@ def random_packed_structure(
             (e.g. Fe80B20). The numbers indicate actual atom counts.
         cell: A 3x3 tensor with the lattice vectors of the triclinic simulation box
             as columns, in Angstroms. Does not need to be cubic.
-        seed: Random seed for reproducible structure generation.
+        seed: Random seed for reproducible structure generation. None draws from
+            torch's global generator.
         diameter: The minimum allowed interatomic distance. Atoms closer than this
             distance are considered overlapping. Used for soft-sphere potential.
         auto_diameter: If True, automatically calculates appropriate diameter based
@@ -236,7 +237,7 @@ def random_packed_structure(
     # Extract number of atoms for each element from composition
     element_counts = [int(i) for i in composition.as_dict().values()]
 
-    generator = torch.Generator(device=device).manual_seed(seed)
+    generator = None if seed is None else torch.Generator(device).manual_seed(seed)
 
     log = []
     # Generate initial random positions in fractional coordinates
@@ -294,7 +295,7 @@ def random_packed_structure_multi(
     composition: Composition,
     cell: torch.Tensor,
     *,
-    seed: int = 42,
+    seed: int | None = 42,
     diameter_matrix: torch.Tensor | None = None,
     auto_diameter: bool = False,
     max_iter: int = 100,
@@ -314,7 +315,8 @@ def random_packed_structure_multi(
             (e.g. Fe80B20). The numbers indicate actual atom counts.
         cell: A 3x3 tensor with the lattice vectors of the triclinic simulation box
             as columns, in Angstroms. Does not need to be cubic.
-        seed: Random seed for reproducible structure generation. Defaults to 42.
+        seed: Random seed for reproducible structure generation. None draws from
+            torch's global generator. Defaults to 42.
         diameter_matrix: A symmetric matrix of shape [n_species, n_species] specifying
             the minimum allowed distance between each pair of species.
         auto_diameter: If True, automatically calculates appropriate diameters based
@@ -362,7 +364,7 @@ def random_packed_structure_multi(
     N_atoms = sum(element_counts)
     print(f"Creating structure with {N_atoms} atoms: {element_dict}")
 
-    generator = torch.Generator(device=device).manual_seed(seed)
+    generator = None if seed is None else torch.Generator(device).manual_seed(seed)
 
     # Generate initial random positions in fractional coordinates [0,1]
     positions = torch.rand((N_atoms, 3), device=device, dtype=dtype, generator=generator)
