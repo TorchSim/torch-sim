@@ -102,8 +102,10 @@ def interpolate_path(initial: SimState, final: SimState, n_images: int) -> SimSt
     """
     # Drop optimizer variables, forces and optimizer groups of relaxed endpoints, and
     # their random streams, which the images of a band would share
-    initial = SimState.from_state(initial, group_idx=None, _rng_streams=None)
-    final = SimState.from_state(final, group_idx=None, _rng_streams=None)
+    initial = SimState.from_state(initial, group_idx=None)
+    final = SimState.from_state(final, group_idx=None)
+    initial.unseed()
+    final.unseed()
     _validate_endpoints(initial, final)
     if isinstance(n_images, bool) or not isinstance(n_images, int) or n_images < 1:
         raise ValueError(f"n_images must be a positive integer, got {n_images!r}")

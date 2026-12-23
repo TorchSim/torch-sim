@@ -1061,6 +1061,8 @@ def test_invalid_draws_raise(si_sim_state: SimState) -> None:
         si_sim_state.randn((si_sim_state.n_atoms + 1, 3))
     with pytest.raises(AttributeError, match=r"state\.seed\(42\)"):
         setattr(si_sim_state, "rng", 42)  # noqa: B010 (a type error as written)
+    with pytest.raises(AttributeError, match=r"state\.seed\(42\)"):
+        _ = si_sim_state.rng
 
 
 @pytest.mark.parametrize(
@@ -1144,6 +1146,9 @@ def test_copies_of_seeded_systems_get_their_own_streams(
         ts.concatenate_states([second, second])
     with pytest.raises(ValueError, match="different _rng_streams"):
         ts.concatenate_states([unseeded, second])
+    dropped = second.clone()
+    dropped.unseed()
+    assert ts.concatenate_states([unseeded, dropped, dropped])._rng_streams is None
     copies = _copies(state, 3)
     assert torch.equal(copies.positions, state.positions.repeat(3, 1))
     # copy by copy, each system's children depend on its own stream and position only

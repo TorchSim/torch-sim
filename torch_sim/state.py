@@ -50,6 +50,8 @@ _CANONICAL_MODEL_KEYS = frozenset({"energy", "forces", "stress"})
 # the type it has once set.
 DEFERRED: Any = None
 
+_NO_RNG = "SimState has no rng: seed a state with state.seed(42)"
+
 # SimState class attribute naming the fields of each scope
 SCOPE_SETS = {
     "per-atom": "_atom_attributes",
@@ -368,6 +370,10 @@ class SimState:
         parents = torch.tensor([(key, 0) for key in seeds], device=self.device)
         self._rng_streams = _child_streams(parents, count)
 
+    def unseed(self) -> None:
+        """Drop the random streams, e.g. to concatenate copies, which can't share them."""
+        self._rng_streams = DEFERRED
+
     def randn(self, shape: Sequence[int]) -> torch.Tensor:
         """Standard normal numbers on the state's device, in its dtype.
 
@@ -392,8 +398,8 @@ class SimState:
             else:
                 extras[name] = value
             return
-        if name == "rng":
-            raise AttributeError("SimState has no rng: seed a state with state.seed(42)")
+        if name == "rng":  # would otherwise be set and then ignored
+            raise AttributeError(_NO_RNG)
         if name == "pbc":
             value = torch.as_tensor(
                 [value] * 3 if isinstance(value, bool) else value, device=self.device
@@ -596,7 +602,9 @@ class SimState:
         # Raise AttributeError so that Python's getattr(obj, name, default),
         # hasattr(obj, name), and other descriptor-protocol machinery work correctly.
         raise AttributeError(
-            f"'{type(self).__name__}' has no attribute or extra '{name}'"
+            _NO_RNG
+            if name == "rng"
+            else f"'{type(self).__name__}' has no attribute or extra '{name}'"
         )
 
     def _extras_holding(self, name: str) -> dict[str, Any] | None:
@@ -1719,7 +1727,7 @@ def _copies[T: SimState](state: T, count: int) -> T:
     """
     streams = state._rng_streams  # noqa: SLF001
     state = copy.copy(state)
-    state._rng_streams = DEFERRED  # noqa: SLF001
+    state.unseed()
     copies = concatenate_states([state] * count)
     if streams is not None:
         copies._rng_streams = _child_streams(streams, count)  # noqa: SLF001
