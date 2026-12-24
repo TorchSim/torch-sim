@@ -1392,7 +1392,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
     max_steps: int,
     steps_between_swaps: int,
     keep_optimizer_state: bool,
-) -> Generator[list[int], tuple, tuple[list[OptimState], int]]:
+) -> Generator[list[int], tuple, tuple[OptimState, int]]:
     """Return retired groups in completion order, on the CPU, and the unconverged count.
 
     ``step`` counts each system's steps on the CPU and is updated in place. Convergence
@@ -1487,7 +1487,8 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
         if batches.pending or len(batches.current_idx) < n_groups:
             batches.admitted, batches.pending = yield batches.current_idx
         state = batches.refill(state, initialize=start)
-    return finished, int(n_unconverged)  # noqa: B901
+    # Joined, as a model's process would send each state's tensors one by one.
+    return concatenate_states(finished), int(n_unconverged)  # noqa: B901
 
 
 def _add_extra_model_outputs(

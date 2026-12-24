@@ -41,6 +41,7 @@ from torch_sim.models.process import (
     ProcessModel,
     _Stopped,
     check_stop,
+    result_of,
     run_on_each,
 )
 from torch_sim.neighbors import torch_nl_linked_cell
@@ -158,10 +159,21 @@ MIXED_SIZES = [(1, 1, 1), (2, 1, 1), (2, 2, 1), (2, 2, 2)] * 3
 @pytest.mark.parametrize("n_replicas", [1, 3])
 @each_runner
 def test_replicas_match_a_model_in_this_process(
-    runner: str, n_replicas: int, tmp_path: Path, pool: list[ProcessModel]
+    runner: str,
+    n_replicas: int,
+    tmp_path: Path,
+    pool: list[ProcessModel],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Runs in batches give the results and files of a model in this process, also when
     they resume, and draw one progress bar here."""
+    replies: list[tuple[bool, Any]] = []
+
+    def record_reply(future: Any) -> tuple[bool, Any]:
+        replies.append(result_of(future))
+        return replies[-1]
+
+    monkeypatch.setattr(_multi_device, "result_of", record_reply)
     state = ar_state(MIXED_SIZES)
     state.seed(0)
     per_system_values = torch.linspace(0.05, 0.2, state.n_systems)
@@ -206,6 +218,10 @@ def test_replicas_match_a_model_in_this_process(
     progress = (tmp_path / name).read_text()
     assert "12/12" in progress
     assert "Batch systems" not in progress
+    if runner == "optimize":  # a state per system would take the caller long to unpack
+        finished = [value[0][0] for ended, value in replies if ended]
+        assert len(finished) == 2 * n_replicas  # the run and its resumption
+        assert all(isinstance(systems, SimState) for systems in finished)
 
 
 @each_runner

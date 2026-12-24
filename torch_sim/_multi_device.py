@@ -295,5 +295,5 @@ def run_in_flight[T: SimState](
     results = _run_jobs(models, run, args, answers, record)
     first = replicas[0]
     first.retired_idx = [idx for batches in replicas for idx in batches.retired_idx]
-    states = [state for retired, _ in results for state in retired]
+    states = [group for retired, _ in results for group in retired.split_groups()]
     return first.restore_original_order(states), sum(count for _, count in results)
