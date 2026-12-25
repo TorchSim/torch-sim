@@ -25,7 +25,7 @@ from torch_sim.constraints import FixAtoms, FixSymmetry
 from torch_sim.math import _sum_per_system, batched_vdot
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import CellOptimState, Optimizer, OptimState
-from torch_sim.optimizers.cell_filters import CellFilter
+from torch_sim.optimizers.cell_filters import CellFilter, CellStrain, _broadcast_param
 from torch_sim.runners import generate_force_convergence_fn, optimize
 from torch_sim.state import (
     SimState,
@@ -113,6 +113,20 @@ def _validate_endpoints(  # noqa: C901
                 )
 
 
+def _bare_endpoint(state: SimState) -> SimState:
+    """Copy endpoints without the results of earlier runs, which may differ between ends.
+
+    Drops optimizer variables and groups, model predictions, the pressure of an earlier
+    band, and random streams, which the images of a band would share.
+    """
+    state = SimState.from_state(state, group_idx=None)
+    state.unseed()
+    for name in (*state._model_output_keys, "scalar_pressure"):  # noqa: SLF001
+        state.system_extras.pop(name, None)
+        state.atom_extras.pop(name, None)
+    return state
+
+
 def _transform(
     matrices: torch.Tensor, vectors: torch.Tensor, system_idx: torch.Tensor
 ) -> torch.Tensor:
@@ -135,10 +149,7 @@ def _standard_orientation(state: SimState) -> SimState:
     directional = sorted(
         name
         for name, value in (state.system_extras | state.atom_extras).items()
-        # the first model call replaces the predictions of an earlier run
-        if name not in state._model_output_keys  # noqa: SLF001
-        and value.ndim > 1
-        and value.shape[-1] == 3
+        if value.ndim > 1 and value.shape[-1] == 3
     )
     if directional and not torch.allclose(state.cell, cell):
         raise ValueError(
@@ -175,12 +186,7 @@ def interpolate_path(
             and ``final`` is shifted to remove the net translation of the atoms, unless
             the system has ``FixAtoms``.
     """
-    # Drop optimizer variables, forces and optimizer groups of relaxed endpoints, and
-    # their random streams, which the images of a band would share
-    initial = SimState.from_state(initial, group_idx=None)
-    final = SimState.from_state(final, group_idx=None)
-    initial.unseed()
-    final.unseed()
+    initial, final = _bare_endpoint(initial), _bare_endpoint(final)
     _validate_endpoints(initial, final, cell_deformation=cell_deformation)
     if isinstance(n_images, bool) or not isinstance(n_images, int) or n_images < 1:
         raise ValueError(f"n_images must be a positive integer, got {n_images!r}")
@@ -309,10 +315,11 @@ def cell_deformation_neb_forces(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute the NEB forces and stresses of bands with deforming cells.
 
-    Implements the G-SSNEB of Sheppard et al., J. Chem. Phys. 136, 074103 (2012),
-    without external stress: :func:`neb_forces` in the joint space of atoms and strain.
-    The displacement of an atom is the change of its fractional coordinates in the
-    average cell of two images, so a homogeneous deformation moves no atoms.
+    Implements the G-SSNEB of Sheppard et al., J. Chem. Phys. 136, 074103 (2012):
+    :func:`neb_forces` in the joint space of atoms and strain. The displacement of an
+    atom is the change of its fractional coordinates in the average cell of two images,
+    so a homogeneous deformation moves no atoms. Under a pressure ``p``, pass the
+    enthalpy ``energy + p * volume`` and the stress plus ``p`` times the identity.
 
     Args:
         state (SimState): Bands as built by :func:`interpolate_path` with
@@ -480,13 +487,20 @@ class _NEBModel(ModelInterface):
     def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
         output = self.model(state, **kwargs)
         if self.cell_deformation:
+            # An extra, as optimizers first call the model on a state without a target
+            # pressure
+            pressure = state.scalar_pressure
+            external = pressure[:, None, None] * torch.eye(
+                3, device=state.device, dtype=state.dtype
+            )
             forces, stress = cell_deformation_neb_forces(
                 state,
-                output["energy"],
+                output["energy"] + pressure * state.volume,
                 output["forces"],
-                output["stress"],
+                output["stress"] + external,
                 **self.settings,
             )
+            stress = stress - external  # which the cell filter adds back
             if isinstance(state, CellOptimState):
                 # G-SSNEB strains the current cell, so make it the filter's reference
                 # before the optimizer computes its cell forces. Relative to any other
@@ -509,6 +523,7 @@ def run_neb(  # noqa: C901
     spring_constant: float = 0.1,
     climb: bool = False,
     cell_deformation: bool = False,
+    scalar_pressure: float | torch.Tensor = 0.0,
     fmax: float = 0.05,
     optimizer: Optimizer = Optimizer.fire,
     **optimize_kwargs: Any,
@@ -521,12 +536,15 @@ def run_neb(  # noqa: C901
         model (ModelInterface): Model for the true energies and forces.
         n_images (int): Number of movable images per band.
         spring_constant (float): Spring constant in eV/Å².
-        climb (bool): Whether the highest-energy image of each band climbs to the
-            saddle point.
+        climb (bool): Whether the highest image of each band, in enthalpy under
+            pressure, climbs to the saddle point.
         cell_deformation (bool): Whether the cells deform along the bands, following
-            G-SSNEB at zero external stress, see :func:`cell_deformation_neb_forces`.
-            Needs fully periodic systems and a model that computes stress. Atoms under
-            ``FixAtoms`` keep their fractional coordinates. Defaults to False.
+            G-SSNEB, see :func:`cell_deformation_neb_forces`. Needs fully periodic
+            systems and a model that computes stress. Atoms under ``FixAtoms`` keep their
+            fractional coordinates. Defaults to False.
+        scalar_pressure (float | torch.Tensor): External pressure in eV/Å³, for all bands
+            or one value per band, which needs ``cell_deformation``. Relax the endpoints
+            at the same pressure. Defaults to 0.
         fmax (float): A band converges once every atom's NEB force is below fmax, as
             well as every row of the cell forces with ``cell_deformation``.
         optimizer (Optimizer): FIRE or gradient descent. The quasi-Newton optimizers
@@ -542,8 +560,11 @@ def run_neb(  # noqa: C901
         OptimState: The optimized bands as built by :func:`interpolate_path`, still
             with one ``group_idx`` per band. Their ``energy`` is the true energy,
             while ``forces`` holds the NEB forces, which are zero on the endpoints. With
-            ``cell_deformation``, so do ``stress`` and, unless ``keep_optimizer_state``
-            is False, ``cell_forces``.
+            ``cell_deformation``, so do ``cell_forces``, unless ``keep_optimizer_state``
+            is False, and ``stress`` holds the NEB stress minus the external pressure.
+            Barriers under pressure are differences of the enthalpy ``energy +
+            scalar_pressure * volume``, with the pressure of every image stored as the
+            system extra ``scalar_pressure``.
     """
     if optimizer not in {Optimizer.fire, Optimizer.gradient_descent}:
         raise ValueError(f"NEB supports FIRE and gradient descent, got {optimizer!r}.")
@@ -553,12 +574,7 @@ def run_neb(  # noqa: C901
             "cells along the band."
         )
     if cell_deformation:
-        filter_settings = {
-            "cell_factor",
-            "cell_strain",
-            "frechet_method",
-            "scalar_pressure",
-        }
+        filter_settings = {"cell_factor", "cell_strain", "frechet_method"}
         if unsupported := sorted(filter_settings & optimize_kwargs.keys()):
             raise ValueError(f"cell_deformation=True does not support {unsupported}.")
         if not model.compute_stress:
@@ -592,6 +608,34 @@ def run_neb(  # noqa: C901
             f"Both ends of bands {same.nonzero().flatten().tolist()} are the same "
             "structure."
         )
+    pressure = _broadcast_param(
+        scalar_pressure,
+        bands.n_groups,
+        device=bands.device,
+        dtype=bands.dtype,
+        name="scalar_pressure",
+    )
+    if not pressure.isfinite().all():
+        raise ValueError(f"scalar_pressure must be finite, got {scalar_pressure}")
+    if pressure.any() and not cell_deformation:
+        raise ValueError("scalar_pressure needs cell_deformation=True.")
+    if cell_deformation:
+        for end in (initial_state, final_state):
+            if not isinstance(end, CellOptimState):
+                continue
+            relaxed_at = end.pressure[:, 0, 0]
+            differs = ~torch.isclose(relaxed_at, pressure)
+            if (differs & (end.cell_strain == CellStrain.full)).any():
+                raise ValueError(
+                    f"The endpoints were relaxed at pressures {relaxed_at.tolist()}, not "
+                    f"at scalar_pressure={pressure.tolist()}."
+                )
+        bands.system_extras["scalar_pressure"] = pressure[bands.group_idx]
+        optimize_kwargs |= {
+            "cell_filter": CellFilter.unit,
+            "cell_factor": _strain_scale(bands),
+            "scalar_pressure": bands.scalar_pressure,
+        }
     neb_model = _NEBModel(
         model,
         spring_constant=spring_constant,
@@ -599,11 +643,6 @@ def run_neb(  # noqa: C901
         cell_deformation=cell_deformation,
     )
     optimize_kwargs.setdefault("steps_between_swaps", 1)
-    if cell_deformation:
-        optimize_kwargs |= {
-            "cell_filter": CellFilter.unit,
-            "cell_factor": _strain_scale(bands),
-        }
     return optimize(
         bands,
         neb_model,

@@ -663,11 +663,18 @@ def forceless_model() -> DoubleWellModel:
         ({"cell_deformation": True}, "model that computes stress"),
         *(
             ({"cell_deformation": True, name: 0.1}, name)
-            for name in (
-                "cell_factor",
-                "cell_strain",
-                "frechet_method",
-                "scalar_pressure",
+            for name in ("cell_factor", "cell_strain", "frechet_method")
+        ),
+        *(
+            (
+                dict(zip(("initial", "final"), endpoints(10, 10), strict=True))
+                | {"scalar_pressure": torch.tensor(pressures)},
+                err,
+            )
+            for pressures, err in (
+                ([0.0, -0.1], "needs cell_deformation=True"),
+                ([0.0, float("nan")], "must be finite"),
+                ([0.0] * 3, "scalar_pressure must have 2 values"),
             )
         ),
         (
@@ -1040,33 +1047,38 @@ def test_cell_deformation_neb_forces_match_reference_per_band(*, climb: bool) ->
         )
 
 
-@pytest.fixture(scope="module")
-def fcc_to_fcc(smooth_lj_model: PairPotentialModel) -> tuple[float, float]:
-    """Lattice constant of fcc and barrier per atom of its transition to another fcc
-    orientation, where the long axis of its body-centered tetragonal cell changes.
+@pytest.fixture(scope="module", params=[0.0, 0.05], ids=["zero_pressure", "pressure"])
+def fcc_to_fcc(
+    request: pytest.FixtureRequest, smooth_lj_model: PairPotentialModel
+) -> tuple[float, float, float]:
+    """Pressure, lattice constant of fcc, and barrier per atom of its transition to
+    another fcc orientation, where the long axis of its body-centered tetragonal cell
+    changes.
 
-    By symmetry, the two changing axes are equal at the saddle, which is the energy
+    By symmetry, the two changing axes are equal at the saddle, which is the enthalpy
     minimum among such cells near the path.
     """
+    pressure = request.param
 
-    def energy(lengths: list[float]) -> float:
+    def enthalpy(lengths: list[float]) -> float:
         crystal = make_crystal(np.diag(lengths), BCT_BASIS)
-        return smooth_lj_model(crystal)["energy"].item() / 2
+        energy = smooth_lj_model(crystal)["energy"].item()
+        return (energy + pressure * np.prod(lengths)) / 2
 
     fcc = minimize_scalar(
-        lambda a: energy([a, a / 2**0.5, a / 2**0.5]),
+        lambda a: enthalpy([a, a / 2**0.5, a / 2**0.5]),
         bounds=(3.5, 4.2),
         method="bounded",
         options={"xatol": 1e-10},
     )
     saddle = minimize(
-        lambda axes: energy([axes[0], axes[1], axes[0]]),
+        lambda axes: enthalpy([axes[0], axes[1], axes[0]]),
         x0=[0.86 * fcc.x, 0.75 * fcc.x],
         method="Nelder-Mead",
         options={"xatol": 1e-8, "fatol": 1e-14},
     )
     assert saddle.x[0] > saddle.x[1] + 0.1  # not bcc and not the third fcc orientation
-    return fcc.x, saddle.fun - fcc.fun
+    return pressure, fcc.x, saddle.fun - fcc.fun
 
 
 DOUBLED_BASIS = [*BCT_BASIS, [1.0, 0.0, 0.0], [1.5, 0.5, 0.5]]
@@ -1106,20 +1118,21 @@ def fcc_to_fcc_endpoints(
     ("cell_name", "optimizer", "settings"),
     [
         *((name, ts.Optimizer.fire, {}) for name in FCC_TO_FCC_CELLS),
-        ("sheared", ts.Optimizer.fire, {"fire_flavor": "vv_fire"}),
-        ("primitive", ts.Optimizer.gradient_descent, {"cell_lr": 0.5}),
+        # larger steps diverge under pressure, which makes the crystal twice as stiff
+        ("sheared", ts.Optimizer.fire, {"fire_flavor": "vv_fire", "dt_max": 0.5}),
+        ("primitive", ts.Optimizer.gradient_descent, {"cell_lr": 0.2}),
     ],
 )
 def test_run_neb_finds_the_saddle_of_a_cell_deformation(
     cell_name: str,
     optimizer: ts.Optimizer,
     settings: dict[str, Any],
-    fcc_to_fcc: tuple[float, float],
+    fcc_to_fcc: tuple[float, float, float],
     smooth_lj_model: PairPotentialModel,
 ) -> None:
-    """The barrier per atom is exact for any lattice vectors, handedness, orientation,
-    origin and supercell of the endpoints."""
-    lattice_constant, barrier = fcc_to_fcc
+    """The enthalpy barrier per atom is exact for any lattice vectors, handedness,
+    orientation, origin and supercell of the endpoints."""
+    pressure, lattice_constant, barrier = fcc_to_fcc
     initial, final = fcc_to_fcc_endpoints(lattice_constant, cell_name)
     # an even number of images, so none starts at the saddle by symmetry
     result = run_neb(
@@ -1129,34 +1142,35 @@ def test_run_neb_finds_the_saddle_of_a_cell_deformation(
         n_images=4,
         climb=True,
         cell_deformation=True,
+        scalar_pressure=pressure,
         fmax=1e-4,
         optimizer=optimizer,
-        max_steps=3000,
+        max_steps=1000,
         **settings,
     )
 
-    energy = result.energy / initial.n_atoms
-    assert (energy.max() - energy[0]).item() == pytest.approx(barrier, abs=1e-7)
-    # rotations and translations change no energies
-    assert energy[-1].item() == pytest.approx(energy[0].item(), abs=1e-12)
+    enthalpy = (result.energy + result.scalar_pressure * result.volume) / initial.n_atoms
+    assert (enthalpy.max() - enthalpy[0]).item() == pytest.approx(barrier, abs=1e-7)
+    # rotations and translations change no enthalpies
+    assert enthalpy[-1].item() == pytest.approx(enthalpy[0].item(), abs=1e-12)
     # the cells don't rotate, which would count as strain
     assert result.cell.tril(-1).abs().max() < 1e-15
     # fmax applies to the cell forces of G-SSNEB
     volume, n_atoms = result.volume[[0, -1]].mean(), initial.n_atoms
     strain_scale = volume ** (1 / 3) * n_atoms ** (1 / 6)
-    cell_forces = -result.volume[:, None, None] * result.stress / strain_scale
+    stress = result.stress + result.pressure
+    cell_forces = -result.volume[:, None, None] * stress / strain_scale
     torch.testing.assert_close(result.cell_forces, cell_forces, rtol=0, atol=1e-12)
     assert 0 < cell_forces.norm(dim=2).max() < 1e-4
 
 
 def test_run_neb_batches_cell_deformations(
-    fcc_to_fcc: tuple[float, float], smooth_lj_model: PairPotentialModel
+    smooth_lj_model: PairPotentialModel,
 ) -> None:
     """Bands with different cells, atom counts and settings end as when run alone,
     whether they share a batch or take turns."""
     pairs = [
-        fcc_to_fcc_endpoints(fcc_to_fcc[0], name)
-        for name in ("sheared", "doubled", "primitive")
+        fcc_to_fcc_endpoints(3.87, name) for name in ("sheared", "doubled", "primitive")
     ]
     initial, final = (
         ts.concatenate_states(list(ends)) for ends in zip(*pairs, strict=True)
@@ -1164,22 +1178,101 @@ def test_run_neb_batches_cell_deformations(
     # With an odd number of images, one is the highest. Rounding would decide which of
     # two images at equal energies climbs.
     kwargs: dict[str, Any] = {"n_images": 3, "climb": True, "cell_deformation": True}
-    kwargs |= {"model": smooth_lj_model, "fmax": 1e-3}
-    max_step = torch.tensor([0.05, 0.2, 0.1], device=DEVICE, dtype=DTYPE)
+    kwargs |= {"model": smooth_lj_model, "fmax": 1e-3, "max_steps": 1000}
+    per_band: dict[str, Any] = {
+        "max_step": torch.tensor([0.05, 0.2, 0.1], device=DEVICE, dtype=DTYPE),
+        "scalar_pressure": torch.tensor([0.0, 0.01, 0.05], device=DEVICE, dtype=DTYPE),
+    }
 
     alone = ts.concatenate_states(
         [
-            run_neb(*ends, max_step=step.item(), **kwargs)
-            for ends, step in zip(pairs, max_step, strict=True)
+            run_neb(*ends, **{key: val[idx] for key, val in per_band.items()}, **kwargs)
+            for idx, ends in enumerate(pairs)
         ]
     )
     for batching in (None, ts.Batching(max_atoms=20)):
-        batched = run_neb(initial, final, max_step=max_step, batching=batching, **kwargs)
+        batched = run_neb(initial, final, batching=batching, **per_band, **kwargs)
         # batched linear algebra may round differently
         for name in ("cell", "positions"):
             torch.testing.assert_close(
                 getattr(batched, name), getattr(alone, name), rtol=0, atol=1e-10
             )
+
+
+def test_run_neb_applies_pressure_like_a_model_that_includes_it() -> None:
+    """External pressure gives the bands of a model with the enthalpy as its energy, also
+    if it is negative or differs between bands."""
+
+    class EnthalpyModel(PairPotentialModel):
+        def forward(self, state: ts.SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+            output = super().forward(state, **kwargs)
+            eye = torch.eye(3, device=DEVICE, dtype=DTYPE)
+            is_first = state.n_atoms_per_system == 2
+            pressure = is_first.to(DTYPE) * 0.06 - 0.01
+            energy = output["energy"] + pressure * state.volume
+            stress = output["stress"] + pressure[:, None, None] * eye
+            return output | {"energy": energy, "stress": stress}
+
+    model, enthalpy_model = (
+        model_cls(
+            pair_fn=smooth_lj_pair,
+            cutoff=CUTOFF,
+            device=DEVICE,
+            dtype=DTYPE,
+            compute_forces=True,
+            compute_stress=True,
+        )
+        for model_cls in (PairPotentialModel, EnthalpyModel)
+    )
+    pressures = torch.tensor([0.05, -0.01], device=DEVICE, dtype=DTYPE)
+    pairs = [fcc_to_fcc_endpoints(3.8, name) for name in ("sheared", "doubled")]
+    ends = [ts.concatenate_states(list(states)) for states in zip(*pairs, strict=True)]
+    kwargs: dict[str, Any] = {"n_images": 3, "climb": True, "cell_deformation": True}
+
+    with pytest.warns(UserWarning, match="reached the maximum number of steps"):
+        result, expected = (
+            run_neb(*ends, neb_model, scalar_pressure=pressure, max_steps=20, **kwargs)
+            for neb_model, pressure in ((model, pressures), (enthalpy_model, 0.0))
+        )
+
+    for name in ("positions", "cell", "forces", "cell_forces"):
+        torch.testing.assert_close(
+            getattr(result, name), getattr(expected, name), rtol=0, atol=1e-13
+        )
+
+
+def test_run_neb_results_keep_their_pressure(
+    smooth_lj_model: PairPotentialModel,
+) -> None:
+    """Images of a band can be endpoints of new bands and be relaxed further, at the same
+    pressure."""
+    pressure = 0.05
+    initial, final = fcc_to_fcc_endpoints(3.72, "primitive")
+    # the pressure of this relaxation has no effect, so it doesn't have to match
+    final = ts.optimize(
+        final,
+        smooth_lj_model,
+        optimizer=ts.Optimizer.fire,
+        cell_filter=ts.CellFilter.unit,
+        cell_strain="constant_volume",
+    )
+    kwargs: dict[str, Any] = {"model": smooth_lj_model, "n_images": 2, "fmax": 1e-3}
+    kwargs |= {"cell_deformation": True}
+
+    result = run_neb(initial, final, scalar_pressure=pressure, **kwargs)
+    chained = run_neb(result[0], final, scalar_pressure=pressure, **kwargs)
+    relaxed = ts.optimize(
+        result[1],
+        smooth_lj_model,
+        optimizer=ts.Optimizer.fire,
+        convergence_fn=ts.generate_force_convergence_fn(1e-5),
+    )
+
+    torch.testing.assert_close(chained.energy, result.energy, rtol=0, atol=1e-10)
+    target = -pressure * torch.eye(3, device=DEVICE, dtype=DTYPE)
+    torch.testing.assert_close(relaxed.stress[0], target, rtol=0, atol=1e-5)
+    with pytest.raises(ValueError, match=r"relaxed at pressures \[0.05\], not at"):
+        run_neb(result[0], final, **kwargs)
 
 
 def test_run_neb_couples_atoms_and_cell(smooth_lj_model: PairPotentialModel) -> None:
@@ -1221,10 +1314,10 @@ def test_run_neb_couples_atoms_and_cell(smooth_lj_model: PairPotentialModel) -> 
 
 
 def test_run_neb_keeps_fractional_coordinates_of_fixed_atoms(
-    fcc_to_fcc: tuple[float, float], smooth_lj_model: PairPotentialModel
+    smooth_lj_model: PairPotentialModel,
 ) -> None:
     """Fixed atoms follow the deforming cell at constant fractional coordinates."""
-    initial, final = fcc_to_fcc_endpoints(fcc_to_fcc[0], "doubled", rotated=False)
+    initial, final = fcc_to_fcc_endpoints(3.87, "doubled", rotated=False)
     fractional = initial.positions @ torch.linalg.inv(initial.row_vector_cell[0])
     final.positions = fractional @ final.row_vector_cell[0]
     # a displaced free atom makes the start asymmetric, so forces act on the fixed atoms
