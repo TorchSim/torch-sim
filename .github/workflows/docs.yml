@@ -44,7 +44,8 @@ jobs:
         # CPU-only torch as in test.yml: the default index adds ~3 GB of CUDA wheels
         run: |
           uv pip install "torch>=2.13" --index-url https://download.pytorch.org/whl/cpu --system
-          uv pip install ".[test,docs,mace]" seekpath --system
+          uv pip install ".[test,docs,mace]" seekpath --system \
+            "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python"
           uv pip freeze --system > "$RUNNER_TEMP/packages.txt"
           echo "packages=$(sha256sum < "$RUNNER_TEMP/packages.txt" | cut -c 1-16)" >> "$GITHUB_OUTPUT"
 

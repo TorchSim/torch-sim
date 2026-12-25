@@ -20,6 +20,9 @@ This tutorial computes the barrier for a vacancy to hop in solid argon at three
 lattice constants, with a Lennard-Jones potential that keeps it fast on a CPU. In a
 real workflow, the model would be a machine learning interatomic potential and the
 bands different defects, reactions or starting guesses.
+
+For transitions between crystal structures, where the cell changes too, see the
+[solid-state NEB tutorial](./solid_state_neb_tutorial.ipynb).
 """
 
 # %%

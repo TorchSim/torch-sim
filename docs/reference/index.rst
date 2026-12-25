@@ -37,6 +37,7 @@ Overview of the TorchSim API.
     transforms
     units
     workflows.free_energy_prediction
+    workflows.neb
 
 
 TorchSim module treemap. Each cell is a Python module, sized and labeled by its number
