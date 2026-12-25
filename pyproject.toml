@@ -188,6 +188,8 @@ filterwarnings = [
     "ignore:warp.config.quiet is deprecated:DeprecationWarning",  # set by nvalchemiops
     "ignore:`torch.jit.",  # torch.jit on Python 3.14, a FutureWarning in newer torch
     "ignore:record_context_cpp is not support:UserWarning",  # torch.compile on macOS arm64
+    # multiprocessing on Python 3.12, when the garbage collector frees a lock (gh-109629)
+    "ignore:ResourceTracker called reentrantly:UserWarning",
 ]
 testpaths = ["tests", "torch_sim"]
 markers = [

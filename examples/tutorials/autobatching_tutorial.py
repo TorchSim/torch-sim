@@ -10,7 +10,7 @@
 """
 # Understanding Autobatching
 
-Use the same batching settings for `integrate`, `optimize` and `static`. Pass `batching=ts.Batching()` to turn batching on.
+Use the same batching settings for `integrate`, `optimize` and `static`. TorchSim enables batching by default for a list of model replicas. With one model, pass `batching=ts.Batching()` to opt in.
 
 Static calculations and MD keep groups together in fixed batches. Optimization can replace converged groups during the run. The automatic memory probe requires CUDA, so the examples below also show how to set an explicit budget.
 
@@ -20,6 +20,7 @@ Before diving into autobatching, let's understand how memory usage is estimated:
 """
 
 # %%
+import copy
 import os
 
 import torch
@@ -70,14 +71,15 @@ of it fits is roughly fixed for a given model and hardware.
 from mace.calculators.foundations_models import mace_mp
 from torch_sim.models.mace import MaceModel
 
-mace = mace_mp(model="small", return_raw_model=True)
-mace_model = MaceModel(model=mace, device=device)
+# Keep the original weights on CPU for the multi-device example below.
+mace = mace_mp(model="small", device="cpu", return_raw_model=True)
+mace_model = MaceModel(model=copy.deepcopy(mace), device=device)
 
 # %% [markdown]
 """
 ## One policy for all runners
 
-On CUDA, `ts.Batching()` without a limit first tries a model call on the whole input, plus a margin. If that fits, everything runs in one batch. Otherwise TorchSim tries larger and larger batches of up to `max_probe_atoms` atoms until one fails, and uses the size two tries below it. Only the active batch is on a GPU, while waiting and finished systems are in CPU memory. The estimate covers model forwards. Leave room for optimizer state, especially dense BFGS Hessians. If you only need the final structures and predictions, pass `keep_optimizer_state=False` to `ts.optimize` to release history as groups finish and avoid padding all Hessians to the largest system. This discards the history required to resume the optimizer.
+When you supply replicas, TorchSim splits independent optimizer groups across devices automatically. With one model, pass `batching=ts.Batching()` to enable automatic batching. On CUDA, each GPU first tries a model call on the largest batch the run would need if every GPU got just one, plus a margin. If that fits, the run uses those batches. Otherwise each GPU tries larger and larger batches of up to `max_probe_atoms` atoms until one fails, and uses the size two tries below it. The lowest limit applies to all. Only the active batch is on a GPU, while waiting and finished systems are in CPU memory. The estimate covers model forwards. Leave room for optimizer state, especially dense BFGS Hessians. If you only need the final structures and predictions, pass `keep_optimizer_state=False` to `ts.optimize` to release history as groups finish and avoid padding all Hessians to the largest system. This discards the history required to resume the optimizer.
 
 An explicit limit skips probing. The same policy works for static prediction, MD and optimization. Use `max_atoms` for atom counts or `metric="n_edges", edge_cutoff=6, max_cost=...` for a neighbor budget. Automatic edge calibration charges at least one unit per atom to account for isolated atoms. A callable metric receives a state and returns a sequence or 1D tensor with one nonnegative cost per optimizer group. The runners call it with a state on the CPU.
 
@@ -116,7 +118,7 @@ assert md_state.n_systems == state.n_systems
 """
 ## Optimization
 
-Optimization replaces converged groups during the run, so it takes a policy instead of a fixed plan. A custom optimizer should keep its settings and convergence decisions independent across groups.
+Optimization replaces converged groups during the run, so it takes a policy instead of a fixed plan. Each worker initializes new groups on its own device. A custom optimizer should keep its settings and convergence decisions independent across groups.
 """
 
 # %%
@@ -170,9 +172,53 @@ print(f"Cell volumes: {volumes.tolist()}")
 
 # %% [markdown]
 """
-## Random numbers
+## Multiple Devices
 
-By default, stochastic integrators draw each batch's noise from PyTorch's global generator. Call `state.seed(42)` before a run to keep independent random streams through regrouping and restarts. Each system then draws the same numbers in any batch. Identical noise does not guarantee identical model outputs or trajectories.
+Give each device a `ProcessModel`, which builds its model in a process of its own, so that the GPUs don't take turns holding one interpreter's GIL. Its argument builds the model there and must pickle, here a `functools.partial` of `MaceModel` with the CPU weights. Replicas take whole batches from a shared queue as they finish, and optimizer groups as their own converge, so faster devices take more of the work. One limit applies to every replica. Without CUDA, two CPU replicas exercise the same scheduling code. Results return in input order on the first device.
 
-A recording passed as `trajectory` uses one file per system. Quantities declared `stateful` and `stop_when` need one fixed batch, so they reject batching.
+Processes are spawned, which imports the calling script, so in a script create the replicas under `if __name__ == "__main__":`. What runs in them has to pickle as well: pass module-level functions or classes as custom integrators, convergence functions or quantities, not lambdas.
+
+By default, stochastic integrators draw each batch's noise from PyTorch's global generator. Call `state.seed(42)` before partitioning to keep independent random streams through regrouping and restarts. Each system then draws the same numbers in any batch and on any device. Identical noise does not guarantee identical model outputs or trajectories. Replicas in processes of their own seed a copy of an unseeded state from the global generator.
 """
+
+
+# %%
+import functools
+
+from torch_sim.models.process import ProcessModel
+
+devices = [torch.device("cuda", idx) for idx in range(torch.cuda.device_count())]
+if not devices:
+    devices = [torch.device("cpu")] * 2
+replicas = [
+    ProcessModel(functools.partial(MaceModel, model=mace, device=replica_device))
+    for replica_device in devices[: state.n_systems]
+]
+
+md_state = ts.integrate(
+    state,
+    replicas,
+    integrator=ts.Integrator.nvt_langevin,
+    n_steps=5 if SMOKE_TEST else 100,
+    temperature=300,
+    timestep=0.002,
+    batching=policy,
+)
+relaxed_state = ts.optimize(
+    state,
+    replicas,
+    optimizer=ts.Optimizer.fire,
+    max_steps=10 if SMOKE_TEST else 1_000,
+    batching=policy,
+)
+print(f"Relaxed {relaxed_state.n_systems} systems with {len(replicas)} replicas")
+
+
+# %% [markdown]
+"""
+A recording passed as `trajectory` uses one file per system, which each replica's process writes. Quantities declared `stateful` and `stop_when` need one fixed batch on a single model. A replica's process lives until `close()` or the end of the script.
+"""
+
+# %%
+for replica in replicas:
+    replica.close()

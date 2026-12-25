@@ -28,10 +28,10 @@ import numpy as np
 import torch
 
 import torch_sim as ts
+from torch_sim._multi_device import as_replicas
 from torch_sim.autobatching import Batching, BatchPlan
-from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState, require_full_pbc
-from torch_sim.typing import BravaisType
+from torch_sim.typing import BravaisType, ModelLike
 
 
 @dataclass
@@ -548,7 +548,7 @@ def get_elastic_tensor_from_coeffs(  # noqa: C901, PLR0915
 
 def calculate_elastic_tensor(
     state: SimState,
-    model: ModelInterface,
+    model: ModelLike,
     *,
     bravais_type: BravaisType | Sequence[BravaisType] = BravaisType.TRICLINIC,
     max_strain_normal: float = 0.01,
@@ -565,7 +565,7 @@ def calculate_elastic_tensor(
 
     Args:
         state: SimState containing the reference structures, usually relaxed ones
-        model: Model to use for stress calculation
+        model: Model to use for stress calculation, or one ``ProcessModel`` per device
         bravais_type: Bravais type of the structures, or one per system. It sets the
             deformations applied and the symmetry the fit imposes. The default
             triclinic fit is valid for every crystal. :func:`get_bravais_type` detects
@@ -586,7 +586,7 @@ def calculate_elastic_tensor(
         torch.Tensor: Elastic tensors in Voigt notation, shape (n_systems, 6, 6)
     """
     require_full_pbc(state, "Elastic tensor calculation")
-    if not model.compute_stress:
+    if not as_replicas(model)[0].compute_stress:
         raise ValueError("Model must compute stress for elastic tensor calculation")
     n_systems = state.n_systems
     if isinstance(bravais_type, str):

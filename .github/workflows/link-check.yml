@@ -22,5 +22,5 @@ jobs:
         uses: lycheeverse/lychee-action@v2
         with:
           # ignore ipynb links since they're generated on the fly
-          # a timeout doesn't mean that a link is broken, h5md.nongnu.org often times out in CI
-          args: --verbose --root-dir . --exclude-path dist --exclude '\.ipynb$' --accept 100..=103,200..=299,403,429,500 --accept-timeouts -- ./**/*.{md,py,yml,json}
+          # a timeout or 503 (temporarily unavailable) doesn't mean that a link is broken
+          args: --verbose --root-dir . --exclude-path dist --exclude '\.ipynb$' --accept 100..=103,200..=299,403,429,500,503 --accept-timeouts -- ./**/*.{md,py,yml,json}

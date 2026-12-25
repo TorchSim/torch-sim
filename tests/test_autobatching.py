@@ -1,3 +1,4 @@
+import copy
 import math
 import pickle  # noqa: S403
 import typing
@@ -23,6 +24,7 @@ from torch_sim.autobatching import (
     _margin,
     _n_edges_scalers,
     _pack_bins,
+    _RunningBatch,
     _split_on_oom,
     calculate_memory_scalers,
 )
@@ -119,7 +121,7 @@ def test_costs_default_to_the_metric_of_the_model(lj_model: LennardJonesModel) -
     state = ar_supercells([1, 2])
     for metric in typing.get_args(MemoryScaling):
         lj_model._memory_scales_with = metric
-        costs = ts.Batching(max_cost=1e6)._budget(state, lj_model).costs
+        costs = ts.Batching(max_cost=1e6)._budget(state, [lj_model]).costs
         assert costs == calculate_memory_scalers(state, metric, 6.0)
 
 
@@ -152,7 +154,7 @@ def test_edge_costs_match_ase(lj_model: LennardJonesModel, benzene_atoms: Atoms)
     expected = [len(neighbor_list("i", atoms, 5.0)) for atoms in systems]
     assert calculate_memory_scalers(state, "n_edges", 5.0) == expected
     policy = ts.Batching(metric="n_edges", max_cost=1e6, edge_cutoff=5.0)
-    assert policy._budget(state, lj_model).costs == [*expected[:2], 1]
+    assert policy._budget(state, [lj_model]).costs == [*expected[:2], 1]
 
 
 @pytest.mark.parametrize("max_atoms_per_chunk", [1, 16, 40, 10_000])
@@ -279,12 +281,18 @@ def test_in_flight_batches_restore_whole_groups(
     state.constraints = [FixAtoms([0, 2, 4, 7, 10])]
     state.system_extras["energy"] = torch.ones(12, device=DEVICE, requires_grad=True)
     with pytest.raises(ValueError, match="Optimizer group 4 exceeds the limit 3"):
-        ts.Batching(max_atoms=3)._budget(state, lj_model)
-    budget = ts.Batching(max_atoms=limit)._budget(state, lj_model)
-    batcher = _InFlightBatches(state, budget)
+        ts.Batching(max_atoms=3)._budget(state, [lj_model])
+    budget = ts.Batching(max_atoms=limit)._budget(state, [lj_model])
+    source = _InFlightBatches(state, budget)
+    batcher = _RunningBatch(source)
     generator = torch.Generator().manual_seed(0)
 
-    batch, completed = batcher.start(), []
+    def initialize(arrivals: ts.SimState, indices: list[int]) -> ts.SimState:
+        assert torch.equal(arrivals.positions, state.positions[indices])
+        return arrivals
+
+    batch, completed = batcher.refill(None, initialize=initialize), []
+    assert batch is not None
     with pytest.raises(TypeError, match=r"must be boolean, got torch.int64"):
         batcher.retire(batch, torch.ones(batch.n_systems, dtype=torch.long))
     while batch is not None:
@@ -306,14 +314,40 @@ def test_in_flight_batches_restore_whole_groups(
             completed += retired.split_groups()
         assert batcher.retired_idx[len(batcher.retired_idx) - len(done) :] == done
         assert len(batcher.retired_idx) == len(completed)
-        batch = batcher.refill(remaining)
+        batcher.admitted, batcher.pending = source._admit_for(batcher.current_idx)
+        assert source.retired_idx == batcher.retired_idx
+        batch = batcher.refill(remaining, initialize=initialize)
 
-    restored = ts.concatenate_states(batcher.restore_original_order(completed))
+    restored = ts.concatenate_states(source.restore_original_order(completed))
     assert torch.equal(restored.positions, state.positions)
     assert torch.equal(restored.group_idx, state.group_idx)
     (fix_atoms,) = restored.constraints
     assert isinstance(fix_atoms, FixAtoms)
     assert fix_atoms.atom_idx.tolist() == [0, 2, 4, 7, 10]
+
+
+def test_replicas_share_pending_groups(lj_model: LennardJonesModel) -> None:
+    """Replicas start with the groups given to them, admit the others from one queue,
+    track their own batches and draw noise of their own for every system."""
+    state = ar_supercells([1] * 8)
+    state.seed(123)
+    budget = ts.Batching(max_atoms=8)._budget(state, [lj_model] * 2)
+    replicas = _InFlightBatches(state, budget)._replicas([[0, 5], [1, 2]])
+    draws = []
+    for replica, admitted in zip(replicas, ([3, 4], [6, 7]), strict=True):
+        running, started = _RunningBatch(replica), replica.current_idx
+        first = running.refill(None, initialize=lambda arrivals, _indices: arrivals)
+        assert first is not None
+        assert running.current_idx == started
+        running.retire(first, torch.ones(2, dtype=torch.bool))
+        running.admitted, running.pending = replica._admit_for([])
+        second = running.refill(None, initialize=lambda arrivals, _indices: arrivals)
+        assert second is not None
+        assert running.current_idx == admitted
+        assert replica.retired_idx == running.retired_idx == started
+        assert running.pending == (replica is replicas[0])
+        draws += [batch.rand((batch.n_systems, 8)) for batch in (first, second)]
+    assert torch.cat(draws).unique(dim=0).shape[0] == state.n_systems
 
 
 def test_detach_state_graph_drops_grad_but_keeps_values(
@@ -397,6 +431,15 @@ def test_is_oom() -> None:
         ([3, 1, 1, 1], {}, 7, [7], [4]),
         # the largest system alone fits, and the others with each other
         ([4, 1, 1, 1], {}, 5, [8, 4, 1, 2, 3, 5], [1, 3]),
+        # two replicas try their halves, then run in rounds of one batch each
+        ([2, 2, 1, 2], {"n_replicas": 2}, 6, [6, 6], [2, 2]),
+        (
+            [1] * 10,
+            {"n_replicas": 2},
+            5,
+            [6, 6, *[1, 2, 3, 5] * 2],
+            [1, 2, 2, 1, 2, 2],
+        ),
     ],
 )
 def test_probed_plans(
@@ -413,10 +456,12 @@ def test_probed_plans(
     simulated_gpu.capacity = 4 * capacity
     state = ar_supercells(sizes)
     state.seed(0)  # so that copies need streams of their own
+    n_replicas = settings.pop("n_replicas", 1)
+    models = [lj_model] + [copy.deepcopy(lj_model) for _ in range(n_replicas - 1)]
     policy = ts.Batching(metric="n_atoms", **settings)
-    assert list(map(len, policy.plan(state, lj_model).batches)) == batches
+    assert list(map(len, policy._budget(state, models).pack())) == batches
     assert simulated_gpu.tried == [4 * size for size in tried]
-    policy.plan(state[: len(sizes) - 1 or 1], lj_model)  # later inputs share the result
+    policy._budget(state[: len(sizes) - 1 or 1], models)  # later inputs share the result
     assert simulated_gpu.tried == [4 * size for size in tried]
 
 
@@ -560,8 +605,10 @@ def test_states_split_and_batch_on_mps(
     policy = ts.Batching(max_atoms=3)
     plan = policy.plan(state, lj_model)
     assert [batch.n_atoms for batch, _ in plan.split(state)] == [3, 2]
-    batcher = _InFlightBatches(state, policy._budget(state, lj_model))
-    assert batcher.start().n_atoms == 3
+    batcher = _InFlightBatches(state, policy._budget(state, [lj_model]))
+    first = batcher._admit_groups()
+    assert first is not None
+    assert first.n_atoms == 3
 
 
 @pytest.mark.parametrize("seeded", [True, False])
