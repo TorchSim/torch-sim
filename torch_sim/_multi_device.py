@@ -89,9 +89,9 @@ _waiting: dict[tuple[int, int], Generator[Any, Any, Any]] = {}
 def _run_jobs(  # noqa: C901
     models: Sequence[Any],
     job: _Job,
-    args: Sequence[tuple],
+    args: Sequence[tuple[Any, ...]],
     answers: Sequence[Callable[[Any], Any]],
-    record: _Recorder | None,
+    record: _Recorder[Any] | None,
 ) -> list[Any]:
     """Run the generator ``job(model, record, *args)`` where each model runs, all at once.
 
@@ -162,7 +162,7 @@ def _begin(
     model: ModelInterface,
     key: tuple[int, int],
     job: _Job,
-    record: _Recorder | None,
+    record: _Recorder[Any] | None,
     *args: Any,
 ) -> tuple[bool, Any]:
     """Run a job in a model's process until it asks its caller for something."""
@@ -191,8 +191,8 @@ def _advance(
 
 
 def _in_process(
-    model: ModelInterface, job: _Job, record: _Recorder | None, *args: Any
-) -> Generator[Any, Any, tuple[Any, dict, list[tuple[type[Warning], str]]]]:
+    model: ModelInterface, job: _Job, record: _Recorder[Any] | None, *args: Any
+) -> Generator[Any, Any, tuple[Any, dict[int, Any], list[tuple[type[Warning], str]]]]:
     """Run a job in a replica's process, splitting calls that run out of memory.
 
     Returns:
@@ -219,7 +219,7 @@ def _in_process(
 
 def _run_batches[R](
     model: ModelInterface,
-    record: _Recorder | None,
+    record: _Recorder[Any] | None,
     run_batch: Callable[[ModelInterface, SimState, list[int], Any], R],
 ) -> Generator[tuple[int, list[int], R] | None, Any, None]:
     """Run the batches the caller hands out, each in reply to the last one's result.
@@ -240,7 +240,7 @@ def map_batches[R](
     models: Sequence[ModelInterface],
     batches: Iterable[tuple[SimState, list[int]]],
     run_batch: Callable[[ModelInterface, SimState, list[int], Any], R],
-    record: _Recorder | None,
+    record: _Recorder[Any] | None,
     progress: Callable[[int], object] | None,
 ) -> list[R]:
     """Run each batch once, returning results in batch order where the batches come from.
@@ -250,7 +250,7 @@ def map_batches[R](
     pending = enumerate(batches)  # slices each batch as it is handed out
     results: dict[int, R] = {}
 
-    def next_batch(done: tuple[int, list[int], R] | None) -> tuple | None:
+    def next_batch(done: tuple[int, list[int], R] | None) -> tuple[Any, ...] | None:
         if done is not None:
             index, indices, results[index] = done
             if progress:
@@ -266,7 +266,7 @@ def map_batches[R](
 def run_in_flight[T: SimState](
     models: Sequence[ModelInterface],
     replicas: Sequence[_InFlightBatches[T]],
-    record: _Recorder | None,
+    record: _Recorder[Any] | None,
     run: _Job,
     progress: Callable[[int], object] | None,
 ) -> tuple[list[T], int]:
@@ -277,7 +277,7 @@ def run_in_flight[T: SimState](
         converge.
     """
 
-    def admit(batches: _InFlightBatches[T], kept: list[int]) -> tuple:
+    def admit(batches: _InFlightBatches[T], kept: list[int]) -> tuple[Any, ...]:
         n_retired = len(batches.retired_idx)
         reply = batches._admit_for(kept)  # noqa: SLF001
         if progress:

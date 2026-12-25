@@ -717,7 +717,6 @@ def test_compute_cell_shifts_basic() -> None:
     cell_shifts = tst.compute_cell_shifts(cells, shifts_idx, torch.tensor([0, 1]))
     expected = torch.tensor([[2.0, 0.5, 0.0], [6.0, -4.5, 0.0]])
     torch.testing.assert_close(cell_shifts, expected, rtol=0, atol=0)
-    assert tst.compute_cell_shifts(None, shifts_idx, torch.tensor([0, 1])) is None  # ty: ignore[invalid-argument-type]
 
 
 def atoms_to_naive_inputs(

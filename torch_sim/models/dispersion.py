@@ -24,13 +24,11 @@ from nvalchemiops.torch.interactions.dispersion import dftd3 as nvalchemiops_dft
 from torch_sim import transforms
 from torch_sim._duecredit import dcite
 from torch_sim.models.interface import ModelInterface
-from torch_sim.neighbors import torchsim_nl
+from torch_sim.neighbors import NeighborListFn, torchsim_nl
 from torch_sim.units import UnitConversion
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from torch_sim.state import SimState
 
 _FORCE_CONV = UnitConversion.Hartree_to_eV / UnitConversion.Bohr_to_Ang
@@ -95,7 +93,7 @@ class D3DispersionModel(ModelInterface):
         dtype: torch.dtype = torch.float64,
         compute_forces: bool = True,
         compute_stress: bool = True,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
     ) -> None:
         """Initialize the D3 dispersion model."""
         super().__init__()

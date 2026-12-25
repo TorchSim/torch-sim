@@ -207,10 +207,7 @@ def at[S: SimState](
     Set include_final=True to also sample the last step of a run.
     """
     selected = tuple(steps)
-    if not selected or any(
-        not isinstance(step, int) or isinstance(step, bool) or step < 0
-        for step in selected
-    ):
+    if not selected or any(type(step) is not int or step < 0 for step in selected):
         raise ValueError("Expected non-negative integer steps")
     return when(
         frozenset(selected).__contains__, first, *others, include_final=include_final

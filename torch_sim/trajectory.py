@@ -176,6 +176,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
         if mode != "r":
             filename.parent.mkdir(parents=True, exist_ok=True)
         self._filename = str(filename)
+        self._static_arrays: dict[str, np.ndarray] = {}
         creates = mode == "w" or (mode == "a" and not filename.is_file())
         # Files remember their free space, or each compressed chunk that is rewritten
         # after reopening the file (a frame appended) would leave its old copy behind
@@ -535,7 +536,8 @@ class TorchSimTrajectory:  # noqa: PLR0904
                     )
                 data[array_name] = torch.stack([getattr(s, array_name) for s in state])
 
-        # Static arrays are saved for the first frame only
+        # Static arrays are saved for the first frame only, which all others must match
+        static = {"pbc": [s.pbc.reshape(-1) for s in state]}
         is_variable = {
             "cell": variable_cell,
             "masses": variable_masses,
@@ -557,13 +559,33 @@ class TorchSimTrajectory:  # noqa: PLR0904
                 )
             if variable:
                 data[name] = torch.stack(frames)
-            elif name not in self.array_registry:
-                self.write_arrays({name: frames[0]}, 0)
+            else:
+                static[name] = frames
 
-        if "pbc" not in self.array_registry:
-            self.write_global_array("pbc", state[0].pbc.reshape(-1))
-
+        for name, frames in static.items():
+            self._check_static(name, frames)
+        for name in static.keys() - self.array_registry.keys():
+            if name == "pbc":
+                self.write_global_array(name, static[name][0])
+            else:
+                self.write_arrays({name: static[name][0]}, 0)
         self.write_arrays(data, steps)
+
+    def _check_static(self, name: str, frames: list[torch.Tensor]) -> None:
+        """Raise if a frame's static array isn't the stored one, or the first frame's."""
+        values = torch.stack(frames).detach().cpu().numpy().reshape(len(frames), -1)
+        if name in self.array_registry and name not in self._static_arrays:
+            self._static_arrays[name] = self.get_array(name).ravel()
+        expected = self._static_arrays.get(name, values[0])
+        # either may have been rounded to float32
+        if expected.shape != values[0].shape or not np.allclose(
+            values, expected, rtol=1e-6, atol=1e-6
+        ):
+            hint = "" if name == "pbc" else f", or save all with variable_{name}=True"
+            raise ValueError(
+                f"{self._filename} stores other {name} than a frame to append. Check "
+                f"that the frames belong to the file's system{hint}."
+            )
 
     def _get_state_arrays(self, frame: int) -> dict[str, np.ndarray]:
         """Get all available state tensors for a given frame.
@@ -793,7 +815,9 @@ class TorchSimTrajectory:  # noqa: PLR0904
         last logged step is `step`.
 
         Args:
-            step (int): Desired last step of the trajectory after truncation
+            step (int): Desired last step of the trajectory after truncation. If the
+                file has frames but none at this step, a run resumes from the last
+                frame before it.
         """
         last_written_step = self.last_written_step
         if last_written_step is None:
@@ -822,5 +846,8 @@ class TorchSimTrajectory:  # noqa: PLR0904
             steps_node.resize(length, axis=0)
 
         if "completed_step" in self._file["header"].attrs:
-            self.mark_completed(step)
+            if self.last_step in {None, step}:
+                self.mark_completed(step)
+            else:  # there is no frame to continue from at `step`
+                del self._file["header"].attrs["completed_step"]
         self.flush()

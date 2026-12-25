@@ -386,6 +386,8 @@ def test_system_constraint_validation_with_unbatched_cell(
         ("nve", FixAtoms(atom_idx=[0, 1]), 100),
         ("nvt_nose_hoover", FixCom([0]), 200),
         ("npt_langevin", FixAtoms(atom_idx=[0, 3]), 200),
+        ("npt_langevin", FixCom([0]), 200),
+        ("npt_nose_hoover", FixAtoms(atom_idx=[0, 3]), 200),
         ("npt_nose_hoover", FixCom([0]), 200),
     ],
 )
@@ -396,8 +398,9 @@ def test_integrators_with_constraints(
     constraint: Constraint,
     n_steps: int,
 ) -> None:
-    """Test all integrators respect constraints."""
+    """Fixed atoms and centers of mass only move along with the cell, if at all."""
     cu_sim_state.constraints = [constraint]
+    initial_cell = cu_sim_state.row_vector_cell[0].clone()
     if isinstance(constraint, FixAtoms):
         initial = cu_sim_state.positions[constraint.atom_idx].clone()
     else:
@@ -430,13 +433,15 @@ def test_integrators_with_constraints(
             )
         assert {rec.filename for rec in record if "NPT" in str(rec.message)} == {__file__}
 
+    stretch = torch.linalg.solve(initial_cell, state.row_vector_cell[0])
+    assert ((stretch.diag() - 1).abs().max() > 1e-3) == integrator.startswith("npt")
     if isinstance(constraint, FixAtoms):
-        assert torch.allclose(state.positions[constraint.atom_idx], initial, atol=1e-6)
+        final = state.positions[constraint.atom_idx]
     else:
         final = get_centers_of_mass(
             state.positions, state.masses, state.system_idx, state.n_systems
         )
-        assert torch.allclose(final, initial, atol=1e-5)
+    torch.testing.assert_close(final, initial @ stretch, rtol=0, atol=1e-9)
 
 
 @pytest.mark.parametrize("reverse", [False, True])

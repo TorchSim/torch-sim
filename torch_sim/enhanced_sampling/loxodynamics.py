@@ -31,7 +31,7 @@ from torch_sim.integrators.md import MDState
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.runners import _determine_initial_step_for_integrate, _unit_kwargs
-from torch_sim.state import _child_streams, detach_state_graph
+from torch_sim.state import DEFERRED, _child_streams, detach_state_graph
 from torch_sim.typing import SystemExtras
 from torch_sim.units import UnitSystem
 
@@ -361,7 +361,7 @@ def _seeded_skewencoder(
 ) -> tuple[Skewencoder, torch.Generator]:
     """Draw a common training seed, leaving the streams of a seeded state in place."""
     streams = state._rng_streams  # noqa: SLF001
-    if streams is None:
+    if streams is DEFERRED:
         seed = int(torch.randint(2**62, (1,)))
     else:  # a child of the stream at its current position, which it keeps
         seed = int(_child_streams(streams[:1], 1)[0, 0]) % 2**62

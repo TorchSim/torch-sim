@@ -427,7 +427,7 @@ class _SplitOnOOM:
             if not _is_oom(error) or (state.n_groups == 1 and not on_gpu):
                 raise
         else:
-            if costs:
+            if costs is not None:
                 self.ceiling = max(self.ceiling, sum(costs))
             return output
         # Past the handler nothing refers to the failed call's tensors any more.
@@ -478,9 +478,7 @@ class _SplitOnOOM:
                 {
                     key: val if retain_graph else val.detach()
                     for key, val in self(chunk).items()
-                    if isinstance(val, torch.Tensor)
-                    and val.ndim
-                    and val.shape[0] in sizes
+                    if torch.is_tensor(val) and val.ndim and val.shape[0] in sizes
                 }
             )
         return {
@@ -610,7 +608,7 @@ class Batching:
         default_factory=weakref.WeakKeyDictionary, init=False, repr=False, compare=False
     )
 
-    def __reduce__(self) -> tuple:
+    def __reduce__(self) -> tuple[Any, ...]:
         """Pickle the settings, not the probe results."""
         settings = {f.name: getattr(self, f.name) for f in fields(self) if f.init}
         return functools.partial(type(self), **settings), ()
@@ -818,7 +816,7 @@ class _Budget:
         that no replica idles while others finish theirs.
         """
         n_workers = min(len(self.costs), self.n_workers)
-        packed = None
+        packed: list[list[int]] = []
         n_bins = n_workers
         while True:
             bins = _balanced(self.costs, n_bins)

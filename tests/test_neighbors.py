@@ -501,6 +501,26 @@ def test_torchsim_nl_gpu() -> None:
         assert tensor.device.type == "cuda"
 
 
+@pytest.mark.parametrize("bad_value", [math.nan, math.inf])
+@pytest.mark.parametrize("nl_implementation", _all_nl_backends())
+def test_diverged_system_leaves_other_neighbor_lists_alone(
+    nl_implementation: Callable[..., Any], bad_value: float
+) -> None:
+    """A system with a cell and positions that aren't finite must not affect others."""
+    atoms = bulk("Ar", "fcc", a=5.4, cubic=True)
+    alone = ase_to_torch_batch([atoms], DEVICE, DTYPE)
+    pos, cell, pbc, system_idx = ase_to_torch_batch([atoms, atoms, atoms], DEVICE, DTYPE)
+    pos[system_idx == 1] = cell[1] = bad_value
+    mapping, system_mapping, shifts = nl_implementation(pos, cell, pbc, 6.0, system_idx)
+    expected, _, expected_shifts = nl_implementation(*alone[:3], 6.0, alone[3])
+    for sys_idx in (0, 2):
+        mask = system_mapping == sys_idx
+        actual = torch.cat([mapping[:, mask] - sys_idx * len(atoms), shifts[mask].mT])
+        pairs = torch.cat([expected, expected_shifts.mT])
+        assert set(map(tuple, actual.mT.tolist())) == set(map(tuple, pairs.mT.tolist()))
+        assert actual.shape == pairs.shape
+
+
 @pytest.mark.parametrize("nl_implementation", _all_nl_backends())
 def test_neighbor_list_empty_when_all_pairs_beyond_cutoff(
     nl_implementation: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]],

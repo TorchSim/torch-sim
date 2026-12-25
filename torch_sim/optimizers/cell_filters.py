@@ -279,8 +279,13 @@ def _frechet_cell_forces(
             ``"SPS"`` (default) or ``"BE"``.
 
     Returns:
-        Cell forces in log-space, shape (n_systems, 3, 3).
+        Cell forces in log-space, shape (n_systems, 3, 3), NaN for systems whose
+        inputs are not finite.
     """
+    finite = (deform_grad_log + ucf_cell_grad).isfinite().all(dim=2).all(dim=1)
+    finite = finite[:, None, None]
+    deform_grad_log = torch.where(finite, deform_grad_log, 0)
+    ucf_cell_grad = torch.where(finite, ucf_cell_grad, 0)
     # The adjoint of the exponential's derivative at A is its derivative at A.T. BE
     # also scales by the direction, so the direction is normalized for accuracy.
     norm = (
@@ -289,8 +294,10 @@ def _frechet_cell_forces(
         .clamp_min(torch.finfo(ucf_cell_grad.dtype).tiny)
     )
     direction = ucf_cell_grad / norm[:, None, None]
-    _, deriv = tsm.expm_frechet(deform_grad_log.mT, direction, method=frechet_method)
-    return deriv * norm[:, None, None]
+    _, deriv = tsm.expm_frechet(
+        deform_grad_log.mT, direction, method=frechet_method, check_finite=False
+    )
+    return torch.where(finite, deriv * norm[:, None, None], torch.nan)
 
 
 def _unit_cell_forces(
@@ -317,9 +324,8 @@ def _log_cell_forces(
     ucf_cell_grad = torch.bmm(
         _project_strain(virial, cell_strain), torch.linalg.inv(deform_grad.mT)
     )
-    # Clamp to the limit of the cell steps to keep NaN out of expm_frechet. Systems
-    # hitting the clamp have diverging cells; their cell forces will be approximate
-    # but finite.
+    # Clamp to the limit of the cell steps. Systems hitting the clamp have diverging
+    # cells; their cell forces will be approximate but finite.
     deform_grad_log = tsm.matrix_log_33(deform_grad, sim_dtype=deform_grad.dtype)
     deform_grad_log = deform_grad_log.clamp(-MAX_LOG_DEFORM, MAX_LOG_DEFORM)
     return _frechet_cell_forces(

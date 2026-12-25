@@ -167,7 +167,8 @@ def test_optimizer_vs_ase(
 
     results = ts_mace_mpa(state)
     ts_initial = state.clone()
-    ts_initial.forces, ts_initial.energy = results["forces"], results["energy"]
+    ts_initial.atom_extras["forces"] = results["forces"]
+    ts_initial.system_extras["energy"] = results["energy"]
     ase_mace_mpa.calculate(ase_atoms)
     _compare_ase_and_ts_states(
         ts_initial, filtered_ase_atoms, tolerances, f"{test_id} (Initial)"

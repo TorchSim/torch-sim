@@ -9,7 +9,7 @@ from ``state.partial_charges`` (a SimState atom extra).
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 from nvalchemiops.torch.interactions.electrostatics import (
@@ -22,13 +22,11 @@ from nvalchemiops.torch.interactions.electrostatics import (
 from torch_sim import transforms
 from torch_sim._duecredit import dcite
 from torch_sim.models.interface import ModelInterface
-from torch_sim.neighbors import torchsim_nl
+from torch_sim.neighbors import NeighborListFn, torchsim_nl
 from torch_sim.units import UnitConversion
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from torch_sim.state import SimState
 
 
@@ -162,12 +160,14 @@ def _extent(state: SimState, direction: torch.Tensor) -> torch.Tensor:
     return high - low
 
 
-def _pad_vacuum(state: SimState, accuracy: float) -> _Vacuum:
+def _pad_vacuum(state: SimState, accuracy: float, cutoff: float) -> _Vacuum:
     """Make Ewald and PME exact for slabs and wires up to ``accuracy``.
 
     The kernels sum over a 3D lattice, so along a non-periodic axis a system
     interacts with its own images. :func:`_pad_slabs` and :func:`_isolate_wires`
-    remove that interaction. A padded length is rounded up to whole Angstrom, so
+    remove that interaction. The gap to the images must exceed ``cutoff``, as the
+    neighbor list has no pairs across it to cancel the short-range part of the
+    reciprocal sum. A padded length is rounded up to whole Angstrom, so
     the reciprocal-space grid only changes when the atoms' extent grows past the
     next one.
     """
@@ -187,13 +187,13 @@ def _pad_vacuum(state: SimState, accuracy: float) -> _Vacuum:
     # e^-(2 pi x / period) = accuracy at x = decay_length * period
     decay_length = -math.log(accuracy) / (2 * math.pi)
     if is_slab.any():
-        _pad_slabs(state, cell, is_slab, is_charged, decay_length)
+        _pad_slabs(state, cell, is_slab, is_charged, decay_length, cutoff)
     wire_axis = torch.zeros_like(cell[:, 0])
     wire_energy = cell.new_zeros(state.n_systems, dtype=torch.float64)
     wire_forces = torch.zeros_like(state.positions, dtype=torch.float64)
     if is_wire.any():
         wire_axis, wire_energy, wire_forces = _isolate_wires(
-            state, cell, is_wire, decay_length
+            state, cell, is_wire, decay_length, cutoff
         )
     return _Vacuum(cell, is_wire, wire_axis, wire_energy, wire_forces)
 
@@ -238,14 +238,15 @@ def _pad_slabs(
     is_slab: torch.Tensor,
     is_charged: torch.Tensor,
     decay_length: float,
+    cutoff: float,
 ) -> None:
     """Give slabs in ``cell`` the vacuum the kernels' slab correction needs.
 
     The Yeh-Berkowitz correction removes the dipole coupling of a slab to its
     images. What remains decays like ``exp(-k * gap)`` with the vacuum gap and the
     shortest in-plane reciprocal vector ``k``, so a non-periodic vector spanning
-    less than the atoms' extent plus ``decay_length * 2 pi / k`` is replaced by one
-    of that height along the plane normal.
+    less than the atoms' extent plus ``decay_length * 2 pi / k``, or ``cutoff`` if
+    that is longer, is replaced by one of that height along the plane normal.
     """
     systems = torch.arange(state.n_systems, device=state.device)
     axis = (~state.pbc).int().argmax(dim=1)  # the non-periodic one
@@ -258,7 +259,7 @@ def _pad_slabs(
     # shortest lattice vector
     shortest = torch.ones_like(area)
     shortest[is_slab] = _shortest_lattice_vector(in_plane_1[is_slab], in_plane_2[is_slab])
-    gap = decay_length * area / shortest
+    gap = (decay_length * area / shortest).clamp_min(cutoff)
     height = _whole_angstrom(_extent(state, normal) + gap)
     too_thin = is_slab & ((cell[systems, axis] * normal).sum(dim=-1).abs() < height)
     if (too_thin & is_charged).any():
@@ -276,13 +277,15 @@ def _isolate_wires(
     cell: torch.Tensor,
     is_wire: torch.Tensor,
     decay_length: float,
+    cutoff: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Put wires in ``cell`` on a square lattice and correct for their images.
 
     The kernels have no correction for systems periodic along one axis, whose
     interaction with their images decays only like the inverse square of the
     vacuum. Each wire is put on a square lattice of image wires, perpendicular to
-    its axis and wide enough for the fields that vary along the axis to decay.
+    its axis and wide enough for the fields that vary along the axis to decay, and
+    for a gap of at least ``cutoff``.
     What remains is the interaction of 2D multipoles on that lattice, whose sum is
     known in closed form: the dipole term is the shape term of a cylindrical
     sample, ``pi / volume * dipole^2``, and order ``n`` adds the lattice sum of
@@ -305,7 +308,8 @@ def _isolate_wires(
     frame_1 = frame_1 / frame_1.norm(dim=-1, keepdim=True)
     frame_2 = torch.linalg.cross(wire_axis, frame_1)
     diameter = torch.hypot(_extent(state, frame_1), _extent(state, frame_2))
-    side = _whole_angstrom(torch.maximum(2 * diameter, diameter + decay_length * period))
+    gap = (decay_length * period).clamp_min(cutoff)
+    side = _whole_angstrom(diameter + torch.maximum(diameter, gap))
     for frame, offset in ((frame_1, 1), (frame_2, 2)):
         row = (axis + offset) % 3
         cell[systems[is_wire], row[is_wire]] = (side[:, None] * frame)[is_wire]
@@ -455,7 +459,7 @@ class DSFCoulombModel(ModelInterface):
         dtype: torch.dtype = torch.float64,
         compute_forces: bool = True,
         compute_stress: bool = True,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
     ) -> None:
         """Initialize the DSF Coulomb model."""
         super().__init__()
@@ -546,7 +550,7 @@ class EwaldModel(ModelInterface):
         dtype: torch.dtype = torch.float64,
         compute_forces: bool = True,
         compute_stress: bool = True,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
     ) -> None:
         """Initialize the Ewald model."""
         super().__init__()
@@ -578,7 +582,7 @@ class EwaldModel(ModelInterface):
         if (results := _aperiodic_result(self, state)) is not None:
             return results
         edge_index, neighbor_ptr, unit_shifts = _csr_neighbor_list(self, state)
-        vacuum = _pad_vacuum(state, self.accuracy)
+        vacuum = _pad_vacuum(state, self.accuracy, self.cutoff)
         # The real-space cutoff is fixed, so alpha and k_cutoff follow from accuracy
         log_accuracy = math.log(self.accuracy)
         out = ewald_summation(
@@ -655,7 +659,7 @@ class PMEModel(ModelInterface):
         dtype: torch.dtype = torch.float64,
         compute_forces: bool = True,
         compute_stress: bool = True,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
     ) -> None:
         """Initialize the PME model."""
         super().__init__()
@@ -690,9 +694,9 @@ class PMEModel(ModelInterface):
         if (results := _aperiodic_result(self, state)) is not None:
             return results
         edge_index, neighbor_ptr, unit_shifts = _csr_neighbor_list(self, state)
-        vacuum = _pad_vacuum(state, self.accuracy)
+        vacuum = _pad_vacuum(state, self.accuracy, self.cutoff)
         batch_idx = state.system_idx.to(torch.int32) if state.n_systems > 1 else None
-        pme_kwargs: dict = {
+        pme_kwargs: dict[str, Any] = {
             "positions": state.positions,
             "charges": state.partial_charges,
             "cell": vacuum.cell.contiguous(),

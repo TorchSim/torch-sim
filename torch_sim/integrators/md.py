@@ -69,7 +69,7 @@ class MDState(SimState):
     def __post_init__(self) -> None:
         """Validate the state, taking unset forces to conserve momentum."""
         super().__post_init__()
-        if self._external_forces is None:
+        if self._external_forces is DEFERRED:
             self._external_forces = torch.zeros(
                 self.n_systems, dtype=torch.bool, device=self.device
             )

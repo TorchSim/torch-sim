@@ -217,6 +217,34 @@ def test_static_arrays_stay_static(
         trajectory.write_state(grown, 2, variable_cell=True, variable_masses=True)
 
 
+@pytest.mark.parametrize("name", ["atomic_numbers", "masses", "pbc", "cell"])
+def test_static_arrays_must_match(
+    test_file: Path, random_state: MDState, name: str
+) -> None:
+    """All frames must share the arrays that are only stored once."""
+    with TorchSimTrajectory(test_file, mode="w") as traj:
+        traj.write_state(random_state, 0, variable_cell=False)
+    with TorchSimTrajectory(test_file, mode="a") as traj:
+        traj.write_state(random_state, 1, variable_cell=False)
+    other = random_state.clone()
+    old = getattr(other, name)
+    setattr(other, name, ~old if name == "pbc" else 2 * old)
+    appended: list[SimState | list[SimState]] = [other, [random_state, other]]
+    with TorchSimTrajectory(test_file, mode="a") as traj:
+        for step in (2, 3):  # another system at first, or after a frame that matched
+            for states in appended:
+                steps = step if states is other else [step, step + 1]
+                with pytest.raises(ValueError, match=f"stores other {name}"):
+                    traj.write_state(states, steps, variable_cell=False)
+                assert traj.last_step == step - 1
+            traj.write_state(random_state, step, variable_cell=False)
+    # frames that disagree with each other leave a new file empty
+    with TorchSimTrajectory(test_file, mode="w") as traj:
+        with pytest.raises(ValueError, match=f"stores other {name}"):
+            traj.write_state([random_state, other], [0, 1], variable_cell=False)
+        assert not traj.array_registry
+
+
 def test_invalid_writes(trajectory: TorchSimTrajectory, positions: np.ndarray) -> None:
     """Test error handling for invalid writes."""
     trajectory.write_arrays({"positions": positions}, steps=0)
@@ -1196,6 +1224,29 @@ def test_sparse_resume(
     _integrate(state, lj_model, plan, 4)
     with TorchSimTrajectory(path) as file:
         assert file.get_steps("volume").tolist() == expected
+
+
+def test_truncate_between_frames(
+    si_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
+) -> None:
+    """Truncating to a step without a frame resumes from the last frame instead."""
+    si_sim_state.seed(42)
+    path = tmp_path / "between.h5"
+    state = _integrate(si_sim_state, lj_model, to_file(path, frames(every=10)), 20)
+    plan = to_file(path, frames(every=10), mode="a")
+    plan.truncate_to_step(15)
+    assert plan.last_written_steps == [10]
+    _integrate(state, lj_model, plan, 5)
+    with TorchSimTrajectory(path) as file:
+        assert file.get_steps("positions").tolist() == [0, 10, 15]
+
+    # a sample after the last frame can't be resumed from
+    both = (frames(every=10), every(5, qty.volume))
+    state = _integrate(si_sim_state, lj_model, to_file(path, *both), 20)
+    plan = to_file(path, *both, mode="a")
+    plan.truncate_to_step(15)
+    with pytest.raises(ValueError, match="holds samples after its last frame at step 10"):
+        _integrate(state, lj_model, plan, 5)
 
 
 def test_truncate_aligns_all_arrays(test_file: Path, random_state: MDState) -> None:

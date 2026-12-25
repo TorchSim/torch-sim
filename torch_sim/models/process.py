@@ -208,7 +208,7 @@ class ProcessModel(ModelInterface):
         """Evaluate the model in its process, returning outputs on the state's device."""
         return to_device(self._run_job(_forward, (state, kwargs)), state.device)
 
-    def _submit(self, job: Callable[..., Any], args: tuple) -> Future[bytes]:
+    def _submit(self, job: Callable[..., Any], args: tuple[Any, ...]) -> Future[bytes]:
         """Queue ``job(model, *args)``, which must pickle, in the model's process."""
         device_type = "cpu" if job is _build else torch.device(self.device).type
         autocast = {
@@ -219,7 +219,7 @@ class ProcessModel(ModelInterface):
         modes = torch.is_grad_enabled(), torch.is_inference_mode_enabled(), autocast
         return self._pool.submit(_work, _dumps((job, args, modes)))
 
-    def _run_job(self, job: Callable[..., Any], args: tuple) -> Any:
+    def _run_job(self, job: Callable[..., Any], args: tuple[Any, ...]) -> Any:
         """The result of ``job(model, *args)``, run in the model's process."""
         return _result_of(self._submit(job, args))
 

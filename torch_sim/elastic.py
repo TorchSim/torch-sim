@@ -452,7 +452,7 @@ def get_elastic_coeffs(
     return Cij, (Bij, residuals, rank, singular_values)
 
 
-def get_elastic_tensor_from_coeffs(  # noqa: C901, PLR0915
+def get_elastic_tensor_from_coeffs(  # noqa: PLR0915
     Cij: torch.Tensor,
     bravais_type: BravaisType,
 ) -> torch.Tensor:
@@ -532,7 +532,7 @@ def get_elastic_tensor_from_coeffs(  # noqa: C901, PLR0915
         C[0, 2] = C[2, 0] = C13
         C[1, 2] = C[2, 1] = C23
 
-    elif bravais_type == BravaisType.MONOCLINIC:
+    else:  # monoclinic
         C11, C12, C13, C15, C22, C23, C25, C33, C35, C44, C46, C55, C66 = Cij
         C.diagonal().copy_(torch.stack([C11, C22, C33, C44, C55, C66]))
         C[0, 1] = C[1, 0] = C12

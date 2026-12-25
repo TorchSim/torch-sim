@@ -427,7 +427,7 @@ def _check_output_detached(
     """Check output tensors require grad iff ``model.retain_graph`` is True."""
     retain_graph = getattr(model, "retain_graph", False)
     for key, tensor in output.items():
-        if not isinstance(tensor, torch.Tensor):
+        if not torch.is_tensor(tensor):
             continue
         if retain_graph and not tensor.requires_grad:
             raise ValueError(
