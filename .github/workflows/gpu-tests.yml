@@ -1,0 +1,36 @@
+name: GPU tests
+
+# only on merges to main, to stay within Modal's free monthly compute
+on:
+  push:
+    branches: [main]
+    paths: [torch_sim/**, tests/**, pyproject.toml, .github/workflows/*gpu*]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-gpu:
+    if: github.repository == 'TorchSim/torch-sim'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Run tests on a Modal GPU
+        env:
+          UV_NO_PROJECT: '1'
+          MODAL_IMAGE_BUILDER_VERSION: '2025.06' # older workspaces default to one without Python 3.14
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: uvx modal@1.7.1 run .github/workflows/modal_gpu_tests.py

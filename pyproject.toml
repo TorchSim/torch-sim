@@ -184,6 +184,7 @@ filterwarnings = [
     "error",
     # third-party warnings outside torch-sim's control
     "ignore:_pytest.python.CallSpec2 has been renamed",  # anyio pytest plugin
+    "ignore:TRITON_DEFAULT_FP_FUSION is unset",  # torch on CUDA
     "ignore:Due to '_pack_':DeprecationWarning",  # warp ctypes structs on Python 3.14
     "ignore:warp.config.quiet is deprecated:DeprecationWarning",  # set by nvalchemiops
     "ignore:`torch.jit.",  # torch.jit on Python 3.14, a FutureWarning in newer torch
@@ -235,9 +236,10 @@ allowed-unresolved-imports = [
     "mattersim.**",
     "nequix.**",
     "sevenn.**",
-    # dependencies of example scripts, declared in their PEP 723 headers
+    # dependencies of example scripts and of the GPU tests in CI
     "matbench_discovery.**",
     "matterviz",
+    "modal",
     "mp_api.**",
     "seekpath",
 ]
