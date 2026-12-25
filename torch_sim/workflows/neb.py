@@ -26,6 +26,7 @@ from torch_sim.math import _sum_per_system, batched_vdot
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import CellOptimState, Optimizer, OptimState
 from torch_sim.optimizers.cell_filters import CellFilter, CellStrain, _broadcast_param
+from torch_sim.recording import Recording
 from torch_sim.runners import generate_force_convergence_fn, optimize
 from torch_sim.state import (
     SimState,
@@ -66,7 +67,8 @@ def _minimum_image(
     ).to(dr.dtype)
     images = dr[:, None] + (shifts @ cell.mT)[None]
     # Atoms that move by half a lattice vector have equally short images. Choose one by
-    # its direction, as rounding would split groups of atoms that move together.
+    # its direction, as noise would split groups of atoms that move together. The
+    # tolerance of 1e-4 Å covers the noise of relaxed or rounded endpoints.
     lengths = torch.linalg.vector_norm(images, dim=2)
     is_shortest = lengths < lengths.amin(dim=1, keepdim=True) + 1e-4
     direction = images @ images.new_tensor([1.0, 0.9, 0.8])
@@ -579,6 +581,12 @@ def run_neb(  # noqa: C901
             raise ValueError(f"cell_deformation=True does not support {unsupported}.")
         if not model.compute_stress:
             raise ValueError("cell_deformation=True needs a model that computes stress.")
+    trajectory = optimize_kwargs.get("trajectory")
+    if isinstance(trajectory, Recording) and trajectory.mode == "a":
+        raise ValueError(
+            "run_neb starts from interpolated bands, so it can't continue the ones in a "
+            'trajectory. Use mode="w".'
+        )
     if not (math.isfinite(spring_constant) and spring_constant >= 0):
         raise ValueError(
             f"spring_constant must be finite and >= 0, got {spring_constant}"

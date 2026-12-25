@@ -654,6 +654,7 @@ def forceless_model() -> DoubleWellModel:
         ({"optimizer": ts.Optimizer.lbfgs}, "FIRE and gradient descent"),
         ({"cell_filter": ts.CellFilter.frechet}, "cell filters"),
         ({"convergence_fn": lambda *_: None}, "set fmax instead"),
+        ({"trajectory": to_file("a.h5", frames(every=1), mode="a")}, "can't continue"),
         ({"model": forceless_model()}, "model that computes forces"),
         ({"spring_constant": -1.0}, "spring_constant must be finite"),
         ({"spring_constant": float("nan")}, "spring_constant must be finite"),
@@ -720,7 +721,7 @@ def test_interpolate_path_keeps_sliding_layers_together(
     *, cell_deformation: bool
 ) -> None:
     """Atoms that move together by half a lattice vector take the same of the two equally
-    short paths, although rounding makes either one shorter."""
+    short paths, although the noise of relaxed endpoints makes either one shorter."""
     rng = np.random.default_rng(0)
     slide = np.array([[0.0] * 3] * 6 + [[0.5, 0, 0]] * 3)
     cell = np.diag([5.0, 5.0, 20.0])
@@ -729,13 +730,15 @@ def test_interpolate_path_keeps_sliding_layers_together(
         ts.concatenate_states([make_crystal(cell, frac % 1) for frac in fractional])
         for fractional in (starts, starts + slide)
     )
+    noise = 1e-6 * rng.normal(size=final.positions.shape)
+    final.positions += torch.tensor(noise, device=DEVICE, dtype=DTYPE)
 
     bands = interpolate_path(initial, final, 1, cell_deformation=cell_deformation)
 
     positions = bands.positions.cpu().numpy().reshape(10, 3, 9, 3)
     moved = positions[:, 2] - positions[:, 0]
     np.testing.assert_allclose(
-        moved - moved[:, :1], np.tile(slide @ cell, (10, 1, 1)), rtol=0, atol=1e-13
+        moved - moved[:, :1], np.tile(slide @ cell, (10, 1, 1)), rtol=0, atol=1e-5
     )
 
 
