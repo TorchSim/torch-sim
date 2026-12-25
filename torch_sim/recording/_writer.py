@@ -223,7 +223,7 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
             compress_data=plan.compress_data,
             coerce_to_float32=plan.coerce_to_float32,
             coerce_to_int32=plan.coerce_to_int32,
-            metadata=dict(plan.metadata) if plan.metadata else None,
+            metadata=dict(plan.metadata or {}),
         )
 
     def check_resumable(self) -> None:

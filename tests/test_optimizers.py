@@ -1324,28 +1324,29 @@ def test_lbfgs_history_gets_resynced_cell_displacement(lj_model: ModelInterface)
 
 
 @pytest.mark.parametrize("cell_filter", [ts.CellFilter.unit, ts.CellFilter.frechet])
-@pytest.mark.parametrize("include_cell_forces", [False, True])
+@pytest.mark.parametrize("force_criterion", [False, True])
 def test_cell_optimization_is_independent_of_cell_handedness(
     ar_supercell_sim_state: SimState,
     lj_model: ModelInterface,
     cell_filter: ts.CellFilter,
     *,
-    include_cell_forces: bool,
+    force_criterion: bool,
 ) -> None:
     """A left-handed description of a crystal relaxes exactly like the right-handed.
 
     The cell filters turn the stress into cell forces through the cell volume, which
     must be |det(cell)|: a signed volume flips the cell forces, so the cell relaxes
     the wrong way. A force criterion only sees their norm, so a left-handed cell would
-    still be reported as converged (`include_cell_forces=True`).
+    still be reported as converged. The atomic forces vanish by symmetry throughout, so
+    the force criterion must include the cell forces by default.
     """
     strained = ar_supercell_sim_state.clone()
     strained.cell = strained.cell * 1.05
     strained.positions = strained.positions * 1.05
     initial_volume = strained.volume.clone()
     convergence_fn = (
-        ts.generate_force_convergence_fn(force_tol=1e-3, include_cell_forces=True)
-        if include_cell_forces
+        ts.generate_force_convergence_fn(force_tol=1e-3)
+        if force_criterion
         else None  # ts.optimize falls back to its default energy criterion
     )
 
@@ -1363,6 +1364,7 @@ def test_cell_optimization_is_independent_of_cell_handedness(
         )
         if convergence_fn is not None:
             assert convergence_fn(final[name]).all()
+            assert (final[name].cell_forces.norm(dim=2) < 1e-3).all()
 
     # The cell forces come from the (Cartesian) stress and the physical volume, so they
     # must not depend on the handedness, and for a stretched crystal they point inward.

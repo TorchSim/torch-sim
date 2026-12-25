@@ -1,8 +1,13 @@
 """Utilities for neighbor list calculations."""
 
+from collections.abc import Callable
+
 import torch
 
 from torch_sim.transforms import check_pbc_shape, complete_cell
+
+
+NeighborListFn = Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
 
 
 def normalize_inputs(
@@ -17,7 +22,9 @@ def normalize_inputs(
 
     Returns:
         (cell, pbc) of shapes ([n_systems, 3, 3], [n_systems, 3]), with zero-length
-        cell vectors on non-periodic axes filled in by :func:`complete_cell`.
+        cell vectors on non-periodic axes filled in by :func:`complete_cell`. A cell
+        that isn't finite, of a system that diverged, is replaced by a large box: it
+        would turn into a huge number of image shifts and stop the whole batch.
     """
     if cell.shape != (n_systems, 3, 3):
         raise ValueError(
@@ -26,7 +33,9 @@ def normalize_inputs(
         )
     check_pbc_shape(pbc, n_systems)
     cell, pbc = cell.contiguous(), pbc.contiguous()
-    return complete_cell(cell, pbc), pbc
+    finite = cell.isfinite().all(dim=2).all(dim=1)[:, None, None]
+    box = 1000 * torch.eye(3, dtype=cell.dtype, device=cell.device)
+    return complete_cell(torch.where(finite, cell, box), pbc), pbc
 
 
 def _append_self_pairs(

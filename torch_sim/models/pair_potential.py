@@ -67,7 +67,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from torch_sim.models.interface import ModelInterface
-from torch_sim.neighbors import torchsim_nl
+from torch_sim.neighbors import NeighborListFn, torchsim_nl
 from torch_sim.quantities import cell_volume, inverse_volume
 from torch_sim.transforms import compute_cell_shifts
 
@@ -120,7 +120,7 @@ def _prepare_pairs(
     state: SimState,
     *,
     cutoff: float,
-    neighbor_list_fn: Callable,
+    neighbor_list_fn: NeighborListFn,
     reduce_to_half_list: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build the neighbor list and the pair vectors r_j - r_i (+ shifts).
@@ -209,7 +209,7 @@ class PairPotentialModel(ModelInterface):
 
     def __init__(
         self,
-        pair_fn: Callable,
+        pair_fn: Callable[..., torch.Tensor],
         *,
         cutoff: float,
         device: torch.device | None = None,
@@ -218,7 +218,7 @@ class PairPotentialModel(ModelInterface):
         compute_stress: bool = False,
         per_atom_energies: bool = False,
         per_atom_stresses: bool = False,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
         reduce_to_half_list: bool = False,
         retain_graph: bool = False,
     ) -> None:
@@ -378,14 +378,14 @@ class PairForcesModel(ModelInterface):
 
     def __init__(
         self,
-        force_fn: Callable,
+        force_fn: Callable[..., torch.Tensor],
         *,
         cutoff: float,
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
         compute_stress: bool = False,
         per_atom_stresses: bool = False,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
         reduce_to_half_list: bool = False,
     ) -> None:
         """Initialize the pair forces model.

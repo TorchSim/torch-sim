@@ -403,15 +403,13 @@ class SimState:
         elif name == "cell" and "_n_groups" in self.__dict__:
             if not isinstance(value, torch.Tensor) or value.shape != self.cell.shape:
                 raise ValueError(f"New cell must have shape {self.cell.shape}")
-        elif (scope := self._sized_attributes.get(name)) and (
-            "_n_groups" in self.__dict__
-        ):
-            value = self._sized_value(name, value, scope)
+        elif name in self._sized_attributes and "_n_groups" in self.__dict__:
+            value = self._sized_value(name, value, self._sized_attributes[name])
         elif (
             "_n_groups" in self.__dict__
             and name not in self.__dict__
             and not name.startswith("_")
-            and not hasattr(type(self), name)
+            and not isinstance(getattr(type(self), name, None), property)
         ):  # would otherwise be lost when the state is copied, sliced or batched
             raise AttributeError(
                 f"'{type(self).__name__}' has no attribute or extra '{name}'. Add an "
@@ -475,7 +473,7 @@ class SimState:
 
         n_systems = len(torch.unique_consecutive(self.system_idx))
         streams = self._rng_streams
-        if streams is not None and len(set(streams[:, 0].tolist())) != n_systems:
+        if streams is not DEFERRED and len(set(streams[:, 0].tolist())) != n_systems:
             raise ValueError(
                 "Systems need distinct random streams, but copies of a seeded system "
                 "share one. Seed the combined state instead, or give each copy a "
@@ -493,7 +491,7 @@ class SimState:
                 f"Cell must have shape (n_systems={n_systems}, 3, 3), "
                 f"got {self.cell.shape}"
             )
-        if self.group_idx is None:
+        if self.group_idx is DEFERRED:
             group_idx = torch.arange(n_systems, device=self.device)
             object.__setattr__(self, "group_idx", group_idx)
             n_groups = n_systems
@@ -638,7 +636,7 @@ class SimState:
         """
         keys = set()
         for key, val in model_output.items():
-            if not isinstance(val, torch.Tensor) or val.ndim == 0:
+            if not torch.is_tensor(val) or val.ndim == 0:
                 continue
             if key in _CANONICAL_MODEL_KEYS:
                 keys.add(key)
@@ -1214,7 +1212,9 @@ def normalized_device(device: torch.device | str) -> torch.device:
     That is the current GPU for ``cuda`` and 0 for others such as ``mps``.
     """
     device = torch.device(device)
-    return torch.empty(0, device=device).device if device.index is None else device
+    if device.index is None:
+        return torch.empty(0, device=device).device
+    return device
 
 
 def to_device(value: Any, device: torch.device) -> Any:
@@ -1327,7 +1327,7 @@ def _filter_attrs_by_index(
     state: SimState,
     atom_indices: torch.Tensor,
     system_indices: torch.Tensor,
-) -> dict:
+) -> dict[str, Any]:
     """Filter attributes by integer atom and system indices.
 
     Selects subsets of attributes using integer index tensors, preserving the
@@ -1687,7 +1687,7 @@ def _copies[T: SimState](state: T, count: int) -> T:
     state = copy.copy(state)
     state.unseed()
     copies = concatenate_states([state] * count)
-    if streams is not None:
+    if streams is not DEFERRED:
         copies._rng_streams = _child_streams(streams, count)  # noqa: SLF001
     return copies
 

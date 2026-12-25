@@ -546,7 +546,7 @@ def get_subcells_to_crystallize(
         restrict_to_compositions: set[str] = set()
 
     # Generate allowed stoichiometries if max_coef is specified
-    if max_coeff:
+    if max_coeff is not None:
         if elements is None:
             raise ValueError("elements must be provided when max_coef is specified")
         # Generate all possible stoichiometry combinations up to max_coef

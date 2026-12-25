@@ -1,4 +1,5 @@
-# ty: ignore
+# ty: ignore[invalid-argument-type, invalid-assignment, invalid-type-form]
+# ty: ignore[not-iterable, not-subscriptable, unsupported-operator]
 """Warp kernels behind the random streams of seeded states.
 
 A GPU takes about as long to launch a whole kernel as any single torch operation, of

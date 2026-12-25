@@ -1,38 +1,25 @@
-## Testing
+# Agent guide
 
-### What to test
+## Conventions
 
-- Test the units that the change touches, and treat everything else as a dependency.
-- Use real dependencies. Mock one only when the test cannot use it, for example because it needs hardware the tests do not run on, or when it is slow and its own tests cover it.
-- Mock at the function or class your code calls, not something inside it.
-- If an existing test of the same code path missed the bug, find out why and strengthen that test instead of adding a separate regression test.
-- Do not weaken, skip or delete existing tests to make them pass.
-- Add a new test only for behavior that no existing test covers.
+- `SimState.cell` stores cell vectors as columns, shape `(n_systems, 3, 3)`. ASE and pymatgen store them as rows, so transpose (`.mT`) or use `state.row_vector_cell`. A missing transpose goes unnoticed with cubic or other symmetric cells, so test cell handling with a non-symmetric one.
+- `SimState.pbc` has shape `(n_systems, 3)`. A bool or a list of three bools is broadcast to every system.
+- Batched systems are concatenated along the atom axis, and `system_idx` maps each atom to its system.
+- All quantities use metal units: Å, eV, ps, amu and K. Stress is in eV/Å^3; convert it with `ts.units.UnitConversion`.
 
-### How to check
+## Commands
 
-- For a bug fix, write tests that fail without the fix and pass with it.
-- Assert what the change is about, not an indirect effect of it.
+- Install with `uv pip install -e ".[test]"`, adding a model's extra (e.g. `".[test,mace]"`) to run its tests.
+- Run tests with `uv run pytest tests/<path>`. Model tests live in `tests/models/test_<model>.py` and are built from the helpers in `tests/models/conftest.py`.
+- Lint, format and type-check with `prek run --all-files` (ruff, ty, typos, rumdl).
+- Tutorials in `examples/tutorials/` are percent-format scripts that the docs build executes. Keep them fast when `CI` is set (`SMOKE_TEST`).
 
-### Avoiding duplication
+## Tests
 
-- Move a mock or setup that several tests use into a fixture.
-- If tests differ only in their inputs and expected values, merge them with `pytest.mark.parametrize`.
+- For a bug fix, add a test that fails without the fix and passes with it, asserting the fixed behavior directly.
+- If an existing test of the same code path missed the bug, strengthen it rather than adding a separate regression test.
+- Never weaken, skip or delete existing tests to make them pass.
 
 ## Pull requests
 
-- Use a Conventional Commits title.
-- Follow the PR template in `.github/PULL_REQUEST_TEMPLATE.md`.
-- Keep the description concise. In the summary, cover:
-  - What: one or two sentences on what changed.
-  - Why: the problem it solves. Link the issue, if any.
-  - Reproduction: for a bug fix, a minimal script that reproduces the bug on main, unless the linked issue already has one.
-  - Tests: which tests you added or changed, and what each one checks.
-
-### Self-review
-
-Before opening a PR, offer the contributor a review by a separate agent. If it is skipped, say so in the summary.
-
-1. Commit your changes, then start a reviewer that does not share your context, such as a subagent or a new session.
-2. Give the reviewer only the issue the PR addresses, if any, and these instructions: review the diff of this branch against the main branch of TorchSim/torch-sim, check it against `AGENTS.md`, and read and report without editing. Do not explain the change or why you made it.
-3. Show the findings to the contributor, and fix the ones they agree with. One or two rounds are enough.
+Fill in `.github/PULL_REQUEST_TEMPLATE.md`. Keep the summary short: what changed, why (link the issue), a minimal reproduction for bug fixes, and what the new tests check.

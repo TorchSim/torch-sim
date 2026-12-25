@@ -317,7 +317,7 @@ def test_correlate_matches_direct_sum(
 ) -> None:
     """_correlate equals the direct unbiased sum, in column chunks or not."""
     n_steps = 12
-    if cols_per_chunk:  # 5 * 3 = 15 columns in chunks of 7, 7 and 1
+    if cols_per_chunk is not None:  # 5 * 3 = 15 columns in chunks of 7, 7 and 1
         monkeypatch.setattr(correlations, "_FFT_CHUNK_SIZE", cols_per_chunk * n_steps)
     gen = torch.Generator().manual_seed(0)
     data1, data2 = (10 * torch.randn(2, n_steps, 5, 3, generator=gen)).to(dtype)

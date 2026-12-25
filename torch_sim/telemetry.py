@@ -44,7 +44,7 @@ class _JSONFormatter(logging.Formatter):
             "name": record.name,
             "message": record.getMessage(),
         }
-        if record.exc_info:
+        if isinstance(record.exc_info, tuple):
             payload["exception"] = self.formatException(record.exc_info)
         return json.dumps(payload)
 

@@ -345,16 +345,14 @@ print(f"Final energies: {[round(e, 4) for e in final_state.energy.tolist()]} eV"
 # %% [markdown]
 """
 For convenience TorchSim provides constructors for common convergence functions:
-`ts.generate_energy_convergence_fn` and `ts.generate_force_convergence_fn`. Since the
-cell filter relaxes the cell too, we pass `include_cell_forces=True`. Otherwise a
-crystal at the wrong volume, whose atomic forces vanish by symmetry, would count as
-converged right away.
+`ts.generate_energy_convergence_fn` and `ts.generate_force_convergence_fn`. With a cell
+filter, the latter also requires the forces on the cell to be below `force_tol`.
+Otherwise a crystal at the wrong volume, whose atomic forces vanish by symmetry, would
+count as converged right away.
 """
 
 # %% we use metal units for these functions
-force_convergence_fn = ts.generate_force_convergence_fn(
-    force_tol=1e-3, include_cell_forces=True
-)
+force_convergence_fn = ts.generate_force_convergence_fn(force_tol=1e-3)
 
 # Run optimization with custom convergence
 final_state = ts.optimize(

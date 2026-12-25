@@ -9,7 +9,7 @@ from ``state.partial_charges`` (a SimState atom extra).
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 from nvalchemiops.torch.interactions.electrostatics import (
@@ -22,13 +22,11 @@ from nvalchemiops.torch.interactions.electrostatics import (
 from torch_sim import transforms
 from torch_sim._duecredit import dcite
 from torch_sim.models.interface import ModelInterface
-from torch_sim.neighbors import torchsim_nl
+from torch_sim.neighbors import NeighborListFn, torchsim_nl
 from torch_sim.units import UnitConversion
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from torch_sim.state import SimState
 
 
@@ -461,7 +459,7 @@ class DSFCoulombModel(ModelInterface):
         dtype: torch.dtype = torch.float64,
         compute_forces: bool = True,
         compute_stress: bool = True,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
     ) -> None:
         """Initialize the DSF Coulomb model."""
         super().__init__()
@@ -552,7 +550,7 @@ class EwaldModel(ModelInterface):
         dtype: torch.dtype = torch.float64,
         compute_forces: bool = True,
         compute_stress: bool = True,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
     ) -> None:
         """Initialize the Ewald model."""
         super().__init__()
@@ -661,7 +659,7 @@ class PMEModel(ModelInterface):
         dtype: torch.dtype = torch.float64,
         compute_forces: bool = True,
         compute_stress: bool = True,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
     ) -> None:
         """Initialize the PME model."""
         super().__init__()
@@ -698,7 +696,7 @@ class PMEModel(ModelInterface):
         edge_index, neighbor_ptr, unit_shifts = _csr_neighbor_list(self, state)
         vacuum = _pad_vacuum(state, self.accuracy, self.cutoff)
         batch_idx = state.system_idx.to(torch.int32) if state.n_systems > 1 else None
-        pme_kwargs: dict = {
+        pme_kwargs: dict[str, Any] = {
             "positions": state.positions,
             "charges": state.partial_charges,
             "cell": vacuum.cell.contiguous(),

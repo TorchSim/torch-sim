@@ -46,14 +46,14 @@ class OptimState(SimState):
 
     def __post_init__(self) -> None:
         """Validate the state and constrain the forces."""
-        if self._last_energy is None:
+        if self._last_energy is DEFERRED:
             self._last_energy = torch.full_like(self.energy, torch.inf)
         super().__post_init__()
         # A split can drop the constraints on some systems. Unconstrained states
         # need only one tensor, even after cloning or concatenating.
         raw = (
             self._model_forces
-            if self._constraints and self._model_forces is not None
+            if self._constraints and self._model_forces is not DEFERRED
             else self.forces
         )
         self.set_constrained_forces(raw)

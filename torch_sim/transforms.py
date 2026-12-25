@@ -519,7 +519,7 @@ def get_number_of_cell_repeats(
 def compute_distances_with_cell_shifts(
     pos: torch.Tensor,
     mapping: torch.Tensor,
-    cell_shifts: torch.Tensor,
+    cell_shifts: torch.Tensor | None,
 ) -> torch.Tensor:
     """Compute distances between pairs of positions, optionally including cell shifts.
 
@@ -551,7 +551,7 @@ def compute_distances_with_cell_shifts(
 def compute_cell_shifts(
     cell: torch.Tensor, shifts_idx: torch.Tensor, system_mapping: torch.Tensor
 ) -> torch.Tensor:
-    """Convert integer shift indices to Cartesian cell shifts, or None if cell is None.
+    """Convert integer shift indices to Cartesian cell shifts.
 
     Args:
         cell (torch.Tensor): A tensor of shape (n_cells, 3, 3)
@@ -565,8 +565,6 @@ def compute_cell_shifts(
         torch.Tensor: A tensor of shape (n_systems, 3) containing
             the computed cell shifts.
     """
-    if cell is None:
-        return None
     return torch.einsum("jn,jnm->jm", shifts_idx, cell.view(-1, 3, 3)[system_mapping])
 
 

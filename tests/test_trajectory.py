@@ -218,10 +218,10 @@ def test_static_arrays_stay_static(
 
 
 @pytest.mark.parametrize("name", ["atomic_numbers", "masses", "pbc", "cell"])
-def test_append_rejects_another_system(
+def test_static_arrays_must_match(
     test_file: Path, random_state: MDState, name: str
 ) -> None:
-    """Appended frames must share the arrays that are only stored once."""
+    """All frames must share the arrays that are only stored once."""
     with TorchSimTrajectory(test_file, mode="w") as traj:
         traj.write_state(random_state, 0, variable_cell=False)
     with TorchSimTrajectory(test_file, mode="a") as traj:
@@ -229,10 +229,20 @@ def test_append_rejects_another_system(
     other = random_state.clone()
     old = getattr(other, name)
     setattr(other, name, ~old if name == "pbc" else 2 * old)
+    appended: list[SimState | list[SimState]] = [other, [random_state, other]]
     with TorchSimTrajectory(test_file, mode="a") as traj:
+        for step in (2, 3):  # another system at first, or after a frame that matched
+            for states in appended:
+                steps = step if states is other else [step, step + 1]
+                with pytest.raises(ValueError, match=f"stores other {name}"):
+                    traj.write_state(states, steps, variable_cell=False)
+                assert traj.last_step == step - 1
+            traj.write_state(random_state, step, variable_cell=False)
+    # frames that disagree with each other leave a new file empty
+    with TorchSimTrajectory(test_file, mode="w") as traj:
         with pytest.raises(ValueError, match=f"stores other {name}"):
-            traj.write_state(other, 2, variable_cell=False)
-        assert traj.get_steps("positions").tolist() == [0, 1]
+            traj.write_state([random_state, other], [0, 1], variable_cell=False)
+        assert not traj.array_registry
 
 
 def test_invalid_writes(trajectory: TorchSimTrajectory, positions: np.ndarray) -> None:

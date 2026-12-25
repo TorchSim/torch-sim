@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable  # noqa: TC003
 
 import torch
 
 from torch_sim.models.pair_potential import PairForcesModel
-from torch_sim.neighbors import torchsim_nl
+from torch_sim.neighbors import NeighborListFn, torchsim_nl
 
 
 def particle_life_pair_force(
@@ -74,7 +73,7 @@ class ParticleLifeModel(PairForcesModel):
         *,
         compute_stress: bool = False,
         per_atom_stresses: bool = False,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
         cutoff: float | None = None,
     ) -> None:
         """Initialize the particle life model.

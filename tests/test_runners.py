@@ -2067,10 +2067,10 @@ def test_optimize_resumes_with_partial_batch(
     with TorchSimTrajectory(filenames[0], mode="a") as traj:
         traj.truncate_to_step(10)
     optimize(20, "a")
-    assert last_steps() == [10 if group_idx else 20, 20, 20, 20]
+    assert last_steps() == [20 if group_idx is None else 10, 20, 20, 20]
 
     # nor does a group whose files end a step apart miss that it converged
-    if group_idx:
+    if group_idx is not None:
         with TorchSimTrajectory(filenames[0], mode="a") as traj:
             traj.truncate_to_step(9)
         with TorchSimTrajectory(filenames[1], mode="a") as traj:
@@ -2277,13 +2277,13 @@ def test_readme_example(lj_model: LennardJonesModel, tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("include_cell_forces", "has_cell_forces"),
-    [(True, True), (False, False), (True, False)],
+    [(True, True), (False, False), (True, False), (None, True), (None, False)],
 )
 def test_generate_force_convergence_fn(
     *,
     ar_supercell_sim_state: SimState,
     lj_model: LennardJonesModel,
-    include_cell_forces: bool,
+    include_cell_forces: bool | None,
     has_cell_forces: bool,
 ) -> None:
     """A bool per system, ignoring last_energy, or an error without needed cell forces."""
@@ -2301,7 +2301,7 @@ def test_generate_force_convergence_fn(
         force_tol=1e-2, include_cell_forces=include_cell_forces
     )
 
-    if include_cell_forces and not has_cell_forces:
+    if include_cell_forces is True and not has_cell_forces:
         with pytest.raises(ValueError, match="cell_forces not found in state"):
             convergence_fn(ar_md_state)
         return
@@ -2346,13 +2346,20 @@ def test_generate_force_convergence_fn_logic(
         dtype=DTYPE,
     )
 
-    convergence_fn = ts.generate_force_convergence_fn(
-        force_tol=force_tol, include_cell_forces=True
-    )
-    assert convergence_fn(state).tolist() == expected_convergence
-    # by default, cell forces are left out
+    atoms_converged = [force < force_tol for force in atomic_forces]
+    # by default, cell forces are included if the state has them
+    for include_cell_forces, expected in (
+        (None, expected_convergence),
+        (True, expected_convergence),
+        (False, atoms_converged),
+    ):
+        convergence_fn = ts.generate_force_convergence_fn(
+            force_tol=force_tol, include_cell_forces=include_cell_forces
+        )
+        assert convergence_fn(state).tolist() == expected
+    del state.cell_forces
     default_fn = ts.generate_force_convergence_fn(force_tol=force_tol)
-    assert default_fn(state).tolist() == [force < force_tol for force in atomic_forces]
+    assert default_fn(state).tolist() == atoms_converged
 
 
 @pytest.mark.parametrize(

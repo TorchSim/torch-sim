@@ -7,7 +7,7 @@ import logging
 import sys
 import typing
 import warnings
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from typing import Any, ClassVar, Literal
@@ -114,7 +114,7 @@ def _join[T: SimState](states: list[T], device: torch.device | str, given: SimSt
     A run in batches keeps them on the CPU, so the device only has to fit the whole.
     """
     joined = states[0] if len(states) == 1 else concatenate_states(states)
-    if given._rng_streams is None:  # noqa: SLF001
+    if given._rng_streams is DEFERRED:  # noqa: SLF001
         joined._rng_streams = DEFERRED  # noqa: SLF001 (as seeded for replicas)
     return to_device(joined, normalized_device(device))
 
@@ -406,7 +406,9 @@ def _determine_initial_step_for_integrate[State: SimState](
 
 
 def _normalize_temperature_tensor(
-    temperature: float | list | torch.Tensor, n_steps: int, initial_state: SimState
+    temperature: float | Sequence[float] | torch.Tensor,
+    n_steps: int,
+    initial_state: SimState,
 ) -> torch.Tensor:
     """Validate a schedule, keeping shared steps and systems as singleton axes."""
     temps = torch.atleast_1d(
@@ -549,7 +551,7 @@ def integrate(
     *,
     integrator: Literal[Integrator.nve],
     n_steps: int,
-    temperature: float | list | torch.Tensor,
+    temperature: float | Sequence[float] | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[NVEState] | None = None,
     batching: _Batching = None,
@@ -566,7 +568,7 @@ def integrate(
     *,
     integrator: Literal[Integrator.nvt_vrescale],
     n_steps: int,
-    temperature: float | list | torch.Tensor,
+    temperature: float | Sequence[float] | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[NVTVRescaleState] | None = None,
     batching: _Batching = None,
@@ -583,7 +585,7 @@ def integrate(
     *,
     integrator: Literal[Integrator.nvt_nose_hoover],
     n_steps: int,
-    temperature: float | list | torch.Tensor,
+    temperature: float | Sequence[float] | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[NVTNoseHooverState] | None = None,
     batching: _Batching = None,
@@ -600,7 +602,7 @@ def integrate(
     *,
     integrator: Literal[Integrator.bxd_langevin],
     n_steps: int,
-    temperature: float | list | torch.Tensor,
+    temperature: float | Sequence[float] | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[BoxedMDState] | None = None,
     batching: _Batching = None,
@@ -617,7 +619,7 @@ def integrate(
     *,
     integrator: Literal[Integrator.npt_langevin],
     n_steps: int,
-    temperature: float | list | torch.Tensor,
+    temperature: float | Sequence[float] | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[NPTLangevinState] | None = None,
     batching: _Batching = None,
@@ -634,7 +636,7 @@ def integrate(
     *,
     integrator: Literal[Integrator.npt_nose_hoover],
     n_steps: int,
-    temperature: float | list | torch.Tensor,
+    temperature: float | Sequence[float] | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[NPTNoseHooverState] | None = None,
     batching: _Batching = None,
@@ -653,7 +655,7 @@ def integrate(
         Integrator.npt_crescale_isotropic, Integrator.npt_crescale_triclinic
     ],
     n_steps: int,
-    temperature: float | list | torch.Tensor,
+    temperature: float | Sequence[float] | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[NPTCRescaleState] | None = None,
     batching: _Batching = None,
@@ -670,7 +672,7 @@ def integrate(
     *,
     integrator: Integrator,
     n_steps: int,
-    temperature: float | list | torch.Tensor,
+    temperature: float | Sequence[float] | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[MDState] | None = None,
     batching: _Batching = None,
@@ -687,7 +689,7 @@ def integrate[T: SimState](
     *,
     integrator: tuple[Callable[..., T], Callable[..., T]],
     n_steps: int,
-    temperature: float | list | torch.Tensor,
+    temperature: float | Sequence[float] | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[T] | None = None,
     batching: _Batching = None,
@@ -703,7 +705,7 @@ def integrate[T: SimState](
     *,
     integrator: Integrator | tuple[Callable[..., T], Callable[..., T]],
     n_steps: int,
-    temperature: float | list | torch.Tensor,
+    temperature: float | Sequence[float] | torch.Tensor,
     timestep: float | torch.Tensor,
     trajectory: Recording[T] | None = None,
     batching: _Batching = None,
@@ -962,16 +964,16 @@ def _forces_converged(
     last_energy: torch.Tensor | None = None,  # noqa: ARG001
     *,
     force_tol: float,
-    include_cell_forces: bool,
+    include_cell_forces: bool | None,
 ) -> torch.Tensor:
-    """Whether each system's largest force, and cell force if asked, is below a tol."""
+    """Whether each system's largest force, and cell force if any, is below a tol."""
     force_conv = ts.system_wise_max_force(state) < force_tol
-    if not include_cell_forces:
-        return force_conv
-    if (cell_forces := getattr(state, "cell_forces", None)) is None:
+    cell_forces = getattr(state, "cell_forces", None)
+    if include_cell_forces is True and cell_forces is None:
         raise ValueError("cell_forces not found in state")
-    cell_forces_norm, _ = cell_forces.norm(dim=2).max(dim=1)
-    return force_conv & (cell_forces_norm < force_tol)
+    if include_cell_forces is False or cell_forces is None:
+        return force_conv
+    return force_conv & (cell_forces.norm(dim=2).amax(dim=1) < force_tol)
 
 
 def _energy_converged(
@@ -982,14 +984,15 @@ def _energy_converged(
 
 
 def generate_force_convergence_fn(
-    force_tol: float = 1e-1, *, include_cell_forces: bool = False
-) -> Callable:
+    force_tol: float = 1e-1, *, include_cell_forces: bool | None = None
+) -> Callable[..., torch.Tensor]:
     """Generate a force-based convergence function for optimize's convergence_fn.
 
     Args:
         force_tol (float): Force tolerance for convergence
-        include_cell_forces (bool): Whether to include the `cell_forces` in
-            the convergence check. Defaults to False.
+        include_cell_forces (bool | None): Whether the `cell_forces` must be below
+            force_tol too. By default, they must if the state has them, i.e. if the
+            optimizer uses a cell filter. True raises if the state has none.
 
     Returns:
         Convergence function that takes a state and last energy and
@@ -1403,7 +1406,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
     max_steps: int,
     steps_between_swaps: int,
     keep_optimizer_state: bool,
-) -> Generator[list[int], tuple, tuple[OptimState, int]]:
+) -> Generator[list[int], tuple[Any, ...], tuple[OptimState, int]]:
     """Return retired groups in completion order, on the CPU, and the unconverged count.
 
     ``step`` counts each system's steps on the CPU and is updated in place. Convergence
@@ -1512,7 +1515,7 @@ def _add_extra_model_outputs(
     for key, value in model_outputs.items():
         if key in _CANONICAL_MODEL_KEYS or key in props[0]:
             continue  # already split when explicitly requested
-        if not isinstance(value, torch.Tensor) or value.shape[:1] not in {
+        if not torch.is_tensor(value) or value.shape[:1] not in {
             (state.n_atoms,),
             (state.n_systems,),
         }:
@@ -1572,7 +1575,7 @@ def _evaluate_batch(
         # a graph the model doesn't mean to keep would hold the batch's memory
         if not getattr(model, "retain_graph", False):
             model_outputs = {
-                key: value.detach() if isinstance(value, torch.Tensor) else value
+                key: value.detach() if torch.is_tensor(value) else value
                 for key, value in model_outputs.items()
             }
     static_state = StaticState.from_state(

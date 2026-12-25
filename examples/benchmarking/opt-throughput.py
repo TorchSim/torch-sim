@@ -125,7 +125,9 @@ def _sample_wbm_structures(n_structures: int, seed: int) -> list[Atoms]:
     return [all_atoms[idx] for idx in indices.tolist()]
 
 
-def _throughput_metrics(n_relaxed: int, n_converged: int, elapsed: float) -> dict:
+def _throughput_metrics(
+    n_relaxed: int, n_converged: int, elapsed: float
+) -> dict[str, float]:
     """Convergence and timing metrics shared by the ASE and torch-sim runs."""
     return {
         "n_relaxed": n_relaxed,
@@ -192,9 +194,7 @@ def run_torchsim_optimization(
     # Like ASE's cell filters, also converge the cell forces. ASE tests the atomic
     # forces times the deformation gradient, torch-sim the forces themselves, which
     # moves the last step of about 1 in 10 relaxations.
-    convergence_fn = ts.generate_force_convergence_fn(
-        force_tol=args.f_max, include_cell_forces=relax_cell
-    )
+    convergence_fn = ts.generate_force_convergence_fn(force_tol=args.f_max)
 
     t0 = time.perf_counter()
     final_state = ts.optimize(

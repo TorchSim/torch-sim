@@ -247,7 +247,7 @@ def swap_mc_step[T: SwapMCState](
     previous = state.model_outputs
     retained = {"energy": state.energy}
     for key, new in model_output.items():
-        if key == "energy" or not isinstance(new, torch.Tensor) or not new.ndim:
+        if key == "energy" or not torch.is_tensor(new) or not new.ndim:
             continue
         stored = key in {"forces", "stress"} and key in state.__dataclass_fields__
         old = getattr(state, key) if stored else previous.get(key)

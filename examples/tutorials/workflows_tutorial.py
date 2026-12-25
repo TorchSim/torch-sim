@@ -101,9 +101,7 @@ if device.type == "cuda":
     batching = ts.Batching()
 else:
     batching = ts.Batching(max_atoms=4 * int(state.n_atoms_per_system.max()))
-converge_max_force = ts.generate_force_convergence_fn(
-    force_tol=fmax, include_cell_forces=True
-)
+converge_max_force = ts.generate_force_convergence_fn(force_tol=fmax)
 
 start_time = time.perf_counter()
 relaxed = ts.optimize(

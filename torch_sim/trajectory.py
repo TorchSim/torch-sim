@@ -176,7 +176,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
         if mode != "r":
             filename.parent.mkdir(parents=True, exist_ok=True)
         self._filename = str(filename)
-        self._checked_static: set[str] = set()
+        self._static_arrays: dict[str, np.ndarray] = {}
         creates = mode == "w" or (mode == "a" and not filename.is_file())
         # Files remember their free space, or each compressed chunk that is rewritten
         # after reopening the file (a frame appended) would leave its old copy behind
@@ -536,7 +536,8 @@ class TorchSimTrajectory:  # noqa: PLR0904
                     )
                 data[array_name] = torch.stack([getattr(s, array_name) for s in state])
 
-        # Static arrays are saved for the first frame only, which later ones must match
+        # Static arrays are saved for the first frame only, which all others must match
+        static = {"pbc": [s.pbc.reshape(-1) for s in state]}
         is_variable = {
             "cell": variable_cell,
             "masses": variable_masses,
@@ -558,31 +559,33 @@ class TorchSimTrajectory:  # noqa: PLR0904
                 )
             if variable:
                 data[name] = torch.stack(frames)
-            elif name not in self.array_registry:
-                self.write_arrays({name: frames[0]}, 0)
             else:
-                self._check_static(name, frames[0])
+                static[name] = frames
 
-        pbc = state[0].pbc.reshape(-1)
-        if "pbc" not in self.array_registry:
-            self.write_global_array("pbc", pbc)
-        else:
-            self._check_static("pbc", pbc)
-
+        for name, frames in static.items():
+            self._check_static(name, frames)
+        for name in static.keys() - self.array_registry.keys():
+            if name == "pbc":
+                self.write_global_array(name, static[name][0])
+            else:
+                self.write_arrays({name: static[name][0]}, 0)
         self.write_arrays(data, steps)
 
-    def _check_static(self, name: str, value: torch.Tensor) -> None:
-        """Reject a state whose static array isn't the stored one, once per open file."""
-        if name in self._checked_static:
-            return
-        stored, new = self.get_array(name).ravel(), value.detach().cpu().numpy().ravel()
+    def _check_static(self, name: str, frames: list[torch.Tensor]) -> None:
+        """Raise if a frame's static array isn't the stored one, or the first frame's."""
+        values = torch.stack(frames).detach().cpu().numpy().reshape(len(frames), -1)
+        if name in self.array_registry and name not in self._static_arrays:
+            self._static_arrays[name] = self.get_array(name).ravel()
+        expected = self._static_arrays.get(name, values[0])
         # either may have been rounded to float32
-        if stored.shape != new.shape or not np.allclose(stored, new, 1e-6, 1e-6):
+        if expected.shape != values[0].shape or not np.allclose(
+            values, expected, rtol=1e-6, atol=1e-6
+        ):
+            hint = "" if name == "pbc" else f", or save all with variable_{name}=True"
             raise ValueError(
-                f"{self._filename} stores other {name} than the state to append, so it "
-                f"belongs to another system. Check the order of the files."
+                f"{self._filename} stores other {name} than a frame to append. Check "
+                f"that the frames belong to the file's system{hint}."
             )
-        self._checked_static.add(name)
 
     def _get_state_arrays(self, frame: int) -> dict[str, np.ndarray]:
         """Get all available state tensors for a given frame.

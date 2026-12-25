@@ -243,7 +243,15 @@ allowed-unresolved-imports = [
 ]
 
 [tool.ty.rules]
+blanket-ignore-comment = "error"
+missing-type-argument = "error"
+redundant-condition-strict = "error"
+truthiness-test-of-none-union = "error"
 unused-ignore-comment = "error"
+
+[[tool.ty.overrides]]
+include = ["tests"]
+rules = { missing-type-argument = "ignore" }  # Callable[..., Any] would say no more
 
 
 
@@ -288,7 +296,7 @@ hooks = [
 
 [[tool.prek.repos]]
 repo = "https://github.com/rvben/rumdl-pre-commit"
-rev = "v0.4.3"
+rev = "v0.4.4"
 hooks = [{ id = "rumdl-check", args = ["--fix"] }]
 
 # not astral-sh/ty-pre-commit: its uv check enables ty's uv integration, whose
