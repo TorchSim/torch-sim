@@ -1,4 +1,5 @@
 import io
+import weakref
 from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -1200,6 +1201,149 @@ def test_run_neb_batches_cell_deformations(
             torch.testing.assert_close(
                 getattr(batched, name), getattr(alone, name), rtol=0, atol=1e-10
             )
+
+
+@pytest.mark.parametrize("batching", [None, ts.Batching(max_atoms=20)])
+@pytest.mark.parametrize("cell_deformation", [False, True])
+def test_run_neb_evaluates_endpoints_once(
+    *, cell_deformation: bool, batching: ts.Batching | None
+) -> None:
+    """The model sees the endpoints only in the first call for a band, and all its outputs
+    still belong to the final structures, except for one of another size that matches the
+    number of images by chance."""
+    n_evaluated: list[int] = []
+
+    class CountingModel(PairPotentialModel):
+        def forward(self, state: ts.SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+            n_evaluated.append(state.n_systems)
+            radii = state.positions.norm(dim=1)
+            extras = {"radii": radii, "size": state.volume * state.n_atoms_per_system}
+            extras["scalar"] = radii.sum()
+            extras["committee"] = radii.new_zeros(5, state.n_systems)
+            return super().forward(state, **kwargs) | extras
+
+    model = CountingModel(
+        pair_fn=smooth_lj_pair,
+        cutoff=CUTOFF,
+        device=DEVICE,
+        dtype=DTYPE,
+        compute_forces=True,
+        compute_stress=True,
+    )
+    pairs = [fcc_to_fcc_endpoints(3.87, name) for name in ("doubled", "primitive")]
+    if not cell_deformation:  # move one atom of the doubled cells instead
+        pairs = [(state, state.clone()) for state in (pairs[0][0], pairs[0][1])]
+        for idx, (_, final) in enumerate(pairs):
+            final.positions[0, 2] += 0.2 * (idx + 1)
+    ends = [ts.concatenate_states(list(states)) for states in zip(*pairs, strict=True)]
+
+    with pytest.warns(UserWarning, match="reached the maximum number of steps"):
+        result = run_neb(
+            *ends,
+            model,
+            n_images=3,
+            climb=True,
+            cell_deformation=cell_deformation,
+            fmax=1e-9,
+            max_steps=4,
+            batching=batching,
+        )
+
+    n_first, n_later = (10, 6) if batching is None else (5, 3)
+    assert set(n_evaluated) == {n_first, n_later}
+    assert n_evaluated.count(n_first) == 10 // n_first
+    expected = model(ts.SimState.from_state(result))
+    assert not hasattr(result, "committee")
+    # NEB replaces the stress if cells deform
+    for name in ("energy", "radii", "size", *(() if cell_deformation else ("stress",))):
+        torch.testing.assert_close(
+            getattr(result, name), expected[name], rtol=1e-13, atol=1e-13
+        )
+
+
+def test_run_neb_rejects_models_with_fixed_batches(
+    smooth_lj_model: PairPotentialModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Models bound to an ordered batch can't evaluate a part of it."""
+    monkeypatch.setattr(smooth_lj_model, "requires_fixed_batch", True, raising=False)
+    initial, final = fcc_to_fcc_endpoints(3.87, "doubled")
+    with pytest.raises(ValueError, match="which PairPotentialModel doesn't support"):
+        run_neb(initial, final, smooth_lj_model, n_images=1, cell_deformation=True)
+
+
+def test_run_neb_splits_calls_that_run_out_of_memory(
+    smooth_lj_model: PairPotentialModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bands evaluated in chunks end as when evaluated at once, and still without their
+    endpoints."""
+    sheared = fcc_to_fcc_endpoints(3.87, "sheared")
+    initial, final = (ts.concatenate_states([state] * 4) for state in sheared)
+    kwargs: dict[str, Any] = {"n_images": 3, "climb": True, "cell_deformation": True}
+    kwargs |= {"model": smooth_lj_model, "fmax": 1e-3, "max_steps": 1000}
+    expected = run_neb(initial, final, **kwargs)
+    forward = smooth_lj_model.forward
+    n_evaluated: list[int] = []
+
+    def limited_forward(state: ts.SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+        if n_evaluated and state.n_systems > 6:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        n_evaluated.append(state.n_systems)
+        return forward(state, **kwargs)
+
+    monkeypatch.setattr(smooth_lj_model, "forward", limited_forward)
+    with pytest.warns(UserWarning, match="ran out of memory"):
+        result = run_neb(initial, final, **kwargs)
+
+    assert n_evaluated[0] == 20
+    assert set(n_evaluated[1:]) <= {3, 6}  # movable images of one or two bands
+    for name in ("positions", "cell", "energy", "forces", "cell_forces"):
+        torch.testing.assert_close(
+            getattr(result, name), getattr(expected, name), rtol=0, atol=1e-12
+        )
+
+
+@pytest.mark.parametrize("cell_deformation", [False, True])
+def test_run_neb_drops_autograd_graphs(*, cell_deformation: bool) -> None:
+    """Models may return an energy that carries a graph, as UMA does. No graph outlives
+    the next step."""
+    graphs: list[weakref.ref] = []
+    n_alive: list[int] = []
+
+    class GraphModel(PairPotentialModel):
+        def forward(self, state: ts.SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+            n_alive.append(sum(graph() is not None for graph in graphs))
+            output = super().forward(state, **kwargs)
+            saved = torch.ones_like(output["energy"])
+            graphs.append(weakref.ref(saved))
+            factor = torch.ones_like(saved, requires_grad=True)
+            return output | {"energy": output["energy"] * (factor * saved)}
+
+    model = GraphModel(
+        pair_fn=smooth_lj_pair,
+        cutoff=CUTOFF,
+        device=DEVICE,
+        dtype=DTYPE,
+        compute_forces=True,
+        compute_stress=True,
+    )
+    initial, final = fcc_to_fcc_endpoints(3.87, "doubled")
+    if not cell_deformation:
+        final = initial.clone()
+        final.positions[0, 2] += 0.2
+    with pytest.warns(UserWarning, match="reached the maximum number of steps"):
+        result = run_neb(
+            initial,
+            final,
+            model,
+            n_images=3,
+            cell_deformation=cell_deformation,
+            fmax=1e-9,
+            max_steps=10,
+        )
+
+    assert not result.energy.requires_grad
+    assert len(n_alive) > 10
+    assert max(n_alive) <= 1
 
 
 def test_run_neb_applies_pressure_like_a_model_that_includes_it() -> None:

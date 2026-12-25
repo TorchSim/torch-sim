@@ -7,8 +7,8 @@ bands with different reactions, atom counts or cells can be optimized together: 
 band adapts its own FIRE parameters and leaves the batch once it has converged.
 
 The endpoints stay in the optimized state with zero NEB force, so the optimizers leave
-them in place and every batch carries the energies the tangents need. That costs two
-extra model evaluations per band and step.
+them in place and every batch carries the energies the tangents need. The model only
+evaluates them once, in the first call for a band.
 
 Cells are fixed by default. With ``cell_deformation=True`` they deform along the band
 together with the atoms, as in the generalized solid-state NEB (G-SSNEB).
@@ -21,6 +21,7 @@ from typing import Any
 import torch
 
 from torch_sim._duecredit import dcite
+from torch_sim.autobatching import _split_on_oom
 from torch_sim.constraints import FixAtoms, FixSymmetry
 from torch_sim.math import _sum_per_system, batched_vdot
 from torch_sim.models.interface import ModelInterface
@@ -476,7 +477,15 @@ class _NEBModel(ModelInterface):
         super().__init__()
         if not model.compute_forces:
             raise ValueError("NEB needs a model that computes forces.")
-        self.model = self.probed_as = model
+        if model.requires_fixed_batch:
+            raise ValueError(
+                f"NEB evaluates parts of a batch, which {type(model).__name__} doesn't "
+                "support as it depends on the original system order."
+            )
+        self.probed_as = model
+        # Split only its calls, as chunks of a band's optimizer state would lack the
+        # predictions of the endpoints and the reference cells
+        self.model = _split_on_oom(model)
         self._device, self._dtype = model.device, model.dtype
         self._compute_forces, self._compute_stress = True, model.compute_stress
         self._memory_scales_with = model.memory_scales_with
@@ -486,8 +495,37 @@ class _NEBModel(ModelInterface):
             "climb": climb,
         }
 
+    def _true_output(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+        """Evaluate the model, on the movable images only once the state has predictions.
+
+        Endpoints don't move, so they keep theirs. Their forces and stresses, which may be
+        NEB ones, have no effect on the band.
+        """
+        if not isinstance(state, OptimState):  # the first call for these bands
+            return self.model(state, **kwargs)
+        is_movable = ~_is_endpoint(state.group_idx)
+        images = state[is_movable]
+        output = {}
+        for name, values in self.model(images, **kwargs).items():
+            if name not in state._model_output_keys:  # noqa: SLF001
+                continue
+            per_atom = name == "forces" or name in state.atom_extras
+            if len(values) != (images.n_atoms if per_atom else images.n_systems):
+                # neither, but its size matched all images by chance
+                (state.atom_extras if per_atom else state.system_extras).pop(name)
+                continue
+            mask = is_movable[state.system_idx] if per_atom else is_movable
+            output[name] = getattr(state, name).clone()
+            output[name][mask] = values
+        return output
+
     def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
-        output = self.model(state, **kwargs)
+        # Without the graphs that some models keep, which would grow with every step
+        output = {
+            name: values.detach()
+            for name, values in self._true_output(state, **kwargs).items()
+            if torch.is_tensor(values)
+        }
         if self.cell_deformation:
             # An extra, as optimizers first call the model on a state without a target
             # pressure
