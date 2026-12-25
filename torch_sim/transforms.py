@@ -5,7 +5,7 @@ boundary conditions in molecular simulations, including matrix inversions and
 general PBC wrapping.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from functools import wraps
 from typing import Any
 
@@ -263,9 +263,13 @@ def minimum_image_displacement(
     if shifts is None:  # rounding is exact for orthogonal cells
         return dr
 
-    # Try the neighboring images one by one, as dr may hold all pairs of atoms
+    return _nearest_image(dr, shifts[0])
+
+
+def _nearest_image(dr: torch.Tensor, shifts: Iterable[torch.Tensor]) -> torch.Tensor:
+    """Check one image at a time for all atom pairs or a whole trajectory."""
     mic_dr, min_dist = dr, torch.linalg.vector_norm(dr, dim=-1)
-    for shift in shifts[0]:
+    for shift in shifts:
         image = dr + shift
         dist = torch.linalg.vector_norm(image, dim=-1)
         closer = dist < min_dist
@@ -1102,7 +1106,8 @@ def unwrap_positions(
     inside the cell. This hardly matters in liquids, but in solids that part jumps
     whenever an atom vibrates across a cell face, which adds up to a slow artificial
     diffusion. Save frames closely: each step neglects terms of the order of the cell
-    change times the atom's own motion.
+    change times the atom's own motion. As in :func:`minimum_image_displacement`,
+    reduce strongly skewed cells first.
 
     Args:
         positions: Cartesian positions of all systems [T, n_atoms, 3]
@@ -1117,23 +1122,26 @@ def unwrap_positions(
     if cells.ndim not in {3, 4}:
         raise ValueError("box must have shape (n_systems,3,3) or (T,n_systems,3,3)")
     n_systems = cells.shape[-3]
-    pbc = torch.as_tensor(pbc, device=cells.device).expand(n_systems, 3)
-    rows = cells.mT.reshape(-1, 3, 3)
-    rows = complete_cell(rows, pbc.repeat(len(rows) // n_systems, 1))
-    cells = rows.mT.reshape(-1, n_systems, 3, 3)  # one entry along time if constant
-    inverses = torch.linalg.inv(cells)[:, system_idx]
-    cells, periodic = cells[:, system_idx], pbc[system_idx]
+    pbc = torch.as_tensor(pbc, device=cells.device, dtype=torch.bool).expand(n_systems, 3)
+    cells = cells.reshape(-1, n_systems, 3, 3)  # one entry along time if constant
 
     def matvec(matrices: torch.Tensor, vectors: torch.Tensor) -> torch.Tensor:
         return (matrices @ vectors.unsqueeze(-1)).squeeze(-1)
 
-    frac = matvec(inverses, positions)
-    # both slices also keep the one entry of constant cells
-    later, earlier = slice(1 - len(positions), None), slice(len(positions) - 1)
-    cell_motion = matvec(cells[later] - cells[earlier], frac[:-1] * periodic)
-    steps = positions.diff(dim=0) - cell_motion
-    images = matvec(inverses[later], steps).round() * periodic
-    steps = steps - matvec(cells[later], images)
+    steps = positions.diff(dim=0)
+    if len(cells) > 1:
+        # Subtract the motion of the previous position with the changing cell.
+        rows = complete_cell(cells[:-1].mT.reshape(-1, 3, 3), pbc.repeat(len(steps), 1))
+        inverses = torch.linalg.inv(rows.mT).reshape_as(cells[:-1])
+        frac = matvec(inverses[:, system_idx], positions[:-1])
+        steps = steps - matvec(cells.diff(dim=0)[:, system_idx], frac * pbc[system_idx])
+        cells = cells[1:]
+
+    basis, dual, shifts = _periodic_geometry(cells, pbc)
+    images = matvec(dual[:, system_idx], steps).round()
+    steps = steps - matvec(basis[:, system_idx], images)
+    if shifts is not None:
+        steps = _nearest_image(steps, (s[:, system_idx] for s in shifts.unbind(-2)))
     return torch.cat([positions[:1], positions[0] + steps.cumsum(dim=0)])
 
 
