@@ -11,7 +11,7 @@ from ase.optimize import LBFGS as ASE_LBFGS
 from pymatgen.core.structure_matcher import StructureMatcher
 
 import torch_sim as ts
-from tests.conftest import DTYPE, MACE_WARNINGS, ignore_import_warnings
+from tests.conftest import DEVICE, DTYPE, MACE_WARNINGS, ignore_import_warnings
 
 
 with ignore_import_warnings(*MACE_WARNINGS) as warning_marks:
@@ -38,10 +38,12 @@ pytestmark = [
 @pytest.fixture
 def ts_mace_mpa() -> MaceModel:
     """MACE-MP small in float64 for tight optimizer comparisons."""
-    raw_mace = mace_mp(model="small", return_raw_model=True, default_dtype="float64")
+    raw_mace = mace_mp(
+        model="small", return_raw_model=True, device="cpu", default_dtype="float64"
+    )
     return MaceModel(
         model=raw_mace,
-        device=torch.device("cpu"),
+        device=DEVICE,
         dtype=torch.float64,
         compute_forces=True,
         compute_stress=True,
@@ -51,7 +53,7 @@ def ts_mace_mpa() -> MaceModel:
 @pytest.fixture
 def ase_mace_mpa() -> "MACECalculator":
     """ASE calculator of the same float64 MACE-MP small model."""
-    return mace_mp(model="small", default_dtype="float64")
+    return mace_mp(model="small", device=str(DEVICE), default_dtype="float64")
 
 
 def _compare_ase_and_ts_states(
@@ -165,7 +167,8 @@ def test_optimizer_vs_ase(
 
     results = ts_mace_mpa(state)
     ts_initial = state.clone()
-    ts_initial.forces, ts_initial.energy = results["forces"], results["energy"]
+    ts_initial.atom_extras["forces"] = results["forces"]
+    ts_initial.system_extras["energy"] = results["energy"]
     ase_mace_mpa.calculate(ase_atoms)
     _compare_ase_and_ts_states(
         ts_initial, filtered_ase_atoms, tolerances, f"{test_id} (Initial)"

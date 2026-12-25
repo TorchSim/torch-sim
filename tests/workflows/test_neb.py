@@ -20,7 +20,7 @@ from scipy.optimize import minimize, minimize_scalar
 from scipy.spatial.transform import Rotation
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, SimulatedGpu
 from torch_sim.constraints import Constraint, FixAtoms, FixCom, FixSymmetry
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel, lennard_jones_pair
@@ -101,9 +101,12 @@ def test_interpolate_path_builds_one_group_per_band() -> None:
     final = ts.concatenate_states(
         [make_state([[1.0, 0.0, 0.0]]), make_state([[0.0, 1.0, 3.0], [2.0, 0, 6.0]])]
     )
+    for end in (initial, final):  # images are copies, which can't share a stream
+        end.seed(0)
 
     bands = interpolate_path(initial, final, n_images=2)
 
+    assert bands._rng_streams is None
     assert bands.group_idx.tolist() == [0] * 4 + [1] * 4
     assert bands.n_atoms_per_system.tolist() == [1] * 4 + [2] * 4
     # fractions of 1/3 are inexact, so this also checks they are taken in float64
@@ -495,14 +498,12 @@ def test_run_neb_batches_bands_one_after_another() -> None:
     atomic_numbers = (5, 8, 11, 13, 15)
     kwargs: dict[str, Any] = {"n_images": 4, "climb": True, "fmax": 1e-3}
     progress = io.StringIO()
-    two_bands_at_a_time = ts.InFlightAutoBatcher(
-        model, memory_scales_with="n_atoms", max_memory_scaler=12
-    )
+    two_bands_at_a_time = ts.Batching(max_atoms=12)
 
     in_turn = run_neb(
         *endpoints(*atomic_numbers),
         model,
-        autobatcher=two_bands_at_a_time,
+        batching=two_bands_at_a_time,
         pbar={"file": progress, "disable": False},
         **kwargs,
     )
@@ -514,14 +515,20 @@ def test_run_neb_batches_bands_one_after_another() -> None:
         assert torch.equal(band.positions, alone.positions), atomic_number
     # counts each of the 30 systems once, not every step a band's endpoints converge
     assert " 30/30 " in progress.getvalue().split("\r")[-1]
-    binning = ts.BinningAutoBatcher(
-        model, memory_scales_with="n_atoms", max_memory_scaler=6
-    )
+    binning = ts.Batching(max_atoms=6)
     energies = [
-        props["potential_energy"]
-        for props in ts.static(in_turn, model, autobatcher=binning)
+        props["potential_energy"] for props in ts.static(in_turn, model, batching=binning)
     ]
     assert torch.equal(torch.cat(energies), in_turn.energy)
+
+
+def test_run_neb_probes_a_model_once(simulated_gpu: SimulatedGpu) -> None:
+    """Later calls with the same settings and model reuse what the first found."""
+    policy, model = ts.Batching(metric="n_atoms"), DoubleWellModel()
+    for idx in range(2):
+        simulated_gpu.tried.clear()
+        run_neb(*endpoints(8, 10), model, n_images=2, fmax=0.1, batching=policy)
+        assert bool(simulated_gpu.tried) == (idx == 0)
 
 
 def test_run_neb_freezes_converged_bands() -> None:
@@ -610,9 +617,7 @@ def test_optimize_counts_groups_and_systems_that_ran_out_of_steps() -> None:
                 max_steps=max_steps,
                 steps_between_swaps=steps_between_swaps,
                 convergence_fn=ts.generate_force_convergence_fn(1e-6),
-                autobatcher=ts.InFlightAutoBatcher(
-                    model, memory_scales_with="n_atoms", max_memory_scaler=per_batch
-                ),
+                batching=ts.Batching(max_atoms=per_batch),
             )
         assert n_batches_stepped == n_steps, (max_steps, steps_between_swaps)
 
@@ -1183,9 +1188,7 @@ def test_run_neb_batches_cell_deformations(
         "cell_filter": None,  # same as leaving it out
     }
     max_step = torch.tensor([0.05, 0.2, 0.1], device=DEVICE, dtype=DTYPE)
-    one_large_band = ts.InFlightAutoBatcher(
-        smooth_lj_model, memory_scales_with="n_atoms", max_memory_scaler=24
-    )
+    one_large_band = ts.Batching(max_atoms=24)
 
     together, in_turn = (
         run_neb(
@@ -1193,10 +1196,10 @@ def test_run_neb_batches_cell_deformations(
             final,
             smooth_lj_model,
             max_step=max_step,
-            autobatcher=autobatcher,
+            batching=batching,
             **kwargs,
         )
-        for autobatcher in (False, one_large_band)
+        for batching in (None, one_large_band)
     )
 
     for band_idx, ends in enumerate(pairs):

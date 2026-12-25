@@ -8,6 +8,7 @@ Run with `uv run docs/_static/draw_pkg_treemap.py`
 # ///
 
 import os
+from typing import Any
 
 import matterviz as mv
 
@@ -19,7 +20,7 @@ COLORS = (
 )
 
 
-def count_lines(node: dict) -> int:
+def count_lines(node: dict[str, Any]) -> int:
     """Number of lines in a module or subpackage."""
     return node.get("value") or sum(map(count_lines, node["children"]))
 

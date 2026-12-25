@@ -57,7 +57,7 @@ def time_runs(
 
 
 def md_run(integrator: ts.Integrator) -> Callable[[list[Any]], object]:
-    """MD_STEPS of MD with a fresh binning autobatcher per call."""
+    """MD_STEPS of MD with a shared batch policy."""
     return lambda structures: ts.integrate(
         system=structures,
         model=model,
@@ -65,7 +65,7 @@ def md_run(integrator: ts.Integrator) -> Callable[[list[Any]], object]:
         n_steps=MD_STEPS,
         temperature=300.0,
         timestep=0.002,
-        autobatcher=ts.BinningAutoBatcher(**batcher_kwargs),
+        batching=batching,
     )
 
 
@@ -83,22 +83,16 @@ model = MaceModel(
     dtype=torch.float64,
     enable_cueq=False,
 )
-batcher_kwargs: dict[str, Any] = {
-    "model": model,
-    "max_memory_scaler": 400_000,
-    "memory_scales_with": "n_atoms_x_density",
-}
+batching = ts.Batching(metric="n_atoms_x_density", max_cost=400_000)
 
 log.info("=== Static benchmark ===")
-static_batcher = ts.BinningAutoBatcher(**batcher_kwargs)
 time_runs(
     "static",
     N_STRUCTURES_STATIC,
-    lambda structures: ts.static(structures, model, autobatcher=static_batcher),
+    lambda structures: ts.static(structures, model, batching=batching),
 )
 
 log.info("=== Relax benchmark ===")
-relax_batcher = ts.InFlightAutoBatcher(**batcher_kwargs)
 time_runs(
     f"relax_{RELAX_STEPS}",
     N_STRUCTURES_DYNAMIC,
@@ -109,10 +103,8 @@ time_runs(
         cell_filter=ts.CellFilter.frechet,
         cell_strain=ts.CellStrain.hydrostatic,
         max_steps=RELAX_STEPS,
-        convergence_fn=ts.generate_force_convergence_fn(
-            force_tol=1e-3, include_cell_forces=True
-        ),
-        autobatcher=relax_batcher,
+        convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-3),
+        batching=batching,
     ),
 )
 

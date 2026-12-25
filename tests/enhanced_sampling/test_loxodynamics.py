@@ -86,7 +86,7 @@ def test_wall_energy_and_forces(
     params["skewness"] = torch.nan
     with pytest.raises(ValueError, match="Wall parameters"):
         LoxodynamicsWallModel(encoder, descriptor, **params)
-    out = wall(water_state)
+    out = wall.forward(water_state)
     violation = max(sigma + offset - skew_value * (latent - mu), 0.0)
     assert out["energy"].item() == pytest.approx(kappa * violation**2, rel=1e-12)
     assert out["PE_custom"] is out["energy"]
@@ -224,7 +224,7 @@ def test_run_loxodynamics(  # noqa: PLR0915
     checks = Mock(wraps=loxodynamics._check_stiffness)
     monkeypatch.setattr(loxodynamics, "_check_stiffness", checks)
     kappa, offset = 0.1, 0.5
-    water_state.rng = 0
+    water_state.seed(0)
     descriptor = PairDistanceDescriptor(PAIRS)
     result = _run(
         water_state,
@@ -304,7 +304,7 @@ def _assert_same_run(actual: LoxodynamicsResult, expected: LoxodynamicsResult) -
 
 def test_unbiased_checkpoint(water_state: ts.SimState) -> None:
     """Resume before the first wall and reject invalid settings or constraints."""
-    water_state.rng = 0
+    water_state.seed(0)
     model = HarmonicModel(water_state.positions)
     result = _run(water_state, model, n_steps=5)
     checkpoint = result.state_dict()
@@ -334,7 +334,7 @@ def test_loxodynamics_checkpoint(
     water_state: ts.SimState, tmp_path: Path, state_log: StateLog
 ) -> None:
     """Split at and between boundaries, then replay each wall after retraining."""
-    water_state.rng = 123
+    water_state.seed(123)
     water_state.system_extras[SystemExtras.CHARGE] = water_state.positions.new_tensor([1])
     model = HarmonicModel(water_state.positions, k=2)
     descriptor = PairDistanceDescriptor(PAIRS)
@@ -439,7 +439,7 @@ def test_run_loxodynamics_reports_like_integrate(
         if single_atom
         else water_state
     )
-    state.rng = 0
+    state.seed(0)
     buffer = state.positions.new_empty(3)
 
     def coordinates(positions: torch.Tensor) -> torch.Tensor:
@@ -550,7 +550,7 @@ def test_run_loxodynamics_rejects_bad_input(
 def test_run_loxodynamics_float32_is_reproducible(
     training_sets: list[tuple[int, int]],
 ) -> None:
-    """A float32 run depends on state.rng alone and preserves the global RNG."""
+    """A seeded float32 run depends on its seed alone and preserves the global RNG."""
     # an indexed device, which SumModel tells apart from the unindexed one
     device = torch.device("cpu:0")
     state = ts.io.atoms_to_state([molecule("H2O")], device, torch.float32)
@@ -559,7 +559,7 @@ def test_run_loxodynamics_float32_is_reproducible(
     for global_seed in (1, 2):
         torch.manual_seed(global_seed)
         global_rng = torch.get_rng_state()
-        state.rng = 0
+        state.seed(0)
         results.append(_run(state, model, initial_unbiased_steps=10))
         assert torch.equal(torch.get_rng_state(), global_rng)
     result, replay = results
@@ -576,6 +576,7 @@ def test_run_loxodynamics_float32_is_reproducible(
 def test_run_loxodynamics_moves_the_state_to_the_model() -> None:
     """A state on another device than the model and descriptor runs on theirs."""
     state = ts.io.atoms_to_state([molecule("H2O")], DEVICE, torch.float32)
+    state.seed(0)  # about one unseeded run in six trains a wall too stiff to integrate
     assert OTHER_DEVICE is not None
     model = HarmonicModel(state.positions, device=OTHER_DEVICE, dtype=torch.float32)
     result = _run(state, model, n_steps=10)

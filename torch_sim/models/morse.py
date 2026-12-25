@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable  # noqa: TC003
 
 import torch
 
 from torch_sim.models.pair_potential import PairPotentialModel
-from torch_sim.neighbors import torchsim_nl
+from torch_sim.neighbors import NeighborListFn, torchsim_nl
 
 
 def morse_pair(
@@ -98,7 +97,7 @@ class MorseModel(PairPotentialModel):
         compute_stress: bool = False,
         per_atom_energies: bool = False,
         per_atom_stresses: bool = False,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
         cutoff: float | None = None,
         retain_graph: bool = False,
     ) -> None:

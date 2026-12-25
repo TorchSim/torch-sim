@@ -24,7 +24,7 @@ from torch_sim import (
     transforms,
     units,
 )
-from torch_sim.autobatching import BinningAutoBatcher, InFlightAutoBatcher
+from torch_sim.autobatching import Batching, BatchPlan
 from torch_sim.integrators import (
     INTEGRATOR_REGISTRY,
     Integrator,
@@ -42,16 +42,13 @@ from torch_sim.integrators import (
 )
 from torch_sim.integrators.md import MDState
 from torch_sim.integrators.npt import (
-    NPTLangevinAnisotropicState,
-    NPTLangevinIsotropicState,
+    NPTLangevinState,
     NPTNoseHooverState,
     npt_crescale_init,
     npt_crescale_isotropic_step,
     npt_crescale_triclinic_step,
-    npt_langevin_anisotropic_init,
-    npt_langevin_anisotropic_step,
-    npt_langevin_isotropic_init,
-    npt_langevin_isotropic_step,
+    npt_langevin_init,
+    npt_langevin_step,
     npt_nose_hoover_init,
     npt_nose_hoover_invariant,
     npt_nose_hoover_step,

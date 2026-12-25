@@ -44,7 +44,7 @@ def random_systems() -> list[Atoms]:
 
 
 def to_state(atoms: Atoms | list[Atoms]) -> ts.SimState:
-    """Float64 CPU state of one or several Atoms."""
+    """Float64 state of one or several Atoms."""
     return ts.io.atoms_to_state(atoms, device=DEVICE, dtype=DTYPE)
 
 
@@ -55,11 +55,11 @@ def test_rdf_matches_ase() -> None:
     assert rdf.species.tolist() == [1, 8, 26]
     for idx, atoms in enumerate(systems):
         g_ase, r_ase = get_rdf(atoms, r_max, n_bins)
-        np.testing.assert_allclose(rdf.r, r_ase, rtol=0, atol=1e-14)
-        np.testing.assert_allclose(rdf.g[idx], g_ase, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(rdf.r.cpu(), r_ase, rtol=0, atol=1e-14)
+        np.testing.assert_allclose(rdf.g[idx].cpu(), g_ase, rtol=0, atol=1e-12)
         for idx_a, z_a in enumerate(rdf.species.tolist()):
             for idx_b, z_b in enumerate(rdf.species.tolist()):
-                actual = rdf.partial[idx, idx_a, idx_b]
+                actual = rdf.partial[idx, idx_a, idx_b].cpu()
                 if not {z_a, z_b} <= set(atoms.numbers):
                     assert actual.isnan().all()
                     continue
@@ -99,18 +99,18 @@ def test_structure_factor_matches_numpy(monkeypatch: pytest.MonkeyPatch) -> None
         waves = np.exp(1j * atoms.positions @ q_vectors[keep].T)
         bins = (q_norm[keep] * n_bins / q_max).astype(int)
         n_q = np.bincount(bins, minlength=n_bins)
-        np.testing.assert_array_equal(sq.n_q[idx], n_q)
-        is_species = atoms.numbers == sq.species.numpy()[:, None]
+        np.testing.assert_array_equal(sq.n_q[idx].cpu(), n_q)
+        is_species = atoms.numbers == sq.species.cpu().numpy()[:, None]
         rho, counts = is_species @ waves, is_species.sum(axis=1)
         # empty bins and species without atoms divide 0 by 0, giving NaN
         with np.errstate(invalid="ignore"):
             total = np.bincount(bins, np.abs(waves.sum(0)) ** 2, n_bins) / n_q
-            np.testing.assert_allclose(sq.s[idx], total / len(atoms), atol=1e-12)
+            np.testing.assert_allclose(sq.s[idx].cpu(), total / len(atoms), atol=1e-12)
             for idx_a, idx_b in np.ndindex(3, 3):
                 cross = np.bincount(bins, (rho[idx_a] * rho[idx_b].conj()).real, n_bins)
                 expected = cross / n_q / np.sqrt(counts[idx_a] * counts[idx_b])
                 np.testing.assert_allclose(
-                    sq.partial[idx, idx_a, idx_b], expected, rtol=0, atol=1e-12
+                    sq.partial[idx, idx_a, idx_b].cpu(), expected, rtol=0, atol=1e-12
                 )
 
 
@@ -155,19 +155,17 @@ def test_recorded_with_autobatcher(lj_model: LennardJonesModel) -> None:
         temperature=500,
         timestep=0.004,
         trajectory=log,
-        autobatcher=ts.BinningAutoBatcher(
-            lj_model, memory_scales_with="n_atoms", max_memory_scaler=len(argon)
-        ),
+        batching=ts.Batching(max_atoms=len(argon)),
     )
     for state, result in zip(states.split(), log.results, strict=True):
         frames = ts.concatenate_states([state] * 4)
-        frames.positions = result["positions"].values.reshape(-1, 3)
+        frames.positions = result["positions"].values.reshape(-1, 3).to(DEVICE)
         expected = radial_distribution_function(
             frames, r_max=5, n_bins=25, species=species
         )
         torch.testing.assert_close(
             result["rdf"].values[:, 0],
-            expected.partial,
+            expected.partial.cpu(),
             rtol=1e-12,
             atol=0,
             equal_nan=True,

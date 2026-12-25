@@ -16,12 +16,10 @@ References:
     - https://github.com/venkatkapil24/batch_nl
 """
 
-from collections.abc import Callable
-
 import torch
 
 from torch_sim import transforms
-from torch_sim.neighbors.utils import normalize_inputs
+from torch_sim.neighbors.utils import NeighborListFn, normalize_inputs
 
 
 def strict_nl(
@@ -39,8 +37,7 @@ def strict_nl(
     Args:
         cutoff (float): Maximum distance between two neighbors.
         positions (torch.Tensor): Atomic positions [n_atoms, 3].
-        cell (torch.Tensor | None): Row-vector cells [n_systems, 3, 3], or None to
-            ignore the shifts.
+        cell (torch.Tensor): Row-vector cells [n_systems, 3, 3].
         mapping (torch.Tensor): Atom index pairs [2, n_pairs].
         system_mapping (torch.Tensor): System index of each pair [n_pairs].
         shifts_idx (torch.Tensor): Integer lattice shift of each pair [n_pairs, 3].
@@ -54,15 +51,13 @@ def strict_nl(
         - https://github.com/felixmusil/torch_nl
     """
     cell_shifts = transforms.compute_cell_shifts(cell, shifts_idx, system_mapping)
-    dr = positions[mapping[0]] - positions[mapping[1]]
-    if cell_shifts is not None:  # None for cell=None
-        dr = dr - cell_shifts
+    dr = positions[mapping[0]] - positions[mapping[1]] - cell_shifts
     mask = dr.square().sum(dim=1) < cutoff * cutoff
     return mapping[:, mask], system_mapping[mask], shifts_idx[mask]
 
 
 def _torch_nl(
-    build_neighborhood: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    build_neighborhood: NeighborListFn,
     positions: torch.Tensor,
     cell: torch.Tensor,
     pbc: torch.Tensor,

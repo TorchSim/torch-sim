@@ -119,8 +119,8 @@ class InMemoryRecording(Recording[State_contra]):
 
     Attributes:
         results: One dictionary of quantity names to :class:`Series` per system, in
-            input order. Filled when a run ends, also by an error, and replaced by the
-            next run.
+            input order. Filled when a run ends, also by an error unless a model's
+            process ran it, and replaced by the next run.
     """
 
     results: list[dict[str, Series]] = field(
@@ -223,7 +223,7 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
             compress_data=plan.compress_data,
             coerce_to_float32=plan.coerce_to_float32,
             coerce_to_int32=plan.coerce_to_int32,
-            metadata=dict(plan.metadata) if plan.metadata else None,
+            metadata=dict(plan.metadata or {}),
         )
 
     def check_resumable(self) -> None:

@@ -1,7 +1,7 @@
 # %%
 # /// script
 # dependencies = [
-#     "torch_sim_atomistic[mace, io]"
+#     "torch_sim_atomistic[mace, io, symmetry]"
 # ]
 # ///
 
@@ -16,9 +16,9 @@ a `SimState` and a model, and `<name>_step` advances it by one step. All of them
 on batches of systems, so several structures relax in parallel in a single loop.
 
 We cover FIRE, gradient descent, L-BFGS and BFGS, first relaxing only atomic positions
-and then also the unit cell via cell filters. For a one-call interface with automatic
-convergence checks, see `ts.optimize` in the
-[high-level tutorial](./high_level_tutorial.ipynb).
+and then also the unit cell via cell filters. The last section holds atoms or symmetries
+fixed with constraints. For a one-call interface with automatic convergence checks, see
+`ts.optimize` in the [high-level tutorial](./high_level_tutorial.ipynb).
 """
 
 # %%
@@ -27,12 +27,14 @@ import os
 
 import numpy as np
 import torch
-from ase.build import bulk
+from ase.build import bulk, fcc111
 from mace.calculators.foundations_models import mace_mp
 
 import torch_sim as ts
+from torch_sim.constraints import FixAtoms, FixCom, FixSymmetry
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.mace import MaceModel
+from torch_sim.symmetrize import get_symmetry_datasets
 from torch_sim.units import UnitConversion
 
 
@@ -161,7 +163,9 @@ def pressures(stress: torch.Tensor) -> list[float]:
     ]
 
 
-def print_relaxation(initial_results: dict, state: ts.SimState) -> None:
+def print_relaxation(
+    initial_results: dict[str, torch.Tensor], state: ts.SimState
+) -> None:
     """Print per-system energies and pressures before and after a relaxation."""
     print(
         f"Energies: {energies(initial_results['energy'])} -> {energies(state.energy)} eV"
@@ -319,3 +323,80 @@ for step in range(n_steps):
     state = ts.bfgs_step(state=state, model=model)
 
 print_relaxation(initial_results, state)
+
+
+# %% [markdown]
+"""
+## Constraints
+
+Constraints take degrees of freedom out of a simulation. Assign one or a list of them to
+`state.constraints` before calling the init function of an optimizer or integrator. They
+stay with their systems when a batch is split or concatenated, and `ts.io.atoms_to_state`
+converts the `FixAtoms` and `FixCom` constraints of ASE structures.
+
+`FixAtoms` keeps atoms in place. Here it holds the bottom two layers of a copper slab at
+their bulk positions while the two layers above relax. It takes a boolean mask as below
+or a list of indices with `FixAtoms(atom_idx=[0, 1])`. Both count through all atoms of a
+batch.
+"""
+
+# %%
+slab = fcc111("Cu", size=(2, 2, 4), a=3.62, vacuum=8)
+state = ts.io.atoms_to_state(slab, device=device, dtype=dtype)
+layer = torch.tensor(slab.get_tags(), device=device)  # 1 is the top layer
+state.constraints = FixAtoms(atom_mask=layer > 2)
+initial_positions = state.positions.clone()
+
+state = ts.fire_init(state=state, model=model)
+for _step in range(n_steps):
+    state = ts.fire_step(state=state, model=model)
+
+displacements = (state.positions - initial_positions).norm(dim=-1)
+for idx in range(1, 5):
+    print(f"Layer {idx}: moved by up to {displacements[layer == idx].max():.4f} Å")
+
+
+# %% [markdown]
+"""
+`FixSymmetry` preserves the space group of each crystal, also when the cell relaxes. This
+keeps a high-symmetry phase that would otherwise collapse, such as titanium in the bcc
+structure, which is only stable at high temperature. `FixSymmetry.from_state` finds the
+symmetry within a tolerance `symprec` (in Å) and by default first moves the atoms and cell
+of the given state to their ideal positions. We relax two copies of a slightly perturbed
+crystal in one batch and constrain only the second.
+"""
+
+# %%
+titanium = bulk("Ti", "bcc", a=3.25, cubic=True).repeat(2)
+titanium.rattle(0.01, seed=0)
+free, symmetric = ts.io.atoms_to_state([titanium] * 2, device=device, dtype=dtype).split()
+symmetric.constraints = FixSymmetry.from_state(symmetric, symprec=0.1)
+state = ts.concatenate_states([free, symmetric])
+
+state = ts.fire_init(state=state, model=model, cell_filter=ts.CellFilter.frechet)
+for _step in range(n_steps):
+    state = ts.fire_step(state=state, model=model)
+
+for name, data, energy in zip(
+    ("Free", "Symmetric"),
+    get_symmetry_datasets(state, symprec=1e-3),
+    energies(state.energy),
+    strict=True,
+):
+    print(f"{name}: space group {data.number}, energy {energy} eV")
+
+
+# %% [markdown]
+"""
+`FixCom` keeps the center of mass of the given systems in place. Each constraint lowers
+the number of degrees of freedom of its systems, which molecular dynamics uses to compute
+their temperatures.
+"""
+
+# %%
+state = perturbed_state()
+print(f"Unconstrained: {state.get_number_of_degrees_of_freedom().tolist()}")
+state.constraints = FixCom(system_idx=[0, 1, 2])
+print(f"Fixed center of mass: {state.get_number_of_degrees_of_freedom().tolist()}")
+state.constraints = FixAtoms(atom_idx=[0, 1])  # both are in the first system
+print(f"Two fixed atoms: {state.get_number_of_degrees_of_freedom().tolist()}")

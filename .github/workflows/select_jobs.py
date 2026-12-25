@@ -18,8 +18,6 @@ MODEL_TESTS = (
     ("mace", "tests/test_elastic.py"),
     ("mace", "tests/test_optimizers_vs_ase.py"),
     ("mattersim", "tests/models/test_mattersim.py"),
-    ("metatomic", "tests/models/test_metatomic.py"),
-    ("nequip", "tests/models/test_nequip_framework.py"),
     ("nequix", "tests/models/test_nequix.py"),
     ("sevenn", "tests/models/test_sevennet.py"),
 )
@@ -28,8 +26,6 @@ MODEL_SOURCES = {
     "fairchem": "torch_sim/models/fairchem.py",
     "mace": "torch_sim/models/mace.py",
     "mattersim": "torch_sim/models/mattersim.py",
-    "metatomic": "torch_sim/models/metatomic.py",
-    "nequip": "torch_sim/models/nequip_framework.py",
     "nequix": "torch_sim/models/nequix.py",
     "sevenn": "torch_sim/models/sevennet.py",
 }

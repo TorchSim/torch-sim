@@ -21,9 +21,12 @@ class OptimState(SimState):
     energy: torch.Tensor
     stress: torch.Tensor
     _model_forces: torch.Tensor = DEFERRED
+    # Energy before the last step that ts.optimize took, infinite if it took none. A
+    # resumed system is judged with it, so a converged one takes no further step.
+    _last_energy: torch.Tensor = DEFERRED
 
     _atom_attributes: ClassVar[set[str]] = {"forces", "_model_forces"}
-    _system_attributes: ClassVar[set[str]] = {"energy", "stress"}
+    _system_attributes: ClassVar[set[str]] = {"energy", "stress", "_last_energy"}
 
     @classmethod
     def from_state(cls, state: SimState, **additional_attrs: Any) -> Self:
@@ -43,12 +46,14 @@ class OptimState(SimState):
 
     def __post_init__(self) -> None:
         """Validate the state and constrain the forces."""
+        if self._last_energy is DEFERRED:
+            self._last_energy = torch.full_like(self.energy, torch.inf)
         super().__post_init__()
         # A split can drop the constraints on some systems. Unconstrained states
         # need only one tensor, even after cloning or concatenating.
         raw = (
             self._model_forces
-            if self._constraints and self._model_forces is not None
+            if self._constraints and self._model_forces is not DEFERRED
             else self.forces
         )
         self.set_constrained_forces(raw)
@@ -150,7 +155,7 @@ class LBFGSState(OptimState):
             every step from the curvature of the newest history pair [n_systems]
         max_step: Cap on the largest atom (or cell row) displacement [n_systems]
         max_history: Number of (s, y) pairs kept
-        curvature_eps: Pairs with curvature ⟨y, s⟩ at or below this are skipped
+        curvature_eps: Pairs with curvature ⟨y, s⟩ / (|y||s|) at or below this are skipped
     """
 
     s_history: torch.Tensor

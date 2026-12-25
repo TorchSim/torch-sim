@@ -1,8 +1,12 @@
 """Typed quantities and step selection. No files are opened here."""
 
+import contextlib
+import functools
+import operator
+import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from typing import Generic, Literal, TypeVar, overload
+from typing import Any, Generic, Literal, TypeVar, overload
 
 import torch
 
@@ -42,6 +46,17 @@ class Quantity(Generic[State_contra]):  # noqa: UP046
             )
         if callable(self.source):
             object.__setattr__(self, "__doc__", self.source.__doc__)
+            module = getattr(self.source, "__module__", None)
+            object.__setattr__(self, "__module__", module)
+
+    def __reduce_ex__(self, protocol: Any) -> Any:
+        # A quantity defined with a decorator holds the name of its function, which a
+        # pickle would look the function up by, so it pickles by that name instead.
+        name = getattr(self.source, "__qualname__", "")
+        with contextlib.suppress(AttributeError):
+            if operator.attrgetter(name)(sys.modules.get(self.__module__)) is self:
+                return name
+        return super().__reduce_ex__(protocol)
 
     def __call__(
         self,
@@ -139,10 +154,14 @@ class Schedule(Generic[State_contra]):  # noqa: UP046
             )
 
 
+def _is_multiple(interval: int, step: int) -> bool:
+    return step % interval == 0
+
+
 def _periodic(interval: int) -> Callable[[int], bool]:
     if not isinstance(interval, int) or isinstance(interval, bool) or interval <= 0:
         raise ValueError(f"Expected a positive integer step interval, got {interval!r}")
-    return lambda step: step % interval == 0
+    return functools.partial(_is_multiple, interval)
 
 
 def every[S: SimState](
@@ -188,10 +207,7 @@ def at[S: SimState](
     Set include_final=True to also sample the last step of a run.
     """
     selected = tuple(steps)
-    if not selected or any(
-        not isinstance(step, int) or isinstance(step, bool) or step < 0
-        for step in selected
-    ):
+    if not selected or any(type(step) is not int or step < 0 for step in selected):
         raise ValueError("Expected non-negative integer steps")
     return when(
         frozenset(selected).__contains__, first, *others, include_final=include_final

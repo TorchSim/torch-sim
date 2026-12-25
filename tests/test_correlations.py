@@ -246,7 +246,9 @@ def test_velocity_autocorrelation() -> None:
     vacf = vacf_calc.vacf
     # The unbiased estimator is exactly 1 at multiples of the period and tracks
     # cos(wt) elsewhere, up to edge terms that grow at large lags with few samples
-    torch.testing.assert_close(vacf[::period], torch.ones(window_size // period))
+    torch.testing.assert_close(
+        vacf[::period], torch.ones(window_size // period, device=DEVICE)
+    )
     torch.testing.assert_close(
         vacf[: window_size // 2],
         torch.cos(freq * t[: window_size // 2]),
@@ -315,7 +317,7 @@ def test_correlate_matches_direct_sum(
 ) -> None:
     """_correlate equals the direct unbiased sum, in column chunks or not."""
     n_steps = 12
-    if cols_per_chunk:  # 5 * 3 = 15 columns in chunks of 7, 7 and 1
+    if cols_per_chunk is not None:  # 5 * 3 = 15 columns in chunks of 7, 7 and 1
         monkeypatch.setattr(correlations, "_FFT_CHUNK_SIZE", cols_per_chunk * n_steps)
     gen = torch.Generator().manual_seed(0)
     data1, data2 = (10 * torch.randn(2, n_steps, 5, 3, generator=gen)).to(dtype)
@@ -470,8 +472,7 @@ def test_heat_flux_autocorrelation_requires_per_atom_outputs(
         return LennardJonesModel(
             sigma=3.405, epsilon=0.0104, cutoff=8.5, dtype=DTYPE,
             compute_stress=compute_stress, per_atom_energies=per_atom,
-            per_atom_stresses=per_atom,
-        )  # fmt: skip
+            per_atom_stresses=per_atom, device=DEVICE)  # fmt: skip
 
     child = make_lj()
     model = SumModel(child, make_lj())
@@ -500,13 +501,12 @@ def test_heat_flux_is_energy_moment_derivative() -> None:
         compute_stress=True,
         per_atom_energies=True,
         per_atom_stresses=True,
+        device=DEVICE,
     )
-    sim_state = ts.io.atoms_to_state(atoms, torch.device("cpu"), torch.float64)
-    sim_state.rng = 0
+    sim_state = ts.io.atoms_to_state(atoms, DEVICE, torch.float64)
+    sim_state.seed(0)
     state = ts.nve_init(sim_state, model, kT=0.02)
-    hfacf_calc = HeatFluxAutoCorrelation(
-        model=model, window_size=4, device=torch.device("cpu")
-    )
+    hfacf_calc = HeatFluxAutoCorrelation(model=model, window_size=4, device=DEVICE)
     heat_flux = hfacf_calc.corr_calc.properties["heat_flux"](state)[0]
 
     def energy_moment(positions: torch.Tensor, velocities: torch.Tensor) -> torch.Tensor:

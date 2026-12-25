@@ -1,8 +1,11 @@
 import contextlib
 import inspect
+import math
 import os
 import warnings
 from collections.abc import Callable, Generator
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -13,8 +16,10 @@ from phonopy.structure.atoms import PhonopyAtoms
 from pymatgen.core import Structure
 
 import torch_sim as ts
+from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.testing import SIMSTATE_GENERATORS
+from torch_sim.trajectory import TorchSimTrajectory
 
 
 # one torch thread per pytest-xdist worker (CI runs 4 on 4 vCPUs), else 4
@@ -43,6 +48,30 @@ OPTIMIZERS: dict[str, tuple[Callable, dict[str, Any], Callable]] = {
 }
 
 
+@dataclass
+class SimulatedGpu:
+    """A GPU whose memory fits ``capacity`` atoms, for probing models on the CPU."""
+
+    capacity: float = math.inf
+    tried: list[int] = field(default_factory=list)  # atoms of each probed batch
+
+
+@pytest.fixture
+def simulated_gpu(monkeypatch: pytest.MonkeyPatch) -> SimulatedGpu:
+    """Probe the memory of CPU models as if each was on a GPU of its own."""
+    gpu = SimulatedGpu()
+
+    def measure(sample: ts.SimState, _model: ModelInterface) -> float:
+        gpu.tried.append(sample.n_atoms)
+        if sample.n_atoms > gpu.capacity:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        return 0.0
+
+    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _model: True)
+    monkeypatch.setattr(ts.autobatching, "_measure_model_memory_forward", measure)
+    return gpu
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--validation-plots",
@@ -58,8 +87,47 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
-DEVICE = torch.device("cpu")
+# e.g. TORCH_SIM_TEST_DEVICE=cuda:0 runs the tests on a GPU
+DEVICE = torch.device(os.getenv("TORCH_SIM_TEST_DEVICE", "cpu"))
 DTYPE = torch.float64
+GPU_ROUND_OFF = 256  # allowed by assert_same, in units of the dtype's machine epsilon
+
+
+def assert_same(
+    actual: Any, expected: Any, name: str | None = None, *, atol: float = 0
+) -> None:
+    """Assert that two computations gave the same tensor or array, NaNs included.
+
+    Exact on the CPU. On a GPU, the neighbor list returns the same pairs in another
+    order on each call, so sums over pairs differ by round-off, also between two
+    identical calls. ``atol`` is allowed on every device.
+    """
+    actual, expected = torch.as_tensor(actual), torch.as_tensor(expected)
+    tol = 0.0
+    if DEVICE.type != "cpu" and actual.is_floating_point():
+        tol = GPU_ROUND_OFF * torch.finfo(actual.dtype).eps
+    msg = None if name is None else lambda default: f"{name}: {default}"
+    torch.testing.assert_close(
+        actual, expected, rtol=tol, atol=max(tol, atol), equal_nan=True, msg=msg
+    )
+
+
+class IdealGas(ModelInterface):
+    """Non-interacting atoms with zero forces and virial stress."""
+
+    def __init__(self, dtype: torch.dtype = DTYPE) -> None:
+        super().__init__()
+        self._device, self._dtype = DEVICE, dtype
+        self._compute_forces = self._compute_stress = True
+
+    def forward(self, state: ts.SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
+        """Return zeros."""
+        return {
+            "energy": state.positions.new_zeros(state.n_systems),
+            "forces": torch.zeros_like(state.positions),
+            "stress": torch.zeros_like(state.cell),
+        }
+
 
 # mace sets TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD on import, so torch.load warns about it
 MACE_WARNINGS = ("Environment variable TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD",)
@@ -89,6 +157,50 @@ def ignore_import_warnings(*messages: str) -> Generator[list[pytest.MarkDecorato
         for message in messages:
             warnings.filterwarnings("ignore", message=message)
         yield [pytest.mark.filterwarnings(f"ignore:{message}") for message in messages]
+
+
+def ar_state(
+    repeats: list[tuple[int, int, int]], dtype: torch.dtype = DTYPE
+) -> ts.SimState:
+    """Rattled argon supercells, rattled more for later systems."""
+    atoms = []
+    for idx, repeat in enumerate(repeats):
+        system = bulk("Ar", "fcc", a=5.26, cubic=True).repeat(repeat)
+        system.rattle(0.02 * (1 + idx % 4), seed=idx)
+        atoms.append(system)
+    return ts.io.atoms_to_state(atoms, torch.device("cpu"), dtype)
+
+
+def assert_same_files(filenames: list[Path], expected: list[Path], atol: float) -> None:
+    """Each trajectory file holds the arrays and steps of its expected counterpart."""
+    for filename, expected_name in zip(filenames, expected, strict=True):
+        with (
+            TorchSimTrajectory(filename) as traj,
+            TorchSimTrajectory(expected_name) as ref,
+        ):
+            assert traj.array_registry.keys() == ref.array_registry.keys()
+            for name in ref.array_registry:
+                assert traj.get_steps(name).tolist() == ref.get_steps(name).tolist()
+                torch.testing.assert_close(
+                    torch.as_tensor(traj.get_array(name)),
+                    torch.as_tensor(ref.get_array(name)),
+                    rtol=0,
+                    atol=atol,
+                )
+
+
+def assert_same_states(state: ts.SimState, expected: ts.SimState, atol: float) -> None:
+    """Two states hold the same tensors, in the same system order."""
+    for name in ("positions", "momenta", "cell", "energy", "forces", "stress"):
+        if hasattr(expected, name):
+            actual, ref = getattr(state, name), getattr(expected, name)
+            torch.testing.assert_close(
+                actual,
+                ref,
+                rtol=0,
+                atol=atol,
+                msg=lambda msg, name=name: f"{name}: {msg}",
+            )
 
 
 def _make_simstate_fixture(name: str) -> Callable[[], ts.SimState]:
@@ -196,6 +308,21 @@ def make_left_handed(state: ts.SimState) -> ts.SimState:
     cell[:, :, 2] *= -1
     left.cell = cell
     return left
+
+
+def reuse_outputs(model: ModelInterface) -> None:
+    """Make ``model`` return the same tensors on every call, as compiled ones may."""
+    forward, buffers = model.forward, {}
+
+    def reusing(state: ts.SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+        return {
+            key: buffers.setdefault(key, val.new_empty(1000, *val.shape[1:]))[
+                : len(val)
+            ].copy_(val)
+            for key, val in forward(state, **kwargs).items()
+        }
+
+    model.forward = reusing
 
 
 def md_init(init_fn: Callable[..., Any], **kwargs: Any) -> Any:

@@ -11,6 +11,7 @@ import torch
 from ase import Atoms
 
 import torch_sim as ts
+from tests.conftest import DEVICE
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.einstein import EinsteinModel
 from torch_sim.models.interface import SumModel
@@ -21,6 +22,7 @@ from torch_sim.steered_md import SteeredMDResult, run_steered_md, switching_path
 from torch_sim.trajectory import TorchSimTrajectory
 from torch_sim.units import MetalUnits
 from torch_sim.workflows.free_energy_prediction import (
+    _replicas,
     compute_einstein_frequencies_from_nvt,
     compute_free_energy_jarzynski,
     run_switching_from_einstein,
@@ -34,8 +36,9 @@ def crystal() -> ts.SimState:
     state = ts.initialize_state(
         Atoms("NaCl", positions=[[0, 0, 0], [2, 2, 2]], cell=[5] * 3, pbc=True),
         dtype=torch.float64,
+        device=DEVICE,
     )
-    state.rng = 123
+    state.seed(123)
     return state
 
 
@@ -146,8 +149,8 @@ def test_switching_step(
 @pytest.mark.parametrize("reverse", [False, True])
 def test_offset_switching(crystal: ts.SimState, *, reverse: bool) -> None:
     """A constant shift is recovered with either direction and a nonlinear schedule."""
-    batch = ts.concatenate_states([crystal] * 3)
     frequencies = crystal.positions.new_tensor([0.3, 0.5])
+    batch, _ = _replicas(crystal, frequencies, 3)
     target = EinsteinModel(batch, frequencies.repeat(3), reference_energy=0.75)
     switch = partial(run_switching_from_einstein, crystal, target, 300, n_trajectories=3)
     with pytest.raises(ValueError, match="frequencies"):
@@ -177,7 +180,8 @@ def test_offset_switching(crystal: ts.SimState, *, reverse: bool) -> None:
 def test_equilibrium_windows(crystal: ts.SimState, *, parallel: bool) -> None:
     """Unevenly spaced windows integrate a known constant derivative in eV."""
     grid = crystal.positions.new_tensor([0, 0.1, 0.45, 1])
-    batch = ts.concatenate_states([crystal] * len(grid)) if parallel else crystal
+    # the workflow's own copies, each with a child of the crystal's random stream
+    batch, _ = _replicas(crystal, 0.4, len(grid) if parallel else 1)
     integrate = partial(
         run_thermodynamic_integration_from_einstein,
         crystal,
@@ -231,9 +235,11 @@ def test_frequency_estimate(crystal: ts.SimState) -> None:
 
 def test_resume_single_site_window(crystal: ts.SimState) -> None:
     """A sliced replica must never reuse the previous window's energy difference."""
-    atom = ts.initialize_state(Atoms("Na", cell=[5] * 3, pbc=True), dtype=crystal.dtype)
+    atom = ts.initialize_state(
+        Atoms("Na", cell=[5] * 3, pbc=True), dtype=crystal.dtype, device=DEVICE
+    )
+    atom.seed(42)
     batch = ts.concatenate_states([atom, crystal])
-    batch.rng = 42
 
     def switch(state: ts.SimState, sites: ts.SimState, offset: float) -> SteeredMDResult:
         reference = EinsteinModel(sites, 1)
@@ -251,7 +257,7 @@ def test_resume_single_site_window(crystal: ts.SimState) -> None:
 def test_retain_graph_and_invalid_protocol(crystal: ts.SimState, tmp_path: Path) -> None:
     """Detach retained graphs and close a supplied reporter on protocol failure."""
     target = LennardJonesModel(
-        device=torch.device("cpu:0"), retain_graph=True, per_atom_energies=True, cutoff=4
+        device=DEVICE, retain_graph=True, per_atom_energies=True, cutoff=4
     )
     reference = EinsteinModel(crystal, 1)
     crystal.positions.requires_grad_()
@@ -285,7 +291,10 @@ def test_retain_graph_and_invalid_protocol(crystal: ts.SimState, tmp_path: Path)
     assert not (tmp_path / "invalid.h5").is_file()
     with pytest.raises(ValueError, match="potential energy"):
         run_switching_from_einstein(
-            crystal, SumModel(reference, ParticleLifeModel(sigma=4.5)), 300, frequencies=1
+            crystal,
+            SumModel(reference, ParticleLifeModel(sigma=4.5, device=DEVICE)),
+            300,
+            frequencies=1,
         )
     crystal.pbc[:] = False
     with pytest.raises(ValueError, match="fully periodic"):

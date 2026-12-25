@@ -105,6 +105,18 @@ def test_state_export_preserves_custom_masses(
     torch.testing.assert_close(round_trip_state.masses, state.masses)
 
 
+def test_state_to_atoms_preserves_md_momenta(
+    mixed_double_sim_state: SimState, lj_model: LennardJonesModel
+) -> None:
+    """Export each system's MD momenta while leaving FIRE velocities out of ASE."""
+    md = ts.nve_init(mixed_double_sim_state, lj_model, kT=0.025)
+    for atoms, system in zip(md.to_atoms(), md.split(), strict=True):
+        np.testing.assert_array_equal(atoms.get_momenta(), system.momenta.cpu().numpy())
+
+    fire = ts.fire_init(mixed_double_sim_state, lj_model)
+    assert all(not atoms.has("momenta") for atoms in fire.to_atoms())
+
+
 # (to_state, from_state) converters of each backend that supports extras maps
 EXTRAS_BACKENDS: dict[str, tuple[Callable[..., SimState], Callable[..., list]]] = {
     "ase": (ts.io.atoms_to_state, ts.io.state_to_atoms),
@@ -228,6 +240,14 @@ def test_extras_map_export_roundtrip(backend: str) -> None:
     del get_extras(systems[1])[0]["charge"]
     partial = to_state(systems, DEVICE, DTYPE, system_extras_map=sys_map)
     assert partial.system_extras == {}
+    # editing an exported system leaves the state alone
+    before = {key: val.clone() for key, val in state.system_extras.items()}
+    for extras in get_extras(exported[0]):
+        for value in extras.values():
+            if isinstance(value, np.ndarray):
+                value.fill(-1)
+    for key, val in state.system_extras.items():
+        assert torch.equal(val, before[key])
 
 
 @pytest.mark.parametrize(
@@ -402,7 +422,7 @@ def test_export_warns_about_constraints_it_leaves_out() -> None:
     """One warning names the constraints left out, the others are still exported."""
     state = ts.io.atoms_to_state([argon(1), argon(1)], DEVICE, DTYPE)
     state.constraints = [
-        FixSymmetry.from_state(state),
+        FixSymmetry.from_state(state[0]),
         type("CustomFixAtoms", (FixAtoms,), {})(atom_idx=[5]),
         FixCom([0]),
     ]

@@ -53,7 +53,7 @@ def _extras_of_system(
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """A system's mapped system and atom extras, keyed by their external names."""
     system_extras = {
-        key: _numpy(state.system_extras[ts_key][sys_idx])
+        key: _numpy(state.system_extras[ts_key][sys_idx]).copy()
         for ts_key, key in (system_extras_map or {}).items()
         if ts_key in state.system_extras
     }
@@ -181,6 +181,7 @@ def state_to_atoms(
     Notes:
         - Output positions and cell will be in Å
         - Output masses will be in amu
+        - MD states carry their atomic momenta into ASE in the same internal units
         - ``FixAtoms`` and ``FixCom`` constraints are converted, the latter to a
           ``FixSubsetCom`` of the movable atoms if there are fixed ones. Others are left
           out with a warning
@@ -193,6 +194,7 @@ def state_to_atoms(
         raise ImportError("ASE is required for state_to_atoms conversion") from None
 
     positions, masses = _numpy(state.positions), _numpy(state.masses)
+    momenta = _numpy(state.momenta) if isinstance(state, ts.MDState) else None
     cell, pbc = _numpy(state.cell), _numpy(state.pbc)
     atomic_numbers = _numpy(state.atomic_numbers)
     _warn_left_out(state, FixAtoms, FixCom)
@@ -210,6 +212,7 @@ def state_to_atoms(
             symbols=[chemical_symbols[z] for z in atomic_numbers[atom_idx]],
             positions=positions[atom_idx],
             masses=masses[atom_idx],
+            momenta=None if momenta is None else momenta[atom_idx],
             cell=cell[sys_idx].T,  # ASE cells hold row vectors
             pbc=tuple(pbc[sys_idx].tolist()),
         )

@@ -14,7 +14,7 @@ era. By rewriting the core primitives of atomistic simulation in Pytorch, it all
 orders of magnitude acceleration of popular machine learning potentials.
 
 * Automatic batching and GPU memory management allowing significant simulation speedup
-* Support for MACE, Fairchem, SevenNet, MatterSim, metatomic, and Nequix MLIP models
+* Support for MACE, Fairchem, SevenNet, MatterSim, and Nequix MLIP models
 * Support for classical lennard jones, morse, and soft-sphere potentials
 * Molecular dynamics integration schemes like NVE, NVT Langevin, and NPT Langevin
 * Relaxation of atomic positions and cell with gradient descent and FIRE
@@ -89,7 +89,7 @@ relaxed_state = ts.optimize(
     system=final_state,
     model=mace_model,
     optimizer=ts.Optimizer.fire,
-    autobatcher=True,
+    batching=ts.Batching(),
     cell_filter=ts.CellFilter.frechet,
 )
 

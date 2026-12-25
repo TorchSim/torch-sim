@@ -62,7 +62,7 @@ class DoubleWell(ModelInterface):
 potential = DoubleWell()
 atoms = Atoms("CC", positions=[[0, 0, 0], [1, 0, 0]])
 initial = ts.initialize_state([atoms] * N_SYSTEMS, potential.device, potential.dtype)
-initial.rng = 581
+initial.seed(581)
 
 # %% [markdown]
 """
@@ -182,7 +182,7 @@ The short training schedule below demonstrates checkpointing. Use `on_segment` t
 
 # %%
 single = initial[0]
-single.rng = 581
+single.seed(581)
 descriptor = PairDistanceDescriptor(torch.tensor([[0, 1]]))
 result = run_loxodynamics(
     single,

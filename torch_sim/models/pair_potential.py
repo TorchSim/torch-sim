@@ -67,7 +67,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from torch_sim.models.interface import ModelInterface
-from torch_sim.neighbors import torchsim_nl
+from torch_sim.neighbors import NeighborListFn, torchsim_nl
 from torch_sim.quantities import cell_volume, inverse_volume
 from torch_sim.transforms import compute_cell_shifts
 
@@ -120,7 +120,7 @@ def _prepare_pairs(
     state: SimState,
     *,
     cutoff: float,
-    neighbor_list_fn: Callable,
+    neighbor_list_fn: NeighborListFn,
     reduce_to_half_list: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build the neighbor list and the pair vectors r_j - r_i (+ shifts).
@@ -209,7 +209,7 @@ class PairPotentialModel(ModelInterface):
 
     def __init__(
         self,
-        pair_fn: Callable,
+        pair_fn: Callable[..., torch.Tensor],
         *,
         cutoff: float,
         device: torch.device | None = None,
@@ -218,7 +218,7 @@ class PairPotentialModel(ModelInterface):
         compute_stress: bool = False,
         per_atom_energies: bool = False,
         per_atom_stresses: bool = False,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
         reduce_to_half_list: bool = False,
         retain_graph: bool = False,
     ) -> None:
@@ -283,13 +283,15 @@ class PairPotentialModel(ModelInterface):
         )
         zi, zj = state.atomic_numbers[mapping[0]], state.atomic_numbers[mapping[1]]
 
+        # the gradient below needs a graph, also when called under no_grad
         need_grad = self._compute_forces or self._compute_stress
-        dist_for_grad = distances.requires_grad_() if need_grad else distances
-
-        pair_energies = self.pair_fn(dist_for_grad, zi, zj)
-        pair_energies = torch.where(
-            distances < self.cutoff, pair_energies, torch.zeros_like(pair_energies)
-        )
+        with torch.set_grad_enabled(need_grad or torch.is_grad_enabled()):
+            dist_for_grad = distances.requires_grad_() if need_grad else distances
+            pair_energies = self.pair_fn(dist_for_grad, zi, zj)
+            pair_energies = torch.where(
+                distances < self.cutoff, pair_energies, torch.zeros_like(pair_energies)
+            )
+            total_energy = pair_energies.sum()
 
         # Half list: each pair appears once → weight 1.0.
         # Full list: each pair appears as (i,j) and (j,i) → weight 0.5.
@@ -314,7 +316,7 @@ class PairPotentialModel(ModelInterface):
         if need_grad:
             # create_graph keeps forces and stress differentiable, not just attached
             (dv_dr,) = torch.autograd.grad(
-                pair_energies.sum(), dist_for_grad, create_graph=self.retain_graph
+                total_energy, dist_for_grad, create_graph=self.retain_graph
             )
             safe_dist = torch.where(distances > 0, distances, torch.ones_like(distances))
             # force_vectors = -dV/dr * r̂_ij: positive (repulsive) pushes j away from i.
@@ -359,6 +361,10 @@ class PairForcesModel(ModelInterface):
 
     Energies are returned as zeros since there is no underlying energy function.
 
+    Only a half list gives both atoms of a pair opposite forces. With a full list the
+    forces may not add up to zero, so ``conserves_momentum`` is False and MD keeps the
+    center-of-mass motion.
+
     Example::
 
         from torch_sim.models.particle_life import particle_life_pair_force
@@ -372,14 +378,14 @@ class PairForcesModel(ModelInterface):
 
     def __init__(
         self,
-        force_fn: Callable,
+        force_fn: Callable[..., torch.Tensor],
         *,
         cutoff: float,
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
         compute_stress: bool = False,
         per_atom_stresses: bool = False,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
         reduce_to_half_list: bool = False,
     ) -> None:
         """Initialize the pair forces model.
@@ -408,6 +414,7 @@ class PairForcesModel(ModelInterface):
         self.neighbor_list_fn = neighbor_list_fn
         self.cutoff = cutoff
         self.reduce_to_half_list = reduce_to_half_list
+        self.conserves_momentum = reduce_to_half_list
 
     def forward(self, state: SimState, **_kwargs: object) -> dict[str, torch.Tensor]:
         """Compute forces from a direct pair force function.

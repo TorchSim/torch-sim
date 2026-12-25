@@ -19,7 +19,7 @@ jobs:
       models: ${{ steps.select.outputs.models }}
     steps:
       - name: Check out repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 2 # the PR merge commit and its base parent
 
@@ -51,15 +51,17 @@ jobs:
 
     steps:
       - name: Check out repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.version.python }}
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v8.2.0
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          prune-cache: true # or downloaded wheels, several GB, are cached too
 
       - name: Install torch_sim
         run: |
@@ -71,11 +73,12 @@ jobs:
         run: |
           pytest -n 4 --cov=torch_sim --cov-branch --cov-report=xml --cov-fail-under=83
 
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+      - name: Save coverage
+        uses: actions/upload-artifact@v7
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          slug: torchsim/torch-sim
+          name: coverage-core-${{ strategy.job-index }}
+          path: coverage.xml
+          retention-days: 1
 
   test-model:
     needs: changes
@@ -92,15 +95,17 @@ jobs:
 
     steps:
       - name: Check out repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.version.python }}
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v8.2.0
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          prune-cache: true # or downloaded wheels, several GB, are cached too
 
       - name: Install torch_sim with model dependencies
         run: |
@@ -118,11 +123,34 @@ jobs:
           fi
           pytest -vv -ra -rs --cov=torch_sim --cov-branch --cov-report=xml ${{ matrix.model.test_path }}
 
+      - name: Save coverage
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-model-${{ strategy.job-index }}
+          path: coverage.xml
+          retention-days: 1
+
+  # one upload of all reports, as Codecov fails the PR when it has only some of them
+  coverage:
+    needs: [test-core, test-model]
+    if: ${{ !cancelled() && needs.test-core.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v7
+
+      - name: Download coverage of all test jobs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: coverage-*
+          path: coverage
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           slug: torchsim/torch-sim
+          directory: coverage
 
   all-required-pass:
     if: always()

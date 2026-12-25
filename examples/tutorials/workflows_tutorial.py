@@ -44,12 +44,12 @@ print(f"Running on {device}")
 
 # %% [markdown]
 """
-## In-Flight Autobatching
+## In-Flight Batching
 
 When relaxing a large set of structures, some converge in a handful of steps while
-others take hundreds. `InFlightAutoBatcher` keeps the GPU full by swapping converged
-systems out of the batch and pulling in new ones, with the batch size bounded by a
-memory estimate (here proportional to number of atoms times density).
+others take hundreds. `ts.optimize` keeps the GPU full by swapping converged systems
+out of the batch and pulling in new ones, with the batch size bounded by a memory
+estimate (for MACE proportional to number of atoms times density).
 """
 
 # %%
@@ -87,68 +87,36 @@ print(f"Relaxing {len(ase_atoms_list):,} structures")
 
 # %% [markdown]
 """
-We initialize FIRE with a Frechet cell filter for all structures, then hand the state
-to the autobatcher. `max_memory_scaler` caps the batch size; leaving it as `None`
-lets TorchSim estimate the limit from available GPU memory. A CPU has no such limit
+We relax all structures with FIRE and a Frechet cell filter. `ts.Batching()` lets
+TorchSim estimate the batch limit from available GPU memory. A CPU has no such limit
 to probe, so there we allow batches four times the size of the largest structure.
-Since the cell relaxes too, the convergence check
-includes the cell forces: a symmetric crystal at the wrong volume has zero atomic
-forces.
+Since the cell relaxes too, the convergence check includes the cell forces: a
+symmetric crystal at the wrong volume has zero atomic forces. Convergence is checked
+every 10 FIRE steps, and a structure is given up on after 1000.
 """
 
 # %%
-fire_states = ts.fire_init(
-    state=ts.io.atoms_to_state(atoms=ase_atoms_list, device=device, dtype=dtype),
-    model=mace_model,
-    cell_filter=ts.CellFilter.frechet,
-)
+state = ts.io.atoms_to_state(atoms=ase_atoms_list, device=device, dtype=dtype)
+if device.type == "cuda":
+    batching = ts.Batching()
+else:
+    batching = ts.Batching(max_atoms=4 * int(state.n_atoms_per_system.max()))
+converge_max_force = ts.generate_force_convergence_fn(force_tol=fmax)
 
-memory_scalers = ts.autobatching.calculate_memory_scalers(
-    fire_states, "n_atoms_x_density"
-)
-batcher = ts.InFlightAutoBatcher(
-    model=mace_model,
-    memory_scales_with="n_atoms_x_density",
-    max_memory_scaler=None if device.type == "cuda" else 4 * max(memory_scalers),
-    max_iterations=100,  # give up on a structure after 1000 FIRE steps
-)
-converge_max_force = ts.generate_force_convergence_fn(
-    force_tol=fmax, include_cell_forces=True
-)
-
-# %% [markdown]
-"""
-The loop below calls `next_batch` with the current state and a per-system convergence
-mask. The batcher returns the next state to optimize (converged systems replaced with
-fresh ones) plus the systems that just finished. We take 10 FIRE steps between
-convergence checks.
-"""
-
-# %%
 start_time = time.perf_counter()
-batcher.load_states(fire_states)
-all_completed_states, convergence_tensor, state = [], None, None
-
-batch_count = 0
-while True:
-    state, completed_states = batcher.next_batch(state, convergence_tensor)
-    all_completed_states.extend(completed_states)
-    if state is None:  # every structure has converged
-        break
-    batch_count += 1
-    print(
-        f"Batch {batch_count}: optimizing {state.n_systems} structures, "
-        f"{len(all_completed_states)} completed"
-    )
-
-    for _step in range(10):
-        state = ts.fire_step(state=state, model=mace_model)
-
-    convergence_tensor = converge_max_force(state, last_energy=None)
-
+relaxed = ts.optimize(
+    state,
+    mace_model,
+    optimizer=ts.Optimizer.fire,
+    cell_filter=ts.CellFilter.frechet,
+    convergence_fn=converge_max_force,
+    steps_between_swaps=10,
+    max_steps=1000,
+    batching=batching,
+)
 total_time = time.perf_counter() - start_time
-print(f"Relaxed {len(all_completed_states)} structures in {total_time:.2f} s")
-print(f"Average time per structure: {total_time / len(all_completed_states):.2f} s")
+print(f"Relaxed {relaxed.n_systems} structures in {total_time:.2f} s")
+print(f"Average time per structure: {total_time / relaxed.n_systems:.2f} s")
 
 
 # %% [markdown]

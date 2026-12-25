@@ -28,10 +28,10 @@ import numpy as np
 import torch
 
 import torch_sim as ts
-from torch_sim.autobatching import BinningAutoBatcher
-from torch_sim.models.interface import ModelInterface
+from torch_sim._multi_device import as_replicas
+from torch_sim.autobatching import Batching, BatchPlan
 from torch_sim.state import SimState, require_full_pbc
-from torch_sim.typing import BravaisType
+from torch_sim.typing import BravaisType, ModelLike
 
 
 @dataclass
@@ -59,7 +59,8 @@ def get_bravais_type(  # noqa: PLR0911
 
     This function determines the crystal system by analyzing the lattice
     parameters and angles without using spglib. A hexagonal lattice is checked
-    for a trigonal space group when moyopy is available.
+    for a trigonal space group when moyopy is available. Crystals whose axes don't lie
+    along x, y, z as their type's elastic tensor assumes are treated as triclinic.
 
     Args:
         state: SimState object representing the crystal structure
@@ -83,6 +84,13 @@ def get_bravais_type(  # noqa: PLR0911
         torch.arccos(torch.dot(row_vector_cell[0], row_vector_cell[1]) / (a * b))
     )
 
+    # The equation matrices of symmetric crystals assume lattice vectors along x, y, z,
+    # for cubic and orthorhombic ones in any order
+    cosines = row_vector_cell.abs() / torch.stack([a, b, c])[:, None]
+    along = torch.rad2deg(torch.arccos(cosines.clamp(max=1))) < angle_tol
+    aligned = bool(along.any(dim=1).all())
+    along_y, along_z = along[1, 1], along[2, 2]
+
     # Cubic: a = b = c, alpha = beta = gamma = 90°
     if (
         abs(a - b) < length_tol
@@ -91,7 +99,7 @@ def get_bravais_type(  # noqa: PLR0911
         and abs(beta - 90) < angle_tol
         and abs(gamma - 90) < angle_tol
     ):
-        return BravaisType.CUBIC
+        return BravaisType.CUBIC if aligned else BravaisType.TRICLINIC
 
     # Hexagonal: a = b ≠ c, alpha = beta = 90°, gamma = 120°
     if (
@@ -100,6 +108,8 @@ def get_bravais_type(  # noqa: PLR0911
         and abs(beta - 90) < angle_tol
         and abs(gamma - 120) < angle_tol
     ):
+        if not along_z:
+            return BravaisType.TRICLINIC
         # Trigonal crystals can share this lattice; tell them apart by space group
         try:
             from torch_sim.symmetrize import get_symmetry_datasets
@@ -119,7 +129,7 @@ def get_bravais_type(  # noqa: PLR0911
         and abs(beta - 90) < angle_tol
         and abs(gamma - 90) < angle_tol
     ):
-        return BravaisType.TETRAGONAL
+        return BravaisType.TETRAGONAL if along_z else BravaisType.TRICLINIC
 
     # Orthorhombic: a ≠ b ≠ c, alpha = beta = gamma = 90°
     if (
@@ -129,7 +139,7 @@ def get_bravais_type(  # noqa: PLR0911
         and abs(a - b) > length_tol
         and (abs(b - c) > length_tol or abs(a - c) > length_tol)
     ):
-        return BravaisType.ORTHORHOMBIC
+        return BravaisType.ORTHORHOMBIC if aligned else BravaisType.TRICLINIC
 
     # Monoclinic: a ≠ b ≠ c, alpha = gamma = 90°, beta ≠ 90°
     if (
@@ -137,7 +147,7 @@ def get_bravais_type(  # noqa: PLR0911
         and abs(gamma - 90) < angle_tol
         and abs(beta - 90) > angle_tol
     ):
-        return BravaisType.MONOCLINIC
+        return BravaisType.MONOCLINIC if along_y else BravaisType.TRICLINIC
 
     # Trigonal/Rhombohedral: a = b = c, alpha = beta = gamma ≠ 90°
     if (
@@ -442,7 +452,7 @@ def get_elastic_coeffs(
     return Cij, (Bij, residuals, rank, singular_values)
 
 
-def get_elastic_tensor_from_coeffs(  # noqa: C901, PLR0915
+def get_elastic_tensor_from_coeffs(  # noqa: PLR0915
     Cij: torch.Tensor,
     bravais_type: BravaisType,
 ) -> torch.Tensor:
@@ -522,7 +532,7 @@ def get_elastic_tensor_from_coeffs(  # noqa: C901, PLR0915
         C[0, 2] = C[2, 0] = C13
         C[1, 2] = C[2, 1] = C23
 
-    elif bravais_type == BravaisType.MONOCLINIC:
+    else:  # monoclinic
         C11, C12, C13, C15, C22, C23, C25, C33, C35, C44, C46, C55, C66 = Cij
         C.diagonal().copy_(torch.stack([C11, C22, C33, C44, C55, C66]))
         C[0, 1] = C[1, 0] = C12
@@ -538,13 +548,13 @@ def get_elastic_tensor_from_coeffs(  # noqa: C901, PLR0915
 
 def calculate_elastic_tensor(
     state: SimState,
-    model: ModelInterface,
+    model: ModelLike,
     *,
     bravais_type: BravaisType | Sequence[BravaisType] = BravaisType.TRICLINIC,
     max_strain_normal: float = 0.01,
     max_strain_shear: float = 0.06,
     n_deform: int = 5,
-    autobatcher: BinningAutoBatcher | bool = False,
+    batching: Batching | BatchPlan | None = None,
     pbar: bool | dict[str, Any] = False,
 ) -> torch.Tensor:
     """Calculate the elastic tensors of the systems of a state.
@@ -555,7 +565,7 @@ def calculate_elastic_tensor(
 
     Args:
         state: SimState containing the reference structures, usually relaxed ones
-        model: Model to use for stress calculation
+        model: Model to use for stress calculation, or one ``ProcessModel`` per device
         bravais_type: Bravais type of the structures, or one per system. It sets the
             deformations applied and the symmetry the fit imposes. The default
             triclinic fit is valid for every crystal. :func:`get_bravais_type` detects
@@ -564,10 +574,11 @@ def calculate_elastic_tensor(
         max_strain_normal: Maximum normal strain
         max_strain_shear: Maximum shear strain
         n_deform: Number of deformations
-        autobatcher: Optional autobatcher for batching calculations. If True,
-            automatically determines batch sizes based on available memory.
-            If False (default), processes all deformations in a single batch.
-            If a BinningAutoBatcher instance, uses the provided configuration.
+        batching: As for :func:`torch_sim.static`. Pass ``Batching`` to plan after
+            generating the deformations.
+            A fixed ``BatchPlan`` must cover all undeformed references first,
+            followed by each system's ``get_elementary_deformations`` in input
+            order. A plan for ``state`` alone omits the deformations.
         pbar: Show a progress bar. If True, displays default progress bar.
             If a dict, passed as kwargs to tqdm. Defaults to False.
 
@@ -575,7 +586,7 @@ def calculate_elastic_tensor(
         torch.Tensor: Elastic tensors in Voigt notation, shape (n_systems, 6, 6)
     """
     require_full_pbc(state, "Elastic tensor calculation")
-    if not model.compute_stress:
+    if not as_replicas(model)[0].compute_stress:
         raise ValueError("Model must compute stress for elastic tensor calculation")
     n_systems = state.n_systems
     if isinstance(bravais_type, str):
@@ -587,8 +598,11 @@ def calculate_elastic_tensor(
             f"bravais_type must have {n_systems} values, got {len(bravais_types)}"
         )
 
-    # plain states: optimizer or MD attributes play no role in the static calculation
-    systems = SimState.from_state(state).split()
+    # plain states: optimizer or MD attributes play no role in the static calculation,
+    # and neither do random streams, which the deformed copies of a system would share
+    plain = SimState.from_state(state)
+    plain.unseed()
+    systems = plain.split()
     deformations = [
         get_elementary_deformations(
             system,
@@ -604,7 +618,7 @@ def calculate_elastic_tensor(
     properties_list = ts.static(
         system=ts.concatenate_states([*systems, *itertools.chain(*deformations)]),
         model=model,
-        autobatcher=autobatcher,
+        batching=batching,
         pbar=pbar,
     )
     # static runs on the model's device and dtype, the fit on the state's

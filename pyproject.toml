@@ -54,12 +54,10 @@ mace = ["mace-torch>=0.3.16"]
 # phono3py>=4.0.0: some older 3.x sdists (e.g. 3.2.0) fail to build and break uv resolution.
 # python-dateutil<3: with 3.x, uv backtracks to an old maggma whose pyzmq no longer builds.
 mattersim = ["mattersim>=1.2.5", "phono3py>=4.0.0", "python-dateutil<3"]
-metatomic = ["metatomic-torchsim>=0.1.1", "metatomic-ase>=0.1.0", "upet>=0.3.0"]
 sevenn = ["sevenn[torchsim]>=0.12.1"]
-nequip = ["nequip>=0.17.1"]
 # Since 0.8.1, openequivariance fails to build without CUDA, HIP or SYCL.
 nequix = ["nequix[torch-sim]>=0.4.5", "openequivariance==0.8.0; sys_platform == 'darwin'"]
-fairchem = ["fairchem-core>=2.22.0"]  # 2.22+ pins torch~=2.13.0
+fairchem = ["fairchem-core>=2.27.0"]  # 2.27+ reads per-system pbc
 docs = [
     "autodoc_pydantic==2.2.0",
     "duecredit>=0.11",
@@ -186,13 +184,13 @@ filterwarnings = [
     "error",
     # third-party warnings outside torch-sim's control
     "ignore:_pytest.python.CallSpec2 has been renamed",  # anyio pytest plugin
+    "ignore:TRITON_DEFAULT_FP_FUSION is unset",  # torch on CUDA
     "ignore:Due to '_pack_':DeprecationWarning",  # warp ctypes structs on Python 3.14
     "ignore:warp.config.quiet is deprecated:DeprecationWarning",  # set by nvalchemiops
     "ignore:`torch.jit.",  # torch.jit on Python 3.14, a FutureWarning in newer torch
     "ignore:record_context_cpp is not support:UserWarning",  # torch.compile on macOS arm64
-    # raised inside torch.compile on torch 2.13+ (nequip), not by the model code
-    'ignore:`isinstance\(treespec, LeafSpec\)` is deprecated:FutureWarning',
-    "ignore:The .grad attribute of a Tensor that is not a leaf Tensor:UserWarning",
+    # multiprocessing on Python 3.12, when the garbage collector frees a lock (gh-109629)
+    "ignore:ResourceTracker called reentrantly:UserWarning",
 ]
 testpaths = ["tests", "torch_sim"]
 markers = [
@@ -214,10 +212,6 @@ conflicts = [
     ],
     [
         { extra = "mace" },
-        { extra = "nequip" },
-    ],
-    [
-        { extra = "mace" },
         { extra = "nequix" },
     ],
     [
@@ -228,7 +222,7 @@ conflicts = [
 
 [dependency-groups]
 dev = ["prek>=0.6.1"]
-typecheck = ["torch-sim-atomistic[docs,test]", "ty==1.3.0"]
+typecheck = ["torch-sim-atomistic[docs,test]", "ty==1.5.0"]
 
 [tool.coverage.run]
 branch = true
@@ -240,22 +234,26 @@ allowed-unresolved-imports = [
     "mace.**",
     "huggingface_hub.**",
     "mattersim.**",
-    "metatomic.**",
-    "metatomic_ase",
-    "metatomic_torchsim",
-    "nequip.**",
     "nequix.**",
     "sevenn.**",
-    "upet",
-    # dependencies of example scripts, declared in their PEP 723 headers
+    # dependencies of example scripts and of the GPU tests in CI
     "matbench_discovery.**",
     "matterviz",
+    "modal",
     "mp_api.**",
     "seekpath",
 ]
 
 [tool.ty.rules]
+blanket-ignore-comment = "error"
+missing-type-argument = "error"
+redundant-condition-strict = "error"
+truthiness-test-of-none-union = "error"
 unused-ignore-comment = "error"
+
+[[tool.ty.overrides]]
+include = ["tests"]
+rules = { missing-type-argument = "ignore" }  # Callable[..., Any] would say no more
 
 
 
@@ -265,7 +263,7 @@ default_install_hook_types = ["pre-commit", "commit-msg"]
 
 [[tool.prek.repos]]
 repo = "https://github.com/astral-sh/ruff-pre-commit"
-rev = "v0.17.6"
+rev = "v0.17.8"
 hooks = [
     { id = "ruff-check", args = ["--fix"] },
     { id = "ruff-format" },
@@ -300,7 +298,7 @@ hooks = [
 
 [[tool.prek.repos]]
 repo = "https://github.com/rvben/rumdl-pre-commit"
-rev = "v0.3.11"
+rev = "v0.4.4"
 hooks = [{ id = "rumdl-check", args = ["--fix"] }]
 
 # not astral-sh/ty-pre-commit: its uv check enables ty's uv integration, whose

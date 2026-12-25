@@ -2,7 +2,7 @@
 
 Each band is stored as consecutive systems ``[initial, image_1, ..., image_n, final]``
 that share one ``group_idx``, so FIRE couples all images of a band (power ``F · v``,
-velocity mixing and step size) and the autobatchers keep a band in one batch. Several
+velocity mixing and step size) and batching keeps a band in one batch. Several
 bands with different reactions, atom counts or cells can be optimized together: every
 band adapts its own FIRE parameters and leaves the batch once it has converged.
 
@@ -279,7 +279,7 @@ def interpolate_path(
     Args:
         initial (SimState): Initial endpoints, one system per band. Only the
             :class:`SimState` attributes are kept, so the output of
-            :func:`torch_sim.optimize` can be passed as is.
+            :func:`torch_sim.optimize` can be passed as is. Bands are unseeded.
         final (SimState): Final endpoints, matching ``initial`` system by system.
         n_images (int): Number of movable images per band.
         cell_deformation (bool): Whether the endpoints may have different cells, which
@@ -297,10 +297,12 @@ def interpolate_path(
             closest in the average cell of the endpoints, and ``final`` is shifted to
             remove the net translation of bands without ``FixAtoms``.
     """
-    # Drop optimizer variables, forces and optimizer groups of relaxed endpoints
+    # Drop optimizer variables, forces and optimizer groups of relaxed endpoints, and
+    # their random streams, which the images of a band would share
     initial = SimState.from_state(initial, group_idx=None)
     final = SimState.from_state(final, group_idx=None)
-
+    initial.unseed()
+    final.unseed()
     _validate_endpoints(initial, final, cell_deformation=cell_deformation)
     if isinstance(n_images, bool) or not isinstance(n_images, int) or n_images < 1:
         raise ValueError(f"n_images must be a positive integer, got {n_images!r}")
@@ -653,7 +655,7 @@ class _NEBModel(ModelInterface):
         super().__init__()
         if not model.compute_forces:
             raise ValueError("NEB needs a model that computes forces.")
-        self.model = model
+        self.model = self.probed_as = model
         self._device, self._dtype = model.device, model.dtype
         self._compute_forces, self._compute_stress = True, model.compute_stress
         self._memory_scales_with = model.memory_scales_with
@@ -811,7 +813,7 @@ def run_neb(
             not. FIRE needs its default ``ase_fire`` flavor when ``cell_deformation``
             is ``True``.
         **optimize_kwargs: Passed to :func:`torch_sim.optimize`, e.g. ``max_steps``,
-            ``autobatcher``, optimizer settings, or a ``trajectory`` schedule with one
+            ``batching``, optimizer settings, or a ``trajectory`` schedule with one
             file per image. ``steps_between_swaps`` defaults to 1, so converged bands
             stop moving right away. Cell filters and ``convergence_fn`` are not
             supported.

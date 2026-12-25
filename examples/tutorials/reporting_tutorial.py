@@ -29,6 +29,7 @@ arrays of data. This is the operation that all other functionality is built on.
 """
 
 # %%
+import ase.io
 import torch
 import torch_sim as ts
 
@@ -110,11 +111,11 @@ with ts.TorchSimTrajectory("random_state.h5", mode="r") as traj:
     # Get ase atoms from the third frame
     atoms = traj.get_atoms(2)
 
-    # get pymatgen structure from the last frame
-    structure = traj.get_structure(-1)
+    # Get a pymatgen structure from the last frame
+    structure = traj.get_state(-1).to_structures()[0]
 
-    # write ase trajectory
-    traj.write_ase_trajectory("random_state.traj")
+    # Write an ASE trajectory, with momenta from any saved velocities
+    ase.io.write("random_state.traj", [traj.get_atoms(idx) for idx in range(len(traj))])
 
 
 # %% [markdown]
@@ -132,7 +133,7 @@ from torch_sim.recording import to_file
 
 
 lj_model = LennardJonesModel(device=state.device, dtype=state.dtype)
-state.rng = 42
+state.seed(42)
 thermo = every(10, qty.temperature, qty.kinetic_energy, qty.potential_energy)
 structures = frames(every=20, velocities=True)
 plan = to_file("md.h5", structures, thermo, metadata={"temperature_K": 300})
@@ -184,7 +185,7 @@ print(volume_per_atom(final))
 """
 ## Results in memory
 
-`in_memory` takes the same schedules except `frames` and keeps the samples on the CPU instead of writing files. After the run, `results` holds one dictionary per system, in input order also with an autobatcher. Each entry has the sampled `steps` and their `values`. Running the same plan again replaces them.
+`in_memory` takes the same schedules except `frames` and keeps the samples on the CPU instead of writing files. After the run, `results` holds one dictionary per system, in input order also with batching or several replicas. Each entry has the sampled `steps` and their `values`. Running the same plan again replaces them.
 """
 
 # %%

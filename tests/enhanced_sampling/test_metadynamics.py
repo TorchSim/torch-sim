@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation
 from torch.testing import assert_close
 
 import torch_sim as ts
-from tests.conftest import DEVICE, DTYPE
+from tests.conftest import DEVICE, DTYPE, assert_same
 from tests.enhanced_sampling.conftest import OTHER_DEVICE, needs_other_device
 from tests.models.conftest import finite_difference_forces
 from torch_sim.enhanced_sampling.metadynamics import LogFermiWallModel, RMSDBiasModel
@@ -58,7 +58,7 @@ def test_wall_energy_and_forces(
     radii = state.positions.new_tensor(radius)
     wall = _wall(radius=radii, k_wall=k_wall, beta=beta, center=center)
     radii.zero_()  # validated parameters are snapshots
-    out = wall(state)
+    out = wall.forward(state)
 
     positions = state.positions.clone().requires_grad_()
     center_t = state.positions.new_tensor(center or [0.0, 0.0, 0.0]).reshape(-1, 3)
@@ -79,7 +79,7 @@ def test_wall_limits(ethanol_state: ts.SimState) -> None:
     """Probe the center, interior, saturated force and softplus switch."""
     wall = _wall(radius=10, k_wall=0.5, beta=20)
     atom = _states("H")
-    output = wall(atom)
+    output = wall.forward(atom)
     atom.store_model_extras(output)
     assert atom.system_extras["log_fermi_wall_energy"] is output["energy"]
     inside = wall(ethanol_state)
@@ -213,7 +213,7 @@ def test_rmsd_stationary_system(dtype: torch.dtype) -> None:
     assert torch.count_nonzero(forces[state.system_idx == 0]) == 0
     assert torch.count_nonzero(forces[state.system_idx == 1]) > 0
     state = state[0]
-    state.rng = 7
+    state.seed(7)
     bias.reset()
     final = ts.integrate(
         state,
@@ -298,7 +298,9 @@ def test_rmsd_restart_on_another_device() -> None:
     torch.save(bias.state_dict(), buffer)
     buffer.seek(0)
     restored = _bias(dtype=dtype)
-    restored.load_state_dict(torch.load(buffer, map_location=OTHER_DEVICE))
+    # weights_only is passed, as torch.load warns if an import has set its override
+    saved = torch.load(buffer, map_location=OTHER_DEVICE, weights_only=True)
+    restored.load_state_dict(saved)
     probe = _perturbed(base, 9).to(dtype=dtype)
     assert_close(restored(probe), bias(probe), rtol=0, atol=0)
 
@@ -370,7 +372,7 @@ def test_deposition_settings() -> None:
         "forces",
         "positions",
         "momenta",
-        "_rng",
+        "_rng_streams",
         "energy_floor",
         "rmsd_bias_n_refs",
         "trial_energy",
@@ -508,7 +510,7 @@ def test_nvt_with_wall_and_rmsd_bias(ethanol_state: ts.SimState) -> None:
     lj_model = LennardJonesModel(sigma=2.0, epsilon=0.01, cutoff=5.0, device=DEVICE)
     wall = _wall(radius=1.5, beta=10)
     bias = _bias(alpha=1.5, update_interval=2)
-    ethanol_state.rng = 0
+    ethanol_state.seed(0)
     model = SumModel(lj_model, wall, bias)
     final = _nvt(ethanol_state, model, n_steps=10)
     # Seed, then deposits at steps 2, 4, ..., 10.
@@ -534,8 +536,16 @@ def test_nvt_with_wall_and_rmsd_bias(ethanol_state: ts.SimState) -> None:
         (1 + step // 2, step % 2 == 0) for step in [*range(6), *range(5, 11)]
     ]
     assert bias.n_steps == 10
+    # The wall takes up momentum, which the molecule and its bias would conserve.
+    for forces, conserved in ((model, 0), (SumModel(lj_model, bias), 3)):
+        n_dof = 3 * final.n_atoms - conserved
+        vrescale = ts.nvt_vrescale_init(final, forces, kT=0.026)
+        assert vrescale.get_number_of_degrees_of_freedom().item() == n_dof
+        nose_hoover = ts.nvt_nose_hoover_init(final, forces, kT=0.026, dt=0.01)
+        assert nose_hoover.get_number_of_degrees_of_freedom().item() == n_dof
+        assert nose_hoover.chain.degrees_of_freedom.item() == n_dof
     for name in ("positions", "momenta", "energy", "forces"):
-        assert torch.equal(getattr(resumed, name), getattr(final, name)), name
+        assert_same(getattr(resumed, name), getattr(final, name), name)
 
 
 @pytest.mark.parametrize("history", [False, True])
@@ -549,18 +559,16 @@ def test_bias_requires_original_batch(
     )
     # Dataclass models can be unhashable. The guard must not traverse modules().
     monkeypatch.setattr(type(model), "__hash__", None)
-    batcher = ts.BinningAutoBatcher(
-        model, memory_scales_with="n_atoms", max_memory_scaler=25
-    )
+    batcher = ts.Batching(max_atoms=25)
     batch = _states("H2O", "CH3CH2OH")
     with pytest.raises(ValueError, match="autobatch"):
-        _nvt(batch, model, n_steps=0, autobatcher=batcher)
-    for state, autobatch in ((batch, False), (_states("H2O"), True)):
+        _nvt(batch, model, n_steps=0, batching=batcher)
+    for state, autobatch in ((batch, None), (_states("H2O"), ts.Batching())):
         with pytest.raises(ValueError, match="original system order"):
             ts.optimize(
                 state,
                 model,
                 optimizer=ts.Optimizer.fire,
                 max_steps=0,
-                autobatcher=autobatch,
+                batching=autobatch,
             )

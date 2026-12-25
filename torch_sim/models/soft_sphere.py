@@ -6,12 +6,11 @@ V(r) = ε/α * (1 - r/σ)^α  for r < σ,  else 0
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable  # noqa: TC003
 
 import torch
 
 from torch_sim.models.pair_potential import PairPotentialModel
-from torch_sim.neighbors import torchsim_nl
+from torch_sim.neighbors import NeighborListFn, torchsim_nl
 
 
 def soft_sphere_pair(
@@ -179,7 +178,7 @@ class SoftSphereModel(PairPotentialModel):
         compute_stress: bool = False,
         per_atom_energies: bool = False,
         per_atom_stresses: bool = False,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
         cutoff: float | None = None,
         retain_graph: bool = False,
     ) -> None:
@@ -251,7 +250,7 @@ class SoftSphereMultiModel(PairPotentialModel):
         compute_stress: bool = False,
         per_atom_energies: bool = False,
         per_atom_stresses: bool = False,
-        neighbor_list_fn: Callable = torchsim_nl,
+        neighbor_list_fn: NeighborListFn = torchsim_nl,
         cutoff: float | None = None,
         retain_graph: bool = False,
     ) -> None:

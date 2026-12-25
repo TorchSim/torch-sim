@@ -19,7 +19,7 @@ extras, so record ``state.replica_walker`` with a prop calculator at the state c
 to follow a walker through the ladder with :func:`demux_walkers`. At constant volume
 all replicas of a ladder share one cell.
 
-``BinningAutoBatcher`` keeps the systems of a group in one batch, so each ladder runs
+Batching keeps the systems of a group in one batch, so each ladder runs
 in a single batch and its replicas share every step. A whole ladder must fit in
 memory.
 
@@ -63,7 +63,15 @@ from torch_sim.integrators import INTEGRATOR_REGISTRY, Integrator
 from torch_sim.integrators.md import MDState, _check_stress, _update_from_model
 from torch_sim.integrators.npt import NPTState
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import SimState, _declared_attrs, _take, concatenate_states
+from torch_sim.state import (
+    SimState,
+    _atom_indices,
+    _copies,
+    _declared_attrs,
+    _draw,
+    _take,
+    concatenate_states,
+)
 from torch_sim.steered_md import _require_energy
 from torch_sim.typing import SystemExtras
 
@@ -106,14 +114,6 @@ def _ladder_layout(state: SimState) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.arange(state.n_systems, device=state.device) - bottom, bottom
 
 
-def _atom_partners(state: SimState, partner: torch.Tensor) -> torch.Tensor:
-    """Index of the atom each atom takes its values from when systems swap."""
-    counts = state.n_atoms_per_system
-    starts = torch.cumsum(counts, 0) - counts
-    local = torch.arange(state.n_atoms, device=state.device) - starts[state.system_idx]
-    return starts[partner[state.system_idx]] + local
-
-
 def _check_ladders(state: SimState, kT: torch.Tensor, *, constant_volume: bool) -> None:
     """Raise unless each ladder holds replicas of one system at ordered temperatures.
 
@@ -140,7 +140,7 @@ def _check_ladders(state: SimState, kT: torch.Tensor, *, constant_volume: bool) 
     counts = state.n_atoms_per_system
     if not torch.equal(counts, counts[bottom]):
         raise ValueError("All replicas of a ladder must have the same atoms")
-    reference = _atom_partners(state, bottom)
+    reference = _atom_indices(state, bottom)
     shared = {
         "atomic_numbers": (state.atomic_numbers, reference),
         "masses": (state.masses, reference),
@@ -161,10 +161,10 @@ def _check_ladders(state: SimState, kT: torch.Tensor, *, constant_volume: bool) 
 def _swap_systems(state: SimState, partner: torch.Tensor, keep: frozenset[str]) -> None:
     """Give each system the attributes and extras of ``partner``, except ``keep``.
 
-    The exchange counters always stay with their replica.
+    The exchange counters and random streams always stay with their replica.
     """
-    atom_partner = _atom_partners(state, partner)
-    keep |= frozenset(_COUNTERS)
+    atom_partner = _atom_indices(state, partner)  # partners have equally many atoms
+    keep |= {*_COUNTERS, "_rng_streams"}
     for scope, index in (("per-atom", atom_partner), ("per-system", partner)):
         for name, value in _declared_attrs(state, scope):
             if name not in keep:
@@ -216,9 +216,9 @@ def _exchange[T: MDState](
     if external_pressure is not None:
         beta_p = beta * external_pressure.expand(state.n_systems)
         log_ratio += (beta_p - beta_p.roll(-1)) * (state.volume - state.volume.roll(-1))
-    uniform = torch.rand(
-        state.n_systems, generator=state.rng, device=state.device, dtype=state.dtype
-    )
+    # Only the lower slot of each proposed pair draws from its stream. A neighboring
+    # ladder on a different schedule must not advance this ladder's streams.
+    uniform = _draw(state, (state.n_systems,), uniform=True, advance=lower)
     accepted = lower & (torch.log(uniform) < log_ratio)
     systems = torch.arange(state.n_systems, device=state.device)
     partner = torch.where(
@@ -245,9 +245,10 @@ def parallel_tempering(
     between pairs at even and odd ladder positions. The state's extras record the
     walker in each replica (``state.replica_walker``), the steps since
     initialization (``state.replica_step``) and the attempted and accepted swaps of
-    each replica with the next (:func:`exchange_acceptance`). Random numbers come
-    from ``state.rng``. A pair is proposed every second attempt, so in a ladder of
-    two replicas every ``2 * exchange_interval`` steps.
+    each replica with the next (:func:`exchange_acceptance`). Each proposal draws
+    from the lower replica's stream if the state is seeded, otherwise from torch's
+    global generator. A pair is proposed every second attempt, so in a ladder
+    of two replicas every ``2 * exchange_interval`` steps.
 
     Build ladders with :func:`replica_ladder`. Under constant pressure a ladder may
     also hold one temperature at several pressures: repeat the temperature and pass
@@ -285,38 +286,52 @@ def parallel_tempering(
             f"exchange_interval must be a positive integer, got {exchange_interval}"
         )
     base_init, base_step = INTEGRATOR_REGISTRY[integrator]
-    replica_fields = _REPLICA_FIELDS[integrator]
-    state_cls = typing.get_type_hints(base_init)["return"]
-
-    @functools.wraps(base_init)
-    def init(*, state: SimState, model: ModelInterface, **kwargs: Any) -> SimState:
-        return _init(base_init, state_cls, state, model, **kwargs)
-
-    @functools.wraps(base_step)
-    def step(*, state: MDState, model: ModelInterface, **kwargs: Any) -> MDState:
-        state = base_step(state=state, model=model, **kwargs)
-        steps = state.system_extras[STEP] + 1
-        state.system_extras[STEP] = steps
-        due = steps % exchange_interval == 0
-        if not bool(due.any()):
-            return state
-        position, _ = _ladder_layout(state)
-        parity = (steps // exchange_interval - 1) % 2
-        has_next = torch.cat(
-            [state.group_idx[1:] == state.group_idx[:-1], torch.zeros_like(due[:1])]
-        )
-        pressure = kwargs.get("external_pressure")
-        if pressure is not None:
-            pressure = torch.as_tensor(pressure, device=state.device, dtype=state.dtype)
-        return _exchange(
-            state,
-            _replica_temperatures(kwargs["kT"], state),
-            due & has_next & (position % 2 == parity),
-            pressure,
-            replica_fields,
-        )
-
+    # partials of module-level functions pickle, to run in a model's process
+    init = functools.partial(_tempering_init, integrator)
+    step = functools.partial(_tempering_step, integrator, exchange_interval)
+    # runners read the signature of what these wrap
+    vars(init)["__wrapped__"], vars(step)["__wrapped__"] = base_init, base_step
     return init, step
+
+
+def _tempering_init(
+    integrator: Integrator, *, state: SimState, model: ModelInterface, **kwargs: Any
+) -> SimState:
+    base_init, _ = INTEGRATOR_REGISTRY[integrator]
+    state_cls = typing.get_type_hints(base_init)["return"]
+    return _init(base_init, state_cls, state, model, **kwargs)
+
+
+def _tempering_step(
+    integrator: Integrator,
+    exchange_interval: int,
+    *,
+    state: MDState,
+    model: ModelInterface,
+    **kwargs: Any,
+) -> MDState:
+    _, base_step = INTEGRATOR_REGISTRY[integrator]
+    state = base_step(state=state, model=model, **kwargs)
+    steps = state.system_extras[STEP] + 1
+    state.system_extras[STEP] = steps
+    due = steps % exchange_interval == 0
+    if not bool(due.any()):
+        return state
+    position, _ = _ladder_layout(state)
+    parity = (steps // exchange_interval - 1) % 2
+    has_next = torch.cat(
+        [state.group_idx[1:] == state.group_idx[:-1], torch.zeros_like(due[:1])]
+    )
+    pressure = kwargs.get("external_pressure")
+    if pressure is not None:
+        pressure = torch.as_tensor(pressure, device=state.device, dtype=state.dtype)
+    return _exchange(
+        state,
+        _replica_temperatures(kwargs["kT"], state),
+        due & has_next & (position % 2 == parity),
+        pressure,
+        _REPLICA_FIELDS[integrator],
+    )
 
 
 def _init(
@@ -377,8 +392,7 @@ def replica_ladder(
     state = SimState.from_state(state)
     for key in (WALKER, *_COUNTERS):
         state.system_extras.pop(key, None)
-    replicas = [system for system in state.split() for _ in temps]
-    ladder = concatenate_states(replicas)
+    ladder = concatenate_states([_copies(system, len(temps)) for system in state.split()])
     ladder.group_idx = torch.arange(
         state.n_systems, device=state.device
     ).repeat_interleave(len(temps))

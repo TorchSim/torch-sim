@@ -60,7 +60,9 @@ def _vesin_nl(
     boxes = cell.detach().cpu().to(torch.float64)
     periodic = pbc.detach().cpu().to(torch.bool)
     for sys_idx, n_atoms_in_system in enumerate(n_atoms_per_system):
-        if n_atoms_in_system == 0:
+        # vesin rejects positions that aren't finite, whose atoms have no neighbors
+        if n_atoms_in_system == 0 or not points[sys_idx].isfinite().all():
+            offset += n_atoms_in_system
             continue
         # vesin<0.6 returns numpy arrays, later tensors
         i, j, S = neighbor_list.compute(

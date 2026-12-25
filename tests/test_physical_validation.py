@@ -22,9 +22,7 @@ Tested integrators:
         - nvt_vrescale
 
     NPT:
-        - npt_langevin_anisotropic (independent per-dimension strain,
-          like LAMMPS couple=none)
-        - npt_langevin_isotropic (isotropic logarithmic strain)
+        - npt_langevin with cell_dof isotropic, anisotropic and triclinic
         - npt_nose_hoover with cell_dof isotropic and triclinic
         - npt_crescale_isotropic
         - npt_crescale_triclinic
@@ -99,6 +97,7 @@ NVT_INTEGRATORS = ["nvt_langevin", "nvt_nose_hoover", "nvt_vrescale"]
 NPT_INTEGRATORS = [
     "npt_langevin_anisotropic",
     "npt_langevin_isotropic",
+    "npt_langevin_triclinic",
     "npt_nose_hoover_isotropic",
     "npt_nose_hoover_triclinic",
     "npt_crescale_isotropic",
@@ -109,7 +108,7 @@ NPT_INTEGRATORS = [
 DATA_DIR = Path(__file__).parent / "physical_validation_data"
 PLOTS_DIR = DATA_DIR / "plots"
 
-RunData = dict[str, NDArray[np.floating] | float | int | str]
+RunData = dict[str, Any]
 
 torch.set_num_threads(4)
 
@@ -139,8 +138,7 @@ def _save_run_data(data: RunData, label: str) -> Path:
     """Save run data to a .npz file and return the path."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     path = DATA_DIR / f"{label}.npz"
-    # ty matches **data against savez(allow_pickle=), which no RunData key is named
-    np.savez(path, **data)  # ty: ignore[invalid-argument-type]
+    np.savez(path, **data)
     return path
 
 
@@ -242,32 +240,13 @@ def _npt_integrator(
         "kT": kT,
         "external_pressure": external_pressure,
     }
-    langevin_kwargs = {
-        "alpha": 1 / (5 * dt),
-        "cell_alpha": 1 / (30 * dt),
-        "b_tau": 300 * dt,
-    }
-    if integrator_name == "npt_langevin_anisotropic":
+    if integrator_name.startswith("npt_langevin"):
+        langevin_dof: Any = integrator_name.removeprefix("npt_langevin_")
         return (
             partial(
-                ts.npt_langevin_anisotropic_init,
-                model=model,
-                kT=kT,
-                dt=dt,
-                **langevin_kwargs,
+                ts.npt_langevin_init, model=model, kT=kT, dt=dt, cell_dof=langevin_dof
             ),
-            partial(ts.npt_langevin_anisotropic_step, **step_kwargs),
-        )
-    if integrator_name == "npt_langevin_isotropic":
-        return (
-            partial(
-                ts.npt_langevin_isotropic_init,
-                model=model,
-                kT=kT,
-                dt=dt,
-                **langevin_kwargs,
-            ),
-            partial(ts.npt_langevin_isotropic_step, **step_kwargs),
+            partial(ts.npt_langevin_step, **step_kwargs),
         )
     if integrator_name.startswith("npt_nose_hoover"):
         cell_dof: Any = integrator_name.removeprefix("npt_nose_hoover_")
@@ -347,7 +326,7 @@ def _run_nvt(
     dt = _to_dt(timestep_ps)
     init_fn, step_fn = _nvt_integrator(integrator_name, model, _to_kt(temperature), dt)
     sim_state = sim_state.clone()
-    sim_state.rng = seed
+    sim_state.seed(seed)
     samples = _sample(
         init_fn(state=sim_state), step_fn, n_steps, n_equilibration, log_every
     )
@@ -384,7 +363,7 @@ def _run_npt(
         integrator_name, model, _to_kt(temperature), dt, ext_p
     )
     sim_state = sim_state.clone()
-    sim_state.rng = seed
+    sim_state.seed(seed)
     samples = _sample(
         init_fn(state=sim_state), step_fn, n_steps, n_equilibration, log_every
     )
@@ -492,14 +471,13 @@ def _check_ensemble(
     label: str = "Ensemble",
 ) -> None:
     """Check the Boltzmann weight ratio of two state points within threshold sigma."""
-    kwargs = {"filename": plot_path} if plot_path else {}
     quantiles = physical_validation.ensemble.check(
         data_low,
         data_high,
         total_energy=True,
         data_is_uncorrelated=True,
         verbosity=0,
-        **kwargs,
+        filename=plot_path,
     )
     _check_sigmas(
         integrator_name,
@@ -532,15 +510,12 @@ def test_ke_distribution(integrator_name: str, request: pytest.FixtureRequest) -
 
     ensemble = "npt" if integrator_name in NPT_INTEGRATORS else "nvt"
     if ensemble == "npt":  # KE check uses the NVT builder at the mean volume
-        volumes = run_data["volumes"]
-        assert isinstance(volumes, np.ndarray)
-        run_data = {**run_data, "volume": float(np.mean(volumes))}
+        run_data = run_data | {"volume": float(np.mean(run_data["volumes"]))}
     data = _build_simulation_data(run_data, temperature)
     plot_path = _get_plot_path(request, f"{integrator_name}_{ensemble}_ke")
 
-    kwargs = {"filename": plot_path} if plot_path else {}
-    d_mean, d_width = physical_validation.kinetic_energy.distribution(
-        data, strict=False, verbosity=0, **kwargs
+    d_mean, d_width = physical_validation.kinetic_energy.distribution(  # ty: ignore[not-iterable] (a pair unless strict)
+        data, strict=False, verbosity=0, filename=plot_path
     )
     _check_sigmas(
         integrator_name,

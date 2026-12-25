@@ -22,6 +22,7 @@ from torch_sim.neighbors.alchemiops import (
     alchemiops_nl_n2,
 )
 from torch_sim.neighbors.torch_nl import strict_nl, torch_nl_linked_cell, torch_nl_n2
+from torch_sim.neighbors.utils import NeighborListFn
 from torch_sim.neighbors.vesin import (
     VESIN_AVAILABLE,
     VESIN_TORCHSCRIPT_AVAILABLE,

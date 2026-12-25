@@ -12,15 +12,16 @@ from __future__ import annotations
 
 import copy
 import logging
-import math
 import warnings
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from itertools import starmap
 from typing import TYPE_CHECKING, Self, override
 
 import torch
 
 from torch_sim.math import _sum_per_system
+from torch_sim.symmetrize import SymmetryAverage
 
 
 logger = logging.getLogger(__name__)
@@ -506,10 +507,12 @@ class FixAtoms(AtomConstraint):
         return f"FixAtoms(indices={indices_str})"
 
 
-def _movable_atoms(state: SimState) -> torch.Tensor:
+def _movable_atoms(
+    state: SimState, constraints: Sequence[Constraint] | None = None
+) -> torch.Tensor:
     """Mask of the atoms that FixAtoms does not hold, shape (n_atoms,)."""
     movable = torch.ones(state.n_atoms, dtype=torch.bool, device=state.device)
-    for constraint in state.constraints:
+    for constraint in state.constraints if constraints is None else constraints:
         if isinstance(constraint, FixAtoms):
             movable[constraint.atom_idx] = False
     return movable
@@ -627,6 +630,9 @@ def _dof_per_system(
     if constraints is not None:
         for constraint in constraints:
             dof_per_system -= constraint.get_removed_dof(state)
+        for constraint in constraints:
+            if isinstance(constraint, FixSymmetry):  # what others remove as well
+                dof_per_system += constraint.shared_dof(state, constraints)
     return dof_per_system
 
 
@@ -654,46 +660,53 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
     This function checks for:
     1. Overlapping atom indices across multiple constraints
     2. Constraint indices that are out of bounds
+    3. Several ``FixCom`` or ``FixSymmetry`` on a system, which don't add up
+    4. ``FixSymmetry`` operations for another number of atoms, or that map fixed atoms
+       to mobile ones
 
     Args:
         constraints: List of constraints to validate
         state: SimState to check against
 
     Raises:
-        ValueError: If constraint indices are out of bounds
+        ValueError: If constraint indices are out of bounds or constraints conflict
 
     Warns:
         UserWarning: If constraints may lead to unexpected behavior
     """
-    if not constraints:
-        return
-
-    indexed_constraints = []
-
+    atom_idx: list[torch.Tensor] = []
+    system_idx: dict[str, list[torch.Tensor]] = defaultdict(list)
     for constraint in constraints:
+        name = type(constraint).__name__
         if isinstance(constraint, AtomConstraint):
-            indexed_constraints.append(constraint)
-
-            # Validate that atom indices exist in state if provided
-            check_no_index_out_of_bounds(
-                constraint.atom_idx, state.n_atoms, type(constraint).__name__
-            )
+            check_no_index_out_of_bounds(constraint.atom_idx, state.n_atoms, name)
+            atom_idx.append(constraint.atom_idx)
         elif isinstance(constraint, SystemConstraint):
-            check_no_index_out_of_bounds(
-                constraint.system_idx, state.n_systems, type(constraint).__name__
-            )
+            check_no_index_out_of_bounds(constraint.system_idx, state.n_systems, name)
+            if isinstance(constraint, FixCom | FixSymmetry):
+                system_idx[name].append(constraint.system_idx)
 
-    # Check for overlapping atom indices
-    if len(indexed_constraints) > 1:
-        all_indices = torch.cat([c.atom_idx for c in indexed_constraints])
-        unique_indices = torch.unique(all_indices)
-        if len(unique_indices) < len(all_indices):
-            msg = (
-                "Multiple constraints are acting on the same atoms. "
-                "This may lead to unexpected behavior."
-            )
-            warnings.warn(msg, UserWarning, stacklevel=3)
-            logger.warning(msg)
+    # these checks index atoms by all constraints, so all indices must be valid
+    for symmetry in [con for con in constraints if isinstance(con, FixSymmetry)]:
+        symmetry.check_n_atoms(state)
+        if symmetry.do_adjust_positions:  # else atoms may lose their symmetry
+            symmetry.check_fixed_atoms(state, constraints)
+
+    for name, indices in system_idx.items():
+        if _any_repeats(indices):
+            raise ValueError(f"Several {name} constraints act on the same system")
+    if _any_repeats(atom_idx):
+        msg = (
+            "Multiple constraints are acting on the same atoms. "
+            "This may lead to unexpected behavior."
+        )
+        warnings.warn(msg, UserWarning, stacklevel=3)
+        logger.warning(msg)
+
+
+def _any_repeats(indices: list[torch.Tensor]) -> bool:
+    """Whether several constraints, whose own indices are unique, share an index."""
+    return len(indices) > 1 and len(torch.cat(indices).unique()) < sum(map(len, indices))
 
 
 class FixSymmetry(SystemConstraint):
@@ -705,12 +718,16 @@ class FixSymmetry(SystemConstraint):
 
     Forces and stress are always symmetrized. Position and cell symmetrization
     can be toggled via ``adjust_positions`` and ``adjust_cell``.
+
+    In molecular dynamics, only the displacements that keep the symmetry are degrees of
+    freedom. Many crystals have none, as all their atoms sit where symmetry holds them.
     """
 
     rotations: list[torch.Tensor]
     symm_maps: list[torch.Tensor]
     do_adjust_positions: bool
     do_adjust_cell: bool
+    _made_average: SymmetryAverage | None
 
     def __init__(
         self,
@@ -749,6 +766,29 @@ class FixSymmetry(SystemConstraint):
         self.symm_maps = symm_maps
         self.do_adjust_positions = adjust_positions
         self.do_adjust_cell = adjust_cell
+
+    def __setattr__(self, name: str, value: object) -> None:
+        """Drop the average made from operations that are replaced."""
+        super().__setattr__(name, value)
+        if name in {"rotations", "symm_maps"}:
+            self._made_average = None
+
+    def _average(self, dtype: torch.dtype) -> SymmetryAverage:
+        """The average over the operations of all constrained systems at once.
+
+        Made on first use and kept, also by copies, slices and merged constraints.
+        """
+        if self._made_average is None:
+            operations = zip(self.rotations, self.symm_maps, strict=True)
+            self._made_average = SymmetryAverage.join(
+                list(starmap(SymmetryAverage.from_operations, operations))
+            )
+        return self._made_average.to(dtype=dtype)
+
+    def _atom_idx(self, state: SimState, average: SymmetryAverage) -> torch.Tensor:
+        """The constrained atoms, in the order of the average."""
+        first_atoms = _cumsum_with_zero(state.n_atoms_per_system)[self.system_idx]
+        return first_atoms[average.system] + average.local_idx
 
     @classmethod
     def from_state(
@@ -813,6 +853,33 @@ class FixSymmetry(SystemConstraint):
             adjust_cell=adjust_cell,
         )
 
+    def check_n_atoms(self, state: SimState) -> None:
+        """Raise a ValueError if the operations are for another number of atoms."""
+        n_atoms = state.n_atoms_per_system[self.system_idx].tolist()
+        n_mapped = [symm_map.shape[1] for symm_map in self.symm_maps]
+        if n_atoms != n_mapped:
+            raise ValueError(
+                f"FixSymmetry maps {n_mapped} atoms of systems with {n_atoms} atoms"
+            )
+
+    def check_fixed_atoms(self, state: SimState, constraints: list[Constraint]) -> None:
+        """Raise a ValueError if a symmetry operation maps fixed atoms to mobile ones."""
+        if not any(isinstance(constraint, FixAtoms) for constraint in constraints):
+            return
+        average = self._average(state.dtype)
+        is_fixed = ~_movable_atoms(state, constraints)[self._atom_idx(state, average)]
+        orbit = average.orbit
+        n_fixed = torch.zeros_like(orbit).index_add_(0, orbit, is_fixed.long())
+        n_atoms = torch.zeros_like(orbit).index_add_(0, orbit, torch.ones_like(orbit))
+        partly_fixed = (n_fixed > 0) & (n_fixed < n_atoms)
+        if partly_fixed.any():
+            systems = self.system_idx[average.system[partly_fixed]].unique().tolist()
+            raise ValueError(
+                f"FixSymmetry can't keep the symmetry of systems {systems}, as FixAtoms "
+                "fixes atoms that are equivalent to mobile ones. Fix all equivalent "
+                "atoms or none."
+            )
+
     def adjust_forces(self, state: SimState, forces: torch.Tensor) -> None:
         """Symmetrize forces according to crystal symmetry."""
         self._symmetrize_rank1(state, forces)
@@ -830,12 +897,9 @@ class FixSymmetry(SystemConstraint):
 
         Always runs (like adjust_forces), independent of do_adjust_cell.
         """
-        from torch_sim.symmetrize import symmetrize_rank2
-
-        dtype = stress.dtype
-        for ci, si in enumerate(self.system_idx):
-            rots = self.rotations[ci].to(dtype=dtype)
-            stress[si] = symmetrize_rank2(state.row_vector_cell[si], stress[si], rots)
+        stress[self.system_idx] = self._average(stress.dtype).of_tensors(
+            stress[self.system_idx], state.row_vector_cell[self.system_idx]
+        )
 
     def adjust_cell(
         self, state: SimState, cell: torch.Tensor, max_delta_component: float = 0.25
@@ -860,60 +924,87 @@ class FixSymmetry(SystemConstraint):
         if not self.do_adjust_cell:
             return
 
-        from torch_sim.symmetrize import symmetrize_rank2
-
         identity = torch.eye(3, device=state.device, dtype=state.dtype)
-        for ci, si in enumerate(self.system_idx):
-            cur_cell = state.row_vector_cell[si]
-            new_row = cell[si].mT  # column → row convention
-
-            # Per-step deformation: clamp large steps to avoid ill-conditioned
-            # symmetrization while still making progress.
-            deform_delta = torch.linalg.solve(cur_cell, new_row) - identity
-            max_delta = torch.abs(deform_delta).max().item()
-            if not math.isfinite(max_delta):
-                raise RuntimeError(
-                    f"FixSymmetry: deformation gradient is {max_delta}, "
-                    f"cell may be singular or ill-conditioned."
-                )
-            if max_delta > max_delta_component:
-                deform_delta = deform_delta * (max_delta_component / max_delta)
-
-            # Symmetrize the per-step deformation
-            rots = self.rotations[ci].to(dtype=state.dtype)
-            sym_delta = symmetrize_rank2(cur_cell, deform_delta, rots)
-            proposed_cell = cur_cell @ (sym_delta + identity)
-
-            cell[si] = proposed_cell.mT  # back to column convention
+        lattices = state.row_vector_cell[self.system_idx]
+        # Per-step deformation: clamp large steps to avoid ill-conditioned
+        # symmetrization while still making progress.
+        deform_delta = torch.linalg.solve(lattices, cell[self.system_idx].mT) - identity
+        max_delta = deform_delta.abs().amax(dim=(1, 2))
+        if not (is_finite := max_delta.isfinite()).all():
+            raise RuntimeError(
+                "FixSymmetry: the deformation gradient isn't finite in systems "
+                f"{self.system_idx[~is_finite].tolist()}, "
+                "cell may be singular or ill-conditioned."
+            )
+        shrink = (max_delta_component / max_delta).clamp(max=1)
+        sym_delta = self._average(state.dtype).of_tensors(
+            deform_delta * shrink[:, None, None], lattices
+        )
+        cell[self.system_idx] = (lattices @ (sym_delta + identity)).mT
 
     def _symmetrize_rank1(self, state: SimState, vectors: torch.Tensor) -> None:
-        """Symmetrize a rank-1 tensor in-place for each constrained system."""
-        from torch_sim.symmetrize import symmetrize_rank1
+        """Symmetrize one vector per atom in-place in each constrained system."""
+        average = self._average(vectors.dtype)
+        atom_idx = self._atom_idx(state, average)
+        lattices = state.row_vector_cell[self.system_idx]
+        to_frac = torch.linalg.inv(lattices)[average.system]
+        frac = torch.einsum("ni,nij->nj", vectors[atom_idx], to_frac)
+        vectors[atom_idx] = torch.einsum(
+            "ni,nij->nj", average.of_vectors(frac), lattices[average.system]
+        )
 
-        cumsum = _cumsum_with_zero(state.n_atoms_per_system)
-        dtype = vectors.dtype
-        for ci, si in enumerate(self.system_idx):
-            start, end = cumsum[si].item(), cumsum[si + 1].item()
-            vectors[start:end] = symmetrize_rank1(
-                state.row_vector_cell[si],
-                vectors[start:end],
-                self.rotations[ci].to(dtype=dtype),
-                self.symm_maps[ci],
-            )
+    def _count_dof(self, state: SimState, dof: torch.Tensor) -> torch.Tensor:
+        """Sum over the constrained atoms' ``dof`` by system, 0 for other systems."""
+        average = self._average(state.dtype)
+        counts = torch.zeros(state.n_systems, dtype=torch.long, device=state.device)
+        return counts.index_add_(0, self.system_idx[average.system], dof)
 
     def get_removed_dof(self, state: SimState) -> torch.Tensor:
-        """Returns zero - constrains direction, not DOF count."""
-        return torch.zeros(state.n_systems, dtype=torch.long, device=state.device)
+        """All but the displacements that keep the symmetry.
+
+        Their number is the trace of the average over all operations: the mean of
+        trace(rotation) times the number of atoms that the operation leaves in place.
+        """
+        return self._count_dof(state, 3 - self._average(state.dtype).orbit_dof)
+
+    def shared_dof(
+        self, state: SimState, constraints: Sequence[Constraint]
+    ) -> torch.Tensor:
+        """Degrees of freedom per system that ``constraints`` remove as well.
+
+        Raises:
+            ValueError: If atoms are fixed that are equivalent to mobile ones, as the
+                two constraints then undo each other's work in every step
+        """
+        constraints = list(constraints)
+        self.check_fixed_atoms(state, constraints)
+        average = self._average(state.dtype)
+        is_fixed = ~_movable_atoms(state, constraints)[self._atom_idx(state, average)]
+        shared = self._count_dof(state, (3 - average.orbit_dof) * is_fixed)
+        for constraint in constraints:
+            if isinstance(constraint, FixCom):
+                shared += (3 - self.com_dof(state)) * (
+                    constraint.get_removed_dof(state) > 0
+                )
+        return shared
+
+    def com_dof(self, state: SimState) -> torch.Tensor:
+        """Directions per system in which its center of mass may move, 3 if any."""
+        com_dof = torch.full((state.n_systems,), 3, device=state.device)
+        com_dof[self.system_idx] = self._average(state.dtype).com_dof
+        return com_dof
 
     def _replace(
         self,
         rotations: list[torch.Tensor],
         symm_maps: list[torch.Tensor],
+        average: SymmetryAverage | None,
         system_idx: torch.Tensor,
     ) -> Self:
         """New constraint with these operations and the same adjust settings."""
         new = self._with_idx(system_idx)
         new.rotations, new.symm_maps = rotations, symm_maps
+        new._made_average = average  # noqa: SLF001
         return new
 
     def to(
@@ -925,6 +1016,10 @@ class FixSymmetry(SystemConstraint):
         moved = super().to(device)
         moved.rotations = [r.to(device=device, dtype=dtype) for r in self.rotations]
         moved.symm_maps = [s.to(device=device) for s in self.symm_maps]
+        average = self._made_average
+        if average is not None:  # made anew in another dtype, as casts lose digits
+            same_dtype = dtype in {None, average.weights.dtype}
+            moved._made_average = average.to(device) if same_dtype else None  # noqa: SLF001
         return moved
 
     @classmethod
@@ -940,9 +1035,16 @@ class FixSymmetry(SystemConstraint):
                 "Cannot merge FixSymmetry constraints with different "
                 "adjust_positions/adjust_cell settings"
             )
+        average = None
+        if any(c._made_average is not None for c in fix_sym_constraints):  # noqa: SLF001
+            dtype = fix_sym_constraints[0].rotations[0].dtype
+            average = SymmetryAverage.join(
+                [c._average(dtype) for c in fix_sym_constraints]  # noqa: SLF001
+            )
         return fix_sym_constraints[0]._replace(
             [r for c in fix_sym_constraints for r in c.rotations],
             [s for c in fix_sym_constraints for s in c.symm_maps],
+            average,
             torch.cat([c.system_idx for c in fix_sym_constraints]),
         )
 
@@ -958,9 +1060,11 @@ class FixSymmetry(SystemConstraint):
         if not mask.any():
             return None
         local_idx = mask.nonzero(as_tuple=False).flatten().tolist()
+        average = self._made_average and self._made_average.select(mask)
         return self._replace(
             [self.rotations[idx] for idx in local_idx],
             [self.symm_maps[idx] for idx in local_idx],
+            average,
             _mask_constraint_indices(self.system_idx[mask], system_mask),
         )
 
@@ -968,11 +1072,18 @@ class FixSymmetry(SystemConstraint):
     def split(self, n_atoms_per_system: torch.Tensor) -> list[Self | None]:
         """Split into one constraint per system, None where it doesn't act."""
         split: list[Self | None] = [None] * len(n_atoms_per_system)
-        for sys_idx, rotations, symm_map in zip(
-            self.system_idx.tolist(), self.rotations, self.symm_maps, strict=True
+        averages: list[SymmetryAverage | None] = [None] * len(self.rotations)
+        if self._made_average is not None:
+            averages = list(self._made_average.split())
+        for sys_idx, rotations, symm_map, average in zip(
+            self.system_idx.tolist(),
+            self.rotations,
+            self.symm_maps,
+            averages,
+            strict=True,
         ):
             split[sys_idx] = self._replace(
-                [rotations], [symm_map], self.system_idx.new_zeros(1)
+                [rotations], [symm_map], average, self.system_idx.new_zeros(1)
             )
         return split
 

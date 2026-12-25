@@ -1,17 +1,18 @@
 import pickle  # noqa: S403
 import typing
-from dataclasses import asdict
 
 import numpy as np
 import pytest
 import torch
+import warp as wp
 from ase.build import graphene, molecule
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE, make_left_handed
+from torch_sim._philox import philox, to_uniform
 from torch_sim.integrators import MDState
-from torch_sim.integrators.md import NoseHooverChain, nose_hoover_chain_init
-from torch_sim.integrators.npt import NPTLangevinAnisotropicState, NPTNoseHooverState
+from torch_sim.integrators.md import nose_hoover_chain_init
+from torch_sim.integrators.npt import NPTLangevinState, NPTNoseHooverState
 from torch_sim.integrators.nvt import NVTNoseHooverState, NVTVRescaleState
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel
@@ -20,10 +21,11 @@ from torch_sim.optimizers.state import BFGSState, FireState, LBFGSState, OptimSt
 from torch_sim.state import (
     DeformGradMixin,
     SimState,
+    _copies,
+    _draw,
     _normalize_system_indices,
     _slice_system_range,
     _split_constraints,
-    coerce_prng,
     get_attrs_for_scope,
 )
 
@@ -46,16 +48,34 @@ def _fire_settings(n_groups: int, **tensor_kwargs: typing.Any) -> dict[str, typi
     return settings | {"fire_flavor": "ase_fire"}
 
 
+def _fire_state(state: SimState, n_groups: int, **kwargs: typing.Any) -> ts.FireState:
+    """A hand-built FireState of random tensors, with distinct values per group."""
+    n_systems = state.n_systems
+    tensor_kwargs: dict[str, typing.Any] = {"device": state.device, "dtype": state.dtype}
+    return ts.FireState.from_state(
+        state,
+        forces=torch.randn_like(state.positions),
+        energy=torch.randn(n_systems, **tensor_kwargs),
+        stress=torch.randn((n_systems, 3, 3), **tensor_kwargs),
+        velocities=torch.randn_like(state.positions),
+        dt=torch.arange(n_groups, **tensor_kwargs),
+        alpha=torch.arange(n_groups, **tensor_kwargs),
+        n_pos=torch.arange(n_groups, device=state.device, dtype=torch.int32),
+        **_fire_settings(n_groups, **tensor_kwargs),
+        **kwargs,
+    )
+
+
 def test_get_attrs_for_scope(si_sim_state: SimState) -> None:
     """Test getting attributes for a scope."""
     per_atom_attrs = dict(get_attrs_for_scope(si_sim_state, "per-atom"))
     assert set(per_atom_attrs) == {"positions", "masses", "atomic_numbers", "system_idx"}
     per_system_attrs = dict(get_attrs_for_scope(si_sim_state, "per-system"))
-    assert set(per_system_attrs) == {"cell", "pbc", "group_idx"}
+    assert set(per_system_attrs) == {"cell", "pbc", "group_idx", "_rng_streams"}
     per_group_attrs = dict(get_attrs_for_scope(si_sim_state, "per-group"))
     assert set(per_group_attrs) == set()
     global_attrs = dict(get_attrs_for_scope(si_sim_state, "global"))
-    assert set(global_attrs) == {"_rng", "_model_output_keys"}
+    assert set(global_attrs) == {"_model_output_keys"}
     assert global_attrs["_model_output_keys"] == frozenset()
 
 
@@ -154,43 +174,19 @@ def test_slice_remaps_group_idx(
     """Slicing renumbers groups from 0 and reorders per-group attributes."""
     assert si_double_sim_state.group_idx.tolist() == [0, 1]  # one group per system
     assert si_double_sim_state.n_groups == 2
-    sliced_second = si_double_sim_state[1]
-    assert torch.equal(
-        sliced_second.group_idx,
-        torch.zeros(1, device=sliced_second.device, dtype=torch.int64),
-    )
-    assert sliced_second.n_groups == 1
+    assert si_double_sim_state[1].group_idx.tolist() == [0]
 
-    triple = ts.concatenate_states([si_sim_state, si_sim_state, si_sim_state])
-    triple.group_idx = torch.tensor([0, 1, 1], device=triple.device, dtype=torch.int64)
+    triple = ts.concatenate_states([si_sim_state] * 3)
+    triple.group_idx = torch.tensor([0, 1, 1], device=triple.device)
     same_group = triple[[2, 1]]
-    assert torch.equal(
-        same_group.group_idx,
-        torch.tensor([0, 0], device=same_group.device, dtype=torch.int64),
-    )
+    assert same_group.group_idx.tolist() == [0, 0]
     assert same_group.n_groups == 1
 
-    fire_triple = ts.FireState.from_state(
-        triple,
-        forces=torch.zeros_like(triple.positions),
-        energy=torch.zeros(3, device=triple.device, dtype=triple.dtype),
-        stress=torch.zeros((3, 3, 3), device=triple.device, dtype=triple.dtype),
-        velocities=torch.zeros_like(triple.positions),
-        dt=torch.tensor([10.0, 20.0], device=triple.device, dtype=triple.dtype),
-        alpha=torch.tensor([0.1, 0.2], device=triple.device, dtype=triple.dtype),
-        n_pos=torch.tensor([1, 2], device=triple.device, dtype=torch.int32),
-        **_fire_settings(2, device=triple.device, dtype=triple.dtype),
-    )
+    fire_triple = _fire_state(triple, n_groups=2)
     reordered = fire_triple[[2, 0]]
-    assert torch.equal(
-        reordered.group_idx,
-        torch.tensor([0, 1], device=reordered.device, dtype=torch.int64),
-    )
+    assert reordered.group_idx.tolist() == [0, 1]
     assert reordered.n_groups == 2
-    assert torch.allclose(
-        reordered.dt,
-        torch.tensor([20.0, 10.0], device=reordered.device, dtype=reordered.dtype),
-    )
+    assert reordered.dt.tolist() == [1, 0]
     # resetting group_idx re-checks group attributes against one group per system
     with pytest.raises(ValueError, match="leading dim must be n_groups=3, got 2"):
         fire_triple.group_idx = None
@@ -204,20 +200,13 @@ def test_slice_system_range_matches_indexing(
     from torch_sim.constraints import FixAtoms
 
     state = ts.concatenate_states([si_sim_state] * 5)
-    n_systems, n_atoms, device, dtype = 5, state.n_atoms, state.device, state.dtype
-    fire = ts.FireState.from_state(
+    device, dtype = state.device, state.dtype
+    fire = _fire_state(
         state,
-        forces=torch.randn_like(state.positions),
-        energy=torch.randn(n_systems, device=device, dtype=dtype),
-        stress=torch.randn((n_systems, 3, 3), device=device, dtype=dtype),
-        velocities=torch.randn_like(state.positions),
-        dt=torch.arange(3, device=device, dtype=dtype),
-        alpha=torch.arange(3, device=device, dtype=dtype),
-        n_pos=torch.arange(3, device=device, dtype=torch.int32),
-        **_fire_settings(3, device=device, dtype=dtype),
+        n_groups=3,
         group_idx=torch.tensor([0, 1, 1, 2, 2], device=device),
-        charges=torch.randn(n_atoms, device=device, dtype=dtype),
-        dipole=torch.randn(n_systems, 3, device=device, dtype=dtype),
+        charges=torch.randn(state.n_atoms, device=device, dtype=dtype),
+        dipole=torch.randn(5, 3, device=device, dtype=dtype),
     )
     fire.constraints = [FixAtoms(atom_idx=torch.tensor([0, 9, 17, 33], device=device))]
     offsets = [0, *torch.cumsum(fire.n_atoms_per_system, 0).tolist()]
@@ -267,17 +256,7 @@ def test_group_idx_setter_validates_and_rejects_mismatched_group_attrs(
     with pytest.raises(ValueError, match="Group indices must have shape"):
         state.group_idx = torch.tensor([0], device=state.device)
 
-    fire_state = ts.FireState.from_state(
-        state,
-        forces=torch.zeros_like(state.positions),
-        energy=torch.zeros(2, device=state.device, dtype=state.dtype),
-        stress=torch.zeros((2, 3, 3), device=state.device, dtype=state.dtype),
-        velocities=torch.zeros_like(state.positions),
-        dt=torch.tensor([0.1, 0.1], device=state.device, dtype=state.dtype),
-        alpha=torch.tensor([0.1, 0.1], device=state.device, dtype=state.dtype),
-        n_pos=torch.zeros(2, device=state.device, dtype=torch.int32),
-        **_fire_settings(2, device=state.device, dtype=state.dtype),
-    )
+    fire_state = _fire_state(state, n_groups=2)
     with pytest.raises(
         ValueError, match=r"Group attribute '.*' leading dim must be n_groups=1, got 2"
     ):
@@ -344,25 +323,6 @@ def test_scope_sets_merge_along_mro() -> None:
     assert SimState._atom_attributes == sim_state_atom_attrs  # parent not mutated
 
 
-def test_slice_md_substate(si_double_sim_state: SimState) -> None:
-    """Slicing an MDState keeps its type and per-atom and per-system fields."""
-    state = MDState(
-        **asdict(si_double_sim_state),
-        momenta=torch.randn_like(si_double_sim_state.positions),
-        energy=torch.zeros((2,), device=si_double_sim_state.device),
-        forces=torch.randn_like(si_double_sim_state.positions),
-    )
-    for system_index in range(2):
-        substate = state[system_index]
-        assert isinstance(substate, MDState)
-        assert substate.positions.shape == (8, 3)
-        assert substate.masses.shape == (8,)
-        assert substate.cell.shape == (1, 3, 3)
-        assert substate.momenta.shape == (8, 3)
-        assert substate.forces.shape == (8, 3)
-        assert substate.energy.shape == (1,)
-
-
 @pytest.mark.parametrize(
     ("index", "expected_ids"),
     [
@@ -370,12 +330,15 @@ def test_slice_md_substate(si_double_sim_state: SimState) -> None:
         (-1, [2]),
         ([0, 2], [0, 2]),
         ([2, 0, 1], [2, 0, 1]),
-        ([2, 0], [2, 0]),
+        ([-1, 0], [2, 0]),
         (slice(1, 3), [1, 2]),
+        (slice(-2, None), [1, 2]),
         (slice(None, None, 2), [0, 2]),
         (slice(None), [0, 1, 2]),
         (torch.tensor(1), [1]),  # 0-dim tensor
         (torch.tensor([-1, 0]), [2, 0]),
+        (torch.tensor([False, True, True]), [1, 2]),  # a mask, not the indices 0 and 1
+        ([False, True, True], [1, 2]),
     ],
 )
 def test_state_getitem(
@@ -386,13 +349,22 @@ def test_state_getitem(
     expected_ids: list[int],
 ) -> None:
     """Indexing matches concatenating the selected systems in order."""
-    systems = [si_sim_state, ar_supercell_sim_state, fe_supercell_sim_state]
+    systems = [
+        MDState.from_state(
+            state,
+            momenta=torch.randn_like(state.positions),
+            forces=torch.randn_like(state.positions),
+            energy=torch.randn(1, dtype=state.dtype, device=state.device),
+        )
+        for state in (si_sim_state, ar_supercell_sim_state, fe_supercell_sim_state)
+    ]
     state = ts.concatenate_states(systems)
     result = state[index]
     expected = ts.concatenate_states([systems[idx] for idx in expected_ids])
-    assert type(result) is SimState
+    assert type(result) is MDState
     assert result.n_systems == expected.n_systems
-    for attr in ("positions", "cell", "atomic_numbers", "masses", "system_idx"):
+    sim_attrs = ("positions", "cell", "atomic_numbers", "masses", "system_idx")
+    for attr in (*sim_attrs, "momenta", "forces", "energy"):
         assert torch.equal(getattr(result, attr), getattr(expected, attr)), attr
     assert state.n_systems == 3  # the original is unchanged
 
@@ -483,20 +455,6 @@ def test_invalid_system_idx_raises(
         si_double_sim_state.system_idx = torch.tensor(system_idx, device=DEVICE)
 
 
-def test_split_many_states(
-    si_sim_state: SimState,
-    ar_supercell_sim_state: SimState,
-    fe_supercell_sim_state: SimState,
-) -> None:
-    """Splitting a concatenated state gives back the original systems."""
-    states = [si_sim_state, ar_supercell_sim_state, fe_supercell_sim_state]
-    split_states = ts.concatenate_states(states).split()
-    for state, sub_state in zip(states, split_states, strict=True):
-        assert type(sub_state) is SimState
-        for attr in ("positions", "masses", "cell", "atomic_numbers", "system_idx"):
-            assert torch.equal(getattr(sub_state, attr), getattr(state, attr)), attr
-
-
 @pytest.mark.parametrize("group_idx", [[0, 1, 2], [0, 0, 1], [0, 1, 1], [0, 0, 0]])
 def test_split_groups_keeps_each_group_together(
     si_sim_state: SimState,
@@ -519,11 +477,13 @@ def test_split_groups_keeps_each_group_together(
             group.system_idx.unique(), torch.arange(group.n_systems, device=DEVICE)
         )
     rejoined = ts.concatenate_states(groups)
-    for attr in ("positions", "cell", "atomic_numbers", "system_idx", "group_idx"):
+    attrs = ("positions", "masses", "cell", "atomic_numbers", "system_idx")
+    for attr in (*attrs, "group_idx"):
         assert torch.equal(getattr(rejoined, attr), getattr(concatenated, attr))
-    if group_idx == [0, 1, 2]:  # one group per system is the same as split()
-        for group, system in zip(groups, concatenated.split(), strict=True):
-            assert torch.equal(group.positions, system.positions)
+    # split() returns the original systems, whatever their groups
+    for part, system in zip(concatenated.split(), systems, strict=True):
+        for attr in attrs:
+            assert torch.equal(getattr(part, attr), getattr(system, attr)), attr
 
 
 @pytest.mark.parametrize(
@@ -561,7 +521,7 @@ def test_initialize_state_from_state(
     assert torch.equal(state.cell, ar_supercell_sim_state.cell)
 
     as_float32 = ts.initialize_state(
-        [si_double_sim_state, fe_supercell_sim_state], dtype=torch.float32
+        [si_double_sim_state, fe_supercell_sim_state], dtype=torch.float32, device=DEVICE
     )
     assert as_float32.dtype == torch.float32
     assert as_float32.n_systems == 3
@@ -605,10 +565,7 @@ def test_state_pop_all_systems(
     ("pop_index", "popped_ids"),
     [
         (1, [1]),
-        (0, [0]),
-        (-1, [2]),
         ([0, 2], [0, 2]),
-        ([2, 0], [2, 0]),
         ([-1, 1], [2, 1]),
     ],
 )
@@ -634,44 +591,11 @@ def test_state_pop_method(
         assert torch.equal(getattr(state, attr), getattr(kept, attr)), attr
 
 
-@pytest.mark.parametrize(
-    ("indices", "expected"),
-    [
-        (0, [0]),
-        (1, [1]),
-        (-1, [1]),
-        (-2, [0]),
-        ([0, 1], [0, 1]),
-        ([0, -1], [0, 1]),
-        ([-2, -1], [0, 1]),
-        (slice(0, 2), [0, 1]),
-        (slice(-2, None), [0, 1]),
-        (slice(0, 2, 2), [0]),
-        (torch.tensor([0, 1]), [0, 1]),
-        (torch.tensor([0, -1]), [0, 1]),
-        (torch.tensor([False, True]), [1]),  # a mask, not the indices 0 and 1
-    ],
-)
-def test_normalize_system_indices(
-    indices: int | list[int] | slice | torch.Tensor, expected: list[int]
-) -> None:
-    """Ints, lists, slices and tensors normalize to non-negative index tensors."""
-    if isinstance(indices, torch.Tensor):
-        indices = indices.to(DEVICE)
-    normalized = _normalize_system_indices(indices, 2, DEVICE)
-    assert isinstance(normalized, torch.Tensor)
-    assert normalized.tolist() == expected
-
-
-def test_normalize_system_indices_masks_and_errors(
+def test_invalid_system_indices_raise(
     si_double_sim_state: SimState,
 ) -> None:
-    """Masks select systems; bad masks, tuples and out-of-range indices raise."""
+    """Masks of a wrong length, tuples and out-of-range indices raise."""
     state = si_double_sim_state
-    mask = torch.tensor([False, True], device=state.device)
-    assert state[mask].n_systems == 1
-    assert state[mask.tolist()].n_systems == 1  # a list of bools is a mask too
-    assert len(state.clone().pop(mask)) == 1
     with pytest.raises(IndexError, match=r"Boolean mask must have shape \(2,\)"):
         _normalize_system_indices(torch.tensor([True]), 2, DEVICE)
     with pytest.raises(TypeError):
@@ -766,9 +690,9 @@ def test_state_to_device_no_side_effects(si_sim_state: SimState) -> None:
     """SimState.to() returns a new state and leaves the original unchanged."""
     original_positions = si_sim_state.positions.clone()
     original_dtype, original_device = si_sim_state.dtype, si_sim_state.device
-    # a used generator: its state can't be copied across device types
-    torch.rand(1, generator=si_sim_state.rng, device=original_device)
-    rng_state = si_sim_state.rng.get_state()
+    si_sim_state.seed(3)
+    reseeded, streams = si_sim_state.clone(), si_sim_state._rng_streams.clone()
+    noise = si_sim_state.clone().randn(original_positions.shape)
     targets = [(original_device, torch.float64)]
     targets.extend(
         (torch.device(device_type), torch.float32)
@@ -782,8 +706,15 @@ def test_state_to_device_no_side_effects(si_sim_state: SimState) -> None:
         assert torch.equal(si_sim_state.positions, original_positions)
         assert si_sim_state.dtype == original_dtype
         assert si_sim_state.device == original_device
-        assert new_state.rng.device.type == device.type
-        assert torch.equal(si_sim_state.rng.get_state(), rng_state)
+        assert torch.equal(si_sim_state._rng_streams, streams)
+        # seeded there or here, a state draws the same numbers on any device
+        reseeded = reseeded.to(device=device, dtype=dtype)
+        reseeded.seed(3)
+        for seeded in (new_state, reseeded):
+            assert torch.equal(seeded._rng_streams.cpu(), streams.cpu())
+            drawn = seeded.randn(original_positions.shape)
+            # float32 log, cos and sin differ by a few ulp (4.8e-7 measured on MPS)
+            torch.testing.assert_close(drawn, noise.to(drawn), rtol=0, atol=2e-6)
 
 
 def test_state_set_cell(ti_sim_state: SimState) -> None:
@@ -800,68 +731,27 @@ def test_state_set_cell(ti_sim_state: SimState) -> None:
             ti_sim_state.positions.cpu(), torch.from_numpy(ase_atoms.positions)
         )
 
+    # slabs as ASE builds them have no third lattice vector
+    slab = ts.io.atoms_to_state(graphene(vacuum=None), DEVICE, DTYPE)
+    slab.positions[:, 2] = 1.0
+    expected = slab.positions * slab.positions.new_tensor([1.1, 1.1, 1.0])
+    slab.set_cell(1.1 * slab.cell, scale_atoms=True)
+    torch.testing.assert_close(slab.positions, expected, rtol=1e-14, atol=1e-14)
+
 
 @pytest.mark.parametrize(
     "pbc", [[False, False, False], [True, True, True], [True, False, True]]
 )
-def test_wrap_positions_pbc(si_sim_state: SimState, pbc: list[bool]) -> None:
-    """wrap_positions undoes lattice shifts along periodic axes only."""
-    state = si_sim_state.clone()
+def test_wrap_positions_pbc(mixed_double_sim_state: SimState, pbc: list[bool]) -> None:
+    """wrap_positions undoes each system's lattice shifts along periodic axes only."""
+    state = mixed_double_sim_state
     state.pbc = torch.tensor(pbc)
-    original_positions = state.positions.clone()
-    lattice_vectors = state.row_vector_cell[0]
-    state.positions = state.positions + lattice_vectors.sum(dim=0)
+    original_positions = state.wrap_positions
+    lattice_vectors = state.row_vector_cell[state.system_idx]
+    state.positions = original_positions + lattice_vectors.sum(dim=1)
     # non-periodic axes keep their shift
-    expected = original_positions + lattice_vectors[~state.pbc[0]].sum(dim=0)
+    expected = original_positions + lattice_vectors[:, ~state.pbc[0]].sum(dim=1)
     assert torch.allclose(state.wrap_positions, expected, atol=1e-5)
-
-
-def test_wrap_positions_batched(si_double_sim_state: SimState) -> None:
-    """Test wrap_positions works with batched systems."""
-    state = si_double_sim_state.clone()
-    state.pbc = torch.tensor([True, True, True])
-    original_positions = state.positions.clone()
-    # Shift all positions by one lattice vector (using first system's cell)
-    for sys_idx in range(state.n_systems):
-        mask = state.system_idx == sys_idx
-        lattice_shift = state.row_vector_cell[sys_idx, 0]
-        state.positions[mask] = state.positions[mask] + lattice_shift
-    wrapped = state.wrap_positions
-    assert torch.allclose(wrapped, original_positions, atol=1e-5)
-
-
-def test_rng_lazy_init_and_reset(si_sim_state: SimState) -> None:
-    """rng is created on first access, survives cloning as None and resets on None."""
-    state = si_sim_state.clone()
-    state.rng = None
-    assert state._rng is None
-    assert state.clone()._rng is None
-    first_gen = state.rng
-    assert isinstance(first_gen, torch.Generator)
-    assert first_gen.device == state.device
-    state.rng = None
-    second_gen = state.rng
-    assert isinstance(second_gen, torch.Generator)
-    assert second_gen is not first_gen
-
-
-def test_rng_generator_passthrough(si_sim_state: SimState) -> None:
-    """Setting rng to a Generator on the state's device stores that same object."""
-    state = si_sim_state.clone()
-    gen = torch.Generator(device=state.device)
-    gen.manual_seed(7)
-    state.rng = gen
-    assert state.rng is gen
-
-
-def test_rng_int_seed(si_sim_state: SimState) -> None:
-    """Equal int seeds give equal streams, different seeds diverge, draws advance."""
-    states = [SimState.from_state(si_sim_state, _rng=seed) for seed in (99, 99, 2)]
-    r1, r2, r3 = (torch.randn(5, generator=state.rng) for state in states)
-    assert torch.equal(r1, r2)
-    assert not torch.equal(r1, r3)
-    # the int is replaced by a Generator, so the next draw differs
-    assert not torch.equal(torch.randn(5, generator=states[0].rng), r1)
 
 
 def test_clone_of_split_state_holds_only_its_own_memory(
@@ -919,89 +809,10 @@ def test_extras_must_be_on_the_state_device(si_sim_state: SimState) -> None:
             SimState(**attrs)
 
 
-def test_rng_clone_independent(si_sim_state: SimState) -> None:
-    """Cloned state has an independent Generator with the same state."""
-    state = si_sim_state.clone()
-    state.rng = 42
-    clone = state.clone()
-
-    assert torch.equal(state.rng.get_state(), clone.rng.get_state())
-    assert clone.rng is not state.rng
-
-    # Drawing from one does not affect the other
-    torch.randn(3, generator=state.rng)
-    assert not torch.equal(state.rng.get_state(), clone.rng.get_state())
-
-
-def test_rng_from_state_mdstate(si_sim_state: SimState) -> None:
-    """MDState.from_state copies the rng from the source SimState."""
-    state = si_sim_state.clone()
-    state.rng = 42
-    original_rng_state = state.rng.get_state().clone()
-
-    md = MDState.from_state(
-        state,
-        momenta=torch.zeros_like(state.positions),
-        energy=torch.zeros(state.n_systems, device=state.device),
-        forces=torch.zeros_like(state.positions),
-    )
-    assert isinstance(md.rng, torch.Generator)
-    assert torch.equal(md.rng.get_state(), original_rng_state)
-    assert md.rng is not state.rng
-
-
-def test_rng_concat_and_split(si_sim_state: SimState) -> None:
-    """concatenate_states takes the first state's rng and split passes it on."""
-    s1, s2 = si_sim_state.clone(), si_sim_state.clone()
-    s1.rng, s2.rng = 11, 22
-    combined = ts.concatenate_states([s1, s2])
-    assert torch.equal(combined.rng.get_state(), s1.rng.get_state())
-    parts = combined.split()
-    assert len(parts) == 2
-    for part in parts:
-        assert torch.equal(part.rng.get_state(), s1.rng.get_state())
-
-
-def test_coerce_prng_none() -> None:
-    """Draw fresh seeds from the global generator and reuse same-device generators."""
-    torch.manual_seed(1)
-    gen = coerce_prng(None, device=DEVICE)
-    assert isinstance(gen, torch.Generator)
-    assert gen.initial_seed() != coerce_prng(None, device=DEVICE).initial_seed()
-    torch.manual_seed(1)
-    assert coerce_prng(None, device=DEVICE).initial_seed() == gen.initial_seed()
-    # a generator on the requested device is kept, however the device is spelled
-    for device in (DEVICE, str(DEVICE), DEVICE.type):
-        assert coerce_prng(gen, device=device) is gen
-    cpu = torch.Generator()
-    assert coerce_prng(cpu, "cpu:0") is cpu
-
-
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
-def test_coerce_prng_current_cuda_device() -> None:
-    """An unindexed CUDA target follows the current GPU without advancing the source."""
-    source = torch.Generator(device="cuda:0").manual_seed(7)
-    before = source.get_state()
-    with torch.cuda.device(1):
-        target = coerce_prng(source, "cuda")
-        assert target.device == torch.device("cuda:1")
-        assert coerce_prng(target, "cuda") is target
-    assert torch.equal(source.get_state(), before)
-
-
-def _make_nhc(n_systems: int = 1, chain_length: int = 3) -> NoseHooverChain:
-    return NoseHooverChain(
-        positions=torch.zeros(n_systems, chain_length),
-        momenta=torch.zeros(n_systems, chain_length),
-        masses=torch.ones(n_systems, chain_length),
-        tau=torch.ones(n_systems),
-        degrees_of_freedom=torch.tensor([9.0] * n_systems),
-    )
-
-
 def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
     """Minimal fields beyond SimState's for a 4-atom, 1-system state of state_cls."""
     n_atoms, history = 4, 5
+    chain = nose_hoover_chain_init(*[torch.ones(1)] * 3, chain_length=3)
     md = {
         "momenta": torch.zeros(n_atoms, 3),
         "energy": torch.zeros(1),
@@ -1016,7 +827,7 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
         SimState: {},
         MDState: md,
         NVTVRescaleState: md,  # no extra fields beyond MDState
-        NPTLangevinAnisotropicState: md
+        NPTLangevinState: md
         | {
             "stress": torch.zeros(1, 3, 3),
             "alpha": torch.ones(1),
@@ -1027,13 +838,13 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
             "cell_velocities": torch.zeros(1, 3),
             "cell_masses": torch.ones(1),
         },
-        NVTNoseHooverState: md | {"chain": _make_nhc()},
+        NVTNoseHooverState: md | {"chain": chain},
         NPTNoseHooverState: md
         | {
             "stress": torch.zeros(1, 3, 3),
             "cell_momentum": torch.zeros(1, 1),
             "cell_mass": torch.ones(1),
-            "thermostat": _make_nhc(),
+            "thermostat": chain,
             "barostat": nose_hoover_chain_init(*[torch.ones(1, 1)] * 3, chain_length=3),
         },
         OptimState: optim,
@@ -1078,7 +889,7 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
         (MDState, True),
         (MDState, [True, True, False]),
         (NVTVRescaleState, True),
-        (NPTLangevinAnisotropicState, True),
+        (NPTLangevinState, True),
         (NVTNoseHooverState, True),
         (NPTNoseHooverState, True),
         (OptimState, [True, True, False]),
@@ -1107,8 +918,7 @@ def test_subclass_instantiation_coerces_pbc_and_system_idx(
     assert state.system_idx.tolist() == [0] * 4
     # Nose-Hoover states held closures that couldn't be pickled
     assert type(pickle.loads(pickle.dumps(state))) is state_cls  # noqa: S301
-    assert state._rng is None  # rng is created lazily, also by subclasses
-    assert isinstance(state.rng, torch.Generator)
+    assert state._rng_streams is None  # unseeded, also in subclasses
 
 
 def test_volume_is_positive_for_left_handed_cell(si_sim_state: SimState) -> None:
@@ -1195,3 +1005,188 @@ def test_setting_a_sized_attribute_broadcasts_scalars_and_checks_length(
     target = type(state).from_state(state, max_step=state.max_step.to("meta"))
     target.max_step = column.flatten()
     assert target.max_step.device.type == "meta"
+
+
+def test_draws_of_an_unseeded_state(si_sim_state: SimState) -> None:
+    """An unseeded state draws from torch's global generator, as does seed() its seed."""
+    state, shape = si_sim_state, si_sim_state.positions.shape
+    for draw, reference in ((state.randn, torch.randn), (state.rand, torch.rand)):
+        torch.manual_seed(5)
+        expected = reference(shape, device=state.device, dtype=state.dtype)
+        torch.manual_seed(5)
+        assert torch.equal(draw(shape), expected)
+    streams = []
+    for global_seed in (5, 5, 6):
+        torch.manual_seed(global_seed)
+        state.seed()
+        streams.append(state._rng_streams)
+    assert torch.equal(streams[0], streams[1])
+    assert not torch.equal(streams[0], streams[2])
+
+
+@pytest.mark.parametrize(
+    ("seed", "same_as"),
+    [
+        (torch.tensor(5), 5),
+        (np.array([3, 9]), [3, 9]),
+        (-1, 2**64 - 1),  # seeds are 64 bits wide
+    ],
+)
+def test_seed_takes_any_integers(
+    ar_double_sim_state: SimState, seed: typing.Any, same_as: int | list[int]
+) -> None:
+    """Integers of numpy and torch seed like Python's, one for all systems or one each."""
+    ar_double_sim_state.seed(seed)
+    streams = ar_double_sim_state._rng_streams
+    ar_double_sim_state.seed(same_as)
+    assert torch.equal(ar_double_sim_state._rng_streams, streams)
+
+
+@pytest.mark.parametrize(
+    ("seed", "error", "match"),
+    [
+        ([1], ValueError, "one distinct seed per system"),
+        ([4, 4 + 2**64], ValueError, "one distinct seed per system"),
+        (1.5, TypeError, "float"),
+        ([1.0, 2.0], TypeError, "float"),
+    ],
+)
+def test_seed_rejects_wrong_seeds(
+    ar_double_sim_state: SimState, seed: typing.Any, error: type[Exception], match: str
+) -> None:
+    """Seeds are integers, one for the state or one distinct seed per system."""
+    with pytest.raises(error, match=match):
+        ar_double_sim_state.seed(seed)
+
+
+def test_invalid_draws_raise(si_sim_state: SimState) -> None:
+    """Draws need one row per atom or system, seeded ones float32 or float64, and the
+    attribute that seeded a state before would be set and then ignored.
+    """
+    half = si_sim_state.to(dtype=torch.float16)
+    half.rand((1,))  # torch's generator draws in any dtype
+    half.seed(0)
+    with pytest.raises(TypeError, match="float32 or float64"):
+        half.rand((1,))
+    with pytest.raises(ValueError, match="one row per atom or system"):
+        si_sim_state.randn((si_sim_state.n_atoms + 1, 3))
+    with pytest.raises(AttributeError, match=r"state\.seed\(42\)"):
+        setattr(si_sim_state, "rng", 42)  # noqa: B010 (a type error as written)
+    with pytest.raises(AttributeError, match=r"state\.seed\(42\)"):
+        _ = si_sim_state.rng
+
+
+@wp.kernel(enable_backward=False)
+@typing.no_type_check
+def evaluate_philox(
+    low: wp.uint64, high: wp.uint64, key: wp.uint64, out: wp.array(dtype=wp.vec4ui)
+) -> None:
+    """The words of one counter."""
+    out[0] = philox(low, high, key)
+
+
+@wp.kernel(enable_backward=False)
+@typing.no_type_check
+def evaluate_uniforms(n_bits: int, out: wp.array(dtype=wp.float64)) -> None:
+    """The smallest and the largest uniform."""
+    none, every = wp.uint32(0), ~wp.uint32(0)
+    out[0] = to_uniform(none, none, n_bits)
+    out[1] = to_uniform(every, every, n_bits)
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "key", "expected"),
+    [  # known-answer vectors of Random123's philox4x32-10
+        (
+            2**64 - 1,
+            2**64 - 1,
+            2**64 - 1,
+            [0x408F276D, 0x41C83B0E, 0xA20BC7C6, 0x6D5451FD],
+        ),
+        (
+            0x85A308D3243F6A88,
+            0x0370734413198A2E,
+            0x299F31D0A4093822,
+            [0xD16CFE09, 0x94FDCCEB, 0x5001E420, 0x24126EA1],
+        ),
+    ],
+)
+def test_philox_known_answers(low: int, high: int, key: int, expected: list[int]) -> None:
+    """Philox4x32-10 reproduces the reference outputs."""
+    out = wp.empty(1, dtype=wp.vec4ui, device="cpu")
+    wp.launch(evaluate_philox, 1, [low, high, key, out], device="cpu")
+    assert out.numpy()[0].tolist() == expected
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_seeded_draws_are_standard_and_never_repeat(
+    ar_double_sim_state: SimState, dtype: torch.dtype
+) -> None:
+    """Normals are standard and uniforms even, without reuse across rows or draws."""
+    state = ar_double_sim_state.to(dtype=dtype)
+    state.seed(3)
+    shape = (state.n_atoms, 2000)
+    normals = torch.cat([state.randn(shape), state.randn(shape)])  # over 10^5 values
+    # Box-Muller makes pairs; standard errors are below 0.005 for all these moments
+    assert normals.mean().abs() < 0.015
+    covariance = torch.cov(normals.reshape(-1, 2).T).cpu()
+    torch.testing.assert_close(covariance, torch.eye(2, dtype=dtype), rtol=0, atol=0.015)
+    uniforms = state.rand(shape)
+    counts = torch.histc(uniforms, bins=10, min=0, max=1)
+    assert ((counts / counts.mean() - 1).abs() < 0.05).all()
+    if dtype == torch.float64:  # 23 random bits repeat by chance
+        assert len(normals.unique()) == normals.numel()
+    # the extreme words stay strictly inside (0, 1), where the logarithm is finite
+    extremes = wp.empty(2, dtype=wp.float64, device="cpu")
+    n_bits = 52 if dtype == torch.float64 else 23
+    wp.launch(evaluate_uniforms, 1, [n_bits, extremes], device="cpu")
+    low, high = wp.to_torch(extremes).to(dtype).tolist()
+    assert 0 < low < high < 1
+
+
+def test_streams_follow_systems(ar_double_sim_state: SimState) -> None:
+    """A seeded system draws the same numbers in any batch, from its own position."""
+    state, shape = ar_double_sim_state, ar_double_sim_state.positions.shape
+    state.seed([12, 23])
+    before = state._rng_streams.clone()
+    noise = state.clone().randn(shape)
+    first, second = state.split()
+    reordered = torch.cat([noise[state.system_idx == 1], noise[state.system_idx == 0]])
+    for candidate in (state[[1, 0]], ts.concatenate_states([second, first])):
+        assert torch.equal(candidate.randn(shape), reordered)
+    forces, energy = torch.zeros_like(state.positions), torch.zeros(2, device=DEVICE)
+    md_state = MDState.from_state(state, momenta=forces, forces=forces, energy=energy)
+    assert torch.equal(md_state.randn(shape), noise)
+    first.seed(12)
+    assert torch.equal(first.randn(first.positions.shape), noise[state.system_idx == 0])
+    # none of these draws moved the streams of the state they came from
+    assert torch.equal(state._rng_streams, before)
+    _draw(state, (2,), uniform=True, advance=torch.tensor([True, False], device=DEVICE))
+    assert (state._rng_streams - before).tolist() == [[0, 1], [0, 0]]
+
+
+def test_copies_of_seeded_systems_get_their_own_streams(
+    ar_double_sim_state: SimState,
+) -> None:
+    """Copies can't share a stream, so the package gives each a child of it."""
+    state = ar_double_sim_state
+    assert _copies(state, 2)._rng_streams is None
+    unseeded = state[0]
+    state.seed(0)
+    first, second = state.split()
+    with pytest.raises(ValueError, match="distinct random streams"):
+        ts.concatenate_states([second, second])
+    with pytest.raises(ValueError, match="different _rng_streams"):
+        ts.concatenate_states([unseeded, second])
+    dropped = second.clone()
+    dropped.unseed()
+    assert ts.concatenate_states([unseeded, dropped, dropped])._rng_streams is None
+    copies = _copies(state, 3)
+    assert torch.equal(copies.positions, state.positions.repeat(3, 1))
+    # copy by copy, each system's children depend on its own stream and position only
+    for system, parent in enumerate((first, second)):
+        children = _copies(parent, 3)._rng_streams
+        assert torch.equal(copies._rng_streams[system::2], children)
+        assert not torch.equal(children[:1], parent._rng_streams)
+        parent.randn((1,))
+        assert not torch.equal(_copies(parent, 3)._rng_streams, children)

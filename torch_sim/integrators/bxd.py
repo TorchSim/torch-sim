@@ -13,7 +13,7 @@ force's half-kick alone can send either sign of the velocity below the floor.
 The boundaries live on the state, so integrating a :class:`BoxedMDState` again
 continues its run. Use with :func:`~torch_sim.runners.integrate`::
 
-    state.rng = 0
+    state.seed(0)
     state = ts.integrate(
         state,
         model,
@@ -179,7 +179,7 @@ def bxd_langevin_init(
 ) -> BoxedMDState:
     """Refresh energy and forces, preserving existing momenta and BXDE windows.
 
-    Set ``state.rng`` to seed the Maxwell-Boltzmann draw at ``kT`` for a state
+    Call ``state.seed`` to seed the Maxwell-Boltzmann draw at ``kT`` for a state
     without momenta. A resumed system must still lie at or above its floor.
     """
     del dt  # supplied by integrate, used only in the step

@@ -188,7 +188,7 @@ def random_packed_structure(
     composition: Composition,
     cell: torch.Tensor,
     *,
-    seed: int = 42,
+    seed: int | None = 42,
     diameter: float | None = None,
     auto_diameter: bool = False,
     max_iter: int = 100,
@@ -206,8 +206,8 @@ def random_packed_structure(
             (e.g. Fe80B20). The numbers indicate actual atom counts.
         cell: A 3x3 tensor with the lattice vectors of the triclinic simulation box
             as columns, in Angstroms. Does not need to be cubic.
-        seed: Random seed for reproducible structure generation. If None, uses
-            random initialization.
+        seed: Random seed for reproducible structure generation. None draws from
+            torch's global generator.
         diameter: The minimum allowed interatomic distance. Atoms closer than this
             distance are considered overlapping. Used for soft-sphere potential.
         auto_diameter: If True, automatically calculates appropriate diameter based
@@ -237,7 +237,7 @@ def random_packed_structure(
     # Extract number of atoms for each element from composition
     element_counts = [int(i) for i in composition.as_dict().values()]
 
-    generator = ts.state.coerce_prng(seed, device)
+    generator = None if seed is None else torch.Generator(device).manual_seed(seed)
 
     log = []
     # Generate initial random positions in fractional coordinates
@@ -273,7 +273,6 @@ def random_packed_structure(
             atomic_numbers=atomic_numbers,
             cell=cell,
             pbc=True,
-            _rng=generator,
         )
         state = ts.fire_init(state, model)
         print(f"Initial energy: {state.energy.item():.4f}")
@@ -296,7 +295,7 @@ def random_packed_structure_multi(
     composition: Composition,
     cell: torch.Tensor,
     *,
-    seed: int = 42,
+    seed: int | None = 42,
     diameter_matrix: torch.Tensor | None = None,
     auto_diameter: bool = False,
     max_iter: int = 100,
@@ -316,8 +315,8 @@ def random_packed_structure_multi(
             (e.g. Fe80B20). The numbers indicate actual atom counts.
         cell: A 3x3 tensor with the lattice vectors of the triclinic simulation box
             as columns, in Angstroms. Does not need to be cubic.
-        seed: Random seed for reproducible structure generation. If None, uses
-            random initialization. Defaults to 42.
+        seed: Random seed for reproducible structure generation. None draws from
+            torch's global generator. Defaults to 42.
         diameter_matrix: A symmetric matrix of shape [n_species, n_species] specifying
             the minimum allowed distance between each pair of species.
         auto_diameter: If True, automatically calculates appropriate diameters based
@@ -365,8 +364,7 @@ def random_packed_structure_multi(
     N_atoms = sum(element_counts)
     print(f"Creating structure with {N_atoms} atoms: {element_dict}")
 
-    # Set up random number generator with optional seed for reproducibility
-    generator = ts.state.coerce_prng(seed, device)
+    generator = None if seed is None else torch.Generator(device).manual_seed(seed)
 
     # Generate initial random positions in fractional coordinates [0,1]
     positions = torch.rand((N_atoms, 3), device=device, dtype=dtype, generator=generator)
@@ -399,7 +397,6 @@ def random_packed_structure_multi(
             atomic_numbers=species_idx,  # species indices used as atomic_numbers
             cell=cell,
             pbc=True,
-            _rng=generator,
         )
         # Set up FIRE optimizer with unit masses for all atoms
         state = ts.fire_init(state_dict, model)
@@ -531,6 +528,9 @@ def get_subcells_to_crystallize(
         - Composition restrictions help focus on chemically relevant structures
         - The max_coef parameter is useful for limiting complexity of compositions
     """
+    if not 0 < d_frac <= 1:
+        raise ValueError(f"{d_frac=} must be in (0, 1]")
+
     # Get device and dtype from input tensors for consistency
     device = fractional_positions.device
     dtype = fractional_positions.dtype
@@ -546,7 +546,7 @@ def get_subcells_to_crystallize(
         restrict_to_compositions: set[str] = set()
 
     # Generate allowed stoichiometries if max_coef is specified
-    if max_coeff:
+    if max_coeff is not None:
         if elements is None:
             raise ValueError("elements must be provided when max_coef is specified")
         # Generate all possible stoichiometry combinations up to max_coef
@@ -560,39 +560,35 @@ def get_subcells_to_crystallize(
     # Create orthorhombic grid for systematic subcell generation
     bins = int(1 / d_frac)
     grid = torch.linspace(0, 1, bins + 1, device=device, dtype=dtype)
-    # Generate lower and upper bounds for all possible subcells
-    l_bound = (
-        torch.stack(torch.meshgrid(grid[:-1], grid[:-1], grid[:-1], indexing="ij"))
-        .reshape(3, -1)
-        .T
-    )
-    u_bound = (
-        torch.stack(torch.meshgrid(grid[1:], grid[1:], grid[1:], indexing="ij"))
-        .reshape(3, -1)
-        .T
-    )
+    # A subcell is an interval between two grid points along each axis
+    lower, upper = torch.triu_indices(bins, bins, device=device)
+    upper = upper + 1
+    axes = fractional_positions.T[:, None]
+    # Whether each atom is in each interval, shape (3, n_intervals, n_atoms)
+    inside = (axes >= grid[lower][:, None]) & (axes <= grid[upper][:, None])
+
+    # Count the atoms of every subcell, one interval along x at a time to save memory
+    kept = []
+    for x_idx, inside_x in enumerate(inside[0]):
+        counts = (inside_x & inside[1]).to(dtype) @ inside[2].T.to(dtype)
+        y_idx, z_idx = torch.where((counts >= n_min) & (counts <= n_max))
+        kept.append(torch.stack([torch.full_like(y_idx, x_idx), y_idx, z_idx], dim=1))
+    intervals = torch.cat(kept)
+    # Order by the lower corner, then by the upper one
+    corners = torch.cat([lower[intervals], upper[intervals]], dim=1)
+    place_values = (bins + 1) ** torch.arange(5, -1, -1, device=device)
+    intervals = intervals[torch.argsort((corners * place_values).sum(dim=1))]
 
     candidates: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-    # Iterate through all possible subcell boundary combinations
-    for lb, ub in itertools.product(l_bound, u_bound):
-        if torch.all(ub > lb):  # Ensure valid subcell dimensions
-            # Find atoms within the subcell bounds
-            mask = torch.logical_and(
-                torch.all(ub >= fractional_positions, dim=1),
-                torch.all(lb <= fractional_positions, dim=1),
-            )
-            ids = torch.nonzero(mask).flatten()
-
-            # Check if number of atoms meets size constraints
-            if n_min <= len(ids) <= n_max:
-                # Apply composition restrictions if specified
-                if restrict_to_compositions:
-                    subcell_comp = Composition(
-                        "".join(species_array[ids.detach().cpu().numpy()])
-                    ).reduced_formula
-                    if subcell_comp not in restrict_to_compositions:
-                        continue
-                candidates.append((ids, lb, ub))
+    for row in range(len(intervals)):  # iterating makes tensors of all rows first
+        interval = intervals[row]
+        x_idx, y_idx, z_idx = interval
+        ids = torch.where(inside[0, x_idx] & inside[1, y_idx] & inside[2, z_idx])[0]
+        if restrict_to_compositions:
+            subcell_comp = Composition("".join(species_array[ids.cpu().numpy()]))
+            if subcell_comp.reduced_formula not in restrict_to_compositions:
+                continue
+        candidates.append((ids, grid[lower[interval]], grid[upper[interval]]))
 
     return candidates
 

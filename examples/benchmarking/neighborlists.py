@@ -105,7 +105,7 @@ def _sample_mp_structures(n_structures: int, seed: int) -> list[Any]:
     """Fetch random MP structures as pymatgen Structures."""
     from mp_api.client import MPRester
 
-    if not os.environ.get("MP_API_KEY"):
+    if not os.environ.get("MP_API_KEY", ""):
         raise RuntimeError("MP_API_KEY is required for --source mp")
 
     with MPRester() as mpr:

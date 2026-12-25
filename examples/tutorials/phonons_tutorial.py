@@ -74,9 +74,7 @@ final_state = ts.optimize(
     model=model,
     optimizer=ts.Optimizer.fire,
     # the default energy criterion stops on FIRE's first overshoot, short of the minimum
-    convergence_fn=ts.generate_force_convergence_fn(
-        force_tol=1e-3, include_cell_forces=True
-    ),
+    convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-3),
     cell_filter=ts.CellFilter.frechet,
     cell_strain=ts.CellStrain.hydrostatic,
 )

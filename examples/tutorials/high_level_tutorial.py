@@ -252,30 +252,15 @@ for sys_idx, filename in enumerate(filenames):
 """
 ## Autobatching
 
-The `integrate` function also supports autobatching, which automatically determines
-the maximum number of systems that can fit in memory and splits up the systems to make
-optimal use of the GPU. This abstracts away the complexity of managing memory when
-running more systems than can fit on the GPU.
-
-Ignore the following cell, it just exists so that the example runs on CPU.
+Pass `batching=ts.Batching()` to enable batching. On CUDA, the batch size is found by probing the memory. A single CPU model takes the whole input unless you supply a limit such as `ts.Batching(max_atoms=1024)`.
 """
 
-
-# %%
-# skip the GPU memory probe so the tutorial runs on CPU
-ts.autobatching.determine_max_batch_size = lambda *args, **kwargs: 10  # ty: ignore[invalid-assignment]
-
-
-# %% [markdown]
-"""
-We enable autobatching by simply setting the `autobatcher` argument to `True`.
-"""
 
 # %% Run the simulation with autobatching
 final_state = ts.integrate(
     system=systems,
     model=mace_model,
-    autobatcher=True,
+    batching=ts.Batching(),
     **nvt_kwargs,
 )
 
@@ -360,16 +345,14 @@ print(f"Final energies: {[round(e, 4) for e in final_state.energy.tolist()]} eV"
 # %% [markdown]
 """
 For convenience TorchSim provides constructors for common convergence functions:
-`ts.generate_energy_convergence_fn` and `ts.generate_force_convergence_fn`. Since the
-cell filter relaxes the cell too, we pass `include_cell_forces=True`. Otherwise a
-crystal at the wrong volume, whose atomic forces vanish by symmetry, would count as
-converged right away.
+`ts.generate_energy_convergence_fn` and `ts.generate_force_convergence_fn`. With a cell
+filter, the latter also requires the forces on the cell to be below `force_tol`.
+Otherwise a crystal at the wrong volume, whose atomic forces vanish by symmetry, would
+count as converged right away.
 """
 
 # %% we use metal units for these functions
-force_convergence_fn = ts.generate_force_convergence_fn(
-    force_tol=1e-3, include_cell_forces=True
-)
+force_convergence_fn = ts.generate_force_convergence_fn(force_tol=1e-3)
 
 # Run optimization with custom convergence
 final_state = ts.optimize(
