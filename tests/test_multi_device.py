@@ -29,7 +29,7 @@ import torch_sim as ts
 from tests.conftest import DTYPE, ar_state, assert_same_files, assert_same_states
 from tests.test_batched_runs import assert_same_run
 from torch_sim import _multi_device
-from torch_sim.autobatching import _Budget, _sweep
+from torch_sim.autobatching import _Budget, _fits, _sweep
 from torch_sim.constraints import FixAtoms
 from torch_sim.enhanced_sampling import (
     exchange_acceptance,
@@ -544,6 +544,29 @@ def test_process_model_reports_its_models_settings(
     with pytest.raises((ValueError, RuntimeError)) as caught:  # nothing to probe
         _sweep(ar_state([(1, 1, 1)]), [model], [1.0], max_atoms=4)
     assert "in _sweep_groups" in str(caught.value.__cause__)
+
+
+def test_runs_without_batching_probe_replicas_once(
+    pool: list[ProcessModel], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Later runs of any kind reuse the memory limit that the first one found."""
+    probes = []
+
+    def probe(models: Any, job: Callable[..., Any], *args: Any) -> list[Any]:
+        if job is not _fits:
+            return _run_on_each(models, job, *args)
+        probes.append(args)
+        return [True] * len(models)
+
+    monkeypatch.setattr(ts.autobatching, "_can_probe", lambda _model: True)
+    monkeypatch.setattr(ts.autobatching, "_run_on_each", probe)
+    _run_on_each(pool, Replica.set_up, 1)
+    state = ar_state([(1, 1, 1)] * 6)
+    for run in RUNS.values():
+        run(state, pool)
+        assert len(probes) == 1
+    ts.static(state, pool, batching=ts.Batching())  # a new object probes again
+    assert len(probes) == 2
 
 
 def num_threads(_model: Any) -> int:

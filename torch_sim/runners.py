@@ -94,13 +94,18 @@ logger = logging.getLogger(__name__)
 
 type _Batching = Batching | BatchPlan | None
 
+# For several replicas without settings. One object, as it keeps what it probed.
+_DEFAULT_BATCHING = Batching()
+
 
 def _replicas[B: _Batching](
     model: ModelLike, batching: B
 ) -> tuple[list[ModelInterface], B | Batching]:
     """The models of a run, and its batching, by default one batch for each replica."""
     models = _multi_device.as_replicas(model)
-    return models, Batching() if batching is None and len(models) > 1 else batching
+    if batching is None and len(models) > 1:
+        return models, _DEFAULT_BATCHING
+    return models, batching
 
 
 def _join[T: SimState](states: list[T], device: torch.device | str, given: SimState) -> T:
@@ -745,8 +750,8 @@ def integrate[T: SimState](
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
             (one filename per input system) or ``in_memory`` (read its ``results``).
         batching: Settings or a fixed plan. None runs all systems in one batch, or in
-            one batch per replica. With several replicas on CUDA, None probes their
-            memory on every call, which reusing one ``Batching`` avoids.
+            one batch per replica. Later calls with the same replicas reuse the
+            memory limit that None found. Pass a new ``Batching`` to probe again.
         pbar (bool | dict[str, Any], optional): Show a progress bar. If a dict is given,
             it's passed to `tqdm` as kwargs.
         stop_when: Stop the whole run when this predicate returns true on the
@@ -1243,10 +1248,10 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
             (one filename per input system) or ``in_memory`` (read its ``results``).
         batching: Settings for dynamic replacement of converged groups.
-            None runs one batch per device. With several replicas on CUDA, it probes
-            their memory on every call, which reusing one ``Batching`` avoids. Limits
-            apply to active batches. Finished groups wait on the CPU, and the first
-            device only has to fit the returned state at the end.
+            None runs one batch per device. Later calls with the same replicas reuse
+            the memory limit that None found. Pass a new ``Batching`` to probe again.
+            Limits apply to active batches. Finished groups wait on the CPU, and the
+            first device only has to fit the returned state at the end.
         keep_optimizer_state: Keep the optimizer's settings and history for
             resuming. Set False to return an ``OptimState`` with the final structure,
             energy, forces and stress. This drops optimizer-specific fields as
@@ -1608,8 +1613,8 @@ def static(
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
             (one filename per input system) or ``in_memory`` (read its ``results``).
         batching: Settings or a fixed plan. None runs all systems in one batch, or in
-            one batch per replica. With several replicas on CUDA, None probes their
-            memory on every call, which reusing one ``Batching`` avoids.
+            one batch per replica. Later calls with the same replicas reuse the
+            memory limit that None found. Pass a new ``Batching`` to probe again.
         pbar (bool | dict[str, Any], optional): Show a progress bar.
             Only works with batching in an interactive shell. If a dict is given,
             it's passed to `tqdm` as kwargs.
