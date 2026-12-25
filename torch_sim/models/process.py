@@ -66,7 +66,7 @@ class _Stopped(RuntimeError):  # noqa: N818
     """Raised in a run that another replica's failure or ``close`` stopped."""
 
 
-def check_stop() -> None:
+def _check_stop() -> None:
     """Stop the run in a model's process once its caller says so (a no-op elsewhere)."""
     if _stop is not None and _stop.is_set():
         raise _Stopped("The model's process was closed during the run")
@@ -101,7 +101,7 @@ def _dumps(message: Any) -> bytes:
     return buffer.getvalue()
 
 
-def result_of(reply: Future[bytes]) -> Any:
+def _result_of(reply: Future[bytes]) -> Any:
     """What a submitted job returned, with its tensors on the CPU, once it is done."""
     return pickle.loads(reply.result())  # noqa: S301 (from our own process)
 
@@ -179,36 +179,36 @@ class ProcessModel(ModelInterface):
         """Spawn the process and have it build the model."""
         super().__init__()
         context = multiprocessing.get_context("spawn")
-        self.stop = context.Event()  # stops a run at its next batch or step
+        self._stop = context.Event()  # stops a run at its next batch or step
         self._pool = ProcessPoolExecutor(
             max_workers=1,
             mp_context=context,
             initializer=_start_process,
-            initargs=(self.stop,),
+            initargs=(self._stop,),
         )
-        self._built = self.submit(_build, (make_model, torch.get_num_threads()))
+        self._built = self._submit(_build, (make_model, torch.get_num_threads()))
 
     def close(self) -> None:
         """End the model's process, once a run in another thread has stopped.
 
         That run stops at its next batch or step and raises. Later calls raise too.
         """
-        self.stop.set()
+        self._stop.set()
         self._pool.shutdown()
 
     @functools.cached_property
     def _settings(self) -> dict[str, Any]:
         try:
-            return result_of(self._built)
+            return _result_of(self._built)
         except Exception as error:
             # also since torch.nn.Module hides an AttributeError raised in a property
             raise RuntimeError(f"Building the model raised {error!r}") from error
 
     def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
         """Evaluate the model in its process, returning outputs on the state's device."""
-        return to_device(self.run_job(_forward, (state, kwargs)), state.device)
+        return to_device(self._run_job(_forward, (state, kwargs)), state.device)
 
-    def submit(self, job: Callable[..., Any], args: tuple) -> Future[bytes]:
+    def _submit(self, job: Callable[..., Any], args: tuple) -> Future[bytes]:
         """Queue ``job(model, *args)``, which must pickle, in the model's process."""
         device_type = "cpu" if job is _build else torch.device(self.device).type
         autocast = {
@@ -219,16 +219,16 @@ class ProcessModel(ModelInterface):
         modes = torch.is_grad_enabled(), torch.is_inference_mode_enabled(), autocast
         return self._pool.submit(_work, _dumps((job, args, modes)))
 
-    def run_job(self, job: Callable[..., Any], args: tuple) -> Any:
+    def _run_job(self, job: Callable[..., Any], args: tuple) -> Any:
         """The result of ``job(model, *args)``, run in the model's process."""
-        return result_of(self.submit(job, args))
+        return _result_of(self._submit(job, args))
 
 
 for _name in _SETTINGS:  # those of the model in its process
     setattr(ProcessModel, _name, property(lambda self, name=_name: self._settings[name]))
 
 
-def run_on_each[R](
+def _run_on_each[R](
     models: Sequence[ModelInterface], job: Callable[..., R], *args: Any
 ) -> list[R]:
     """``job(model, *args)`` of every model, at once for those in processes of their own.
@@ -236,7 +236,11 @@ def run_on_each[R](
     The job runs where its model does.
     """
     replies = [
-        model.submit(job, args) if isinstance(model, ProcessModel) else job(model, *args)
+        model._submit(job, args)  # noqa: SLF001
+        if isinstance(model, ProcessModel)
+        else job(model, *args)
         for model in models
     ]
-    return [result_of(reply) if isinstance(reply, Future) else reply for reply in replies]
+    return [
+        _result_of(reply) if isinstance(reply, Future) else reply for reply in replies
+    ]

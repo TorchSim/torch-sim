@@ -283,10 +283,16 @@ def test_in_flight_batches_restore_whole_groups(
     with pytest.raises(ValueError, match="Optimizer group 4 exceeds the limit 3"):
         ts.Batching(max_atoms=3)._budget(state, [lj_model])
     budget = ts.Batching(max_atoms=limit)._budget(state, [lj_model])
-    batcher = _InFlightBatches(state, budget)
+    source = _InFlightBatches(state, budget)
+    batcher = _RunningBatch(source)
     generator = torch.Generator().manual_seed(0)
 
-    batch, completed = batcher.start(), []
+    def initialize(arrivals: ts.SimState, indices: list[int]) -> ts.SimState:
+        assert torch.equal(arrivals.positions, state.positions[indices])
+        return arrivals
+
+    batch, completed = batcher.refill(None, initialize=initialize), []
+    assert batch is not None
     with pytest.raises(TypeError, match=r"must be boolean, got torch.int64"):
         batcher.retire(batch, torch.ones(batch.n_systems, dtype=torch.long))
     while batch is not None:
@@ -308,9 +314,11 @@ def test_in_flight_batches_restore_whole_groups(
             completed += retired.split_groups()
         assert batcher.retired_idx[len(batcher.retired_idx) - len(done) :] == done
         assert len(batcher.retired_idx) == len(completed)
-        batch = batcher.refill(remaining)
+        batcher.admitted, batcher.pending = source._admit_for(batcher.current_idx)
+        assert source.retired_idx == batcher.retired_idx
+        batch = batcher.refill(remaining, initialize=initialize)
 
-    restored = ts.concatenate_states(batcher.restore_original_order(completed))
+    restored = ts.concatenate_states(source.restore_original_order(completed))
     assert torch.equal(restored.positions, state.positions)
     assert torch.equal(restored.group_idx, state.group_idx)
     (fix_atoms,) = restored.constraints
@@ -328,11 +336,13 @@ def test_replicas_share_pending_groups(lj_model: LennardJonesModel) -> None:
     draws = []
     for replica, admitted in zip(replicas, ([3, 4], [6, 7]), strict=True):
         running, started = _RunningBatch(replica), replica.current_idx
-        first = running.start()
+        first = running.refill(None, initialize=lambda arrivals, _indices: arrivals)
+        assert first is not None
         assert running.current_idx == started
         running.retire(first, torch.ones(2, dtype=torch.bool))
         running.admitted, running.pending = replica._admit_for([])
-        second = running.start()
+        second = running.refill(None, initialize=lambda arrivals, _indices: arrivals)
+        assert second is not None
         assert running.current_idx == admitted
         assert replica.retired_idx == running.retired_idx == started
         assert running.pending == (replica is replicas[0])
@@ -596,7 +606,9 @@ def test_states_split_and_batch_on_mps(
     plan = policy.plan(state, lj_model)
     assert [batch.n_atoms for batch, _ in plan.split(state)] == [3, 2]
     batcher = _InFlightBatches(state, policy._budget(state, [lj_model]))
-    assert batcher.start().n_atoms == 3
+    first = batcher._admit_groups()
+    assert first is not None
+    assert first.n_atoms == 3
 
 
 @pytest.mark.parametrize("seeded", [True, False])

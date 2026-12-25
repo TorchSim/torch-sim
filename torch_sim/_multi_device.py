@@ -23,7 +23,7 @@ from torch_sim.autobatching import (
     _warn_of_splits,
 )
 from torch_sim.models.interface import ModelInterface
-from torch_sim.models.process import ProcessModel, _Stopped, check_stop, result_of
+from torch_sim.models.process import ProcessModel, _check_stop, _result_of, _Stopped
 from torch_sim.recording._writer import _Recorder
 from torch_sim.state import SimState, normalized_device, to_device
 from torch_sim.typing import ModelLike
@@ -111,11 +111,6 @@ def _run_jobs(  # noqa: C901
         finally:
             _warn_of_splits(model)
 
-    if record and record.plan.stateful:
-        raise ValueError(
-            "Stateful quantities accumulate in this process, so a model in a process "
-            "of its own can't drive them"
-        )
     running: dict[Future[bytes], int] = {}
     run = id(running)  # tells this run's jobs from those of another thread
     calls: deque[Any] = deque(
@@ -124,28 +119,28 @@ def _run_jobs(  # noqa: C901
     results: dict[int, Any] = {}
     errors: list[BaseException] = []
     for model in models:
-        model.stop.clear()  # which a failed run leaves set
+        model._stop.clear()  # noqa: SLF001 (which a failed run leaves set)
     while calls or running:
         try:  # noqa: PLW0717
             if not calls:
                 future = next(as_completed(running))
                 idx = running.pop(future)
-                ended, value = result_of(future)
+                ended, value = _result_of(future)
                 if ended:
                     results[idx] = value
                     continue
                 calls.append((idx, _advance, ((run, idx), answers[idx](value))))
             idx, function, values = calls.popleft()
-            running[models[idx].submit(function, values)] = idx
+            running[models[idx]._submit(function, values)] = idx  # noqa: SLF001
         except BaseException as error:  # also an interrupt, raised below
             if errors and isinstance(error, KeyboardInterrupt):
                 raise  # again, as a model may hang and never stop
             errors.append(error)
             for model in models:
-                model.stop.set()
+                model._stop.set()  # noqa: SLF001
     for model in models if errors else ():
         with contextlib.suppress(Exception):  # a model whose process has ended
-            model.run_job(_close, (run,))
+            model._run_job(_close, (run,))  # noqa: SLF001
     warned: dict[tuple[type[Warning], str], None] = {}  # once, whichever replicas warned
     for _, samples, caught in results.values():
         warned |= dict.fromkeys(caught)
@@ -186,7 +181,7 @@ def _advance(
 ) -> tuple[bool, Any]:
     """Run a job on its caller's reply, returning whether it ended and what it gave."""
     steps = _waiting.pop(key)  # or a stopped job would keep its files open
-    check_stop()
+    _check_stop()
     try:
         request = steps.send(reply)
     except StopIteration as done:

@@ -3,6 +3,7 @@
 import copy
 import functools
 import gc
+import itertools
 import math
 import multiprocessing
 import operator
@@ -39,10 +40,10 @@ from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.process import (
     _SETTINGS,
     ProcessModel,
+    _check_stop,
+    _result_of,
+    _run_on_each,
     _Stopped,
-    check_stop,
-    result_of,
-    run_on_each,
 )
 from torch_sim.neighbors import torch_nl_linked_cell
 from torch_sim.recording import every, frames, in_memory, per_system, to_file
@@ -170,10 +171,10 @@ def test_replicas_match_a_model_in_this_process(
     replies: list[tuple[bool, Any]] = []
 
     def record_reply(future: Any) -> tuple[bool, Any]:
-        replies.append(result_of(future))
+        replies.append(_result_of(future))
         return replies[-1]
 
-    monkeypatch.setattr(_multi_device, "result_of", record_reply)
+    monkeypatch.setattr(_multi_device, "_result_of", record_reply)
     state = ar_state(MIXED_SIZES)
     state.seed(0)
     per_system_values = torch.linspace(0.05, 0.2, state.n_systems)
@@ -197,7 +198,7 @@ def test_replicas_match_a_model_in_this_process(
         files = [tmp_path / f"{name}_{idx}.h5" for idx in range(state.n_systems)]
         result: Any = state
         for mode in "w" if runner == "static" else "wa":
-            run_on_each(pool, Replica.set_up, n_replicas)
+            _run_on_each(pool, Replica.set_up, n_replicas)
             with (tmp_path / name).open("w") as bar:  # which doesn't pickle
                 result = RUNS[runner](
                     result,
@@ -214,7 +215,7 @@ def test_replicas_match_a_model_in_this_process(
     atol = 1e-12 if runner == "optimize" else 0
     assert_same_run(results[1], results[0], atol)
     assert_same_files(filenames[1], filenames[0], atol)
-    assert max(run_on_each(pool, operator.attrgetter("most_atoms"))) <= 48
+    assert max(_run_on_each(pool, operator.attrgetter("most_atoms"))) <= 48
     progress = (tmp_path / name).read_text()
     assert "12/12" in progress
     assert "Batch systems" not in progress
@@ -237,11 +238,11 @@ def test_out_of_memory_calls_run_again_in_chunks(
         kwargs |= {"integrator": npt, "external_pressure": 1e-4}
     expected = RUNS[runner](state, Replica(), **kwargs)
     # a 32-atom system alone has a load of 181, batches of 72 atoms up to 385
-    run_on_each(pool, Replica.set_up, 3, 0, 195)
+    _run_on_each(pool, Replica.set_up, 3, 0, 195)
     with pytest.warns(UserWarning, match="ran out of memory on cpu") as caught:
         result = RUNS[runner](state, pool, **kwargs)
     assert_same_run(result, expected, atol=1e-12)
-    n_failed = run_on_each(pool, operator.attrgetter("n_failed"))
+    n_failed = _run_on_each(pool, operator.attrgetter("n_failed"))
     assert all(n_failed), n_failed
     warned = {(str(entry.message).split(" model")[0], entry.filename) for entry in caught}
     assert warned == {(str(count), __file__) for count in n_failed}
@@ -264,7 +265,7 @@ def test_parallel_tempering_matches_a_model_in_this_process(
     plan = ts.Batching(max_atoms=50).plan(ladders, pool)
     results, samples = [], []
     for model in (Replica(), pool):
-        run_on_each(pool, Replica.set_up)
+        _run_on_each(pool, Replica.set_up)
         log = in_memory(every(1, walker, qty.potential_energy))
         results.append(
             RUNS["integrate"](
@@ -335,8 +336,8 @@ def test_replica_failure_surfaces(
         "optimize": (20, 5000, {"max_steps": 5000, "convergence_fn": never_converged}),
         "static": (1, 120, {}),
     }[runner]
-    run_on_each(pool, Replica.set_up)
-    pool[1].run_job(Replica.set_up, (3, fail_on))
+    _run_on_each(pool, Replica.set_up)
+    pool[1]._run_job(Replica.set_up, (3, fail_on))
     plan = to_file(
         [tmp_path / f"{idx}.h5" for idx in range(state.n_systems)], frames(every=1)
     )
@@ -344,7 +345,7 @@ def test_replica_failure_surfaces(
     with pytest.raises(RuntimeError, match=r"^device failure$") as caught:
         RUNS[runner](state, pool, batching=batching, trajectory=plan, **kwargs)
     assert "in forward" in str(caught.value.__cause__)  # where it was raised
-    assert sum(run_on_each(pool, n_calls)) < most_calls
+    assert sum(_run_on_each(pool, n_calls)) < most_calls
     with plan.open():  # HDF5 refuses to truncate a file that is still open
         pass
     # with steps of its own, which a stop left over from the failed run would end
@@ -355,13 +356,13 @@ def fail_first_or_later(_model: Any, _record: None, role: str, running: str) -> 
     """Fail as "later" once the caller stops the job, or as "first" while that runs."""
     if role == "first":
         while not os.path.isfile(running):
-            check_stop()
+            _check_stop()
             time.sleep(0.001)
         raise ValueError("first")
     open(running, "wb").close()
     try:
         for _ in range(10_000_000):  # not forever if nothing stops it
-            check_stop()
+            _check_stop()
     except _Stopped:
         raise RuntimeError("later") from None
     yield
@@ -416,15 +417,15 @@ def test_jobs_exchange_values_and_errors(pool: list[ProcessModel]) -> None:
     a job or its settings, are raised here."""
     model = pool[0]
     sent = torch.arange(9.0)[3:5]
-    received = model.run_job(echo, (sent,))
+    received = model._run_job(echo, (sent,))
     assert torch.equal(received, sent)
     assert received.untyped_storage().nbytes() == sent.nbytes
     with pytest.raises(RuntimeError, match="TwoPartError: pickles but won't unpickle"):
-        model.run_job(fail_to_unpickle, ())
+        model._run_job(fail_to_unpickle, ())
     # an AttributeError before Python 3.14
     unpicklable = (pickle.PicklingError, AttributeError)
     with pytest.raises(unpicklable, match="local object") as caught:
-        model.run_job(lambda _model: None, ())
+        model._run_job(lambda _model: None, ())
     assert "has to pickle" in caught.value.__notes__[-1]
     assert model(ar_state([(1, 1, 1)]))["energy"].shape == (1,)  # still usable
 
@@ -436,7 +437,7 @@ def test_failure_in_the_caller_closes_the_files(
 ) -> None:
     """A run whose caller fails to hand out a batch or groups can be tried again."""
     state = ar_state([(1, 1, 1)] * 6)
-    run_on_each(pool, Replica.set_up)
+    _run_on_each(pool, Replica.set_up)
     log = to_file([tmp_path / f"{idx}.h5" for idx in range(6)], frames(every=1))
     kwargs: dict[str, Any] = {"batching": ts.Batching(max_atoms=4), "trajectory": log}
     slice_systems, n_slices = ts.autobatching._slice_system_range, 0
@@ -474,7 +475,7 @@ def test_jobs_run_in_the_callers_modes(
 ) -> None:
     """Jobs run in the caller's grad, inference and autocast modes."""
     with mode():
-        assert run_on_each(pool[:2], torch_modes) == [torch_modes()] * 2
+        assert _run_on_each(pool[:2], torch_modes) == [torch_modes()] * 2
 
 
 def test_npt_constraint_warning_names_the_caller_of_integrate(
@@ -495,10 +496,10 @@ def system_energy(state: SimState) -> torch.Tensor:
 
 
 def test_runners_reject_what_replicas_cannot_run(
-    pool: list[ProcessModel], monkeypatch: pytest.MonkeyPatch
+    pool: list[ProcessModel], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Replicas must be alike, on GPUs of their own and in processes of their own, which
-    can't drive stateful quantities or stop together."""
+    can't drive stateful quantities, whose files stay as they are, or stop together."""
     state = ar_state([(1, 1, 1)] * 2)
     local: Any = Replica()
     for models, error, match in (
@@ -508,13 +509,13 @@ def test_runners_reject_what_replicas_cannot_run(
         with pytest.raises(error, match=match):
             ts.static(state, models)
     counter = per_system(system_energy, name="counter", stateful=True)
-    for runner, models in (
-        ("integrate", pool[0]),
-        ("integrate", pool[:2]),
-        ("static", pool[:2]),
-    ):
+    files = [tmp_path / f"{idx}.h5" for idx in range(state.n_systems)]
+    ts.static(state, Replica(), trajectory=to_file(files, frames(every=1)))
+    earlier = [file.read_bytes() for file in files]
+    for runner, models in itertools.product(RUNS, (pool[0], pool[:1], pool[:2])):
         with pytest.raises(ValueError, match=r"(?i)stateful quantities"):
-            RUNS[runner](state, models, trajectory=in_memory(every(1, counter)))
+            RUNS[runner](state, models, trajectory=to_file(files, every(1, counter)))
+        assert [file.read_bytes() for file in files] == earlier
     with pytest.raises(ValueError, match=r"stop_when requires .* a single model"):
         RUNS["integrate"](state, pool[:2], stop_when=lambda _state: True)
     first, second = (model._settings for model in pool[:2])
@@ -539,7 +540,7 @@ def test_process_model_reports_its_models_settings(
     monkeypatch.setitem(settings, "conserves_momentum", False)  # noqa: FBT003
     for name, value in settings.items():
         assert getattr(model, name) == value, name
-    assert run_on_each([model], num_threads) == [torch.get_num_threads()] == [1]
+    assert _run_on_each([model], num_threads) == [torch.get_num_threads()] == [1]
     with pytest.raises((ValueError, RuntimeError)) as caught:  # nothing to probe
         _sweep(ar_state([(1, 1, 1)]), [model], [1.0], max_atoms=4)
     assert "in _sweep_groups" in str(caught.value.__cause__)
@@ -559,7 +560,7 @@ def test_closing_a_model_ends_its_run_in_another_thread() -> None:
     """Closing a model ends its run soon, and later uses raise."""
     state = ar_state([(1, 1, 1)] * 2)
     closed = ProcessModel(Replica)
-    pid = closed.run_job(process_id, ())
+    pid = closed._run_job(process_id, ())
     with ThreadPoolExecutor(1) as executor:
         run = executor.submit(RUNS["integrate"], state, closed, n_steps=20_000)
         while not (closed._pool._pending_work_items or run.done()):
@@ -583,7 +584,7 @@ def test_unusable_processes_fail_early() -> None:
         with pytest.raises(RuntimeError, match="Building the model raised Attr"):
             _ = unbuilt.device
     state = ar_state([(1, 1, 1)])
-    pid = killed.run_job(process_id, ())
+    pid = killed._run_job(process_id, ())
     os.kill(pid, signal.SIGINT)
     assert killed(state)["energy"].shape == (1,)
     os.kill(pid, signal.SIGKILL)
@@ -602,7 +603,7 @@ def test_process_exits_with_its_killed_caller() -> None:
     """A model's process ends soon after its caller is killed, also during a job."""
     script = (
         "from tests.test_multi_device import ProcessModel, Replica, sleep_job\n"
-        "ProcessModel(Replica).run_job(sleep_job, ())"
+        "ProcessModel(Replica)._run_job(sleep_job, ())"
     )
     with subprocess.Popen(  # noqa: S603
         [sys.executable, "-c", script],
@@ -737,7 +738,7 @@ def test_probed_budget_on_gpus_matches_one_gpu(
         for result, ref in zip(run(replicas, batching), expected, strict=True):
             assert_same_run(result, ref, atol)
         del result, ref
-        assert all(run_on_each(replicas, n_calls))
+        assert all(_run_on_each(replicas, n_calls))
         gc.collect()
         allocated.append([torch.cuda.memory_allocated(device) for device in devices])
     assert allocated[1] == allocated[0]
@@ -795,8 +796,8 @@ def test_gpu_out_of_memory_runs_again_in_chunks(n_devices: int) -> None:
     expected = run()
     for replica in replicas:
         # room for a third of what its largest batch takes, so halves fail too
-        peak, reserved = replica.run_job(peak_memory, ())
-        replica.run_job(cap_memory, (reserved + peak / 3,))
+        peak, reserved = replica._run_job(peak_memory, ())
+        replica._run_job(cap_memory, (reserved + peak / 3,))
     with pytest.warns(UserWarning, match="ran out of memory on cuda") as caught:
         results = run()
     # every runner failed and said so: MD, optimize after its step warning, static
@@ -892,7 +893,7 @@ def test_runners_on_real_devices_match_one_device(
         results = []
         for model, names in ((reference, expected_files), (replicas, files)):
             sliced_from.clear()
-            run_on_each(replicas, Replica.set_up)
+            _run_on_each(replicas, Replica.set_up)
             recorded = to_file(names, frames(every=2, velocities=True))
             kwargs = {"trajectory": recorded} if run is runs[0] else {}
             batching = ts.Batching(max_atoms=36)
@@ -900,7 +901,7 @@ def test_runners_on_real_devices_match_one_device(
         # the replicas get every batch from one copy on the CPU
         assert {source.device.type for source in sliced_from} == {"cpu"}
         assert len(set(map(id, sliced_from))) == 1
-        assert all(run_on_each(replicas, n_calls))
+        assert all(_run_on_each(replicas, n_calls))
         assert_same_run(*results, atol=1e-10)  # on the first device, like the reference
     assert_same_files(files, expected_files, atol=1e-10)
     for replica in replicas:

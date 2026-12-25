@@ -29,7 +29,7 @@ import torch
 import torch_sim as ts
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
-from torch_sim.models.process import run_on_each
+from torch_sim.models.process import _run_on_each
 from torch_sim.neighbors import torchsim_nl
 from torch_sim.quantities import cell_volume
 from torch_sim.state import (
@@ -318,7 +318,7 @@ def _costs(
     if metric == "n_edges":
         # an optimizer's history isn't needed to count edges
         args = SimState.from_state(state), cutoff
-        edges = run_on_each([model], _count_edges, *args)[0] if model else None
+        edges = _run_on_each([model], _count_edges, *args)[0] if model else None
         edges = edges or _n_edges_scalers(*args)
         system_costs = list(map(max, edges, state.n_atoms_per_system.tolist()))
     else:
@@ -539,7 +539,7 @@ def _sweep(
     offsets = _group_system_offsets(state)
     extremes = sorted({costs.index(min(costs)), costs.index(max(costs))})
     groups = [(state[_systems_of_groups([idx], offsets)], costs[idx]) for idx in extremes]
-    return run_on_each(models, _sweep_groups, groups, settings)
+    return _run_on_each(models, _sweep_groups, groups, settings)
 
 
 def _sweep_groups(
@@ -711,7 +711,7 @@ class Batching:
         if any(sparsest * self.memory_fraction > probe.sparsest for probe in probes):
             small = n_atoms <= self.max_probe_atoms
             if small and all(
-                run_on_each(models, _fits, _padded_batch(state, heaviest, extra))
+                _run_on_each(models, _fits, _padded_batch(state, heaviest, extra))
             ):
                 for probe in probes:
                     probe.fits.append((padded, n_atoms))
@@ -877,7 +877,7 @@ class _Batches[T: SimState]:
 
 
 class _InFlightBatches[T: SimState](_Batches[T]):
-    """The changing batch of one optimize run on one device.
+    """The groups in the changing batch of one optimize run on one device.
 
     Finished optimizer groups retire and pending ones take their room, within the
     budget's limit. Replicas on other devices share the pending groups.
@@ -933,9 +933,30 @@ class _InFlightBatches[T: SimState](_Batches[T]):
         arrivals = self._admit_groups()
         return (self.current_idx[len(kept) :], arrivals), bool(self._pending)
 
-    def start(self, initialize: Callable[[T, list[int]], T] | None = None) -> T:
-        """The first batch, which always holds a group, with its groups initialized."""
-        return self.refill(None, initialize=initialize)  # ty: ignore[invalid-explicit-return]
+    def restore_original_order(self, completed_states: Sequence[T]) -> list[T]:
+        """Reorder the retired groups to the bound state's order."""
+        return _sorted_by_index(self.retired_idx, completed_states)
+
+
+class _RunningBatch[T: SimState]:
+    """The batch where the model runs, maybe in a process of its own.
+
+    Only ``source`` admits groups. The run tells it which groups it kept and sets
+    ``admitted`` to those that join them.
+    """
+
+    def __init__(self, source: _InFlightBatches[T]) -> None:
+        self._group_offsets = source._group_offsets  # noqa: SLF001
+        first = source.current_idx
+        state = source.slice(first) if first else source._admit_groups()  # noqa: SLF001
+        self.admitted: tuple[list[int], T | None] = list(source.current_idx), state
+        self.current_idx: list[int] = []
+        self.retired_idx: list[int] = []
+        self.pending = True  # whether the source may still have groups to admit
+
+    def system_indices(self, group_ids: Sequence[int]) -> list[int]:
+        """The indices of the groups' systems in the run's state, group by group."""
+        return _systems_of_groups(group_ids, self._group_offsets)
 
     def retire(self, state: T, converged: torch.Tensor) -> tuple[T | None, T | None]:
         """Remove the groups whose systems have all converged from the batch.
@@ -970,45 +991,14 @@ class _InFlightBatches[T: SimState](_Batches[T]):
         return remaining, retired
 
     def refill(
-        self,
-        remaining: T | None,
-        *,
-        initialize: Callable[[T, list[int]], T] | None = None,
+        self, remaining: T | None, *, initialize: Callable[[T, list[int]], T]
     ) -> T | None:
-        """Admit the groups that fit, initialize them and join them to the survivors."""
-        n_before = len(self.current_idx)
-        arrivals = self._admit_groups()
+        """Initialize the admitted groups and join them to the survivors."""
+        (new_idx, arrivals), self.admitted = self.admitted, ([], None)
         if arrivals is None:
             return remaining
-        if initialize:
-            arrivals = initialize(
-                arrivals, self.system_indices(self.current_idx[n_before:])
-            )
+        self.current_idx += new_idx
+        arrivals = initialize(arrivals, self.system_indices(new_idx))
         if remaining is None:
             return arrivals
         return ts.concatenate_states([remaining, arrivals])
-
-    def restore_original_order(self, completed_states: Sequence[T]) -> list[T]:
-        """Reorder the retired groups to the bound state's order."""
-        return _sorted_by_index(self.retired_idx, completed_states)
-
-
-class _RunningBatch[T: SimState](_InFlightBatches[T]):
-    """An in-flight batch where the model runs, maybe in a process of its own.
-
-    Only ``source`` admits groups. The run tells it which groups it kept and sets
-    ``admitted`` to those that join them.
-    """
-
-    def __init__(self, source: _InFlightBatches[T]) -> None:
-        self._group_offsets = source._group_offsets  # noqa: SLF001
-        first = source.current_idx
-        state = source.slice(first) if first else source._admit_groups()  # noqa: SLF001
-        self.admitted: tuple[list[int], T | None] = list(source.current_idx), state
-        self.current_idx, self.retired_idx = [], []
-        self.pending = True  # whether the source may still have groups to admit
-
-    def _admit_groups(self) -> T | None:
-        (new_idx, arrivals), self.admitted = self.admitted, ([], None)
-        self.current_idx += new_idx
-        return arrivals

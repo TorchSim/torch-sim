@@ -49,7 +49,7 @@ from torch_sim.integrators.nvt import (
     nvt_nose_hoover_step,
 )
 from torch_sim.models.interface import ModelInterface
-from torch_sim.models.process import ProcessModel, check_stop
+from torch_sim.models.process import ProcessModel, _check_stop
 from torch_sim.optimizers import (
     OPTIM_REGISTRY,
     BFGSState,
@@ -121,10 +121,14 @@ def _initial_state(
     batching: _Batching,
 ) -> SimState:
     """The systems of a run, on the CPU if they wait there for their batches."""
-    if trajectory and trajectory.stateful and batching:
+    if (
+        trajectory
+        and trajectory.stateful
+        and (batching or isinstance(model, ProcessModel))
+    ):
         raise ValueError(
-            "Stateful quantities must see one fixed batch, use batching=None "
-            "and a single model"
+            "Stateful quantities must see one fixed batch in this process, use "
+            "batching=None and a single model that isn't a ProcessModel"
         )
     home = _multi_device.home_device(model, batching=bool(batching))
     return ts.initialize_state(system, home, model.dtype)
@@ -494,7 +498,7 @@ def _integrate_batch[T: SimState](
         steps = tqdm(steps, **_tqdm_kwargs(pbar, desc=desc, leave=False))
     takes_kT = "kT" in _accepted({"kT": kTs}, step_func)
     for step in steps:
-        check_stop()
+        _check_stop()
         kT = {"kT": kTs[step - initial_step]} if takes_kT else {}
         state = step_func(state=state, model=model, **kT, **step_kwargs)
         stop = stop_when is not None and stop_when(state)
@@ -741,7 +745,8 @@ def integrate[T: SimState](
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
             (one filename per input system) or ``in_memory`` (read its ``results``).
         batching: Settings or a fixed plan. None runs all systems in one batch, or in
-            one batch per replica.
+            one batch per replica. With several replicas on CUDA, None probes their
+            memory on every call, which reusing one ``Batching`` avoids.
         pbar (bool | dict[str, Any], optional): Show a progress bar. If a dict is given,
             it's passed to `tqdm` as kwargs.
         stop_when: Stop the whole run when this predicate returns true on the
@@ -1238,9 +1243,10 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
             (one filename per input system) or ``in_memory`` (read its ``results``).
         batching: Settings for dynamic replacement of converged groups.
-            None runs one batch per device. Limits apply to active batches. Finished
-            groups wait on the CPU, and the first device only has to fit the returned
-            state at the end.
+            None runs one batch per device. With several replicas on CUDA, it probes
+            their memory on every call, which reusing one ``Batching`` avoids. Limits
+            apply to active batches. Finished groups wait on the CPU, and the first
+            device only has to fit the returned state at the end.
         keep_optimizer_state: Keep the optimizer's settings and history for
             resuming. Set False to return an ``OptimState`` with the final structure,
             energy, forces and stress. This drops optimizer-specific fields as
@@ -1434,7 +1440,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
                 record(state if len(fresh) == len(indices) else state[fresh], 0)
         return state
 
-    state: T | None = batches.start(start)
+    state: T | None = batches.refill(None, initialize=start)
     finished: list[OptimState] = []
     n_unconverged: torch.Tensor | int = 0
     while state is not None:
@@ -1450,7 +1456,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
             # Finding the next check here avoids a host-device sync on every step.
             budget = min(int(until_check.min()), max_steps - int(active.max()))
             for _ in range(budget):
-                check_stop()
+                _check_stop()
                 # a step may update it in place, and its graph holds memory
                 last_energy = state.energy.detach().clone()
                 state = step_fn(state=state, model=model)
@@ -1602,7 +1608,8 @@ def static(
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
             (one filename per input system) or ``in_memory`` (read its ``results``).
         batching: Settings or a fixed plan. None runs all systems in one batch, or in
-            one batch per replica.
+            one batch per replica. With several replicas on CUDA, None probes their
+            memory on every call, which reusing one ``Batching`` avoids.
         pbar (bool | dict[str, Any], optional): Show a progress bar.
             Only works with batching in an interactive shell. If a dict is given,
             it's passed to `tqdm` as kwargs.
