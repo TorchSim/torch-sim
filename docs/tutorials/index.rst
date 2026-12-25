@@ -26,5 +26,6 @@ versions of the tutorials can also be found in the `torch-sim /examples/tutorial
     low_level_tutorial
     hybrid_swap_tutorial
     nudged_elastic_band_tutorial
+    solid_state_neb_tutorial
     reproducible_restart_tutorial
     *

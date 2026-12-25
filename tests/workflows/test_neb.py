@@ -1,6 +1,8 @@
 import io
+import weakref
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -9,19 +11,28 @@ import torch
 from ase import Atoms
 from ase.build import bulk
 from ase.calculators.calculator import Calculator, all_changes
+from ase.cell import Cell
 from ase.constraints import FixAtoms as ASEFixAtoms
 from ase.geometry import find_mic
 from ase.mep import NEB as ASENEB
 from ase.mep.neb import ImprovedTangentMethod, NEBState
 from ase.optimize import FIRE
+from scipy.optimize import minimize, minimize_scalar
+from scipy.spatial.transform import Rotation
 
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE, SimulatedGpu
-from torch_sim.constraints import Constraint, FixAtoms, FixCom
+from torch_sim.constraints import Constraint, FixAtoms, FixCom, FixSymmetry
 from torch_sim.models.interface import ModelInterface
-from torch_sim.models.lennard_jones import LennardJonesModel
+from torch_sim.models.lennard_jones import LennardJonesModel, lennard_jones_pair
+from torch_sim.models.pair_potential import PairPotentialModel
 from torch_sim.recording import frames, to_file
-from torch_sim.workflows.neb import interpolate_path, neb_forces, run_neb
+from torch_sim.workflows.neb import (
+    cell_deformation_neb_forces,
+    interpolate_path,
+    neb_forces,
+    run_neb,
+)
 
 
 VALLEY_SCALE, VALLEY_CURVE = 5.0, 0.5
@@ -166,13 +177,14 @@ def test_interpolate_path_minimum_image(
 
 
 def test_interpolate_path_propagates_fix_atoms() -> None:
-    """Every image of every band fixes the same atoms as its endpoints."""
+    """Every image of every band fixes the same atoms as its endpoints, at exactly the
+    same positions even if those of the endpoints differ by rounding."""
     fixed = [FixAtoms(atom_idx=torch.tensor([0], device=DEVICE))]
     initial = ts.concatenate_states(
         [make_state([[0, 0, 0], [0, 1, 0]], constraints=fixed) for _ in range(2)]
     )
     final = ts.concatenate_states(
-        [make_state([[0, 0, 0], [1, 1, 0]], constraints=fixed) for _ in range(2)]
+        [make_state([[5e-5, 0, 0], [1, 1, 0]], constraints=fixed) for _ in range(2)]
     )
 
     bands = interpolate_path(initial, final, n_images=3)
@@ -180,6 +192,7 @@ def test_interpolate_path_propagates_fix_atoms() -> None:
     (constraint,) = bands.constraints
     assert isinstance(constraint, FixAtoms)
     assert sorted(constraint.atom_idx.tolist()) == list(range(0, 20, 2))
+    assert not bands.positions[::2].any()
 
 
 def fixed_pair(
@@ -203,7 +216,7 @@ def fixed_pair(
         (fixed_pair(cell_length=11.0), 1, "endpoint cells must match"),
         (fixed_pair(fixed=()), 1, "matching constraints"),
         (fixed_pair(fixed=(1,)), 1, "act on the same atoms"),
-        (fixed_pair(((0.5, 0, 0), (1, 1, 1))), 1, "Fixed atoms must sit"),
+        (fixed_pair(((1e-3, 0, 0), (1, 1, 1))), 1, "Fixed atoms must sit"),
     ],
 )
 def test_interpolate_path_rejects_invalid_endpoints(
@@ -642,19 +655,836 @@ def forceless_model() -> DoubleWellModel:
         ({"optimizer": ts.Optimizer.lbfgs}, "FIRE and gradient descent"),
         ({"cell_filter": ts.CellFilter.frechet}, "cell filters"),
         ({"convergence_fn": lambda *_: None}, "set fmax instead"),
+        ({"trajectory": to_file("a.h5", frames(every=1), mode="a")}, "can't continue"),
         ({"model": forceless_model()}, "model that computes forces"),
         ({"spring_constant": -1.0}, "spring_constant must be finite"),
         ({"spring_constant": float("nan")}, "spring_constant must be finite"),
         ({"fmax": 0.0}, "fmax must be finite and positive"),
         ({"fmax": float("nan")}, "fmax must be finite and positive"),
         ({"fmax": float("inf")}, "fmax must be finite and positive"),
+        ({"cell_deformation": True}, "model that computes stress"),
+        *(
+            ({"cell_deformation": True, name: 0.1}, name)
+            for name in ("cell_factor", "cell_strain", "frechet_method")
+        ),
+        *(
+            (
+                dict(zip(("initial", "final"), endpoints(10, 10), strict=True))
+                | {"scalar_pressure": torch.tensor(pressures)},
+                err,
+            )
+            for pressures, err in (
+                ([0.0, -0.1], "needs cell_deformation=True"),
+                ([0.0, float("nan")], "must be finite"),
+                ([0.0] * 3, "scalar_pressure must have 2 values"),
+            )
+        ),
+        (
+            {"final": make_state([[-1.0, 0.0, 0.0]], pbc=True)},
+            r"bands \[0\] are the same structure",
+        ),
+        ({"cell_deformation": True, "cell_filter": "unit"}, "cell filters"),
     ],
 )
 def test_run_neb_rejects_unsupported_settings(kwargs: dict, match: str) -> None:
     """Quasi-Newton optimizers, cell filters, custom convergence and models without
     forces fail fast."""
     initial, final = endpoints(10)
+    initial.pbc = final.pbc = True  # needed by cell_deformation
     defaults: dict[str, Any] = {"initial": initial, "final": final}
     defaults["model"] = DoubleWellModel()
     with pytest.raises(ValueError, match=match):
         run_neb(**(defaults | kwargs), n_images=1)
+
+
+def make_crystal(
+    cell: np.ndarray | list, fractional: np.ndarray | list, **attributes: Any
+) -> ts.SimState:
+    """A crystal of argon from row-vector cell and fractional coordinates."""
+    positions = np.asarray(fractional) @ np.asarray(cell)
+    crystal = ts.SimState(
+        positions=torch.tensor(positions, device=DEVICE, dtype=DTYPE),
+        masses=torch.ones(len(positions), device=DEVICE, dtype=DTYPE),
+        cell=torch.tensor(np.array(cell).T.copy(), device=DEVICE, dtype=DTYPE),
+        pbc=True,
+        atomic_numbers=torch.full((len(positions),), 18, device=DEVICE),
+    )
+    for name, value in attributes.items():
+        setattr(crystal, name, value)
+    return crystal
+
+
+BCT_BASIS = [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]
+
+
+@pytest.mark.parametrize("cell_deformation", [True, False])
+def test_interpolate_path_keeps_sliding_layers_together(
+    *, cell_deformation: bool
+) -> None:
+    """Atoms that move together by half a lattice vector take the same of the two equally
+    short paths, although the noise of relaxed endpoints makes either one shorter."""
+    rng = np.random.default_rng(0)
+    slide = np.array([[0.0] * 3] * 6 + [[0.5, 0, 0]] * 3)
+    cell = np.diag([5.0, 5.0, 20.0])
+    starts = rng.uniform(size=(10, 9, 3))
+    initial, final = (
+        ts.concatenate_states([make_crystal(cell, frac % 1) for frac in fractional])
+        for fractional in (starts, starts + slide)
+    )
+    noise = 1e-6 * rng.normal(size=final.positions.shape)
+    final.positions += torch.tensor(noise, device=DEVICE, dtype=DTYPE)
+
+    bands = interpolate_path(initial, final, 1, cell_deformation=cell_deformation)
+
+    positions = bands.positions.cpu().numpy().reshape(10, 3, 9, 3)
+    moved = positions[:, 2] - positions[:, 0]
+    np.testing.assert_allclose(
+        moved - moved[:, :1], np.tile(slide @ cell, (10, 1, 1)), rtol=0, atol=1e-5
+    )
+
+
+# The shortest image of the second atom's displacement is a different one in the initial
+# and in the final cell than in the average cell
+SHEARS = [np.array([[4.0, 0, 0], [shear, 4, 0], [0, 0, 6]]) for shear in (1.9, -2.3)]
+DEFORMATION = [np.diag([4.0, 5.0, 6.0]), np.array([[5.0, 0, 0], [1, 5, 0], [0, 0, 7]])]
+
+
+@pytest.mark.parametrize(
+    ("cells", "second_atom", "translation"),
+    [
+        # The second atom crosses the boundary. With the larger translation, the atoms
+        # are closest to different periodic images.
+        (DEFORMATION, [0.2, 0, 0], 0.1),
+        (DEFORMATION, [0.2, 0, 0], 0.45),
+        (SHEARS, [0.45, 0.5, 0], 0.1),
+    ],
+)
+def test_interpolate_path_deforms_cells(
+    cells: list[np.ndarray], second_atom: list[float], translation: float
+) -> None:
+    """Cells and fractional coordinates are interpolated linearly along the shortest
+    displacement, which has no net translation unless atoms are fixed."""
+    start = np.array([[0.1, 0.1, 0.1], [0.9, 0.5, 0.5], [0.5, 0.9, 0.3]])
+    displacement = np.array([[0.0] * 3, second_atom, [0.0] * 3])
+    centered = displacement - displacement.mean(axis=0)
+    first_atom = FixAtoms(atom_idx=[0])
+    free, pinned = (
+        interpolate_path(
+            make_crystal(cells[0], start, constraints=constraints, **FIELD),
+            make_crystal(
+                cells[1],
+                (start + displacement + shift) % 1,
+                constraints=constraints,
+                **FIELD,  # valid as these cells need no rotation
+            ),
+            n_images=3,
+            cell_deformation=True,
+        )
+        for constraints, shift in (([], translation), ([first_atom], 0))
+    )
+
+    for idx, fraction in enumerate(np.linspace(0, 1, 5)):
+        cell = (1 - fraction) * cells[0] + fraction * cells[1]
+        np.testing.assert_allclose(free[idx].row_vector_cell[0].cpu(), cell, atol=1e-14)
+        for bands, path in ((free, centered), (pinned, displacement)):
+            np.testing.assert_allclose(
+                bands[idx].positions.cpu(), (start + fraction * path) @ cell, atol=1e-13
+            )
+
+
+@pytest.mark.parametrize("handedness", [1, -1])
+def test_interpolate_path_rotates_without_mirroring(handedness: int) -> None:
+    """Cells get ASE's right-handed standard form, while the lattice and the atoms, which
+    form a chiral arrangement, only rotate together."""
+    rotations = Rotation.random(2, random_state=0).as_matrix()
+    right_handed = rotations[0] @ np.diag([4.0, 5.0, 6.0]) @ rotations[1]
+    fractional = np.random.default_rng(0).random((4, 3))
+    crystal = make_crystal(handedness * right_handed, fractional)
+
+    band = interpolate_path(crystal, crystal, n_images=1, cell_deformation=True)
+
+    standard_cell, _ = Cell(right_handed).standard_form()
+    rotation = np.linalg.solve(right_handed, standard_cell)
+    assert np.linalg.det(rotation) == pytest.approx(1)
+    for image in (band[0], band[1], band[2]):
+        np.testing.assert_allclose(
+            image.row_vector_cell[0].cpu(), standard_cell, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            image.positions.cpu(), crystal.positions.cpu().numpy() @ rotation, atol=1e-12
+        )
+
+
+CUBIC = np.eye(3)
+SLAB = {"pbc": torch.tensor([[True, True, False]], device=DEVICE)}
+FIELD = {
+    "_system_extras": {
+        "external_E_field": torch.tensor([[0.0, 0.0, 1.0]], device=DEVICE, dtype=DTYPE)
+    }
+}
+DIPOLES = {"_atom_extras": {"dipoles": torch.ones(2, 3, device=DEVICE, dtype=DTYPE)}}
+FIXED_ATOM = {"constraints": FixAtoms(atom_idx=[1])}
+IDENTITY_SYMMETRY = {
+    "constraints": FixSymmetry([torch.eye(3)[None]], [torch.tensor([[0, 1]])])
+}
+
+
+@pytest.mark.parametrize(
+    ("cells", "final_fractional", "attributes", "match"),
+    [
+        ((4 * CUBIC, 5 * CUBIC), BCT_BASIS, SLAB, "fully periodic"),
+        ((4 * CUBIC, 5 * CUBIC[[1, 0, 2]]), BCT_BASIS, {}, "same handedness"),
+        ((4 * CUBIC[[0, 1, 1]], 5 * CUBIC), BCT_BASIS, {}, "nonzero volume"),
+        # the same positions are different fractional coordinates
+        ((4 * CUBIC, 5 * CUBIC), 0.8 * np.array(BCT_BASIS), FIXED_ATOM, "relative to"),
+        ((4 * CUBIC, 5 * CUBIC), BCT_BASIS, IDENTITY_SYMMETRY, "FixSymmetry"),
+        (
+            (4 * CUBIC[[1, 2, 0]], 5 * CUBIC[[1, 2, 0]]),
+            BCT_BASIS,
+            FIELD,
+            r"not their \['external_E_field'\]",
+        ),
+        (
+            (4 * CUBIC[[1, 2, 0]], 5 * CUBIC[[1, 2, 0]]),
+            BCT_BASIS,
+            DIPOLES,
+            r"not their \['dipoles'\]",
+        ),
+    ],
+)
+def test_interpolate_path_rejects_invalid_cell_deformations(
+    cells: tuple[np.ndarray, np.ndarray],
+    final_fractional: np.ndarray | list,
+    attributes: dict[str, Any],
+    match: str,
+) -> None:
+    """Endpoints that can't deform into each other, or whose constraints and extras
+    can't follow the cell, fail fast, also next to a valid band."""
+    initial, final = (
+        ts.concatenate_states(
+            [
+                make_crystal(cell, BCT_BASIS, **attributes),
+                make_crystal(invalid_cell, fractional, **attributes),
+            ]
+        )
+        for cell, invalid_cell, fractional in (
+            (4 * CUBIC, cells[0], BCT_BASIS),
+            (5 * CUBIC, cells[1], final_fractional),
+        )
+    )
+    with pytest.raises(ValueError, match=match):
+        interpolate_path(initial, final, n_images=1, cell_deformation=True)
+
+
+def test_interpolate_path_accepts_fixed_atoms_despite_rounding() -> None:
+    """Rotating float32 cells rounds coordinates close to zero, not enough to reject
+    fixed atoms."""
+    grid = np.stack(np.meshgrid(*[[0.0, 0.5]] * 3), axis=-1).reshape(-1, 3)
+    primitive = 3.6 * np.array([[0, 1, 1], [1, 0, 1], [1, 1, 0]])
+    strains = np.random.default_rng(0).normal(scale=0.02, size=(20, 3, 3))
+    ends = [
+        ts.concatenate_states([make_crystal(cell, grid) for cell in cells]).to(
+            dtype=torch.float32
+        )
+        for cells in ([primitive] * 20, primitive @ (np.eye(3) + strains))
+    ]
+    for end in ends:
+        end.constraints = [FixAtoms(atom_idx=torch.arange(end.n_atoms, device=DEVICE))]
+
+    bands = interpolate_path(*ends, n_images=1, cell_deformation=True)
+
+    fractional = torch.linalg.solve(bands.cell[bands.system_idx], bands.positions)
+    np.testing.assert_allclose(
+        fractional.cpu(), np.tile(grid, (60, 1)), rtol=0, atol=20 * np.finfo("f4").eps
+    )
+
+
+CUTOFF = 6.0
+
+
+def smooth_lj_pair(dr: torch.Tensor, zi: torch.Tensor, zj: torch.Tensor) -> torch.Tensor:
+    """Lennard-Jones pair energies that go smoothly to zero at the cutoff, so energies
+    stay continuous when atoms cross it in a deforming cell."""
+    energy = lennard_jones_pair(dr, zi, zj, sigma=2.5, epsilon=0.1)
+    return torch.where(dr < CUTOFF, energy * (1 - (dr / CUTOFF) ** 2) ** 3, 0)
+
+
+@pytest.fixture(scope="module")
+def smooth_lj_model() -> PairPotentialModel:
+    return PairPotentialModel(
+        pair_fn=smooth_lj_pair,
+        cutoff=CUTOFF,
+        device=DEVICE,
+        dtype=DTYPE,
+        compute_forces=True,
+        compute_stress=True,
+        per_atom_stresses=True,  # must not stop relaxed endpoints from rotating
+    )
+
+
+def test_cell_deformation_forces_are_energy_gradients(
+    smooth_lj_model: PairPotentialModel,
+) -> None:
+    """Coincident images have no tangent, so they keep their true forces and stress, the
+    energy gradient with respect to strain per volume."""
+    strain_step = 1e-5
+    fractional = [[0.0, 0.0, 0.0], [0.5, 0.55, 0.0], [0.45, 0.0, 0.5]]
+    cell = np.array([[4.2, 0, 0], [0.4, 4.0, 0], [-0.3, 0.5, 4.4]])
+    crystal = make_crystal(cell, fractional)
+    band = interpolate_path(crystal, crystal, n_images=1, cell_deformation=True)
+    output = smooth_lj_model(band)
+
+    forces, stress = cell_deformation_neb_forces(
+        band,
+        output["energy"],
+        output["forces"],
+        output["stress"],
+        spring_constant=0.1,
+        climb=False,
+    )
+
+    expected = np.zeros((3, 3))
+    for row, col in zip(*np.triu_indices(3), strict=True):
+        strain = np.zeros((3, 3))
+        strain[row, col] = strain_step
+        energies = [
+            smooth_lj_model(
+                make_crystal(cell @ (np.eye(3) + sign * strain).T, fractional)
+            )["energy"].item()
+            for sign in (1, -1)
+        ]
+        expected[row, col] = (energies[0] - energies[1]) / (2 * strain_step)
+    expected /= np.linalg.det(cell)
+    assert np.abs(expected[np.triu_indices(3)]).min() > 1e-4
+    # central differences have an O(strain_step^2) error
+    np.testing.assert_allclose(stress[1].cpu(), expected, rtol=0, atol=1e-8)
+    assert torch.equal(forces[3:6], output["forces"][3:6])
+    assert not stress[[0, 2]].any()
+
+
+def reference_cell_deformation_forces(
+    band: ts.SimState,
+    energies: np.ndarray,
+    forces: np.ndarray,
+    stress: np.ndarray,
+    *,
+    spring_constant: float,
+    climb: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """One band's G-SSNEB forces and stresses, image by image from the equations of
+    Sheppard et al., J. Chem. Phys. 136, 074103 (2012), with their row-vector cells and
+    ASE's tangents."""
+    cells, inverses = (
+        matrices.cpu().numpy()
+        for matrices in (band.row_vector_cell, torch.linalg.inv(band.row_vector_cell))
+    )
+    n_images, n_atoms = len(cells), band.n_atoms // len(cells)
+    fractional = band.positions.cpu().numpy().reshape(n_images, n_atoms, 3) @ inverses
+    volumes = np.linalg.det(cells)
+    jacobian = ((volumes[0] + volumes[-1]) / 2 / n_atoms) ** (1 / 3) * n_atoms**0.5
+    springs = []
+    for idx in range(n_images - 1):
+        mean_cell = (cells[idx] + cells[idx + 1]) / 2
+        mean_inverse = (inverses[idx] + inverses[idx + 1]) / 2
+        strain = mean_inverse @ (cells[idx + 1] - cells[idx])
+        step = np.vstack(
+            [(fractional[idx + 1] - fractional[idx]) @ mean_cell, jacobian * strain]
+        )
+        springs.append(SimpleNamespace(t=step, nt=np.linalg.norm(step)))
+    tangent_method = ImprovedTangentMethod(neb=None)  # which get_tangent doesn't use
+    climber = 1 + np.argmax(energies[1:-1])
+    neb = np.zeros((n_images, n_atoms + 3, 3))
+    for idx in range(1, n_images - 1):
+        cell_force = np.tril(-volumes[idx] * stress[idx]) / jacobian
+        force = np.vstack([forces[idx], cell_force])
+        before, after = springs[idx - 1], springs[idx]
+        tangent = tangent_method.get_tangent(
+            SimpleNamespace(energies=energies), before, after, idx
+        )
+        force_along = np.vdot(force, tangent)
+        if climb and idx == climber:
+            neb[idx] = force - 2 * force_along * tangent
+        else:
+            spring = spring_constant * (after.nt - before.nt)
+            neb[idx] = force + (spring - force_along) * tangent
+    neb_stress = -jacobian * neb[:, n_atoms:] / volumes[:, None, None]
+    return neb[:, :n_atoms].reshape(-1, 3), neb_stress.transpose(0, 2, 1)
+
+
+@pytest.mark.parametrize("climb", [True, False])
+def test_cell_deformation_neb_forces_match_reference_per_band(*, climb: bool) -> None:
+    """Batched bands of different sizes each get the G-SSNEB forces of the paper."""
+    rng = np.random.default_rng(seed=0)
+    # The second band has its highest energy at an endpoint, which must not climb
+    band_specs = [(2, [0.0, 0.2, 0.7, 0.4, 0.5, 0.1]), (3, [0.3, 0.9, 0.2, 0.25, 1.0])]
+    settings: dict[str, Any] = {"spring_constant": 0.3, "climb": climb}
+    images, inputs, expected = [], [], []
+    for n_atoms, energies in band_specs:
+        n_images = len(energies)
+        cells = np.tril(rng.normal(scale=0.3, size=(n_images, 3, 3))) + 4 * np.eye(3)
+        band = [make_crystal(cell, rng.uniform(size=(n_atoms, 3))) for cell in cells]
+        forces = rng.normal(size=(n_images, n_atoms, 3))
+        stress = rng.normal(scale=0.05, size=(n_images, 3, 3))
+        stress += stress.transpose(0, 2, 1)
+        images += band
+        inputs.append((np.array(energies), forces.reshape(-1, 3), stress))
+        expected.append(
+            reference_cell_deformation_forces(
+                ts.concatenate_states(band), inputs[-1][0], forces, stress, **settings
+            )
+        )
+    bands = ts.concatenate_states(images)
+    bands.group_idx = torch.tensor([0] * 6 + [1] * 5, device=DEVICE)
+
+    got = cell_deformation_neb_forces(
+        bands,
+        *(
+            torch.tensor(np.concatenate(values), device=DEVICE, dtype=DTYPE)
+            for values in zip(*inputs, strict=True)
+        ),
+        **settings,
+    )
+
+    for got_part, expected_part in zip(got, zip(*expected, strict=True), strict=True):
+        np.testing.assert_allclose(
+            got_part.cpu(), np.concatenate(expected_part), rtol=0, atol=1e-12
+        )
+
+
+@pytest.fixture(scope="module", params=[0.0, 0.05], ids=["zero_pressure", "pressure"])
+def fcc_to_fcc(
+    request: pytest.FixtureRequest, smooth_lj_model: PairPotentialModel
+) -> tuple[float, float, float]:
+    """Pressure, lattice constant of fcc, and barrier per atom of its transition to
+    another fcc orientation, where the long axis of its body-centered tetragonal cell
+    changes.
+
+    By symmetry, the two changing axes are equal at the saddle, which is the enthalpy
+    minimum among such cells near the path.
+    """
+    pressure = request.param
+
+    def enthalpy(lengths: list[float]) -> float:
+        crystal = make_crystal(np.diag(lengths), BCT_BASIS)
+        energy = smooth_lj_model(crystal)["energy"].item()
+        return (energy + pressure * np.prod(lengths)) / 2
+
+    fcc = minimize_scalar(
+        lambda a: enthalpy([a, a / 2**0.5, a / 2**0.5]),
+        bounds=(3.5, 4.2),
+        method="bounded",
+        options={"xatol": 1e-10},
+    )
+    saddle = minimize(
+        lambda axes: enthalpy([axes[0], axes[1], axes[0]]),
+        x0=[0.86 * fcc.x, 0.75 * fcc.x],
+        method="Nelder-Mead",
+        options={"xatol": 1e-8, "fatol": 1e-14},
+    )
+    assert saddle.x[0] > saddle.x[1] + 0.1  # not bcc and not the third fcc orientation
+    return pressure, fcc.x, saddle.fun - fcc.fun
+
+
+DOUBLED_BASIS = [*BCT_BASIS, [1.0, 0.0, 0.0], [1.5, 0.5, 0.5]]
+# lattice vectors in multiples of the tetragonal ones, and atoms
+FCC_TO_FCC_CELLS = {
+    "sheared": ([[1, 1, 0], [0, 1, 0], [1, 0, 1]], BCT_BASIS),
+    "left-handed": ([[0, 1, 0], [1, 0, 0], [0, 0, 1]], BCT_BASIS),
+    "primitive": ([[-0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, -0.5]], [[0.0] * 3]),
+    "doubled": (np.diag([2, 1, 1]), DOUBLED_BASIS),
+}
+
+
+def fcc_to_fcc_endpoints(
+    lattice_constant: float, cell_name: str, *, rotated: bool = True
+) -> tuple[ts.SimState, ts.SimState]:
+    """Endpoints in one of ``FCC_TO_FCC_CELLS``.
+
+    Both ends are rotated differently, and the final one is translated by half a cell,
+    where rounding decides the closest periodic image of every atom.
+    """
+    vectors, basis = map(np.array, FCC_TO_FCC_CELLS[cell_name])
+    fractional = basis @ np.linalg.inv(vectors)
+    long, short = lattice_constant, lattice_constant / 2**0.5
+    rotations = Rotation.random(2, random_state=0).as_matrix()
+    if not rotated:
+        rotations = [np.eye(3)] * 2
+    initial, final = (
+        make_crystal(vectors @ np.diag(axes) @ rotation, fractional + shift)
+        for axes, rotation, shift in zip(
+            ([long, short, short], [short, short, long]), rotations, (0, 0.5), strict=True
+        )
+    )
+    return initial, final
+
+
+@pytest.mark.parametrize(
+    ("cell_name", "optimizer", "settings"),
+    [
+        *((name, ts.Optimizer.fire, {}) for name in FCC_TO_FCC_CELLS),
+        # larger steps diverge under pressure, which makes the crystal twice as stiff
+        ("sheared", ts.Optimizer.fire, {"fire_flavor": "vv_fire", "dt_max": 0.5}),
+        ("primitive", ts.Optimizer.gradient_descent, {"cell_lr": 0.2}),
+    ],
+)
+def test_run_neb_finds_the_saddle_of_a_cell_deformation(
+    cell_name: str,
+    optimizer: ts.Optimizer,
+    settings: dict[str, Any],
+    fcc_to_fcc: tuple[float, float, float],
+    smooth_lj_model: PairPotentialModel,
+) -> None:
+    """The enthalpy barrier per atom is exact for any lattice vectors, handedness,
+    orientation, origin and supercell of the endpoints."""
+    pressure, lattice_constant, barrier = fcc_to_fcc
+    initial, final = fcc_to_fcc_endpoints(lattice_constant, cell_name)
+    # an even number of images, so none starts at the saddle by symmetry
+    result = run_neb(
+        initial,
+        final,
+        smooth_lj_model,
+        n_images=4,
+        climb=True,
+        cell_deformation=True,
+        scalar_pressure=pressure,
+        fmax=1e-4,
+        optimizer=optimizer,
+        max_steps=1000,
+        **settings,
+    )
+
+    enthalpy = (result.energy + result.scalar_pressure * result.volume) / initial.n_atoms
+    assert (enthalpy.max() - enthalpy[0]).item() == pytest.approx(barrier, abs=1e-7)
+    # rotations and translations change no enthalpies
+    assert enthalpy[-1].item() == pytest.approx(enthalpy[0].item(), abs=1e-12)
+    # the cells don't rotate, which would count as strain
+    assert result.cell.tril(-1).abs().max() < 1e-15
+    # fmax applies to the cell forces of G-SSNEB
+    volume, n_atoms = result.volume[[0, -1]].mean(), initial.n_atoms
+    strain_scale = volume ** (1 / 3) * n_atoms ** (1 / 6)
+    stress = result.stress + result.pressure
+    cell_forces = -result.volume[:, None, None] * stress / strain_scale
+    torch.testing.assert_close(result.cell_forces, cell_forces, rtol=0, atol=1e-12)
+    assert 0 < cell_forces.norm(dim=2).max() < 1e-4
+
+
+def test_run_neb_batches_cell_deformations(
+    smooth_lj_model: PairPotentialModel,
+) -> None:
+    """Bands with different cells, atom counts and settings end as when run alone,
+    whether they share a batch or take turns."""
+    pairs = [
+        fcc_to_fcc_endpoints(3.87, name) for name in ("sheared", "doubled", "primitive")
+    ]
+    initial, final = (
+        ts.concatenate_states(list(ends)) for ends in zip(*pairs, strict=True)
+    )
+    # With an odd number of images, one is the highest. Rounding would decide which of
+    # two images at equal energies climbs.
+    kwargs: dict[str, Any] = {"n_images": 3, "climb": True, "cell_deformation": True}
+    kwargs |= {"model": smooth_lj_model, "fmax": 1e-3, "max_steps": 1000}
+    per_band: dict[str, Any] = {
+        "max_step": torch.tensor([0.05, 0.2, 0.1], device=DEVICE, dtype=DTYPE),
+        "scalar_pressure": torch.tensor([0.0, 0.01, 0.05], device=DEVICE, dtype=DTYPE),
+    }
+
+    alone = ts.concatenate_states(
+        [
+            run_neb(*ends, **{key: val[idx] for key, val in per_band.items()}, **kwargs)
+            for idx, ends in enumerate(pairs)
+        ]
+    )
+    for batching in (None, ts.Batching(max_atoms=20)):
+        batched = run_neb(initial, final, batching=batching, **per_band, **kwargs)
+        # batched linear algebra may round differently
+        for name in ("cell", "positions"):
+            torch.testing.assert_close(
+                getattr(batched, name), getattr(alone, name), rtol=0, atol=1e-10
+            )
+
+
+@pytest.mark.parametrize("batching", [None, ts.Batching(max_atoms=20)])
+@pytest.mark.parametrize("cell_deformation", [False, True])
+def test_run_neb_evaluates_endpoints_once(
+    *, cell_deformation: bool, batching: ts.Batching | None
+) -> None:
+    """The model sees the endpoints only in the first call for a band, and all its outputs
+    still belong to the final structures, except for one of another size that matches the
+    number of images by chance."""
+    n_evaluated: list[int] = []
+
+    class CountingModel(PairPotentialModel):
+        def forward(self, state: ts.SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+            n_evaluated.append(state.n_systems)
+            radii = state.positions.norm(dim=1)
+            extras = {"radii": radii, "size": state.volume * state.n_atoms_per_system}
+            extras["scalar"] = radii.sum()
+            extras["committee"] = radii.new_zeros(5, state.n_systems)
+            return super().forward(state, **kwargs) | extras
+
+    model = CountingModel(
+        pair_fn=smooth_lj_pair,
+        cutoff=CUTOFF,
+        device=DEVICE,
+        dtype=DTYPE,
+        compute_forces=True,
+        compute_stress=True,
+    )
+    pairs = [fcc_to_fcc_endpoints(3.87, name) for name in ("doubled", "primitive")]
+    if not cell_deformation:  # move one atom of the doubled cells instead
+        pairs = [(state, state.clone()) for state in (pairs[0][0], pairs[0][1])]
+        for idx, (_, final) in enumerate(pairs):
+            final.positions[0, 2] += 0.2 * (idx + 1)
+    ends = [ts.concatenate_states(list(states)) for states in zip(*pairs, strict=True)]
+
+    with pytest.warns(UserWarning, match="reached the maximum number of steps"):
+        result = run_neb(
+            *ends,
+            model,
+            n_images=3,
+            climb=True,
+            cell_deformation=cell_deformation,
+            fmax=1e-9,
+            max_steps=4,
+            batching=batching,
+        )
+
+    n_first, n_later = (10, 6) if batching is None else (5, 3)
+    assert set(n_evaluated) == {n_first, n_later}
+    assert n_evaluated.count(n_first) == 10 // n_first
+    expected = model(ts.SimState.from_state(result))
+    assert not hasattr(result, "committee")
+    # NEB replaces the stress if cells deform
+    for name in ("energy", "radii", "size", *(() if cell_deformation else ("stress",))):
+        torch.testing.assert_close(
+            getattr(result, name), expected[name], rtol=1e-13, atol=1e-13
+        )
+
+
+def test_run_neb_rejects_models_with_fixed_batches(
+    smooth_lj_model: PairPotentialModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Models bound to an ordered batch can't evaluate a part of it."""
+    monkeypatch.setattr(smooth_lj_model, "requires_fixed_batch", True, raising=False)
+    initial, final = fcc_to_fcc_endpoints(3.87, "doubled")
+    with pytest.raises(ValueError, match="which PairPotentialModel doesn't support"):
+        run_neb(initial, final, smooth_lj_model, n_images=1, cell_deformation=True)
+
+
+def test_run_neb_splits_calls_that_run_out_of_memory(
+    smooth_lj_model: PairPotentialModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bands evaluated in chunks end as when evaluated at once, and still without their
+    endpoints."""
+    sheared = fcc_to_fcc_endpoints(3.87, "sheared")
+    initial, final = (ts.concatenate_states([state] * 4) for state in sheared)
+    kwargs: dict[str, Any] = {"n_images": 3, "climb": True, "cell_deformation": True}
+    kwargs |= {"model": smooth_lj_model, "fmax": 1e-3, "max_steps": 1000}
+    expected = run_neb(initial, final, **kwargs)
+    forward = smooth_lj_model.forward
+    n_evaluated: list[int] = []
+
+    def limited_forward(state: ts.SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+        if n_evaluated and state.n_systems > 6:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        n_evaluated.append(state.n_systems)
+        return forward(state, **kwargs)
+
+    monkeypatch.setattr(smooth_lj_model, "forward", limited_forward)
+    with pytest.warns(UserWarning, match="ran out of memory"):
+        result = run_neb(initial, final, **kwargs)
+
+    assert n_evaluated[0] == 20
+    assert set(n_evaluated[1:]) <= {3, 6}  # movable images of one or two bands
+    for name in ("positions", "cell", "energy", "forces", "cell_forces"):
+        torch.testing.assert_close(
+            getattr(result, name), getattr(expected, name), rtol=0, atol=1e-12
+        )
+
+
+@pytest.mark.parametrize("cell_deformation", [False, True])
+def test_run_neb_drops_autograd_graphs(*, cell_deformation: bool) -> None:
+    """Models may return an energy that carries a graph, as UMA does. No graph outlives
+    the next step."""
+    graphs: list[weakref.ref] = []
+    n_alive: list[int] = []
+
+    class GraphModel(PairPotentialModel):
+        def forward(self, state: ts.SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+            n_alive.append(sum(graph() is not None for graph in graphs))
+            output = super().forward(state, **kwargs)
+            saved = torch.ones_like(output["energy"])
+            graphs.append(weakref.ref(saved))
+            factor = torch.ones_like(saved, requires_grad=True)
+            return output | {"energy": output["energy"] * (factor * saved)}
+
+    model = GraphModel(
+        pair_fn=smooth_lj_pair,
+        cutoff=CUTOFF,
+        device=DEVICE,
+        dtype=DTYPE,
+        compute_forces=True,
+        compute_stress=True,
+    )
+    initial, final = fcc_to_fcc_endpoints(3.87, "doubled")
+    if not cell_deformation:
+        final = initial.clone()
+        final.positions[0, 2] += 0.2
+    with pytest.warns(UserWarning, match="reached the maximum number of steps"):
+        result = run_neb(
+            initial,
+            final,
+            model,
+            n_images=3,
+            cell_deformation=cell_deformation,
+            fmax=1e-9,
+            max_steps=10,
+        )
+
+    assert not result.energy.requires_grad
+    assert len(n_alive) > 10
+    assert max(n_alive) <= 1
+
+
+def test_run_neb_applies_pressure_like_a_model_that_includes_it() -> None:
+    """External pressure gives the bands of a model with the enthalpy as its energy, also
+    if it is negative or differs between bands."""
+
+    class EnthalpyModel(PairPotentialModel):
+        def forward(self, state: ts.SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+            output = super().forward(state, **kwargs)
+            eye = torch.eye(3, device=DEVICE, dtype=DTYPE)
+            is_first = state.n_atoms_per_system == 2
+            pressure = is_first.to(DTYPE) * 0.06 - 0.01
+            energy = output["energy"] + pressure * state.volume
+            stress = output["stress"] + pressure[:, None, None] * eye
+            return output | {"energy": energy, "stress": stress}
+
+    model, enthalpy_model = (
+        model_cls(
+            pair_fn=smooth_lj_pair,
+            cutoff=CUTOFF,
+            device=DEVICE,
+            dtype=DTYPE,
+            compute_forces=True,
+            compute_stress=True,
+        )
+        for model_cls in (PairPotentialModel, EnthalpyModel)
+    )
+    pressures = torch.tensor([0.05, -0.01], device=DEVICE, dtype=DTYPE)
+    pairs = [fcc_to_fcc_endpoints(3.8, name) for name in ("sheared", "doubled")]
+    ends = [ts.concatenate_states(list(states)) for states in zip(*pairs, strict=True)]
+    kwargs: dict[str, Any] = {"n_images": 3, "climb": True, "cell_deformation": True}
+
+    with pytest.warns(UserWarning, match="reached the maximum number of steps"):
+        result, expected = (
+            run_neb(*ends, neb_model, scalar_pressure=pressure, max_steps=20, **kwargs)
+            for neb_model, pressure in ((model, pressures), (enthalpy_model, 0.0))
+        )
+
+    for name in ("positions", "cell", "forces", "cell_forces"):
+        torch.testing.assert_close(
+            getattr(result, name), getattr(expected, name), rtol=0, atol=1e-13
+        )
+
+
+def test_run_neb_results_keep_their_pressure(
+    smooth_lj_model: PairPotentialModel,
+) -> None:
+    """Images of a band can be endpoints of new bands and be relaxed further, at the same
+    pressure."""
+    pressure = 0.05
+    initial, final = fcc_to_fcc_endpoints(3.72, "primitive")
+    # the pressure of this relaxation has no effect, so it doesn't have to match
+    final = ts.optimize(
+        final,
+        smooth_lj_model,
+        optimizer=ts.Optimizer.fire,
+        cell_filter=ts.CellFilter.unit,
+        cell_strain="constant_volume",
+    )
+    kwargs: dict[str, Any] = {"model": smooth_lj_model, "n_images": 2, "fmax": 1e-3}
+    kwargs |= {"cell_deformation": True}
+
+    result = run_neb(initial, final, scalar_pressure=pressure, **kwargs)
+    chained = run_neb(result[0], final, scalar_pressure=pressure, **kwargs)
+    relaxed = ts.optimize(
+        result[1],
+        smooth_lj_model,
+        optimizer=ts.Optimizer.fire,
+        convergence_fn=ts.generate_force_convergence_fn(1e-5),
+    )
+
+    torch.testing.assert_close(chained.energy, result.energy, rtol=0, atol=1e-10)
+    target = -pressure * torch.eye(3, device=DEVICE, dtype=DTYPE)
+    torch.testing.assert_close(relaxed.stress[0], target, rtol=0, atol=1e-5)
+    with pytest.raises(ValueError, match=r"relaxed at pressures \[0.05\], not at"):
+        run_neb(result[0], final, **kwargs)
+
+
+def test_run_neb_couples_atoms_and_cell(smooth_lj_model: PairPotentialModel) -> None:
+    """In a vacancy hop, the cell relaxes around the hopping atom: the climbing image has
+    no true forces and stress left, and the barrier drops below the fixed-cell one."""
+    crystal = bulk("Ar", "fcc", a=3.87, cubic=True).repeat((2, 2, 2))
+    crystal.rotate(10, "z", rotate_cell=True)
+    hopper = int(np.argsort(crystal.get_distances(0, range(len(crystal)), mic=True))[1])
+    hopped = crystal.copy()
+    hopped.positions[hopper] = crystal.positions[0]
+    fmax = 1e-3
+    initial, final = (
+        ts.optimize(
+            ts.initialize_state(atoms[1:], DEVICE, DTYPE),
+            smooth_lj_model,
+            optimizer=ts.Optimizer.fire,
+            cell_filter=ts.CellFilter.unit,
+            convergence_fn=ts.generate_force_convergence_fn(fmax),
+        )
+        for atoms in (crystal, hopped)
+    )
+    kwargs: dict[str, Any] = {"n_images": 1, "climb": True, "fmax": fmax}
+
+    result = run_neb(initial, final, smooth_lj_model, cell_deformation=True, **kwargs)
+
+    climber = result[1]
+    assert not torch.allclose(climber.cell, result[0].cell, rtol=1e-3)
+    output = smooth_lj_model(climber)
+    assert output["forces"].norm(dim=1).max() < 2 * fmax
+    strain_scale = initial.volume ** (1 / 3) * initial.n_atoms ** (1 / 6)
+    cell_force = climber.volume * output["stress"][0] / strain_scale
+    assert cell_force.norm(dim=1).max() < 2 * fmax
+    final.set_cell(initial.cell, scale_atoms=True)
+    fixed_cell = run_neb(initial, final, smooth_lj_model, **kwargs)
+    barrier, fixed_barrier = (
+        (state.energy[1] - state.energy[0]).item() for state in (result, fixed_cell)
+    )
+    assert 0 < barrier < fixed_barrier - 1e-3
+
+
+def test_run_neb_keeps_fractional_coordinates_of_fixed_atoms(
+    smooth_lj_model: PairPotentialModel,
+) -> None:
+    """Fixed atoms follow the deforming cell at constant fractional coordinates."""
+    initial, final = fcc_to_fcc_endpoints(3.87, "doubled", rotated=False)
+    fractional = initial.positions @ torch.linalg.inv(initial.row_vector_cell[0])
+    final.positions = fractional @ final.row_vector_cell[0]
+    # a displaced free atom makes the start asymmetric, so forces act on the fixed atoms
+    final.positions[1] += 0.2
+    for state in (initial, final):
+        state.constraints = [FixAtoms(atom_idx=[3])]
+
+    with pytest.warns(UserWarning, match="reached the maximum number of steps"):
+        result = run_neb(
+            initial,
+            final,
+            smooth_lj_model,
+            n_images=3,
+            cell_deformation=True,
+            fmax=1e-8,
+            max_steps=20,
+        )
+
+    moved = result.positions.view(5, 4, 3) @ torch.linalg.inv(result.row_vector_cell)
+    torch.testing.assert_close(
+        moved[:, 3], fractional[3].expand(5, 3), rtol=0, atol=1e-13
+    )
+    assert (moved[1:4, 1] - fractional[1]).norm(dim=1).min() > 1e-3

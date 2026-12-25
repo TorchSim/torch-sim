@@ -7,8 +7,11 @@ bands with different reactions, atom counts or cells can be optimized together: 
 band adapts its own FIRE parameters and leaves the batch once it has converged.
 
 The endpoints stay in the optimized state with zero NEB force, so the optimizers leave
-them in place and every batch carries the energies the tangents need. That costs two
-extra model evaluations per band and step.
+them in place and every batch carries the energies the tangents need. The model only
+evaluates them once, in the first call for a band.
+
+Cells are fixed by default. With ``cell_deformation=True`` they deform along the band
+together with the atoms, as in the generalized solid-state NEB (G-SSNEB).
 """
 
 import math
@@ -17,12 +20,21 @@ from typing import Any
 
 import torch
 
-from torch_sim.constraints import FixAtoms
-from torch_sim.math import _sum_per_system
+from torch_sim._duecredit import dcite
+from torch_sim.autobatching import _split_on_oom
+from torch_sim.constraints import FixAtoms, FixSymmetry
+from torch_sim.math import _sum_per_system, batched_vdot
 from torch_sim.models.interface import ModelInterface
-from torch_sim.optimizers import Optimizer, OptimState
+from torch_sim.optimizers import CellOptimState, Optimizer, OptimState
+from torch_sim.optimizers.cell_filters import CellFilter, CellStrain, _broadcast_param
+from torch_sim.recording import Recording
 from torch_sim.runners import generate_force_convergence_fn, optimize
-from torch_sim.state import SimState, concatenate_states, initialize_state
+from torch_sim.state import (
+    SimState,
+    concatenate_states,
+    initialize_state,
+    require_full_pbc,
+)
 from torch_sim.typing import StateLike
 
 
@@ -55,20 +67,40 @@ def _minimum_image(
         *(torch.arange(-int(bound), int(bound) + 1, device=dr.device) for bound in bounds)
     ).to(dr.dtype)
     images = dr[:, None] + (shifts @ cell.mT)[None]
-    shortest = torch.linalg.vector_norm(images, dim=2).argmin(dim=1)
+    # Atoms that move by half a lattice vector have equally short images. Choose one by
+    # its direction, as noise would split groups of atoms that move together. The
+    # tolerance of 1e-4 Å covers the noise of relaxed or rounded endpoints.
+    lengths = torch.linalg.vector_norm(images, dim=2)
+    is_shortest = lengths < lengths.amin(dim=1, keepdim=True) + 1e-4
+    direction = images @ images.new_tensor([1.0, 0.9, 0.8])
+    shortest = direction.masked_fill(~is_shortest, -torch.inf).argmax(dim=1)
     return images[torch.arange(len(dr), device=dr.device), shortest]
 
 
-def _validate_endpoints(initial: SimState, final: SimState) -> None:
-    """Check that two batches of endpoints define fixed-cell bands."""
+def _validate_endpoints(  # noqa: C901
+    initial: SimState, final: SimState, *, cell_deformation: bool
+) -> None:
+    """Check that two batches of endpoints define bands."""
     if not torch.equal(initial.system_idx, final.system_idx):
         raise ValueError("Initial and final states must have the same atoms per system.")
     if not torch.equal(initial.atomic_numbers, final.atomic_numbers):
         raise ValueError("Initial and final states must have the same atom types.")
     if not torch.equal(initial.pbc, final.pbc):
         raise ValueError("Initial and final states must have the same PBC setting.")
-    if not torch.allclose(initial.cell, final.cell):
-        raise ValueError("NEB keeps the cell fixed, so the endpoint cells must match.")
+    if cell_deformation:
+        require_full_pbc(initial, "cell_deformation=True")
+        if not (torch.linalg.det(initial.cell) * torch.linalg.det(final.cell) > 0).all():
+            raise ValueError(
+                "The cells of both ends must have a nonzero volume and the same "
+                "handedness."
+            )
+        if any(isinstance(con, FixSymmetry) for con in initial.constraints):
+            raise ValueError("FixSymmetry can't hold the symmetry of a deforming cell.")
+    elif not torch.allclose(initial.cell, final.cell):
+        raise ValueError(
+            "NEB keeps the cell fixed, so the endpoint cells must match, unless "
+            "cell_deformation=True."
+        )
     if [type(con) for con in initial.constraints] != [
         type(con) for con in final.constraints
     ]:
@@ -84,7 +116,57 @@ def _validate_endpoints(initial: SimState, final: SimState) -> None:
                 )
 
 
-def interpolate_path(initial: SimState, final: SimState, n_images: int) -> SimState:
+def _bare_endpoint(state: SimState) -> SimState:
+    """Copy endpoints without the results of earlier runs, which may differ between ends.
+
+    Drops optimizer variables and groups, model predictions, the pressure of an earlier
+    band, and random streams, which the images of a band would share.
+    """
+    state = SimState.from_state(state, group_idx=None)
+    state.unseed()
+    for name in (*state._model_output_keys, "scalar_pressure"):  # noqa: SLF001
+        state.system_extras.pop(name, None)
+        state.atom_extras.pop(name, None)
+    return state
+
+
+def _transform(
+    matrices: torch.Tensor, vectors: torch.Tensor, system_idx: torch.Tensor
+) -> torch.Tensor:
+    """Multiply every atom's vector by the matrix of its system."""
+    return torch.bmm(matrices[system_idx], vectors[:, :, None]).squeeze(2)
+
+
+def _standard_orientation(state: SimState) -> SimState:
+    """Rotate systems so that their cells are right-handed and upper triangular.
+
+    Left-handed cells get inverted lattice vectors, which span the same lattice. A
+    mirrored cell would turn chiral crystals into their mirror images.
+    """
+    rotation, cell = torch.linalg.qr(state.cell)
+    signs = torch.diagonal(cell, dim1=1, dim2=2).sign()
+    handedness = torch.linalg.det(state.cell).sign()
+    rotation = rotation * signs[:, None] * handedness[:, None, None]
+    cell = (cell * signs[:, :, None]).triu()
+
+    directional = sorted(
+        name
+        for name, value in (state.system_extras | state.atom_extras).items()
+        if value.ndim > 1 and value.shape[-1] == 3
+    )
+    if directional and not torch.allclose(state.cell, cell):
+        raise ValueError(
+            f"cell_deformation=True would rotate the systems but not their {directional}."
+            " Give the endpoints ASE's Cell.standard_form, or remove these extras."
+        )
+    state.positions = _transform(rotation.mT, state.positions, state.system_idx)
+    state.cell = cell
+    return state
+
+
+def interpolate_path(
+    initial: SimState, final: SimState, n_images: int, *, cell_deformation: bool = False
+) -> SimState:
     """Linearly interpolate NEB bands between batched endpoints.
 
     Args:
@@ -93,49 +175,85 @@ def interpolate_path(initial: SimState, final: SimState, n_images: int) -> SimSt
             :func:`torch_sim.optimize` can be passed as is. Bands are unseeded.
         final (SimState): Final endpoints, matching ``initial`` system by system.
         n_images (int): Number of movable images per band.
+        cell_deformation (bool): Whether to also interpolate the cells, whose lattice
+            vectors must correspond one by one. Atoms then follow straight lines in
+            fractional coordinates. Defaults to False, which needs equal cells.
 
     Returns:
         SimState: Bands of ``n_images + 2`` consecutive systems each, one
             ``group_idx`` per band. Images follow the minimum-image displacement
             between the endpoints, so in periodic cells the final endpoint is stored
-            as the periodic image of ``final`` closest to ``initial``.
+            as the periodic image of ``final`` closest to ``initial``. With
+            ``cell_deformation``, that is the closest one in the average cell of both
+            ends. All systems are then rotated to right-handed, upper triangular cells,
+            and ``final`` is shifted to remove the net translation of the atoms, unless
+            the system has ``FixAtoms``.
     """
-    # Drop optimizer variables, forces and optimizer groups of relaxed endpoints, and
-    # their random streams, which the images of a band would share
-    initial = SimState.from_state(initial, group_idx=None)
-    final = SimState.from_state(final, group_idx=None)
-    initial.unseed()
-    final.unseed()
-    _validate_endpoints(initial, final)
+    initial, final = _bare_endpoint(initial), _bare_endpoint(final)
+    _validate_endpoints(initial, final, cell_deformation=cell_deformation)
     if isinstance(n_images, bool) or not isinstance(n_images, int) or n_images < 1:
         raise ValueError(f"n_images must be a positive integer, got {n_images!r}")
 
-    raw_displacement = final.positions - initial.positions
+    system_idx, n_bands = initial.system_idx, initial.n_systems
+    fixed_atoms = [
+        con.atom_idx for con in initial.constraints if isinstance(con, FixAtoms)
+    ]
+    can_translate = torch.ones(n_bands, dtype=torch.bool, device=initial.device)
+    for atom_idx in fixed_atoms:
+        can_translate[system_idx[atom_idx]] = False
+    cell, start = initial.cell, initial.positions
+    raw_displacement = final.positions - start
+    if cell_deformation:
+        initial, final = _standard_orientation(initial), _standard_orientation(final)
+        cell = (initial.cell + final.cell) / 2
+        start, end = (
+            _transform(torch.linalg.inv(state.cell), state.positions, system_idx)
+            for state in (initial, final)
+        )
+        # Which images are closest depends on the net translation, and the mean of the
+        # displacements on the images. Their circular mean does not, so it comes first.
+        angles = 2 * math.pi * (end - start)
+        translation = torch.atan2(
+            _sum_per_system(angles.sin(), system_idx, n_bands),
+            _sum_per_system(angles.cos(), system_idx, n_bands),
+        ) / (2 * math.pi)
+        translation = translation * can_translate[:, None]
+        raw_displacement = _transform(
+            cell, end - start - translation[system_idx], system_idx
+        )
+
     per_system_dr = raw_displacement.split(initial.n_atoms_per_system.tolist())
     displacement = torch.cat(
-        list(
-            starmap(
-                _minimum_image,
-                zip(per_system_dr, initial.cell, initial.pbc, strict=True),
-            )
-        )
+        list(starmap(_minimum_image, zip(per_system_dr, cell, initial.pbc, strict=True)))
     )
-    for con in initial.constraints:
-        # compare positions, so tolerances scale like those of the endpoints
-        if isinstance(con, FixAtoms) and not torch.allclose(
-            initial.positions[con.atom_idx] + displacement[con.atom_idx],
-            initial.positions[con.atom_idx],
-        ):
-            raise ValueError("Fixed atoms must sit at the same positions in both ends.")
+    for atom_idx in fixed_atoms:
+        fixed = displacement[atom_idx]
+        if not torch.allclose(fixed, torch.zeros_like(fixed), atol=1e-4):
+            raise ValueError(
+                "Fixed atoms must sit at the same positions in both ends, relative to "
+                "the cell if it deforms."
+            )
+        displacement[atom_idx] = 0
+    if cell_deformation:
+        mean = _sum_per_system(displacement, system_idx, n_bands)
+        mean = mean * can_translate[:, None] / initial.n_atoms_per_system[:, None]
+        displacement = _transform(
+            torch.linalg.inv(cell), displacement - mean[system_idx], system_idx
+        )
+    else:
+        final.positions = final.positions + (displacement - raw_displacement)
+
     images = [initial.clone() for _ in range(n_images)]
-    for image_idx, image in enumerate(images, start=1):
+    moved = [*images, final] if cell_deformation else images
+    for image_idx, image in enumerate(moved, start=1):
         fraction = image_idx / (n_images + 1)
-        image.positions = initial.positions + fraction * displacement
-    final = final.clone()
-    final.positions = final.positions + (displacement - raw_displacement)
+        image.positions = start + fraction * displacement
+        if cell_deformation:
+            image.cell = initial.cell + fraction * (final.cell - initial.cell)
+            image.positions = _transform(image.cell, image.positions, system_idx)
 
     # concatenate_states orders systems image by image, reorder them band by band
-    n_bands, n_per_band = initial.n_systems, n_images + 2
+    n_per_band = n_images + 2
     band_order = torch.arange(n_per_band * n_bands, device=initial.device)
     bands = concatenate_states([initial, *images, final])[
         band_order.view(n_per_band, n_bands).T.flatten()
@@ -174,26 +292,129 @@ def neb_forces(
     Returns:
         torch.Tensor: NEB forces with shape ``(n_atoms, 3)``, zero on the endpoints.
     """
-    system_idx, group_idx = state.system_idx, state.group_idx
-    n_systems, n_atoms = state.n_systems, state.n_atoms
-    system_range = torch.arange(n_systems, device=state.device)
-    is_endpoint = torch.ones(n_systems, dtype=torch.bool, device=state.device)
+    stride = state.n_atoms_per_system[state.system_idx]
+    dr_plus = _shift(state.positions, stride) - state.positions
+    return _project_forces(
+        state,
+        energy,
+        forces,
+        dr_plus,
+        state.system_idx,
+        stride,
+        spring_constant=spring_constant,
+        climb=climb,
+    )
+
+
+@dcite("10.1063/1.3684549")
+def cell_deformation_neb_forces(
+    state: SimState,
+    energy: torch.Tensor,
+    forces: torch.Tensor,
+    stress: torch.Tensor,
+    *,
+    spring_constant: float,
+    climb: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute the NEB forces and stresses of bands with deforming cells.
+
+    Implements the G-SSNEB of Sheppard et al., J. Chem. Phys. 136, 074103 (2012):
+    :func:`neb_forces` in the joint space of atoms and strain. The displacement of an
+    atom is the change of its fractional coordinates in the average cell of two images,
+    so a homogeneous deformation moves no atoms. Under a pressure ``p``, pass the
+    enthalpy ``energy + p * volume`` and the stress plus ``p`` times the identity.
+
+    Args:
+        state (SimState): Bands as built by :func:`interpolate_path` with
+            ``cell_deformation=True``, i.e. with upper triangular cells.
+        energy (torch.Tensor): Energy of every system, shape ``(n_systems,)``.
+        forces (torch.Tensor): True forces, shape ``(n_atoms, 3)``.
+        stress (torch.Tensor): True stress, shape ``(n_systems, 3, 3)``.
+        spring_constant (float): Spring constant in eV/Å².
+        climb (bool): Whether the highest-energy image of each band climbs.
+
+    Returns:
+        tuple[torch.Tensor, torch.Tensor]: NEB forces with shape ``(n_atoms, 3)`` and
+            NEB stresses with shape ``(n_systems, 3, 3)``, both zero on the endpoints.
+            The stresses are upper triangular, so cells that follow them don't rotate.
+    """
+    system_idx, cell, inverse = state.system_idx, state.cell, torch.linalg.inv(state.cell)
+    stride = state.n_atoms_per_system[system_idx]
+    next_cell, next_inverse = _shift(cell, 1), _shift(inverse, 1)
+    fractional = _transform(inverse, state.positions, system_idx)
+    atom_steps = _transform(
+        (cell + next_cell) / 2, _shift(fractional, stride) - fractional, system_idx
+    )
+    # Averaged over both reference cells, so reversing the band only flips the sign
+    strain = (next_cell - cell) @ (inverse + next_inverse) / 2
+
+    scale = _strain_scale(state)[:, None, None]
+    volume = state.volume[:, None, None]
+    cell_forces = -volume * stress.triu() / scale
+    # Every system adds the three rows of its cell to those of its atoms
+    cell_idx = torch.arange(state.n_systems, device=state.device).repeat_interleave(3)
+    neb = _project_forces(
+        state,
+        energy,
+        torch.cat([forces, cell_forces.flatten(0, 1)]),
+        torch.cat([atom_steps, (scale * strain).flatten(0, 1)]),
+        torch.cat([system_idx, cell_idx]),
+        torch.cat([stride, torch.full_like(cell_idx, 3)]),
+        spring_constant=spring_constant,
+        climb=climb,
+    )
+    return neb[: state.n_atoms], -scale * neb[state.n_atoms :].view_as(cell) / volume
+
+
+def _shift(values: torch.Tensor, stride: torch.Tensor | int) -> torch.Tensor:
+    """The rows ``stride`` further on, clamped to the first and last one."""
+    rows = torch.arange(len(values), device=values.device) + stride
+    return values[rows.clamp(0, len(values) - 1)]
+
+
+def _is_endpoint(group_idx: torch.Tensor) -> torch.Tensor:
+    """Mask of the first and last system of every band."""
+    is_endpoint = torch.ones_like(group_idx, dtype=torch.bool)
     is_endpoint[1:-1] = (group_idx[1:-1] != group_idx[:-2]) | (
         group_idx[1:-1] != group_idx[2:]
     )
+    return is_endpoint
 
-    # Images of a band have equal atom counts, so an atom's copy in the next image
-    # sits one image's atom count further along
-    stride = state.n_atoms_per_system[system_idx]
-    atom_range = torch.arange(n_atoms, device=state.device)
-    positions = state.positions
-    dr_minus = positions - positions[(atom_range - stride).clamp(min=0)]
-    dr_plus = positions[(atom_range + stride).clamp(max=n_atoms - 1)] - positions
-    de_minus = energy - energy[(system_range - 1).clamp(min=0)]
-    de_plus = energy[(system_range + 1).clamp(max=n_systems - 1)] - energy
 
-    def system_sum(atom_values: torch.Tensor) -> torch.Tensor:
-        return _sum_per_system(atom_values.sum(dim=-1), system_idx, n_systems)
+def _strain_scale(state: SimState) -> torch.Tensor:
+    """Length in Å that converts the strains of every system to displacements.
+
+    The Jacobian of G-SSNEB: the mean distance between atoms, times ``sqrt(n_atoms)`` to
+    grow with the system size as the norm of the displacements does.
+    """
+    endpoint_volume = state.volume * _is_endpoint(state.group_idx)
+    volume = _sum_per_system(endpoint_volume, state.group_idx, state.n_groups) / 2
+    n_atoms = state.n_atoms_per_system.to(state.dtype)
+    return volume[state.group_idx] ** (1 / 3) * n_atoms ** (1 / 6)
+
+
+def _project_forces(
+    state: SimState,
+    energy: torch.Tensor,
+    forces: torch.Tensor,
+    dr_plus: torch.Tensor,
+    system_idx: torch.Tensor,
+    stride: torch.Tensor,
+    *,
+    spring_constant: float,
+    climb: bool,
+) -> torch.Tensor:
+    """Nudge forces along the bands, see :func:`neb_forces`.
+
+    The rows of all tensors but ``energy`` are atoms, optionally followed by the rows of
+    cells. ``dr_plus`` are their steps to the next image, ``system_idx`` the systems they
+    belong to and ``stride`` how many rows further their next image is.
+    """
+    group_idx, n_systems = state.group_idx, state.n_systems
+    is_endpoint = _is_endpoint(group_idx)
+    dr_minus = _shift(dr_plus, -stride)
+    de_plus = _shift(energy, 1) - energy
+    de_minus = energy - _shift(energy, -1)
 
     # Improved tangent: the uphill neighbor at a slope, energy-weighted at extrema
     de_max = torch.maximum(de_plus.abs(), de_minus.abs())
@@ -209,15 +430,19 @@ def neb_forces(
         weight_plus[system_idx, None] * dr_plus
         + weight_minus[system_idx, None] * dr_minus
     )
-    tangent_norm = system_sum(tangent**2).sqrt().clamp(min=torch.finfo(state.dtype).eps)
+    tangent_norm = batched_vdot(tangent, tangent, system_idx, n_systems=n_systems).sqrt()
+    tangent_norm = tangent_norm.clamp(min=torch.finfo(state.dtype).eps)
     tangent = tangent / tangent_norm[system_idx, None]
 
-    force_along_tangent = system_sum(forces * tangent)
-    spring = spring_constant * (
-        system_sum(dr_plus**2).sqrt() - system_sum(dr_minus**2).sqrt()
+    force_along_tangent = batched_vdot(forces, tangent, system_idx, n_systems=n_systems)
+    length_minus, length_plus = (
+        batched_vdot(dr, dr, system_idx, n_systems=n_systems).sqrt()
+        for dr in (dr_minus, dr_plus)
     )
+    spring = spring_constant * (length_plus - length_minus)
     tangent_coeff = spring - force_along_tangent
     if climb:
+        system_range = torch.arange(n_systems, device=state.device)
         image_energy = energy.masked_fill(is_endpoint, -torch.inf)
         band_max = torch.full(
             (state.n_groups,), -torch.inf, device=state.device, dtype=energy.dtype
@@ -242,30 +467,94 @@ class _NEBModel(ModelInterface):
     """
 
     def __init__(
-        self, model: ModelInterface, *, spring_constant: float, climb: bool
+        self,
+        model: ModelInterface,
+        *,
+        spring_constant: float,
+        climb: bool,
+        cell_deformation: bool,
     ) -> None:
         super().__init__()
         if not model.compute_forces:
             raise ValueError("NEB needs a model that computes forces.")
-        self.model = self.probed_as = model
+        if model.requires_fixed_batch:
+            raise ValueError(
+                f"NEB evaluates parts of a batch, which {type(model).__name__} doesn't "
+                "support as it depends on the original system order."
+            )
+        self.probed_as = model
+        # Split only its calls, as chunks of a band's optimizer state would lack the
+        # predictions of the endpoints and the reference cells
+        self.model = _split_on_oom(model)
         self._device, self._dtype = model.device, model.dtype
         self._compute_forces, self._compute_stress = True, model.compute_stress
         self._memory_scales_with = model.memory_scales_with
-        self.spring_constant, self.climb = spring_constant, climb
+        self.cell_deformation = cell_deformation
+        self.settings: dict[str, Any] = {
+            "spring_constant": spring_constant,
+            "climb": climb,
+        }
+
+    def _true_output(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+        """Evaluate the model, on the movable images only once the state has predictions.
+
+        Endpoints don't move, so they keep theirs. Their forces and stresses, which may be
+        NEB ones, have no effect on the band.
+        """
+        if not isinstance(state, OptimState):  # the first call for these bands
+            return self.model(state, **kwargs)
+        is_movable = ~_is_endpoint(state.group_idx)
+        images = state[is_movable]
+        output = {}
+        for name, values in self.model(images, **kwargs).items():
+            if name not in state._model_output_keys:  # noqa: SLF001
+                continue
+            per_atom = name == "forces" or name in state.atom_extras
+            if len(values) != (images.n_atoms if per_atom else images.n_systems):
+                # neither, but its size matched all images by chance
+                (state.atom_extras if per_atom else state.system_extras).pop(name)
+                continue
+            mask = is_movable[state.system_idx] if per_atom else is_movable
+            output[name] = getattr(state, name).clone()
+            output[name][mask] = values
+        return output
 
     def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
-        output = self.model(state, **kwargs)
-        forces = neb_forces(
-            state,
-            output["energy"],
-            output["forces"],
-            spring_constant=self.spring_constant,
-            climb=self.climb,
-        )
+        # Without the graphs that some models keep, which would grow with every step
+        output = {
+            name: values.detach()
+            for name, values in self._true_output(state, **kwargs).items()
+            if torch.is_tensor(values)
+        }
+        if self.cell_deformation:
+            # An extra, as optimizers first call the model on a state without a target
+            # pressure
+            pressure = state.scalar_pressure
+            external = pressure[:, None, None] * torch.eye(
+                3, device=state.device, dtype=state.dtype
+            )
+            forces, stress = cell_deformation_neb_forces(
+                state,
+                output["energy"] + pressure * state.volume,
+                output["forces"],
+                output["stress"] + external,
+                **self.settings,
+            )
+            stress = stress - external  # which the cell filter adds back
+            if isinstance(state, CellOptimState):
+                # G-SSNEB strains the current cell, so make it the filter's reference
+                # before the optimizer computes its cell forces. Relative to any other
+                # one, they would slowly rotate triangular cells.
+                state.reference_cell = state.cell.clone()
+                state.cell_positions = state.cell_factor * torch.eye(
+                    3, device=state.device, dtype=state.dtype
+                )
+            return {**output, "forces": forces, "stress": stress}
+        forces = neb_forces(state, output["energy"], output["forces"], **self.settings)
         return {**output, "forces": forces}
 
 
-def run_neb(
+def run_neb(  # noqa: C901
     initial: StateLike,
     final: StateLike,
     model: ModelInterface,
@@ -273,6 +562,8 @@ def run_neb(
     n_images: int,
     spring_constant: float = 0.1,
     climb: bool = False,
+    cell_deformation: bool = False,
+    scalar_pressure: float | torch.Tensor = 0.0,
     fmax: float = 0.05,
     optimizer: Optimizer = Optimizer.fire,
     **optimize_kwargs: Any,
@@ -285,9 +576,17 @@ def run_neb(
         model (ModelInterface): Model for the true energies and forces.
         n_images (int): Number of movable images per band.
         spring_constant (float): Spring constant in eV/Å².
-        climb (bool): Whether the highest-energy image of each band climbs to the
-            saddle point.
-        fmax (float): A band converges once every atom's NEB force is below fmax.
+        climb (bool): Whether the highest image of each band, in enthalpy under
+            pressure, climbs to the saddle point.
+        cell_deformation (bool): Whether the cells deform along the bands, following
+            G-SSNEB, see :func:`cell_deformation_neb_forces`. Needs fully periodic
+            systems and a model that computes stress. Atoms under ``FixAtoms`` keep their
+            fractional coordinates. Defaults to False.
+        scalar_pressure (float | torch.Tensor): External pressure in eV/Å³, for all bands
+            or one value per band, which needs ``cell_deformation``. Relax the endpoints
+            at the same pressure. Defaults to 0.
+        fmax (float): A band converges once every atom's NEB force is below fmax, as
+            well as every row of the cell forces with ``cell_deformation``.
         optimizer (Optimizer): FIRE or gradient descent. The quasi-Newton optimizers
             assume forces that are the gradient of the energy, which NEB forces are
             not.
@@ -300,12 +599,32 @@ def run_neb(
     Returns:
         OptimState: The optimized bands as built by :func:`interpolate_path`, still
             with one ``group_idx`` per band. Their ``energy`` is the true energy,
-            while ``forces`` holds the NEB forces, which are zero on the endpoints.
+            while ``forces`` holds the NEB forces, which are zero on the endpoints. With
+            ``cell_deformation``, so do ``cell_forces``, unless ``keep_optimizer_state``
+            is False, and ``stress`` holds the NEB stress minus the external pressure.
+            Barriers under pressure are differences of the enthalpy ``energy +
+            scalar_pressure * volume``, with the pressure of every image stored as the
+            system extra ``scalar_pressure``.
     """
     if optimizer not in {Optimizer.fire, Optimizer.gradient_descent}:
         raise ValueError(f"NEB supports FIRE and gradient descent, got {optimizer!r}.")
-    if optimize_kwargs.get("cell_filter") is not None:
-        raise ValueError("NEB keeps the cell fixed, so cell filters are not supported.")
+    if optimize_kwargs.pop("cell_filter", None) is not None:
+        raise ValueError(
+            "NEB does not support cell filters, set cell_deformation=True to deform the "
+            "cells along the band."
+        )
+    if cell_deformation:
+        filter_settings = {"cell_factor", "cell_strain", "frechet_method"}
+        if unsupported := sorted(filter_settings & optimize_kwargs.keys()):
+            raise ValueError(f"cell_deformation=True does not support {unsupported}.")
+        if not model.compute_stress:
+            raise ValueError("cell_deformation=True needs a model that computes stress.")
+    trajectory = optimize_kwargs.get("trajectory")
+    if isinstance(trajectory, Recording) and trajectory.mode == "a":
+        raise ValueError(
+            "run_neb starts from interpolated bands, so it can't continue the ones in a "
+            'trajectory. Use mode="w".'
+        )
     if not (math.isfinite(spring_constant) and spring_constant >= 0):
         raise ValueError(
             f"spring_constant must be finite and >= 0, got {spring_constant}"
@@ -316,8 +635,59 @@ def run_neb(
         raise ValueError("NEB converges on the NEB forces, set fmax instead.")
     initial_state = initialize_state(initial, model.device, model.dtype)
     final_state = initialize_state(final, model.device, model.dtype)
-    bands = interpolate_path(initial_state, final_state, n_images)
-    neb_model = _NEBModel(model, spring_constant=spring_constant, climb=climb)
+    bands = interpolate_path(
+        initial_state, final_state, n_images, cell_deformation=cell_deformation
+    )
+    first, last = (
+        bands[torch.arange(idx, bands.n_systems, n_images + 2)]
+        for idx in (0, n_images + 1)
+    )
+    squared_distance = (last.cell - first.cell).pow(2).sum(dim=(1, 2))
+    squared_distance += _sum_per_system(
+        (last.positions - first.positions).pow(2).sum(dim=1),
+        first.system_idx,
+        first.n_systems,
+    )
+    if (same := squared_distance < 1e-8).any():
+        # rounding would decide in which direction images climb
+        raise ValueError(
+            f"Both ends of bands {same.nonzero().flatten().tolist()} are the same "
+            "structure."
+        )
+    pressure = _broadcast_param(
+        scalar_pressure,
+        bands.n_groups,
+        device=bands.device,
+        dtype=bands.dtype,
+        name="scalar_pressure",
+    )
+    if not pressure.isfinite().all():
+        raise ValueError(f"scalar_pressure must be finite, got {scalar_pressure}")
+    if pressure.any() and not cell_deformation:
+        raise ValueError("scalar_pressure needs cell_deformation=True.")
+    if cell_deformation:
+        for end in (initial_state, final_state):
+            if not isinstance(end, CellOptimState):
+                continue
+            relaxed_at = end.pressure[:, 0, 0]
+            differs = ~torch.isclose(relaxed_at, pressure)
+            if (differs & (end.cell_strain == CellStrain.full)).any():
+                raise ValueError(
+                    f"The endpoints were relaxed at pressures {relaxed_at.tolist()}, not "
+                    f"at scalar_pressure={pressure.tolist()}."
+                )
+        bands.system_extras["scalar_pressure"] = pressure[bands.group_idx]
+        optimize_kwargs |= {
+            "cell_filter": CellFilter.unit,
+            "cell_factor": _strain_scale(bands),
+            "scalar_pressure": bands.scalar_pressure,
+        }
+    neb_model = _NEBModel(
+        model,
+        spring_constant=spring_constant,
+        climb=climb,
+        cell_deformation=cell_deformation,
+    )
     optimize_kwargs.setdefault("steps_between_swaps", 1)
     return optimize(
         bands,

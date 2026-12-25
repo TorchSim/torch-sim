@@ -488,9 +488,21 @@ class _SplitOnOOM:
         }
 
 
+def _stand_in(model: ModelInterface) -> _SplitOnOOM | None:
+    """What splits a model's calls: the model itself, or the one it wraps."""
+    for candidate in (model, getattr(model, "model", None)):
+        if type(candidate) is _SplitOnOOM:
+            return candidate
+    return None
+
+
 def _split_on_oom(model: ModelInterface) -> ModelInterface:
-    """A stand-in that splits calls which run out of memory, unless order matters."""
-    if getattr(model, "requires_fixed_batch", False):
+    """A stand-in that splits calls which run out of memory.
+
+    Not for models where order matters, or that already split the calls of the model they
+    wrap.
+    """
+    if getattr(model, "requires_fixed_batch", False) or _stand_in(model) is not None:
         return model
     return _SplitOnOOM(model)  # ty: ignore[invalid-explicit-return]
 
@@ -503,7 +515,7 @@ def _forget_split(model: ModelInterface) -> None:
 
 def _warn_of_splits(model: ModelInterface) -> None:
     """Tell the caller of a runner that model calls ran out of memory and were split."""
-    if type(model) is _SplitOnOOM and (n_failed := model.n_failed):
+    if (split := _stand_in(model)) is not None and (n_failed := split.n_failed):
         msg = (
             f"{n_failed} model call{'s' * (n_failed > 1)} ran out of memory on "
             f"{model.device}. "
