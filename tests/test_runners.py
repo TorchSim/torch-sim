@@ -2295,7 +2295,8 @@ def test_generate_force_convergence_fn(
         momenta=torch.zeros_like(ar_supercell_sim_state.positions),
     )
     if has_cell_forces:
-        ar_md_state.cell_forces = torch.randn(1, 3, 3, device=DEVICE, dtype=DTYPE)
+        cell_forces = torch.randn(1, 3, 3, device=DEVICE, dtype=DTYPE)
+        ar_md_state.system_extras["cell_forces"] = cell_forces
     convergence_fn = ts.generate_force_convergence_fn(
         force_tol=1e-2, include_cell_forces=include_cell_forces
     )

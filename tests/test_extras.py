@@ -262,6 +262,17 @@ class TestExtrasSetattr:
         state.charge = None
         assert not state.has_extras("charge")
 
+    def test_unknown_attribute_raises(self) -> None:
+        """A name that copies of the state would lose is rejected, not set."""
+        state = _make_state_with_extras()
+        spin = torch.tensor([1.0, 2.0])
+        with pytest.raises(AttributeError, match=r"system_extras\['spin'\] = "):
+            state.spin = spin
+        state.system_extras["spin"] = spin
+        assert torch.equal(state[1].spin, spin[1:])
+        state._note = "private names stay free"
+        state.row_vector_cell = 2 * state.row_vector_cell  # as do properties
+
     def test_write_core_attr_unaffected(self) -> None:
         state = _make_state_with_extras()
         new_pos = torch.randn(4, 3)

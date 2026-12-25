@@ -593,6 +593,45 @@ def test_dof_need_whole_orbits_fixed() -> None:
         state.get_number_of_degrees_of_freedom()
 
 
+@pytest.mark.filterwarnings("ignore:Constraints are present:UserWarning")
+@pytest.mark.parametrize(
+    "integrator", ["npt_langevin", "npt_nose_hoover", "npt_crescale_isotropic"]
+)
+def test_npt_preserves_symmetry(integrator: str) -> None:
+    """A crystal with a free internal coordinate keeps its space group as it expands."""
+    atoms = bulk("Ar", "fcc", a=5.3, cubic=True) * (2, 2, 2)
+    # double layers of Ar and Kr along z, free to change their spacing
+    layers = (4 * atoms.get_scaled_positions()[:, 2]).round() % 4
+    atoms.symbols[layers >= 2] = "Kr"
+    state = ts.io.atoms_to_state(atoms, DEVICE, DTYPE)
+    state.seed(0)
+    state.constraints = [FixSymmetry.from_state(state, symprec=SYMPREC)]
+    model = LennardJonesModel(
+        sigma=3.405,
+        epsilon=0.0104,
+        cutoff=8.0,
+        device=DEVICE,
+        dtype=DTYPE,
+        compute_stress=True,
+    )
+    init_fn, step_fn = ts.INTEGRATOR_REGISTRY[ts.Integrator(integrator)]
+    kwargs = {"dt": 0.002 * MetalUnits.time, "kT": 20 * MetalUnits.temperature}
+    barostat = (
+        {"tau_p": 100 * kwargs["dt"], "isothermal_compressibility": 20.0}
+        if "crescale" in integrator
+        else {}
+    )
+    md_state = init_fn(state, model, **kwargs, **barostat)
+    for _ in range(300):
+        md_state = step_fn(md_state, model, external_pressure=0.004, **kwargs)
+    assert (md_state.volume / state.volume - 1).abs().item() > 0.01
+    groups = [
+        get_symmetry_datasets(ts.SimState.from_state(each), symprec=1e-5)[0].number
+        for each in (state, md_state)
+    ]
+    assert groups == [129, 129]
+
+
 @pytest.mark.parametrize("integrator", ["nvt_langevin", "nvt_vrescale"])
 def test_free_mode_is_thermalized(integrator: str) -> None:
     """Rutile's only symmetric mode gets kT/2 of potential energy and reads 300 K."""

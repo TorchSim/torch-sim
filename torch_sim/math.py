@@ -514,9 +514,19 @@ def matrix_log_33(
         The matrix logarithm of the input matrix
 
     For matrices close to the identity, use a truncated Gregory series. For other
-    matrices, use the eigenvalue formulas with a SciPy fallback.
+    matrices, use the eigenvalue formulas with a SciPy fallback. Non-finite matrices
+    give NaN without affecting others in the batch.
     """
     matrix = matrix.to(torch.float64)  # double precision for stability
+    finite = matrix.isfinite().all(dim=-1).all(dim=-1)[..., None, None]
+    if not finite.all():
+        eye = torch.eye(3, dtype=matrix.dtype, device=matrix.device)
+        log = matrix_log_33(
+            torch.where(finite, matrix, eye),
+            sim_dtype,
+            fallback_warning=fallback_warning,
+        )
+        return torch.where(finite, log, torch.nan)
     try:
         return _matrix_log_33(matrix).to(sim_dtype)
     except (ValueError, RuntimeError) as exc:

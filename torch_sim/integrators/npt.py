@@ -83,8 +83,9 @@ def _warn_if_constrained(state: SimState, integrator_name: str) -> None:
     if state.constraints:
         msg = (
             "Constraints are present in the system. Make sure they are compatible "
-            f"with {integrator_name} dynamics. We recommend not using constraints "
-            "with NPT dynamics for now."
+            f"with {integrator_name} dynamics: all positions scale with the cell, "
+            "including those of atoms fixed by FixAtoms, and FixSymmetry doesn't "
+            "constrain the shape of the cell."
         )
         package = os.path.dirname(os.path.dirname(__file__))
         warnings.warn(msg, UserWarning, skip_file_prefixes=(package + os.sep,))
@@ -457,6 +458,8 @@ def _npt_langevin_step[State: NPTLangevinState](
         drift = torch.linalg.solve_ex(scale + eye, 2 * scale).result
         positions = batch_matrix_vector(scale[state.system_idx], state.positions)
         drifted = batch_matrix_vector(drift[state.system_idx], state.velocities + kick)
+    # constraints act on the drift, not on the scaling of all atoms with the cell
+    state.positions = positions
     state.set_constrained_positions(positions + atom_b * atom_dt * drifted)
 
     state = _update_from_model(state, model)
@@ -754,9 +757,12 @@ def npt_nose_hoover_step(
 
     momenta = momentum_half_step(state.momenta)
     state.set_constrained_momenta(momenta)
-    drifted = 2 * dt_2_atoms * transform(drift, state.velocities)
-    state.set_constrained_positions(transform(stretch, state.positions) + drifted)
+    # constraints act on the drift, not on the scaling of all atoms with the cell
+    state.positions = transform(stretch, state.positions)
     state.cell = stretch @ state.cell
+    state.set_constrained_positions(
+        state.positions + 2 * dt_2_atoms * transform(drift, state.velocities)
+    )
     state = _update_from_model(state, model)
     momenta = momentum_half_step(momenta)
     state.cell_momentum = cell_momentum + dt_2[:, 0] * cell_force(momenta)

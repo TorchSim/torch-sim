@@ -699,6 +699,57 @@ def test_fire_nan_velocities_dont_affect_other_systems(
             assert getattr(state_mixed, attr)[1] == getattr(state, attr)[1], attr
 
 
+@pytest.mark.parametrize("bad_value", [math.nan, math.inf])
+@pytest.mark.parametrize("cell_filter", [None, *ts.CellFilter])
+@pytest.mark.parametrize("optimizer", ts.Optimizer)
+def test_diverged_system_leaves_its_batch_alone(
+    optimizer: ts.Optimizer,
+    cell_filter: "ts.CellFilter | None",
+    bad_value: float,
+) -> None:
+    """A system whose predictions stop being finite must not affect or stop others."""
+    xenon = 54
+
+    class DivergingModel(LennardJonesModel):
+        n_calls = 0
+
+        def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
+            output = super().forward(state, **kwargs)
+            self.n_calls += 1
+            if self.n_calls > 3:
+                is_bad = state.atomic_numbers == xenon
+                output["forces"][is_bad] = bad_value
+                for key in ("energy", "stress"):
+                    output[key][state.system_idx[is_bad]] = bad_value
+            return output
+
+    # LAPACK's eigh only raises on non-finite matrices of small systems
+    atoms = bulk("Ar", "fcc", a=5.4, cubic=True)
+    atoms.rattle(0.1, seed=0)
+    healthy = ts.initialize_state(atoms, DEVICE, DTYPE)
+    diverging = healthy.clone()
+    diverging.atomic_numbers = torch.full_like(diverging.atomic_numbers, xenon)
+
+    init_fn, step_fn = ts.OPTIM_REGISTRY[optimizer]
+    kwargs = {} if cell_filter is None else {"cell_filter": cell_filter}
+    results = []
+    for state in (healthy, ts.concatenate_states([healthy, diverging])):
+        model = DivergingModel(
+            sigma=3.405, epsilon=0.0104, device=DEVICE, dtype=DTYPE, compute_stress=True
+        )
+        opt_state = init_fn(state, model, **kwargs)
+        for _ in range(10):
+            opt_state = step_fn(state=opt_state, model=model)
+        results.append(opt_state)
+    alone, batched = results
+    assert not batched.energy[1].isfinite()
+    for attr in ("positions", "cell", "energy", "forces"):
+        # the batch may round differently, but no more than that
+        actual = getattr(batched[0], attr)
+        assert actual.isfinite().all()
+        torch.testing.assert_close(actual, getattr(alone, attr), rtol=1e-10, atol=1e-10)
+
+
 @pytest.mark.parametrize("cell_filter", [ts.CellFilter.unit, ts.CellFilter.frechet])
 def test_vv_fire_nan_cell_velocities_with_finite_atomic_velocities(
     ar_double_sim_state: SimState,

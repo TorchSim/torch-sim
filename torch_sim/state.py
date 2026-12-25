@@ -407,6 +407,17 @@ class SimState:
             "_n_groups" in self.__dict__
         ):
             value = self._sized_value(name, value, scope)
+        elif (
+            "_n_groups" in self.__dict__
+            and name not in self.__dict__
+            and not name.startswith("_")
+            and not hasattr(type(self), name)
+        ):  # would otherwise be lost when the state is copied, sliced or batched
+            raise AttributeError(
+                f"'{type(self).__name__}' has no attribute or extra '{name}'. Add an "
+                f"extra with state.system_extras[{name!r}] = value or "
+                f"state.atom_extras[{name!r}] = value."
+            )
         super().__setattr__(name, value)
 
     def _sized_value(self, name: str, value: object, scope: str) -> object:

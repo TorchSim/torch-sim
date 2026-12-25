@@ -186,8 +186,13 @@ def bfgs_step(  # noqa: PLR0915
         f_group = forces_old[indices[:, None], dof_idx]  # [G, d]
 
         # Batched eigendecomposition on actual size (no padding overhead)
+        # eigh may raise for the whole batch on a Hessian that isn't finite. Such a
+        # system has diverged, so its step is NaN.
+        finite = H_group.isfinite().flatten(1).all(dim=1)  # [G]
+        H_group = torch.where(finite[:, None, None], H_group, 0)
         omega, V = torch.linalg.eigh(H_group)  # omega: [G, d], V: [G, d, d]
         abs_omega = torch.abs(omega).clamp(min=1e-30)  # [G, d]
+        abs_omega = torch.where(finite[:, None], abs_omega, torch.nan)
 
         # Compute step: V @ (V^T @ f / |omega|)
         vt_f = torch.bmm(V.transpose(1, 2), f_group.unsqueeze(2))  # [G, d, 1]
