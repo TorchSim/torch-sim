@@ -68,13 +68,19 @@ jobs:
           # mace writes checkpoints straight to their cache path, so parallel notebooks
           # could load a partial download: fetch the ones the tutorials use first
           python -c "from mace.calculators.foundations_models import download_mace_mp_checkpoint as dl; dl('small'); dl('medium-mpa-0')"
+          jupytext --to notebook docs/tutorials/*.py
           # 4 notebooks at a time (one per vCPU), logging each one's run time. The slowest
           # go first so that only short ones are left at the end; unlisted ones follow.
+          # Kernels use Unix sockets, each its own: they pick free TCP ports before they
+          # bind them, so another process could take one in between.
           slowest=(diff_sim high_level_tutorial optimization_tutorial low_level_tutorial
             dynamics_tutorial autobatching_tutorial workflows_tutorial hybrid_swap_tutorial)
-          { printf 'docs/tutorials/%s.py\n' "${slowest[@]}"; ls docs/tutorials/*.py; } |
+          { printf '%s\n' "${slowest[@]}"; basename -s .ipynb docs/tutorials/*.ipynb; } |
             awk '!seen[$0]++' | OMP_NUM_THREADS=1 xargs -P 4 -n 1 bash -c \
-            'start=$SECONDS; jupytext --to notebook --execute "$1" > /dev/null && echo "$((SECONDS - start))s $1"' _
+            'start=$SECONDS; jupyter nbconvert --to notebook --execute --inplace \
+              --log-level WARN --KernelManager.transport=ipc \
+              --KernelManager.ip="$RUNNER_TEMP/$1" "docs/tutorials/$1.ipynb" &&
+              echo "$((SECONDS - start))s $1"' _
           rm docs/tutorials/*.py
           rm docs/tutorials/*.h5*
           rm docs/tutorials/*.traj*
