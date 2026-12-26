@@ -263,6 +263,8 @@ def bfgs_step(  # noqa: PLR0915
         # term2 = dg @ dg^T / b: [S_active, dim, dim]
         term2 = torch.bmm(dg, dg.transpose(1, 2)) / (b.unsqueeze(2) + 1e-30)
 
-        state.hessian[idx] = H - term1 - term2  # [S_active, dim, dim]
-        state.hessian = state.hessian.detach()
+        # Assign rather than write in place: split states share the parent's tensor
+        hessian = state.hessian.clone()
+        hessian[idx] = H - term1 - term2  # [S_active, dim, dim]
+        state.hessian = hessian.detach()
     return state

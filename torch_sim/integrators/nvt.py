@@ -29,23 +29,29 @@ from torch_sim.integrators.md import (
 )
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import SimState, _starts
+from torch_sim.state import SimState, _draw, _starts
 from torch_sim.typing import PerAtomArg
 
 
 def _ou_step[T: MDState](
-    state: T, dt: torch.Tensor, kT: torch.Tensor, gamma: torch.Tensor
+    state: T,
+    dt: torch.Tensor,
+    kT: torch.Tensor,
+    gamma: torch.Tensor,
+    *,
+    advance: torch.Tensor | int = 1,
 ) -> T:
     """Ornstein-Uhlenbeck ("O") step of BAOAB Langevin dynamics.
 
     Applies p <- c1·p + c2·sqrt(m)·N(0,1) with c1 = exp(-gamma·dt) and
     c2 = sqrt(kT·(1-c1²)), the fluctuation-dissipation noise amplitude. dt, kT and
-    gamma are scalars or per-system tensors of shape [n_systems].
+    gamma are scalars or per-system tensors of shape [n_systems]. Only the random
+    streams of the systems in ``advance`` move on.
     """
     c1 = _per_atom(torch.exp(-gamma * dt), state)
     kT = _per_atom(kT, state)
     c2 = torch.sqrt(kT * (1 - torch.square(c1))).unsqueeze(-1)
-    noise = state.randn(state.momenta.shape)
+    noise = _draw(state, state.momenta.shape, advance=advance)
     new_momenta = (
         c1.unsqueeze(-1) * state.momenta
         + c2 * torch.sqrt(state.masses).unsqueeze(-1) * noise
@@ -298,7 +304,6 @@ def nvt_nose_hoover_step(
     :math:`\xi_j`         (chain positions)       ``state.chain.positions``
     :math:`p_{\xi_j}`     (chain momenta)         ``state.chain.momenta``
     :math:`Q_j`           (chain masses)           ``state.chain.masses``
-    :math:`K`             (kinetic energy)         ``state.chain.kinetic_energy``
     :math:`N_f`           (degrees of freedom)    ``state.chain.degrees_of_freedom``
     :math:`\tau`          (relaxation time)        ``state.chain.tau``
     :math:`k_BT`          (thermal energy)        ``kT``

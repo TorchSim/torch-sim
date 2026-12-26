@@ -786,11 +786,9 @@ class SimState:
                 f"New cell must have shape {self.cell.shape}, got {cell.shape}"
             )
         if scale_atoms:
-            old, new = (
-                ts.transforms.complete_cell(value.mT, self.pbc).mT
-                for value in (self.cell, cell)
-            )
-            transform = self._cell_transform(old, new)
+            old = ts.transforms.complete_cell(self.cell.mT, self.pbc)
+            new = ts.transforms.complete_cell(cell.mT, self.pbc, like=old)
+            transform = self._cell_transform(old.mT, new.mT)
             self.positions = torch.bmm(
                 self.positions.unsqueeze(1), transform[self.system_idx]
             ).squeeze(1)
@@ -1172,6 +1170,8 @@ def _normalize_system_indices(
                 )
             return system_indices.to(device=device).nonzero().flatten()
         system_indices = system_indices.reshape(-1).to(device)
+        if not system_indices.is_floating_point():
+            system_indices = system_indices.long()  # uint8 has no negative bounds
         # checked here since indexing would silently wrap a still-negative index
         if ((system_indices < -n_systems) | (system_indices >= n_systems)).any():
             raise IndexError(

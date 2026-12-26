@@ -219,9 +219,8 @@ def bxd_langevin_step(
     Uses the standard NVT Langevin step until a floor is crossed. Floors
     include all biases, so only use static potentials. Depositing new hills
     lifts the floor and can reverse the motion they were meant to drive.
-    Each trial evaluates the model once. If any system crosses its floor,
-    the extra thermostat step draws noise for the whole batch. Rejections
-    can therefore change the random stream of neighboring systems.
+    Each trial evaluates the model once. Systems that cross their floor take an
+    extra thermostat step.
 
     After ``window_steps`` accepted steps (at least one), the next record
     high raises the floor. Timestep ``dt``, thermal energy ``kT`` and friction
@@ -270,7 +269,7 @@ def bxd_langevin_step(
         gamma = torch.as_tensor(
             1 / (100 * dt) if gamma is None else gamma, device=device, dtype=dtype
         )
-        _ou_step(state, dt, kT, gamma)
+        _ou_step(state, dt, kT, gamma, advance=reject.long())
         direction = state.forces.clone() if state.constraints else state.forces
         for constraint in state.constraints:
             constraint.adjust_momenta(state, direction)

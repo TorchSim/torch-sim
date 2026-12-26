@@ -19,6 +19,10 @@ class UniformPolarizationModel(ModelInterface):
     * ``total_polarization``
     * ``polarizability``
     * ``born_effective_charges`` when ``compute_forces`` is enabled
+
+    The upstream model must compute ``total_polarization`` anew in every call. This model
+    replaces it with the polarization in the field, so a value only set on the state would
+    grow at every step.
     """
 
     def __init__(

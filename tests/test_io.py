@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 from ase import Atoms, constraints
-from ase.build import bulk
+from ase.build import bulk, graphene
 from pymatgen.core import Lattice, Structure
 
 import torch_sim as ts
@@ -67,6 +67,12 @@ def test_structures_to_state_mixed_pbc(si_structure: Structure) -> None:
     round_trip = state.to_structures()
     assert round_trip[0].lattice.pbc == (True, True, True)
     assert round_trip[1].lattice.pbc == (True, True, False)
+
+    # ASE's slabs have no third lattice vector, which pymatgen needs
+    graphene_state = ts.io.atoms_to_state(graphene(), DEVICE, DTYPE)
+    (struct,) = graphene_state.to_structures()
+    expected = graphene_state.positions.cpu().numpy()
+    np.testing.assert_allclose(struct.cart_coords, expected, rtol=0, atol=1e-14)
 
 
 @pytest.mark.parametrize("batched", [False, True])

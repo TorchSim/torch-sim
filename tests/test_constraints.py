@@ -16,7 +16,6 @@ from torch_sim.constraints import (
     SystemConstraint,
     count_degrees_of_freedom,
     merge_constraints,
-    validate_constraints,
 )
 from torch_sim.integrators.md import MDState, sample_momenta
 from torch_sim.models.lennard_jones import LennardJonesModel
@@ -283,15 +282,6 @@ def test_fix_atoms_validation() -> None:
         FixAtoms(atom_idx=torch.tensor([[0, 1]]))
 
 
-def test_constraint_validation_warnings(ar_double_sim_state: ts.SimState) -> None:
-    """Test validation warnings for constraint conflicts."""
-    with pytest.warns(UserWarning, match="Multiple constraints.*same atoms"):
-        validate_constraints(
-            [FixAtoms(atom_idx=[0, 1, 2]), FixAtoms(atom_idx=[2, 3, 4])],
-            ar_double_sim_state,
-        )
-
-
 def test_constraint_validation_errors(
     cu_sim_state: ts.SimState,
     ar_supercell_sim_state: ts.SimState,
@@ -316,7 +306,10 @@ def test_constraint_validation_errors(
             _constraints=[FixAtoms(atom_idx=[0, 0, 1])],
         )
 
-    # two of a type would both remove the center-of-mass DOF
+    # two of a type would both remove the DOFs of the shared atom or center of mass
+    overlapping: list[Constraint] = [FixAtoms([0, 1, 2]), FixAtoms([2, 3, 4])]
+    with pytest.raises(ValueError, match="Several FixAtoms constraints act on the same"):
+        ar_supercell_sim_state.constraints = overlapping
     with pytest.raises(ValueError, match="Several FixCom constraints act on the same"):
         cu_sim_state.constraints = [FixCom([0]), FixCom([0])]
 

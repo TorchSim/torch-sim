@@ -24,6 +24,7 @@ import torch
 import torch_sim as ts
 from torch_sim._duecredit import dcite
 from torch_sim.constraints import Constraint, FixAtoms, FixCom, _movable_atoms
+from torch_sim.transforms import complete_cell
 
 
 if TYPE_CHECKING:
@@ -275,7 +276,8 @@ def state_to_structures(
             "Pymatgen is required for state_to_structures conversion"
         ) from None
 
-    positions, cell, pbc = _numpy(state.positions), _numpy(state.cell), _numpy(state.pbc)
+    positions, pbc = _numpy(state.positions), _numpy(state.pbc)
+    cell = _numpy(complete_cell(state.row_vector_cell, state.pbc))
     atomic_numbers = _numpy(state.atomic_numbers)
     _warn_left_out(state, FixAtoms)
     fixed_atoms = ~_numpy(_movable_atoms(state))
@@ -283,7 +285,7 @@ def state_to_structures(
     structures: list[Structure] = []
     for sys_idx, atom_idx in _systems(state):
         struct = Structure(  # lattice rows are vectors
-            lattice=Lattice(cell[sys_idx].T, pbc=tuple(pbc[sys_idx].tolist())),
+            lattice=Lattice(cell[sys_idx], pbc=tuple(pbc[sys_idx].tolist())),
             species=[Element.from_Z(z) for z in atomic_numbers[atom_idx]],
             coords=positions[atom_idx],
             coords_are_cartesian=True,

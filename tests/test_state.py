@@ -338,6 +338,7 @@ def test_scope_sets_merge_along_mro() -> None:
         (slice(None, None, -1), [2, 1, 0]),
         (torch.tensor(1), [1]),  # 0-dim tensor
         (torch.tensor([-1, 0]), [2, 0]),
+        (torch.tensor([1], dtype=torch.uint8), [1]),
         (torch.tensor([False, True, True]), [1, 2]),  # a mask, not the indices 0 and 1
         ([False, True, True], [1, 2]),
     ],
@@ -738,6 +739,19 @@ def test_state_set_cell(ti_sim_state: SimState) -> None:
     expected = slab.positions * slab.positions.new_tensor([1.1, 1.1, 1.0])
     slab.set_cell(1.1 * slab.cell, scale_atoms=True)
     torch.testing.assert_close(slab.positions, expected, rtol=1e-14, atol=1e-14)
+
+    # wires only have one, and turn with it by a small angle, whatever its direction
+    wire = slab[0]
+    wire.pbc = torch.tensor([True, False, False])
+    angles = torch.linspace(0, 3.1, 100, dtype=DTYPE, device=DEVICE)
+    axes = 5 * torch.stack([angles.cos(), angles.sin(), 0.3 * angles], dim=1)
+    trajectory = []
+    for axis in axes:
+        cell = torch.zeros_like(wire.cell)
+        cell[0, :, 0] = axis
+        wire.set_cell(cell, scale_atoms=True)
+        trajectory.append(wire.positions)
+    assert torch.stack(trajectory).diff(dim=0).norm(dim=-1).max() < 0.2
 
 
 @pytest.mark.parametrize(

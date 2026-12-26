@@ -267,6 +267,37 @@ def test_fire_group_of_copies_relaxes_like_one_copy(
             torch.testing.assert_close(copy.cell, single.cell, rtol=0, atol=1e-12)
 
 
+@pytest.mark.parametrize("cell_filter", [None, ts.CellFilter.frechet])
+@pytest.mark.parametrize(
+    ("optimizer", "kwargs"),
+    [
+        (ts.Optimizer.fire, {"fire_flavor": "ase_fire"}),
+        (ts.Optimizer.fire, {"fire_flavor": "vv_fire"}),
+        (ts.Optimizer.bfgs, {}),
+        (ts.Optimizer.lbfgs, {}),
+        (ts.Optimizer.gradient_descent, {}),
+    ],
+)
+def test_stepping_a_split_state_leaves_its_parent_alone(
+    ar_double_sim_state: SimState,
+    lj_model: ModelInterface,
+    optimizer: ts.Optimizer,
+    kwargs: dict[str, Any],
+    cell_filter: ts.CellFilter | None,
+) -> None:
+    """Split states share their parent's tensors, which no step may overwrite."""
+    init, step = ts.OPTIM_REGISTRY[optimizer]
+    ar_double_sim_state.positions += 0.05 * torch.sin(ar_double_sim_state.positions)
+    state = init(ar_double_sim_state, lj_model, cell_filter=cell_filter, **kwargs)
+    for _ in range(2):  # before the first step and after it
+        expected = state.clone()
+        part = state.split()[0]
+        for _ in range(2):
+            part = step(part, lj_model)
+        _assert_same_state(state, expected)
+        state = step(state, lj_model)
+
+
 def test_fire_group_attributes_roundtrip_through_split_groups(
     si_sim_state: SimState,
     fe_supercell_sim_state: SimState,

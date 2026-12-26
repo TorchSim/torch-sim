@@ -218,12 +218,15 @@ def _vv_fire_step[T: "FireState | CellFireState"](state: T, model: "ModelInterfa
     atom_group_idx = state.group_idx[state.system_idx]
     is_cell_state = isinstance(state, CellFireState)
 
-    # Initialize velocities if NaN
+    # Initialize velocities if NaN. Assign rather than fill in place: split states share
+    # the parent's tensors
     nan_velocities = state.velocities.isnan().any(dim=1)
-    state.velocities.masked_fill_(nan_velocities.unsqueeze(-1), 0)
+    state.velocities = state.velocities.masked_fill(nan_velocities.unsqueeze(-1), 0)
     if is_cell_state:
         nan_cell_vel = state.cell_velocities.isnan().any(dim=(1, 2))
-        state.cell_velocities.masked_fill_(nan_cell_vel.view(n_systems, 1, 1), 0)
+        state.cell_velocities = state.cell_velocities.masked_fill(
+            nan_cell_vel.view(n_systems, 1, 1), 0
+        )
 
     # First half of velocity update
     atom_wise_dt = state.dt[atom_group_idx].unsqueeze(-1)
@@ -281,9 +284,10 @@ def _ase_fire_step[T: "FireState | CellFireState"](
         nan_velocities, state.system_idx, n_systems
     ).bool()
     is_first_step_group = _sum_per_system(nan_velocities, atom_group_idx, n_groups).bool()
-    state.velocities.nan_to_num_(nan=0.0)
+    # not in place, as split states share the parent's tensors
+    state.velocities = state.velocities.nan_to_num(nan=0.0)
     if is_cell_state:
-        state.cell_velocities.nan_to_num_(nan=0.0)
+        state.cell_velocities = state.cell_velocities.nan_to_num(nan=0.0)
 
     # Only cell states have a reference cell to define deform_grad; ASE's cell
     # filters hand FIRE `forces @ deform_grad`, a plain FireState uses raw forces.

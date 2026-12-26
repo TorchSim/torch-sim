@@ -96,7 +96,9 @@ def check_pbc_shape(pbc: torch.Tensor, n_systems: int) -> None:
         )
 
 
-def complete_cell(cell: torch.Tensor, pbc: torch.Tensor) -> torch.Tensor:
+def complete_cell(
+    cell: torch.Tensor, pbc: torch.Tensor, *, like: torch.Tensor | None = None
+) -> torch.Tensor:
     """Fill zero-length lattice vectors on non-periodic axes, like ASE's complete_cell.
 
     Slabs, wires and molecules built by ASE (e.g. ``graphene()``, ``nanotube()``,
@@ -108,6 +110,8 @@ def complete_cell(cell: torch.Tensor, pbc: torch.Tensor) -> torch.Tensor:
     Args:
         cell: Row-vector cells [n_systems, 3, 3]
         pbc: Periodic boundary conditions [n_systems, 3]
+        like: Completed cells to stay close to. The two vectors that complete a wire may
+            point anywhere around its axis, and could otherwise jump as its cell changes.
 
     Returns:
         Cells [n_systems, 3, 3] with every non-periodic zero vector filled in.
@@ -127,12 +131,15 @@ def complete_cell(cell: torch.Tensor, pbc: torch.Tensor) -> torch.Tensor:
     # Two missing vectors: an orthonormal pair (u, v x u) orthogonal to the present v
     present = (cell * (~missing).unsqueeze(-1)).sum(dim=1)
     v = present / torch.linalg.vector_norm(present, dim=-1, keepdim=True).clamp_min(1e-30)
-    helper = torch.where((v[:, 0].abs() > 0.9).unsqueeze(-1), eye[1], eye[0])
+    present_idx = (~missing).to(torch.int64).argmax(dim=-1, keepdim=True)
+    offset = (torch.arange(3, device=cell.device) - present_idx) % 3
+    if like is None:
+        helper = torch.where((v[:, 0].abs() > 0.9).unsqueeze(-1), eye[1], eye[0])
+    else:
+        helper = (like * (offset == 1).unsqueeze(-1)).sum(dim=1)
     u = helper - (helper * v).sum(dim=-1, keepdim=True) * v
     u = u / torch.linalg.vector_norm(u, dim=-1, keepdim=True).clamp_min(1e-30)
     w = torch.linalg.cross(v, u, dim=-1)
-    present_idx = (~missing).to(torch.int64).argmax(dim=-1, keepdim=True)
-    offset = (torch.arange(3, device=cell.device) - present_idx) % 3
     pair = torch.where((offset == 1).unsqueeze(-1), u.unsqueeze(1), w.unsqueeze(1))
 
     filled = torch.where(n_missing == 1, normal, pair)
