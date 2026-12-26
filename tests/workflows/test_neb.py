@@ -9,13 +9,13 @@ import numpy as np
 import pytest
 import torch
 from ase import Atoms
-from ase.build import bulk
+from ase.build import bulk, molecule
 from ase.calculators.calculator import Calculator, all_changes
 from ase.cell import Cell
 from ase.constraints import FixAtoms as ASEFixAtoms
 from ase.geometry import find_mic
 from ase.mep import NEB as ASENEB
-from ase.mep.neb import ImprovedTangentMethod, NEBState
+from ase.mep.neb import ImprovedTangentMethod, NEBState, idpp_interpolate
 from ase.optimize import FIRE
 from scipy.optimize import minimize, minimize_scalar
 from scipy.spatial.transform import Rotation
@@ -27,6 +27,7 @@ from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel, lennard_jones_pair
 from torch_sim.models.pair_potential import PairPotentialModel
 from torch_sim.recording import frames, to_file
+from torch_sim.workflows import neb
 from torch_sim.workflows.neb import (
     cell_deformation_neb_forces,
     interpolate_path,
@@ -426,11 +427,13 @@ def test_run_neb_matches_ase_neb_with_fire() -> None:
         )
 
 
-def test_run_neb_matches_ase_for_a_periodic_vacancy_hop(
-    lj_model: LennardJonesModel,
-) -> None:
-    """A vacancy hop across the boundary of a triclinic cell, with fixed atoms, takes
-    the same steps as ASE's NEB."""
+def vacancy_hop() -> tuple[Atoms, Atoms, int]:
+    """Endpoints of a vacancy hop across the boundary of a triclinic argon cell.
+
+    Returns:
+        tuple[Atoms, Atoms, int]: Both ends and the index of the hopping atom in the
+            crystal before the vacancy was made at index 0.
+    """
     crystal = bulk("Ar", "fcc", a=5.26).repeat((2, 2, 2))
     distances = crystal.get_distances(0, range(len(crystal)), mic=True)
     raw_distances = np.linalg.norm(crystal.positions - crystal.positions[0], axis=1)
@@ -441,6 +444,15 @@ def test_run_neb_matches_ase_for_a_periodic_vacancy_hop(
     end.positions[hopper] = crystal.positions[0]
     start, end = start[1:], end[1:]
     end.wrap()
+    return start, end, hopper
+
+
+def test_run_neb_matches_ase_for_a_periodic_vacancy_hop(
+    lj_model: LennardJonesModel,
+) -> None:
+    """A vacancy hop across the boundary of a triclinic cell, with fixed atoms, takes
+    the same steps as ASE's NEB."""
+    start, end, hopper = vacancy_hop()
     fixed = [idx for idx in range(len(start)) if idx != hopper - 1][:3]
     for atoms in (start, end):
         atoms.set_constraint(ASEFixAtoms(fixed))
@@ -689,6 +701,7 @@ def forceless_model() -> DoubleWellModel:
             r"bands \[0\] are the same structure",
         ),
         ({"cell_deformation": True, "cell_filter": "unit"}, "cell filters"),
+        ({"interpolation": "cubic"}, "interpolation must be"),
     ],
 )
 def test_run_neb_rejects_unsupported_settings(kwargs: dict, match: str) -> None:
@@ -1493,3 +1506,154 @@ def test_run_neb_keeps_fractional_coordinates_of_fixed_atoms(
         moved[:, 3], fractional[3].expand(5, 3), rtol=0, atol=1e-13
     )
     assert (moved[1:4, 1] - fractional[1]).norm(dim=1).min() > 1e-3
+
+
+def rotated_ethane() -> tuple[Atoms, Atoms]:
+    """Ethane before and after turning one methyl group by 120 degrees.
+
+    Straight lines move its hydrogens across the C-C axis, 0.65 Å from each other.
+    """
+    start = molecule("C2H6")
+    start.center(vacuum=5.0)
+    end = start.copy()
+    carbon = start.positions[0]
+    axis = start.positions[1] - carbon
+    methyl = [2, 3, 4]  # the hydrogens bonded to the first carbon
+    turn = Rotation.from_rotvec(np.radians(120) * axis / np.linalg.norm(axis))
+    end.positions[methyl] = turn.apply(start.positions[methyl] - carbon) + carbon
+    return start, end
+
+
+def shortest_distances(bands: ts.SimState) -> np.ndarray:
+    """The shortest distance between two atoms of every system."""
+    distances = []
+    for atoms in bands.to_atoms():
+        pairs = atoms.get_all_distances(mic=True)
+        np.fill_diagonal(pairs, np.inf)
+        distances.append(pairs.min())
+    return np.array(distances)
+
+
+def as_states(*atoms: Atoms) -> list[ts.SimState]:
+    return [ts.io.atoms_to_state(item, DEVICE, DTYPE) for item in atoms]
+
+
+def rattled_vacancy_hop() -> tuple[Atoms, Atoms]:
+    """The vacancy hop with the same noise on both ends.
+
+    In the perfect crystal, two periodic images of some pairs of atoms are equally
+    close, and which one a minimum image takes decides the direction of their force.
+    """
+    start, end, _ = vacancy_hop()
+    noise = np.random.default_rng(0).normal(0, 0.05, start.positions.shape)
+    start.positions += noise
+    end.positions += noise
+    return start, end
+
+
+def constrained_vacancy_hop() -> tuple[Atoms, Atoms]:
+    """The rattled vacancy hop with three atoms other than the hopping one fixed."""
+    hopper = vacancy_hop()[2] - 1  # its index after removing the vacancy
+    start, end = rattled_vacancy_hop()
+    fixed = [idx for idx in range(len(start)) if idx != hopper][:3]
+    for atoms in (start, end):
+        atoms.set_constraint(ASEFixAtoms(fixed))
+    return start, end
+
+
+@pytest.mark.parametrize(
+    ("endpoints_fn", "fmax"),
+    # The IDPP forces of the vacancy hop start below ASE's fmax of 0.1. ASE then takes
+    # no step, while optimize checks convergence after the first one.
+    [
+        (rotated_ethane, neb._IDPP_FMAX),
+        (rattled_vacancy_hop, 1e-3),
+        (constrained_vacancy_hop, 1e-3),
+    ],
+    ids=["ethane", "vacancy_hop", "fixed_atoms"],
+)
+def test_interpolate_path_idpp_matches_ase_with_fire(
+    endpoints_fn: Any, fmax: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The IDPP band takes the same FIRE steps as ASE's idpp_interpolate."""
+    start, end = endpoints_fn()
+    n_images = 4
+    monkeypatch.setattr(neb, "_IDPP_FMAX", fmax)
+
+    bands = interpolate_path(*as_states(start, end), n_images, interpolation="idpp")
+
+    images = [start.copy() for _ in range(n_images + 1)] + [end.copy()]
+    ase_band = ASENEB(images, k=0.1, method="improvedtangent")
+    ase_band.interpolate(mic=True)
+    # ASE's default optimizer is MDMin, which TorchSim doesn't have
+    idpp_interpolate(ase_band, optimizer=FIRE, mic=True, fmax=fmax, traj=None, log=None)
+    expected = np.concatenate([image.positions for image in images[:-1]])
+    # The final endpoint doesn't move, and may be another periodic image of it
+    positions = bands.positions[: -len(start)].cpu().numpy()
+    np.testing.assert_allclose(positions, expected, rtol=0, atol=1e-10)
+
+
+def test_interpolate_path_idpp_keeps_atoms_apart() -> None:
+    """Where straight lines push atoms together, the IDPP band keeps them apart."""
+    ends = as_states(*rotated_ethane())
+
+    linear = interpolate_path(*ends, 5)
+    idpp = interpolate_path(*ends, 5, interpolation="idpp")
+
+    # The C-H bond, 1.09 Å, is the shortest distance at both ends
+    assert shortest_distances(linear)[1:-1].min() < 0.7
+    assert shortest_distances(idpp).min() > 1.05
+
+
+def test_interpolate_path_idpp_relaxes_batched_bands_alone() -> None:
+    """Bands of different sizes reach the same IDPP band in one batch as alone."""
+    pairs = [rotated_ethane(), vacancy_hop()[:2]]
+    for start, end in pairs:
+        start.pbc = end.pbc = True  # one periodicity for the whole batch
+    starts, ends = (
+        ts.concatenate_states(as_states(*(pair[idx] for pair in pairs))) for idx in (0, 1)
+    )
+
+    batched = interpolate_path(starts, ends, 3, interpolation="idpp")
+
+    alone = [
+        interpolate_path(*as_states(start, end), 3, interpolation="idpp")
+        for start, end in pairs
+    ]
+    torch.testing.assert_close(
+        batched.positions, torch.cat([band.positions for band in alone])
+    )
+
+
+def test_interpolate_path_idpp_moves_only_the_atoms_of_images() -> None:
+    """With deforming cells, IDPP moves the atoms of images but no cell or endpoint."""
+    start, end = rotated_ethane()
+    end.set_cell(end.cell.array * [1.1, 1.0, 0.95], scale_atoms=True)
+    for atoms in (start, end):
+        atoms.pbc = True  # needed by cell_deformation
+    ends = as_states(start, end)
+
+    linear = interpolate_path(*ends, 3, cell_deformation=True)
+    idpp = interpolate_path(*ends, 3, cell_deformation=True, interpolation="idpp")
+
+    torch.testing.assert_close(idpp.cell, linear.cell)
+    is_endpoint = torch.tensor([1, 0, 0, 0, 1], dtype=torch.bool, device=DEVICE)
+    atom_is_endpoint = is_endpoint[idpp.system_idx]
+    torch.testing.assert_close(
+        idpp.positions[atom_is_endpoint], linear.positions[atom_is_endpoint]
+    )
+    moved = (idpp.positions - linear.positions).norm(dim=1)
+    assert moved[~atom_is_endpoint].max() > 0.1
+
+
+def test_run_neb_starts_from_the_idpp_band(lj_model: LennardJonesModel) -> None:
+    """run_neb passes interpolation on to interpolate_path."""
+    start, end = rotated_ethane()
+
+    with pytest.warns(UserWarning, match="maximum number of steps"):
+        result = run_neb(
+            start, end, lj_model, n_images=3, interpolation="idpp", max_steps=0
+        )
+
+    expected = interpolate_path(*as_states(start, end), 3, interpolation="idpp")
+    torch.testing.assert_close(result.positions, expected.positions)
