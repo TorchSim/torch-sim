@@ -37,8 +37,8 @@ class SwapMCState(SimState):
     Attributes:
         energy (torch.Tensor): Energy of the system with shape [batch_size]
         last_permutation (torch.Tensor): Last permutation applied to the system,
-            with shape [n_atoms], tracking the moves made for analysis or reversal.
-            Defaults to the identity permutation. Does not include the shift that
+            with shape [n_atoms], indexing the previous positions in the current
+            batch order. Defaults to the identity permutation. Excludes the shift that
             ``FixCom`` adds to a swap.
     """
 
@@ -52,11 +52,25 @@ class SwapMCState(SimState):
     _system_attributes: ClassVar[set[str]] = {"energy"}
 
     def __post_init__(self) -> None:
-        """Initialize SwapMCState and set default last_permutation if needed."""
+        """Initialize the last swap in this batch's atom numbering."""
         super().__post_init__()
         if self.last_permutation.numel() == 0:
             self.last_permutation = torch.arange(
                 self.n_atoms, device=self.device, dtype=torch.long
+            )
+        else:
+            # Swaps stay within each system, so its smallest permuted index
+            # is its old start, even after splitting or joining batches.
+            starts = _starts(self.n_atoms_per_system).to(self.last_permutation)
+            old_starts = starts.scatter_reduce(
+                0,
+                self.system_idx,
+                self.last_permutation,
+                reduce="amin",
+                include_self=False,
+            )
+            self.last_permutation = (
+                self.last_permutation + (starts - old_starts)[self.system_idx]
             )
 
 
