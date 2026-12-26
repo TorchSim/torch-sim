@@ -3,8 +3,8 @@
 All descriptors map Cartesian positions [..., n_atoms, 3] to [..., n_features].
 Pass a fixed TorchSim cell (vectors as columns, [3, 3] or [1, 3, 3]) to use
 minimum-image bonds. The default is periodic along all three cell vectors.
-Pass a boolean ``pbc`` mask to select periodic directions. Reduce strongly
-skewed cells first. Without a cell, positions are used as supplied.
+Pass a boolean ``pbc`` mask to select periodic directions. Without a cell, positions
+are used as supplied.
 """
 
 import math
