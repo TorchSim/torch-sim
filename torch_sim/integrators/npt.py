@@ -166,8 +166,9 @@ def _check_langevin_cell(state: NPTLangevinState) -> None:
     expected = state.current_cell
     if torch.equal(state.cell, expected):
         return
-    # Allow for recomputing the exponential and product after a device transfer.
-    tol = 32 * torch.finfo(state.dtype).eps
+    # Allow for recomputing the exponential and product after a device transfer, and in
+    # float64 for a state that ran in float32.
+    tol = 32 * torch.finfo(torch.float32).eps
     matches = torch.isclose(state.cell, expected, rtol=tol, atol=tol).all(dim=(1, 2))
     # A diverged strain must not stop other systems in the batch.
     if (~matches & expected.isfinite().all(dim=(1, 2))).any():

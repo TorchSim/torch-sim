@@ -9,6 +9,7 @@ This module provides functions for:
 
 # ruff: noqa: T201
 import itertools
+import warnings
 from collections.abc import Sequence
 
 import numpy as np
@@ -26,21 +27,18 @@ from torch_sim.quantities import get_pressure
 def min_distance(
     positions: torch.Tensor,
     cell: torch.Tensor,
-    distance_tolerance: float = 0.0001,
 ) -> torch.Tensor:
     """Calculate the minimum distance between any pair of atoms in a periodic structure.
 
     This function computes all pairwise distances between atoms in a periodic system and
-    returns the smallest non-zero distance. Self-interactions (an atom's distance to
-    itself) are excluded using the distance_tolerance parameter.
+    returns the smallest one, which is zero for atoms at the same position. The distance
+    of an atom to itself does not count.
 
     Args:
         positions: Atomic positions tensor of shape [n_atoms, 3], where each row contains
             the (x,y,z) coordinates of an atom.
         cell: Unit cell tensor of shape [3, 3] containing the three lattice vectors that
             define the periodic boundary conditions.
-        distance_tolerance: Minimum distance threshold used to exclude self-interactions.
-            Distances smaller than this value are masked out. Defaults to 0.0001 Å.
 
     Returns:
         torch.Tensor: The minimum distance between any two different atoms in the
@@ -59,14 +57,6 @@ def min_distance(
         pbc=True,  # Use periodic boundary conditions
     )
 
-    # Create a mask for distances below tolerance to exclude self-interactions
-    # These very small distances occur when an atom is compared with itself
-    mask = distances < distance_tolerance
-
-    # Replace masked distances with infinity so they won't be selected as the minimum
-    distances = distances.masked_fill(mask, torch.inf)
-
-    # Return the smallest non-masked distance
     return distances.min()
 
 
@@ -116,18 +106,34 @@ def get_diameter(composition: Composition) -> float:
     if len(elements) > 1:  # smallest sum of ionic radii of any pair of elements
         return float(
             min(
-                elem1.average_ionic_radius + elem2.average_ionic_radius
+                _radius(elem1, "average_ionic_radius")
+                + _radius(elem2, "average_ionic_radius")
                 for elem1, elem2 in itertools.combinations(elements, 2)
             )
         )
-    return _single_element_diameter(elements[0])
+    return _pair_diameter(elements[0], elements[0])
 
 
-def _single_element_diameter(elem: Element | Species) -> float:
-    """Twice the metallic radius of a metal, else of the atomic (or ionic) radius."""
-    if elem.is_metal:
-        return float(elem.metallic_radius) * 2
-    return float(elem.atomic_radius or elem.average_ionic_radius) * 2
+def _radius(elem: Element | Species, kind: str) -> float:
+    """Radius of an element, of another kind if pymatgen lacks the given one.
+
+    Tin, lead and bismuth have no metallic radius, helium, neon and krypton only a
+    calculated one.
+    """
+    kinds = (kind, "atomic_radius", "average_ionic_radius", "atomic_radius_calculated")
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "No data available")
+        for name in kinds:
+            if radius := getattr(elem, name):
+                return float(radius)
+    raise ValueError(f"pymatgen has no radius for {elem}, give the diameter instead")
+
+
+def _pair_diameter(elem1: Element | Species, elem2: Element | Species) -> float:
+    """Sum of the metallic radii of two metals, else of the atomic (or ionic) radii."""
+    is_metallic = elem1.is_metal and elem2.is_metal
+    kind = "metallic_radius" if is_metallic else "atomic_radius"
+    return _radius(elem1, kind) + _radius(elem2, kind)
 
 
 def get_diameter_matrix(
@@ -167,21 +173,11 @@ def get_diameter_matrix(
                 [2.0000, 1.2000]])
     """
     elements = composition.elements
-    diameter_matrix = torch.zeros(
-        (len(elements), len(elements)), dtype=dtype, device=device
+    return torch.tensor(
+        [[_pair_diameter(elem1, elem2) for elem2 in elements] for elem1 in elements],
+        dtype=dtype,
+        device=device,
     )
-    for i, elem1 in enumerate(elements):
-        for j, elem2 in enumerate(elements):
-            if i == j:
-                diameter = _single_element_diameter(elem1)
-            elif elem1.is_metal and elem2.is_metal:  # sum of metallic radii
-                diameter = float(elem1.metallic_radius + elem2.metallic_radius)
-            else:  # sum of atomic (preferred) or ionic radii
-                radius1 = float(elem1.atomic_radius or elem1.average_ionic_radius)
-                radius2 = float(elem2.atomic_radius or elem2.average_ionic_radius)
-                diameter = radius1 + radius2
-            diameter_matrix[i, j] = diameter
-    return diameter_matrix
 
 
 def random_packed_structure(
@@ -192,7 +188,6 @@ def random_packed_structure(
     diameter: float | None = None,
     auto_diameter: bool = False,
     max_iter: int = 100,
-    distance_tolerance: float = 0.0001,
     device: torch.device | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> tuple[FireState, list[np.ndarray]]:
@@ -214,8 +209,6 @@ def random_packed_structure(
             on atomic/ionic radii from pymatgen.
         max_iter: Maximum number of FIRE optimization steps to minimize overlaps.
             Stops early if minimum distance criterion is met.
-        distance_tolerance: Threshold below which atoms are considered at the same
-            position when computing minimum distances.
         device: PyTorch device for calculations (CPU/GPU).
         dtype: PyTorch data type for numerical precision.
 
@@ -279,7 +272,7 @@ def random_packed_structure(
         # Run FIRE optimization until convergence or max iterations
         for _step in range(max_iter):
             # Check if minimum distance criterion is met (95% of target diameter)
-            if min_distance(state.positions, cell, distance_tolerance) > diameter * 0.95:
+            if min_distance(state.positions, cell) > diameter * 0.95:
                 break
 
             log.append(state.positions.detach().cpu().numpy())
@@ -299,7 +292,6 @@ def random_packed_structure_multi(
     diameter_matrix: torch.Tensor | None = None,
     auto_diameter: bool = False,
     max_iter: int = 100,
-    distance_tolerance: float = 0.0001,
     device: torch.device | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> FireState:
@@ -323,8 +315,6 @@ def random_packed_structure_multi(
             on atomic/ionic radii from pymatgen. Defaults to False.
         max_iter: Maximum number of FIRE optimization steps to minimize overlaps.
             Stops early if minimum distance criterion is met. Defaults to 100.
-        distance_tolerance: Threshold below which atoms are considered at the same
-            position when computing minimum distances. Defaults to 0.0001.
         device: PyTorch device for calculations (CPU/GPU).
         dtype: PyTorch data type for numerical precision. Defaults to torch.float32.
 
@@ -404,7 +394,7 @@ def random_packed_structure_multi(
         # Run FIRE optimization until convergence or max iterations
         for _step in range(max_iter):
             # Check if minimum distance criterion is met (95% of smallest target diameter)
-            min_dist = min_distance(state.positions, cell, distance_tolerance)
+            min_dist = min_distance(state.positions, cell)
             if min_dist > diameter_matrix.min() * 0.95:
                 break
             state = ts.fire_step(state, model)
@@ -422,7 +412,6 @@ def valid_subcell(
     e_form_lower_limit: float = -5.0,
     fe_upper_limit: float = 0.0,
     fusion_distance: float = 1.5,
-    distance_tolerance: float = 0.0001,
 ) -> bool:
     """Validate a relaxed subcell structure against physical and numerical criteria.
 
@@ -447,8 +436,6 @@ def valid_subcell(
             indicate poor convergence. Defaults to 0.0 eV/atom.
         fusion_distance: Minimum allowed distance between any pair of atoms, in Å.
             Distances below this indicate atomic fusion. Defaults to 1.5 Å.
-        distance_tolerance: Distance below which atoms are considered to be at the same
-            position when computing minimum distances. Defaults to 0.0001 Å.
 
     Returns:
         bool: True if the structure passes all validation checks, False otherwise.
@@ -473,7 +460,7 @@ def valid_subcell(
 
     # Check minimum interatomic distances to detect atomic fusion
     # Uses periodic boundary conditions via min_distance function
-    min_dist = min_distance(positions, cell, distance_tolerance)
+    min_dist = min_distance(positions, cell)
     if min_dist < fusion_distance:
         print("Bad structure! Fusion found.")
         return False

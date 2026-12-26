@@ -1160,7 +1160,9 @@ def _normalize_system_indices(
     if isinstance(system_indices, list):  # handled like a tensor of indices or a mask
         system_indices = torch.tensor(system_indices, device=device)
     if isinstance(system_indices, slice):
-        return torch.arange(n_systems, device=device)[system_indices]
+        # a range also takes the negative steps that tensors don't
+        indices = range(n_systems)[system_indices]
+        return torch.tensor(indices, dtype=torch.long, device=device)
     if isinstance(system_indices, torch.Tensor):
         if system_indices.dtype == torch.bool:  # a mask, e.g. from a convergence check
             if system_indices.shape != (n_systems,):

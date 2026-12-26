@@ -19,6 +19,7 @@ from torch_sim.workflows import a2c
         ([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]], 5.0, 0.866025),  # sqrt(3)/2
         # atoms at 2.9 are 0.1 away from the origin across the periodic boundary
         ([[0.0, 0.0, 0.0], [2.9, 0.0, 0.0], [0.0, 0.0, 2.9]], 3.0, 0.1),
+        ([[0.5, 0.0, 0.0], [0.5, 0.0, 0.0], [2.0, 0.0, 0.0]], 5.0, 0.0),  # coincident
     ],
 )
 def test_min_distance(
@@ -39,6 +40,8 @@ def test_min_distance(
     [
         ("Cu", 2.56),  # metal: 2 * metallic radius
         ("O", 1.2),  # non-metal: 2 * atomic radius
+        ("Pb", 3.6),  # no metallic radius: 2 * atomic radius
+        ("Kr", 1.76),  # only a calculated radius
         ("Fe2O3", 2.1125),  # multi-element: smallest sum of two ionic radii
         ("FeB", 1.2625),
     ],
@@ -160,8 +163,17 @@ def test_random_packed_structure_requires_diameter(packer: Callable) -> None:
         (2.0, -1.0, -0.5, False),  # energy went up beyond e_tol
         (2.0, 0.0, -10.0, False),  # below e_form_lower_limit
         (1.0, 0.0, -1.0, False),  # atoms closer than fusion_distance
+        (0.0, 0.0, -1.0, False),  # atoms at the same position
     ],
-    ids=["decreased", "unchanged", "within-e-tol", "beyond-e-tol", "too-low", "fused"],
+    ids=[
+        "decreased",
+        "unchanged",
+        "within-e-tol",
+        "beyond-e-tol",
+        "too-low",
+        "fused",
+        "coincident",
+    ],
 )
 def test_valid_subcell(
     *, separation: float, initial_energy: float, final_energy: float, expected: bool

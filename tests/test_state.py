@@ -335,6 +335,7 @@ def test_scope_sets_merge_along_mro() -> None:
         (slice(-2, None), [1, 2]),
         (slice(None, None, 2), [0, 2]),
         (slice(None), [0, 1, 2]),
+        (slice(None, None, -1), [2, 1, 0]),
         (torch.tensor(1), [1]),  # 0-dim tensor
         (torch.tensor([-1, 0]), [2, 0]),
         (torch.tensor([False, True, True]), [1, 2]),  # a mask, not the indices 0 and 1

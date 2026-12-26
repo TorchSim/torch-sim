@@ -405,6 +405,9 @@ def test_integrate_resume_keeps_init_settings_and_rejects_new_ones(
     assert torch.equal(resumed.alpha, first.alpha)
     with pytest.raises(ValueError, match=r"so \['alpha'\] can't be applied to it"):
         ts.integrate(first, lj_model, alpha=7.0, external_pressure=0.0, **kwargs)
+    # rounding a state to float32 is no edit of its cell
+    rounded = first.to(dtype=torch.float32).to(dtype=torch.float64)
+    ts.integrate(rounded, lj_model, external_pressure=0.0, **kwargs)
     first.set_cell(first.cell * 2, scale_atoms=True)
     with pytest.raises(ValueError, match="reference cell"):
         ts.integrate(first, lj_model, external_pressure=0.0, **kwargs)
@@ -676,6 +679,9 @@ def test_integrate_rejects_unknown_and_reserved_kwargs(
             {"cell_filter": ts.CellFilter.frechet, "bogus": 1},
             r"Unexpected optimizer kwargs \['bogus'\]: lbfgs_init",
         ),
+        (ts.Optimizer.fire, {"cell_filter": "nope"}, "Unknown CellFilter 'nope'"),
+        (ts.Optimizer.fire, {"fire_flavor": "nope"}, "Unknown fire_flavor='nope'"),
+        (ts.Optimizer.fire, {"convergence_fn": 3}, "convergence_fn must be callable"),
         (
             (lambda state, model: ts.fire_init(state=state, model=model), ts.fire_step),
             {"dt_max": 0.1},
@@ -683,7 +689,7 @@ def test_integrate_rejects_unknown_and_reserved_kwargs(
         ),
     ],
 )
-def test_optimize_rejects_unknown_kwargs_before_it_opens_files(
+def test_optimize_rejects_wrong_kwargs_before_it_opens_files(
     ar_supercell_sim_state: SimState,
     lj_model: LennardJonesModel,
     tmp_path: Path,
@@ -691,14 +697,14 @@ def test_optimize_rejects_unknown_kwargs_before_it_opens_files(
     kwargs: dict[str, Any],
     match: str,
 ) -> None:
-    """Settings no init takes raise before the files of an earlier run are replaced."""
+    """Wrong settings raise before the files of an earlier run are replaced."""
     filename = tmp_path / "relax.h5"
     run = functools.partial(
         ts.optimize, ar_supercell_sim_state, lj_model, optimizer=optimizer, max_steps=2
     )
     run(trajectory=to_file([filename], every(1, qty.potential_energy)))
     written = filename.read_bytes()
-    with pytest.raises(TypeError, match=match):
+    with pytest.raises((TypeError, ValueError), match=match):
         run(trajectory=to_file([filename], every(1, qty.potential_energy)), **kwargs)
     assert filename.read_bytes() == written
 
