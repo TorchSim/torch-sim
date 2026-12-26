@@ -5,7 +5,7 @@ boundary conditions in molecular simulations, including matrix inversions and
 general PBC wrapping.
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from functools import wraps
 from typing import Any
 
@@ -238,10 +238,7 @@ def minimum_image_displacement(
     cell: torch.Tensor | None = None,
     pbc: torch.Tensor | bool = True,
 ) -> torch.Tensor:
-    """Apply minimum image convention to displacement vectors.
-
-    The result is exact for orthogonal and reduced (e.g. Niggli-reduced) cells.
-    Strongly skewed cells should be reduced first.
+    """Shortest periodic images of displacement vectors, exact in any cell.
 
     Args:
         dr (torch.Tensor): Displacement vectors [N, 3] or [N, N, 3].
@@ -263,13 +260,9 @@ def minimum_image_displacement(
     if shifts is None:  # rounding is exact for orthogonal cells
         return dr
 
-    return _nearest_image(dr, shifts[0])
-
-
-def _nearest_image(dr: torch.Tensor, shifts: Iterable[torch.Tensor]) -> torch.Tensor:
-    """Check one image at a time for all atom pairs or a whole trajectory."""
+    # Try the neighboring images one by one, as dr may hold all pairs of atoms
     mic_dr, min_dist = dr, torch.linalg.vector_norm(dr, dim=-1)
-    for shift in shifts:
+    for shift in shifts[0]:
         image = dr + shift
         dist = torch.linalg.vector_norm(image, dim=-1)
         closer = dist < min_dist
@@ -285,12 +278,12 @@ def minimum_image_displacement_batched(
     *,
     pbc: bool | torch.Tensor = True,
 ) -> torch.Tensor:
-    """Return shortest displacements for a batch of orthogonal or reduced cells.
+    """Shortest periodic images of displacement vectors for a batch of cells.
 
     Args:
         dr: Cartesian displacements [n_atoms, ..., 3].
         cell: Cell vectors as columns [n_systems, 3, 3]. Periodic columns
-            must be independent. Reduce highly skewed cells first.
+            must be independent.
         system_idx: System of each atom [n_atoms], covering every cell.
         pbc: Shared flag, three flags or a mask [n_systems, 3].
 
@@ -322,8 +315,27 @@ def minimum_image_displacement_batched(
 def _periodic_geometry(
     cell: torch.Tensor, periodic: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Periodic columns, their duals and the neighboring shifts for reduced cells."""
+    """Reduced periodic columns, their duals and the neighboring lattice shifts.
+
+    Rounding fractional coordinates and trying the neighboring images only finds the
+    shortest image in a Minkowski-reduced basis. Shifts are None if every cell is
+    orthogonal, where rounding is enough.
+    """
     basis = cell * periodic[:, None, :]
+    offsets = cell.new_tensor([0, -1, 1])
+    grid = torch.cartesian_prod(offsets, offsets, offsets)
+    while True:
+        shifts = grid @ basis.mT
+        # A basis is reduced if no combination of its vectors is shorter than a vector
+        # it contains. Otherwise replace one vector per cell and try again.
+        lengths = basis.square().sum(dim=-2, keepdim=True)
+        savings = (lengths - shifts.square().sum(-1, keepdim=True)) * (grid != 0)
+        saving, choice = (savings - 1e-5 * lengths).flatten(-2).max(dim=-1, keepdim=True)
+        if not (saving > 0).any():
+            break
+        shorter = shifts.take_along_dim(choice[..., None] // 3, dim=-2).mT
+        is_replaced = (torch.arange(3, device=cell.device) == choice % 3) & (saving > 0)
+        basis = torch.where(is_replaced[..., None, :], shorter, basis)
     # Project onto the periodic subspace. An inactive column may be zero or
     # tilted, and must never affect how many images a displacement crosses.
     gram = basis.mT @ basis
@@ -338,9 +350,7 @@ def _periodic_geometry(
     diagonal = torch.diag_embed(gram.diagonal(dim1=-2, dim2=-1))
     if torch.equal(gram, diagonal):
         return basis, dual, None
-    offsets = cell.new_tensor([0, -1, 1])
-    grid = torch.cartesian_prod(offsets, offsets, offsets)
-    return basis, dual, grid @ basis.mT
+    return basis, dual, shifts
 
 
 def _wrap_displacements(
@@ -464,7 +474,8 @@ def wrap_positions(
 
     Args:
         positions (torch.Tensor): Atomic positions [N, 3].
-        cell (torch.Tensor): Unit cell matrix [3, 3].
+        cell (torch.Tensor): Unit cell matrix [3, 3] with lattice vectors as rows. Open
+            axes may have a zero vector.
         pbc (Union[bool, list[bool], torch.Tensor]): Whether to apply
             periodic boundary conditions.
         center (Tuple[float, float, float]): Center of the cell as
@@ -480,6 +491,7 @@ def wrap_positions(
     if isinstance(pbc, bool):
         pbc = [pbc] * 3
     pbc = torch.as_tensor(pbc, dtype=torch.bool, device=positions.device)
+    cell = complete_cell(cell[None], pbc[None])[0]
 
     shift = torch.where(pbc, center_tensor - 0.5 - eps, 0.0)
     fractional = torch.linalg.solve(cell.T, positions.T).T - shift
@@ -1106,8 +1118,7 @@ def unwrap_positions(
     inside the cell. This hardly matters in liquids, but in solids that part jumps
     whenever an atom vibrates across a cell face, which adds up to a slow artificial
     diffusion. Save frames closely: each step neglects terms of the order of the cell
-    change times the atom's own motion. As in :func:`minimum_image_displacement`,
-    reduce strongly skewed cells first.
+    change times the atom's own motion.
 
     Args:
         positions: Cartesian positions of all systems [T, n_atoms, 3]
@@ -1141,7 +1152,14 @@ def unwrap_positions(
     images = matvec(dual[:, system_idx], steps).round()
     steps = steps - matvec(basis[:, system_idx], images)
     if shifts is not None:
-        steps = _nearest_image(steps, (s[:, system_idx] for s in shifts.unbind(-2)))
+        # Steps up to half the shortest lattice vector have no shorter image. Few MD
+        # steps are longer, so only try the images of those.
+        lengths = basis.square().sum(dim=-2)
+        shortest = lengths.where(lengths > 0, torch.inf).amin(dim=-1)
+        frame, atom = (steps.square().sum(-1) > shortest[:, system_idx] / 4).nonzero().T
+        images = steps[frame, atom, None] + shifts[frame % len(shifts), system_idx[atom]]
+        nearest = images.square().sum(-1).argmin(-1)[:, None, None]
+        steps[frame, atom] = images.take_along_dim(nearest, dim=1)[:, 0]
     return torch.cat([positions[:1], positions[0] + steps.cumsum(dim=0)])
 
 

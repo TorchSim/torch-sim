@@ -144,6 +144,8 @@ SKEWED_CELL = [[5.0, 0, 0], [15.0, 5.0, 0], [0, -10.0, 5.0]]  # rows, not reduce
     ("cell", "pbc", "fractional_ends"),
     [
         (np.eye(3) * 10, True, [(0.98, 0, 0), (0.02, 0, 0)]),
+        # a slab without a third lattice vector, as ASE builds them
+        (np.diag([10, 10, 0]), [True, True, False], [(0.98, 0, 0), (0.02, 0, 0)]),
         (np.eye(3) * 10, False, [(0.98, 0, 0), (0.02, 0, 0)]),
         # rounding fractional coordinates gives 4.6 and 5.0 A here, ASE 2.5 and 2.3 A
         (SKEWED_CELL, True, [(0.1, 0.2, 0.3), (0.6, 0.7, 0.9)]),
@@ -151,10 +153,13 @@ SKEWED_CELL = [[5.0, 0, 0], [15.0, 5.0, 0], [0, -10.0, 5.0]]  # rows, not reduce
     ],
 )
 def test_interpolate_path_minimum_image(
-    cell: list[list[float]], *, pbc: bool, fractional_ends: list[tuple[float, ...]]
+    cell: list[list[float]],
+    *,
+    pbc: bool | list[bool],
+    fractional_ends: list[tuple[float, ...]],
 ) -> None:
     """Bands follow the shortest periodic image, as ASE's find_mic, in any cell."""
-    cell_array = np.asarray(cell)
+    cell_array = np.asarray(cell, dtype=float)
     initial_pos, final_pos = np.asarray(fractional_ends) @ cell_array
     ends = [
         ts.SimState(

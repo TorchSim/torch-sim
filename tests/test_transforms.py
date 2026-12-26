@@ -71,11 +71,13 @@ def test_wrap_positions_matches_ase(
 
 
 def test_wrap_positions_basic() -> None:
+    """Open axes keep their coordinates, also without a lattice vector."""
     pos = torch.tensor([[-0.1, 1.01, -0.5]], dtype=torch.float64)
-    cell = torch.diag(torch.tensor([1.0, 1.0, 4.0], dtype=torch.float64))
-    wrapped = tst.wrap_positions(pos, cell, pbc=[True, True, False])
     expected = torch.tensor([[0.9, 0.01, -0.5]], dtype=torch.float64)
-    torch.testing.assert_close(wrapped, expected, rtol=1e-6, atol=1e-6)
+    for height in (4.0, 0.0):
+        cell = torch.diag(torch.tensor([1.0, 1.0, height], dtype=torch.float64))
+        wrapped = tst.wrap_positions(pos, cell, pbc=[True, True, False])
+        torch.testing.assert_close(wrapped, expected, rtol=1e-6, atol=1e-6)
 
 
 def test_translate_pretty() -> None:
@@ -462,6 +464,12 @@ def test_get_fractional_coordinates_batched() -> None:
             torch.tensor([True, True, False], dtype=torch.bool),
             [[0.031, -0.051, 0.0]],
         ),
+        (  # so skewed that the shortest image isn't next to the rounded one
+            [[-3.4, -0.6, 0.0]],
+            torch.tensor([[1.0, 3.0, 0], [0, 1.0, 0], [0, 0, 1.0]], dtype=DTYPE),
+            True,
+            [[-0.4, 0.4, 0.0]],
+        ),
         (  # a tilted open axis must not count toward the images along x
             [[0.0, 0.0, 15.0], [2.0, 0.0, -15.0]],
             torch.tensor(
@@ -498,7 +506,7 @@ def test_minimum_image_displacement(
 def test_minimum_image_displacement_batched(*, periodic: bool) -> None:
     """Different boxes, half-box ties and pair dimensions follow the single-cell MIC."""
     cells = torch.stack([torch.eye(3) * side for side in (3, 4, 2)]).double()
-    cells[2, 0, 1] = 1
+    cells[2, 0, 1] = 7  # the same lattice as 1, but not reduced
     dr = cells.new_tensor(
         [
             [[1.5, 1.5, 1.5], [-1.5, -1.5, -1.5]],

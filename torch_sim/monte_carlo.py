@@ -22,6 +22,7 @@ from typing import ClassVar
 import torch
 
 from torch_sim.constraints import FixAtoms, FixCom, _movable_atoms
+from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState, _starts
 
@@ -52,26 +53,19 @@ class SwapMCState(SimState):
     _system_attributes: ClassVar[set[str]] = {"energy"}
 
     def __post_init__(self) -> None:
-        """Initialize the last swap in this batch's atom numbering."""
+        """Number the atoms of the last swap as in this batch."""
         super().__post_init__()
+        identity = torch.arange(self.n_atoms, device=self.device)
         if self.last_permutation.numel() == 0:
-            self.last_permutation = torch.arange(
-                self.n_atoms, device=self.device, dtype=torch.long
-            )
-        else:
-            # Swaps stay within each system, so its smallest permuted index
-            # is its old start, even after splitting or joining batches.
-            starts = _starts(self.n_atoms_per_system).to(self.last_permutation)
-            old_starts = starts.scatter_reduce(
-                0,
-                self.system_idx,
-                self.last_permutation,
-                reduce="amin",
-                include_self=False,
-            )
-            self.last_permutation = (
-                self.last_permutation + (starts - old_starts)[self.system_idx]
-            )
+            self.last_permutation = identity
+            return
+        # Joining or splitting batches shifts the atoms of each system by a constant. A
+        # permutation keeps the sum of its indices, which gives that shift.
+        shift = _sum_per_system(
+            identity - self.last_permutation, self.system_idx, self.n_systems
+        )
+        shift = shift // self.n_atoms_per_system
+        self.last_permutation = self.last_permutation + shift[self.system_idx]
 
 
 def _pick(mask: torch.Tensor, uniform: torch.Tensor) -> torch.Tensor:
