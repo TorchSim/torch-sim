@@ -261,8 +261,9 @@ def test_invalid_writes(trajectory: TorchSimTrajectory, positions: np.ndarray) -
     with pytest.raises(ValueError, match="empty frame shape"):
         trajectory.write_arrays({"empty": np.zeros((0, 3))}, steps=1)
     two_frames = np.stack([positions, positions])
-    with pytest.raises(ValueError, match="steps 3 must match the number of frames 2"):
-        trajectory.write_arrays({"positions": two_frames}, steps=[1, 2, 3])
+    for steps in ([1], [1, 2, 3]):
+        with pytest.raises(ValueError, match="must match the number of frames"):
+            trajectory.write_arrays({"positions": two_frames}, steps=steps)
     for steps in ([1, 3, 3], [3, 2, 1]):
         with pytest.raises(ValueError, match="must increase for array positions"):
             trajectory.write_arrays({"positions": np.stack([positions] * 3)}, steps=steps)

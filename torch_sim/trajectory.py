@@ -42,6 +42,13 @@ def _dataset_dtype(node: h5py.Dataset) -> np.dtype[Any]:
     return np.dtype(node.dtype.name)  # native byte order, as written
 
 
+def _to_numpy(value: torch.Tensor | np.ndarray | np.generic) -> np.ndarray:
+    """Convert to a NumPy array, 0-dimensional for scalars."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().numpy()
+    return np.asarray(value)
+
+
 def _to_json(obj: Any) -> Any:
     """Convert numpy and torch values for ``json.dumps``, rejecting anything else."""
     if isinstance(obj, (np.ndarray, np.generic, torch.Tensor)):
@@ -262,24 +269,29 @@ class TorchSimTrajectory:  # noqa: PLR0904
             steps = [steps]
 
         for name, value in data.items():
-            if isinstance(value, torch.Tensor):
-                array = value.cpu().detach().numpy()
-            else:  # numpy arrays pass through, scalars become 0-d arrays
-                array = np.asarray(value)
+            array = _to_numpy(value)
             if pad_first_dim:
                 array = np.expand_dims(array, axis=0)
-
-            if name not in self.array_registry:
-                self._initialize_array(name, array)
-
-            self._validate_array(name, array, steps)
-            self._serialize_array(name, array, steps)
+            if array.shape[:1] != (len(steps),):
+                raise ValueError(
+                    f"Number of steps {len(steps)} must match the number of frames "
+                    f"in array {name} of shape {array.shape}"
+                )
+            self._append(name, array, steps)
 
         self.flush()
 
     def write_global_array(self, name: str, array: np.ndarray | torch.Tensor) -> None:
         """Write an array that holds for the whole trajectory, labeled step 0."""
-        self.write_arrays({name: array}, [0])
+        self._append(name, _to_numpy(array), [0])
+        self.flush()
+
+    def _append(self, name: str, array: np.ndarray, steps: list[int]) -> None:
+        """Append ``array`` [n_frames, ...], creating its datasets if it is new."""
+        if name not in self.array_registry:
+            self._initialize_array(name, array)
+        self._validate_array(name, array, steps)
+        self._serialize_array(name, array, steps)
 
     def _initialize_array(self, name: str, array: np.ndarray) -> None:
         """Create empty data and steps datasets for ``array`` [n_frames, ...]."""
@@ -350,12 +362,6 @@ class TorchSimTrajectory:  # noqa: PLR0904
 
     def _serialize_array(self, name: str, data: np.ndarray, steps: list[int]) -> None:
         """Append frames ``data`` [n_frames, ...] and their steps to array ``name``."""
-        if len(steps) > 1 and data.shape[0] != len(steps):
-            raise ValueError(
-                f"Number of steps {len(steps)} must match the number of frames "
-                f"{data.shape[0]} for array {name}"
-            )
-
         int32_info = np.iinfo(np.int32)
         if any(s < int32_info.min or s > int32_info.max for s in steps):
             raise OverflowError(

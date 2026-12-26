@@ -2,7 +2,7 @@
 # /// script
 # dependencies = [
 #     "torch_sim_atomistic[mace, io]",
-#     "matplotlib",
+#     "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python",
 # ]
 # ///
 
@@ -285,7 +285,7 @@ half of that (near 30 K), and the Lennard-Jones cutoff sits between two neighbor
 """
 
 # %%
-import matplotlib.pyplot as plt
+import matterviz as mv
 import numpy as np
 
 from torch_sim.properties.correlations import VelocityAutoCorrelation
@@ -346,15 +346,12 @@ print(f"Number of windows averaged: {vacf_calc.window_count}")
 print(f"VACF at t=0: {vacf_data[0]:.4f}")
 print(f"VACF at t_max: {vacf_data[-1]:.4f}")
 
-plt.figure(figsize=(10, 6))
-plt.plot(time_fs, vacf_data, "b-", linewidth=2)
-plt.xlabel("Time (fs)", fontsize=12)
-plt.ylabel("VACF (normalized)", fontsize=12)
-plt.title(f"VACF of Argon initialized at {temperature} K", fontsize=14)
-plt.axhline(y=0, color="k", linestyle="--", alpha=0.3)
-plt.grid(visible=True, alpha=0.3)
-plt.tight_layout()
-plt.show()
+mv.scatter_plot(
+    [{"x": time_fs, "y": vacf_data, "markers": "line"}],
+    title=f"VACF of argon initialized at {temperature} K",
+    x_axis={"label": "Time (fs)"},
+    y_axis={"label": "VACF (normalized)"},
+)
 
 # %% [markdown]
 """
@@ -410,13 +407,23 @@ diffusion = np.polyfit(times[fit], msd[fit], 1)[0] / 6
 print(f"First peak of g(r) at {rdf.r[rdf.g.mean(dim=0).argmax()]:.2f} Å")
 print(f"Diffusion coefficient: {diffusion * 1e-4:.2e} cm²/s")
 
-fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-for ax, x, y, labels in (
-    (axes[0], rdf.r.cpu(), rdf.g.mean(dim=0).cpu(), ("r (Å)", "g(r)")),
-    (axes[1], sq.q.cpu(), sq.s.mean(dim=0).cpu(), ("q (1/Å)", "S(q)")),
-    (axes[2], times, msd, ("t (ps)", "MSD (Å²)")),
-):
-    ax.plot(x, y)
-    ax.set(xlabel=labels[0], ylabel=labels[1])
-plt.tight_layout()
-plt.show()
+has_q_vectors = sq.s.isfinite().all(dim=0)  # narrow bins can be empty
+curves = {
+    "Radial distribution": (rdf.r, rdf.g.mean(dim=0), "r (Å)", "g(r)"),
+    "Structure factor": (
+        sq.q[has_q_vectors],
+        sq.s.mean(dim=0)[has_q_vectors],
+        "q (1/Å)",
+        "S(q)",
+    ),
+    "Mean squared displacement": (times, msd, "t (ps)", "MSD (Å²)"),
+}
+plots = {
+    title: mv.scatter_plot(
+        [{"x": x_vals.tolist(), "y": y_vals.tolist(), "markers": "line"}],
+        x_axis={"label": x_label},
+        y_axis={"label": y_label},
+    )
+    for title, (x_vals, y_vals, x_label, y_label) in curves.items()
+}
+mv.widget_grid(plots)

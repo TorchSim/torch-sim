@@ -96,7 +96,9 @@ def check_pbc_shape(pbc: torch.Tensor, n_systems: int) -> None:
         )
 
 
-def complete_cell(cell: torch.Tensor, pbc: torch.Tensor) -> torch.Tensor:
+def complete_cell(
+    cell: torch.Tensor, pbc: torch.Tensor, *, like: torch.Tensor | None = None
+) -> torch.Tensor:
     """Fill zero-length lattice vectors on non-periodic axes, like ASE's complete_cell.
 
     Slabs, wires and molecules built by ASE (e.g. ``graphene()``, ``nanotube()``,
@@ -108,6 +110,8 @@ def complete_cell(cell: torch.Tensor, pbc: torch.Tensor) -> torch.Tensor:
     Args:
         cell: Row-vector cells [n_systems, 3, 3]
         pbc: Periodic boundary conditions [n_systems, 3]
+        like: Completed cells to stay close to. The two vectors that complete a wire may
+            point anywhere around its axis, and could otherwise jump as its cell changes.
 
     Returns:
         Cells [n_systems, 3, 3] with every non-periodic zero vector filled in.
@@ -127,12 +131,15 @@ def complete_cell(cell: torch.Tensor, pbc: torch.Tensor) -> torch.Tensor:
     # Two missing vectors: an orthonormal pair (u, v x u) orthogonal to the present v
     present = (cell * (~missing).unsqueeze(-1)).sum(dim=1)
     v = present / torch.linalg.vector_norm(present, dim=-1, keepdim=True).clamp_min(1e-30)
-    helper = torch.where((v[:, 0].abs() > 0.9).unsqueeze(-1), eye[1], eye[0])
+    present_idx = (~missing).to(torch.int64).argmax(dim=-1, keepdim=True)
+    offset = (torch.arange(3, device=cell.device) - present_idx) % 3
+    if like is None:
+        helper = torch.where((v[:, 0].abs() > 0.9).unsqueeze(-1), eye[1], eye[0])
+    else:
+        helper = (like * (offset == 1).unsqueeze(-1)).sum(dim=1)
     u = helper - (helper * v).sum(dim=-1, keepdim=True) * v
     u = u / torch.linalg.vector_norm(u, dim=-1, keepdim=True).clamp_min(1e-30)
     w = torch.linalg.cross(v, u, dim=-1)
-    present_idx = (~missing).to(torch.int64).argmax(dim=-1, keepdim=True)
-    offset = (torch.arange(3, device=cell.device) - present_idx) % 3
     pair = torch.where((offset == 1).unsqueeze(-1), u.unsqueeze(1), w.unsqueeze(1))
 
     filled = torch.where(n_missing == 1, normal, pair)
@@ -238,10 +245,7 @@ def minimum_image_displacement(
     cell: torch.Tensor | None = None,
     pbc: torch.Tensor | bool = True,
 ) -> torch.Tensor:
-    """Apply minimum image convention to displacement vectors.
-
-    The result is exact for orthogonal and reduced (e.g. Niggli-reduced) cells.
-    Strongly skewed cells should be reduced first.
+    """Shortest periodic images of displacement vectors, exact in any cell.
 
     Args:
         dr (torch.Tensor): Displacement vectors [N, 3] or [N, N, 3].
@@ -281,12 +285,12 @@ def minimum_image_displacement_batched(
     *,
     pbc: bool | torch.Tensor = True,
 ) -> torch.Tensor:
-    """Return shortest displacements for a batch of orthogonal or reduced cells.
+    """Shortest periodic images of displacement vectors for a batch of cells.
 
     Args:
         dr: Cartesian displacements [n_atoms, ..., 3].
         cell: Cell vectors as columns [n_systems, 3, 3]. Periodic columns
-            must be independent. Reduce highly skewed cells first.
+            must be independent.
         system_idx: System of each atom [n_atoms], covering every cell.
         pbc: Shared flag, three flags or a mask [n_systems, 3].
 
@@ -318,8 +322,27 @@ def minimum_image_displacement_batched(
 def _periodic_geometry(
     cell: torch.Tensor, periodic: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Periodic columns, their duals and the neighboring shifts for reduced cells."""
+    """Reduced periodic columns, their duals and the neighboring lattice shifts.
+
+    Rounding fractional coordinates and trying the neighboring images only finds the
+    shortest image in a Minkowski-reduced basis. Shifts are None if every cell is
+    orthogonal, where rounding is enough.
+    """
     basis = cell * periodic[:, None, :]
+    offsets = cell.new_tensor([0, -1, 1])
+    grid = torch.cartesian_prod(offsets, offsets, offsets)
+    while True:
+        shifts = grid @ basis.mT
+        # A basis is reduced if no combination of its vectors is shorter than a vector
+        # it contains. Otherwise replace one vector per cell and try again.
+        lengths = basis.square().sum(dim=-2, keepdim=True)
+        savings = (lengths - shifts.square().sum(-1, keepdim=True)) * (grid != 0)
+        saving, choice = (savings - 1e-5 * lengths).flatten(-2).max(dim=-1, keepdim=True)
+        if not (saving > 0).any():
+            break
+        shorter = shifts.take_along_dim(choice[..., None] // 3, dim=-2).mT
+        is_replaced = (torch.arange(3, device=cell.device) == choice % 3) & (saving > 0)
+        basis = torch.where(is_replaced[..., None, :], shorter, basis)
     # Project onto the periodic subspace. An inactive column may be zero or
     # tilted, and must never affect how many images a displacement crosses.
     gram = basis.mT @ basis
@@ -334,9 +357,7 @@ def _periodic_geometry(
     diagonal = torch.diag_embed(gram.diagonal(dim1=-2, dim2=-1))
     if torch.equal(gram, diagonal):
         return basis, dual, None
-    offsets = cell.new_tensor([0, -1, 1])
-    grid = torch.cartesian_prod(offsets, offsets, offsets)
-    return basis, dual, grid @ basis.mT
+    return basis, dual, shifts
 
 
 def _wrap_displacements(
@@ -460,7 +481,8 @@ def wrap_positions(
 
     Args:
         positions (torch.Tensor): Atomic positions [N, 3].
-        cell (torch.Tensor): Unit cell matrix [3, 3].
+        cell (torch.Tensor): Unit cell matrix [3, 3] with lattice vectors as rows. Open
+            axes may have a zero vector.
         pbc (Union[bool, list[bool], torch.Tensor]): Whether to apply
             periodic boundary conditions.
         center (Tuple[float, float, float]): Center of the cell as
@@ -476,6 +498,7 @@ def wrap_positions(
     if isinstance(pbc, bool):
         pbc = [pbc] * 3
     pbc = torch.as_tensor(pbc, dtype=torch.bool, device=positions.device)
+    cell = complete_cell(cell[None], pbc[None])[0]
 
     shift = torch.where(pbc, center_tensor - 0.5 - eps, 0.0)
     fractional = torch.linalg.solve(cell.T, positions.T).T - shift
@@ -1117,23 +1140,33 @@ def unwrap_positions(
     if cells.ndim not in {3, 4}:
         raise ValueError("box must have shape (n_systems,3,3) or (T,n_systems,3,3)")
     n_systems = cells.shape[-3]
-    pbc = torch.as_tensor(pbc, device=cells.device).expand(n_systems, 3)
-    rows = cells.mT.reshape(-1, 3, 3)
-    rows = complete_cell(rows, pbc.repeat(len(rows) // n_systems, 1))
-    cells = rows.mT.reshape(-1, n_systems, 3, 3)  # one entry along time if constant
-    inverses = torch.linalg.inv(cells)[:, system_idx]
-    cells, periodic = cells[:, system_idx], pbc[system_idx]
+    pbc = torch.as_tensor(pbc, device=cells.device, dtype=torch.bool).expand(n_systems, 3)
+    cells = cells.reshape(-1, n_systems, 3, 3)  # one entry along time if constant
 
     def matvec(matrices: torch.Tensor, vectors: torch.Tensor) -> torch.Tensor:
         return (matrices @ vectors.unsqueeze(-1)).squeeze(-1)
 
-    frac = matvec(inverses, positions)
-    # both slices also keep the one entry of constant cells
-    later, earlier = slice(1 - len(positions), None), slice(len(positions) - 1)
-    cell_motion = matvec(cells[later] - cells[earlier], frac[:-1] * periodic)
-    steps = positions.diff(dim=0) - cell_motion
-    images = matvec(inverses[later], steps).round() * periodic
-    steps = steps - matvec(cells[later], images)
+    steps = positions.diff(dim=0)
+    if len(cells) > 1:
+        # Subtract the motion of the previous position with the changing cell.
+        rows = complete_cell(cells[:-1].mT.reshape(-1, 3, 3), pbc.repeat(len(steps), 1))
+        inverses = torch.linalg.inv(rows.mT).reshape_as(cells[:-1])
+        frac = matvec(inverses[:, system_idx], positions[:-1])
+        steps = steps - matvec(cells.diff(dim=0)[:, system_idx], frac * pbc[system_idx])
+        cells = cells[1:]
+
+    basis, dual, shifts = _periodic_geometry(cells, pbc)
+    images = matvec(dual[:, system_idx], steps).round()
+    steps = steps - matvec(basis[:, system_idx], images)
+    if shifts is not None:
+        # Steps up to half the shortest lattice vector have no shorter image. Few MD
+        # steps are longer, so only try the images of those.
+        lengths = basis.square().sum(dim=-2)
+        shortest = lengths.where(lengths > 0, torch.inf).amin(dim=-1)
+        frame, atom = (steps.square().sum(-1) > shortest[:, system_idx] / 4).nonzero().T
+        images = steps[frame, atom, None] + shifts[frame % len(shifts), system_idx[atom]]
+        nearest = images.square().sum(-1).argmin(-1)[:, None, None]
+        steps[frame, atom] = images.take_along_dim(nearest, dim=1)[:, 0]
     return torch.cat([positions[:1], positions[0] + steps.cumsum(dim=0)])
 
 

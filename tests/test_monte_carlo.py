@@ -295,6 +295,18 @@ def test_swap_mc_with_system_streams_ignores_the_batch(ragged_state: ts.SimState
     reordered = swapped(ragged_state[[1, 0]])
     assert torch.equal(reordered, torch.cat([together[2:], together[:2]]))
 
+    # Replaying the last move must work after the runner joins its batches.
+    joined = ts.integrate(
+        ragged_state,
+        _SpeciesFieldModel(),
+        integrator=(swap_mc_init, swap_mc_step),
+        n_steps=1,
+        temperature=300,
+        timestep=0.001,
+        batching=ts.Batching(max_atoms=5),
+    )
+    assert torch.equal(ragged_state.positions[joined.last_permutation], joined.positions)
+
 
 @pytest.mark.parametrize("kT", [1e-9, float("inf")])
 def test_swap_mc_omits_unknown_outputs_of_rejected_systems(
@@ -316,7 +328,11 @@ def test_swap_mc_init_keeps_extras(batched_diverse_state: ts.SimState) -> None:
     state._system_extras["charge"] = torch.tensor([1.0, -2.0], device=DEVICE)
     mc_state = swap_mc_step(swap_mc_init(state, model), model, kT=float("inf"))
     assert mc_state.last_permutation.tolist() != list(range(state.n_atoms))
-    assert len(mc_state[0].last_permutation) == mc_state[0].n_atoms
+    for idx, system in enumerate(mc_state.split()):
+        assert torch.equal(mc_state[idx].last_permutation, system.last_permutation)
+        assert torch.equal(
+            state[idx].positions[system.last_permutation], system.positions
+        )
     mc_state = swap_mc_init(mc_state, model)
     assert mc_state.charge.tolist() == [1, -2]
     assert mc_state.last_permutation.tolist() == list(range(state.n_atoms))

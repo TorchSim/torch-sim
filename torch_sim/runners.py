@@ -10,7 +10,7 @@ import warnings
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from itertools import chain
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, get_args
 
 import numpy as np
 import torch
@@ -58,6 +58,7 @@ from torch_sim.optimizers import (
     CellGradientDescentState,
     CellLBFGSState,
     CellOptimState,
+    FireFlavor,
     FireState,
     GradientDescentState,
     LBFGSState,
@@ -199,6 +200,11 @@ def _check_optimizer_kwargs(
         unknown = kwargs.keys() - inspect.signature(init_fn).parameters.keys()
         check_filter_kwargs(kwargs.get("cell_filter"), dict.fromkeys(unknown))
         unknown -= inspect.signature(cell_filter_settings).parameters.keys()
+        flavor = kwargs.get("fire_flavor", "ase_fire")
+        if flavor not in get_args(FireFlavor):
+            raise ValueError(
+                f"Unknown fire_flavor={flavor!r}, must be one of {get_args(FireFlavor)}"
+            )
     if unknown:
         name = getattr(init_fn, "__name__", init_fn)
         raise TypeError(
@@ -1288,6 +1294,8 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     """
     if convergence_fn is None:
         convergence_fn = generate_energy_convergence_fn(energy_tol=1e-3)
+    elif not callable(convergence_fn):
+        raise TypeError(f"convergence_fn must be callable, got {convergence_fn!r}")
 
     models, batching = _replicas(model, batching)
     model = models[0]
@@ -1342,6 +1350,12 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         _check_optimizer_kwargs(optimizer, init_fn, optimizer_kwargs)
         scopes = _kwarg_scopes(cell_filter_settings) | _kwarg_scopes(init_fn)
         init_for_batch = _prepare_batch_kwargs(optimizer_kwargs, scopes, initial_state)
+        if optimizer_kwargs.get("cell_filter") is not None and not custom:
+            # raises for invalid values, before the files of an earlier run are replaced
+            settings = init_for_batch(list(range(initial_state.n_systems)))
+            cell_filter_settings(
+                initial_state, **_accepted(settings, cell_filter_settings)
+            )
         policy = batching or Batching(max_atoms=initial_state.n_atoms)
         budget = policy._budget(initial_state, models)  # noqa: SLF001
         replicas = [_InFlightBatches[Any](initial_state, budget)]

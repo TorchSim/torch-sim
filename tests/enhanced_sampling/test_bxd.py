@@ -279,8 +279,10 @@ def test_bxd_places_floors_and_rolls_back(  # noqa: PLR0915
     thermostatted: list[tuple[torch.Tensor, list[float]]] = []
     real_ou_step = bxd._ou_step
 
-    def spy_ou_step(state: MDState, *args: torch.Tensor) -> MDState:
-        state = real_ou_step(state, *args)
+    def spy_ou_step(
+        state: MDState, *args: torch.Tensor, advance: torch.Tensor
+    ) -> MDState:
+        state = real_ou_step(state, *args, advance=advance)
         thermostatted.append((state.momenta.clone(), [float(arg) for arg in args]))
         return state
 
@@ -370,9 +372,8 @@ def test_bxd_batched_matches_single_systems() -> None:
     # start at the energy minimum with fast momenta: the energy rises through
     # several floors, then the friction pins each system at its own floor
     batch = nvt_langevin_init(batch, model, kT=0.2)
-    # at zero temperature the thermostat is pure friction, so a batch and its
-    # systems run alone draw different noise but follow the same paths
-    settings: dict[str, Any] = {"n_steps": 200, "temperature": 0}
+    # a rejected system draws extra noise, which must not change that of the others
+    settings: dict[str, Any] = {"n_steps": 200, "temperature": 10}
     batched = _bxd(batch, model, **settings)
     assert (batched.n_rejected > 0).all()
     assert len(set(batched.n_rejected.tolist())) > 1  # undone at different steps
@@ -393,7 +394,9 @@ def test_bxd_batched_matches_single_systems() -> None:
     # No thermal noise at 0 K. Only the friction differs between systems.
     wall = LogFermiWallModel(100, k_wall=0.1, beta=10, device=DEVICE)
     batcher = ts.Batching(max_atoms=9)
-    settings.update(n_steps=1, gamma=batch.positions.new_tensor([0, 100, 5]))
+    settings.update(
+        n_steps=1, temperature=0, gamma=batch.positions.new_tensor([0, 100, 5])
+    )
     expected = _bxd(batch, wall, **settings)
     actual = _bxd(batch, wall, batching=batcher, **settings)
     assert torch.equal(actual.momenta, expected.momenta)

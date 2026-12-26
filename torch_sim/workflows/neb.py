@@ -35,6 +35,7 @@ from torch_sim.state import (
     initialize_state,
     require_full_pbc,
 )
+from torch_sim.transforms import _periodic_geometry
 from torch_sim.typing import StateLike
 
 
@@ -42,9 +43,6 @@ def _minimum_image(
     dr: torch.Tensor, cell: torch.Tensor, pbc: torch.Tensor
 ) -> torch.Tensor:
     """Shortest periodic images of displacements, exact in any cell.
-
-    Rounding fractional coordinates is only exact in reduced cells, so every lattice
-    shift that could still shorten a displacement is tried.
 
     Args:
         dr (torch.Tensor): Displacements with shape ``(n, 3)``.
@@ -56,17 +54,11 @@ def _minimum_image(
     """
     if not pbc.any() or len(dr) == 0:
         return dr
-    inverse = torch.linalg.inv(cell)
-    fractional = dr @ inverse.mT
-    dr = dr - (torch.round(fractional) * pbc) @ cell.mT
-    # A shorter image d + shift has |shift| <= 2 |d|, which bounds the shift's
-    # fractional coordinates by 2 |d| times the norms of the inverse cell's rows
-    max_length = torch.linalg.vector_norm(dr, dim=1).max()
-    bounds = (2 * max_length * torch.linalg.vector_norm(inverse, dim=1)).ceil() * pbc
-    shifts = torch.cartesian_prod(
-        *(torch.arange(-int(bound), int(bound) + 1, device=dr.device) for bound in bounds)
-    ).to(dr.dtype)
-    images = dr[:, None] + (shifts @ cell.mT)[None]
+    basis, dual, _ = _periodic_geometry(cell[None], pbc[None])
+    dr = dr - (dr @ dual[0].mT).round() @ basis[0].mT
+    offsets = dr.new_tensor([-1, 0, 1])
+    shifts = torch.cartesian_prod(offsets, offsets, offsets) @ basis[0].mT
+    images = dr[:, None] + shifts
     # Atoms that move by half a lattice vector have equally short images. Choose one by
     # its direction, as noise would split groups of atoms that move together. The
     # tolerance of 1e-4 Å covers the noise of relaxed or rounded endpoints.

@@ -11,8 +11,6 @@ and positions during MD simulations.
 from __future__ import annotations
 
 import copy
-import logging
-import warnings
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from itertools import starmap
@@ -23,8 +21,6 @@ import torch
 from torch_sim.math import _sum_per_system
 from torch_sim.symmetrize import SymmetryAverage
 
-
-logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -658,10 +654,10 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
     """Validate constraints for potential issues and incompatibilities.
 
     This function checks for:
-    1. Overlapping atom indices across multiple constraints
-    2. Constraint indices that are out of bounds
-    3. Several ``FixCom`` or ``FixSymmetry`` on a system, which don't add up
-    4. ``FixSymmetry`` operations for another number of atoms, or that map fixed atoms
+    1. Constraint indices that are out of bounds
+    2. Several ``FixAtoms`` on an atom, or ``FixCom`` or ``FixSymmetry`` on a system,
+       which don't add up
+    3. ``FixSymmetry`` operations for another number of atoms, or that map fixed atoms
        to mobile ones
 
     Args:
@@ -670,21 +666,18 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
 
     Raises:
         ValueError: If constraint indices are out of bounds or constraints conflict
-
-    Warns:
-        UserWarning: If constraints may lead to unexpected behavior
     """
-    atom_idx: list[torch.Tensor] = []
-    system_idx: dict[str, list[torch.Tensor]] = defaultdict(list)
+    indices: dict[tuple[str, str], list[torch.Tensor]] = defaultdict(list)
     for constraint in constraints:
         name = type(constraint).__name__
         if isinstance(constraint, AtomConstraint):
             check_no_index_out_of_bounds(constraint.atom_idx, state.n_atoms, name)
-            atom_idx.append(constraint.atom_idx)
+            if isinstance(constraint, FixAtoms):
+                indices[name, "atom"].append(constraint.atom_idx)
         elif isinstance(constraint, SystemConstraint):
             check_no_index_out_of_bounds(constraint.system_idx, state.n_systems, name)
             if isinstance(constraint, FixCom | FixSymmetry):
-                system_idx[name].append(constraint.system_idx)
+                indices[name, "system"].append(constraint.system_idx)
 
     # these checks index atoms by all constraints, so all indices must be valid
     for symmetry in [con for con in constraints if isinstance(con, FixSymmetry)]:
@@ -692,21 +685,10 @@ def validate_constraints(constraints: list[Constraint], state: SimState) -> None
         if symmetry.do_adjust_positions:  # else atoms may lose their symmetry
             symmetry.check_fixed_atoms(state, constraints)
 
-    for name, indices in system_idx.items():
-        if _any_repeats(indices):
-            raise ValueError(f"Several {name} constraints act on the same system")
-    if _any_repeats(atom_idx):
-        msg = (
-            "Multiple constraints are acting on the same atoms. "
-            "This may lead to unexpected behavior."
-        )
-        warnings.warn(msg, UserWarning, stacklevel=3)
-        logger.warning(msg)
-
-
-def _any_repeats(indices: list[torch.Tensor]) -> bool:
-    """Whether several constraints, whose own indices are unique, share an index."""
-    return len(indices) > 1 and len(torch.cat(indices).unique()) < sum(map(len, indices))
+    for (name, kind), idx in indices.items():
+        # the indices of a single constraint are unique
+        if len(idx) > 1 and len(torch.cat(idx).unique()) < sum(map(len, idx)):
+            raise ValueError(f"Several {name} constraints act on the same {kind}")
 
 
 class FixSymmetry(SystemConstraint):
