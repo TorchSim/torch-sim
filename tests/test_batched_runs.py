@@ -9,7 +9,13 @@ import pytest
 import torch
 
 import torch_sim as ts
-from tests.conftest import DTYPE, ar_state, assert_same_files, assert_same_states
+from tests.conftest import (
+    DTYPE,
+    ar_state,
+    assert_same_files,
+    assert_same_states,
+    open_trajectories,
+)
 from torch_sim.constraints import FixAtoms
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.neighbors import torch_nl_linked_cell
@@ -126,13 +132,16 @@ def test_reused_output_buffers(runner: str) -> None:
         assert torch.equal(output, state.positions[::4, 0])
 
 
+@pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("runner", ["static", "integrate", "optimize"])
-def test_failed_batch_leaves_queued_files_empty(tmp_path: Path, runner: str) -> None:
+def test_failed_batch_leaves_queued_files_empty(
+    tmp_path: Path, runner: str, *, shared: bool
+) -> None:
     """Mode "w" empties every file up front, so a resume cannot reuse an older run's,
     and finished systems are complete on file before the next batch starts."""
     state = ar_state([(1, 1, 1)] * 3)
     state.system_extras["index"] = torch.arange(3)
-    files = [tmp_path / f"queued-{idx}.h5" for idx in range(3)]
+    files = [tmp_path / f"queued-{idx}.h5" for idx in range(1 if shared else 3)]
     for file in files:
         file.write_bytes(b"previous run")
 
@@ -146,8 +155,8 @@ def test_failed_batch_leaves_queued_files_empty(tmp_path: Path, runner: str) -> 
     with pytest.raises(RuntimeError, match="failed batch"):
         run_one_by_one(runner, state, FailsAfterFirst(), n_steps=2, trajectory=plan)
     steps = []
-    for file in files:
-        with TorchSimTrajectory(file) as traj:
+    for trajectory in open_trajectories(files[0] if shared else files):
+        with trajectory as traj:
             steps.append(
                 traj.get_steps("positions").tolist() if traj.array_registry else []
             )

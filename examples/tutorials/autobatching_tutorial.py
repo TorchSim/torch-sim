@@ -216,7 +216,7 @@ print(f"Relaxed {relaxed_state.n_systems} systems with {len(replicas)} replicas"
 
 # %% [markdown]
 """
-A recording passed as `trajectory` uses one file per system, which each replica's process writes. Quantities declared `stateful` and `stop_when` need one fixed batch on a single model. A replica's process lives until `close()` or the end of the script.
+A recording passed as `trajectory` is written by the replicas' processes, also if all systems share one file. Quantities declared `stateful` and `stop_when` need one fixed batch on a single model. A replica's process lives until `close()` or the end of the script.
 """
 
 # %%

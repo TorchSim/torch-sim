@@ -171,14 +171,24 @@ def ar_state(
     return ts.io.atoms_to_state(atoms, torch.device("cpu"), dtype)
 
 
-def assert_same_files(filenames: list[Path], expected: list[Path], atol: float) -> None:
-    """Each trajectory file holds the arrays and steps of its expected counterpart."""
-    for filename, expected_name in zip(filenames, expected, strict=True):
-        with (
-            TorchSimTrajectory(filename) as traj,
-            TorchSimTrajectory(expected_name) as ref,
-        ):
-            assert traj.array_registry.keys() == ref.array_registry.keys()
+def open_trajectories(files: list[Path] | Path) -> list[TorchSimTrajectory]:
+    """The trajectories of all systems, in a file each or in one that they share."""
+    if isinstance(files, Path):
+        with ts.BatchTrajectory(files) as batch:
+            return [*batch]
+    return [TorchSimTrajectory(filename) for filename in files]
+
+
+def assert_same_files(
+    files: list[Path] | Path, expected: list[Path] | Path, atol: float
+) -> None:
+    """Every system has the arrays, steps and metadata of its expected counterpart."""
+    pairs = zip(open_trajectories(files), open_trajectories(expected), strict=True)
+    for trajectory, reference in pairs:
+        with trajectory as traj, reference as ref:
+            assert traj.array_registry == ref.array_registry
+            assert traj.metadata == ref.metadata
+            assert traj.completed_step == ref.completed_step
             for name in ref.array_registry:
                 assert traj.get_steps(name).tolist() == ref.get_steps(name).tolist()
                 torch.testing.assert_close(

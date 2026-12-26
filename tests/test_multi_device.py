@@ -175,6 +175,7 @@ def test_replicas_match_a_model_in_this_process(
         return replies[-1]
 
     monkeypatch.setattr(_multi_device, "_result_of", record_reply)
+    monkeypatch.chdir(tmp_path)  # after the replicas started in another directory
     state = ar_state(MIXED_SIZES)
     state.seed(0)
     per_system_values = torch.linspace(0.05, 0.2, state.n_systems)
@@ -195,7 +196,9 @@ def test_replicas_match_a_model_in_this_process(
     results, filenames = [], []
     for model in (Replica(), replicas):
         name = type(model).__name__
-        files = [tmp_path / f"{name}_{idx}.h5" for idx in range(state.n_systems)]
+        files: Any = [Path(f"{name}_{idx}.h5") for idx in range(state.n_systems)]
+        if (model is replicas) == (n_replicas > 1):  # one run writes a shared file
+            files = Path(f"{name}.h5")
         result: Any = state
         for mode in "w" if runner == "static" else "wa":
             _run_on_each(pool, Replica.set_up, n_replicas)
@@ -338,15 +341,20 @@ def test_replica_failure_surfaces(
     }[runner]
     _run_on_each(pool, Replica.set_up)
     pool[1]._run_job(Replica.set_up, (3, fail_on))
-    plan = to_file(
-        [tmp_path / f"{idx}.h5" for idx in range(state.n_systems)], frames(every=1)
-    )
+    shared = tmp_path / "all.h5"
+    files = [tmp_path / f"{idx}.h5" for idx in range(state.n_systems)]
+    plan = to_file(shared if runner == "integrate" else files, frames(every=1))
     batching = ts.Batching(max_atoms=32)
     with pytest.raises(RuntimeError, match=r"^device failure$") as caught:
         RUNS[runner](state, pool, batching=batching, trajectory=plan, **kwargs)
     assert "in forward" in str(caught.value.__cause__)  # where it was raised
     assert sum(_run_on_each(pool, n_calls)) < most_calls
-    with plan.open():  # HDF5 refuses to truncate a file that is still open
+    if runner == "integrate":  # the samples before the failure are all in one file
+        assert os.listdir(tmp_path) == [shared.name]
+        with ts.BatchTrajectory(shared) as batch:
+            assert sum(len(steps) for steps, _ in batch.get_series("positions")) > 20
+    # HDF5 refuses to truncate a file that is still open
+    with plan.open(state.n_systems):
         pass
     # with steps of its own, which a stop left over from the failed run would end
     assert RUNS["integrate"](state[:3], pool).n_systems == 3

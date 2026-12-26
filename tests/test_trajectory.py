@@ -1228,7 +1228,10 @@ def test_sparse_resume(
 
 
 def test_truncate_between_frames(
-    si_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
+    si_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Truncating to a step without a frame resumes from the last frame instead."""
     si_sim_state.seed(42)
@@ -1248,6 +1251,22 @@ def test_truncate_between_frames(
     plan.truncate_to_step(15)
     with pytest.raises(ValueError, match="holds samples after its last frame at step 10"):
         _integrate(state, lj_model, plan, 5)
+
+    # nor one of a run that was killed before it wrote the frame of step 20
+    write_state = TorchSimTrajectory.write_state
+
+    def killed(self: TorchSimTrajectory, state: Any, steps: int, **kwargs: Any) -> None:
+        if steps == 20:
+            raise KeyboardInterrupt
+        write_state(self, state, steps, **kwargs)
+
+    both = (frames(every=10), every(10, qty.volume))
+    with monkeypatch.context() as patch:
+        patch.setattr(TorchSimTrajectory, "write_state", killed)
+        with pytest.raises(KeyboardInterrupt):
+            _integrate(si_sim_state, lj_model, to_file(path, *both), 20)
+    with pytest.raises(ValueError, match="holds samples after its last frame at step 10"):
+        _integrate(state, lj_model, to_file(path, *both, mode="a"), 5)
 
 
 def test_truncate_aligns_all_arrays(test_file: Path, random_state: MDState) -> None:

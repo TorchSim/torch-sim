@@ -2244,9 +2244,6 @@ def test_readme_example(lj_model: LennardJonesModel, tmp_path: Path) -> None:
     """The README example runs, with LJ in place of MACE: update both together."""
     cu_atoms = bulk("Cu", "fcc", a=3.58, cubic=True).repeat((2, 2, 2))
     many_cu_atoms = [cu_atoms] * 5
-    trajectory_files = [
-        tmp_path / f"Cu_traj_{idx}.h5md" for idx in range(len(many_cu_atoms))
-    ]
 
     # run them all simultaneously with batching
     final_state = ts.integrate(
@@ -2257,17 +2254,18 @@ def test_readme_example(lj_model: LennardJonesModel, tmp_path: Path) -> None:
         temperature=1000,
         integrator=ts.Integrator.nvt_langevin,
         trajectory=to_file(
-            trajectory_files, frames(every=10), every(10, qty.potential_energy)
+            tmp_path / "Cu_trajectories.h5",
+            frames(every=10),
+            every(10, qty.potential_energy),
         ),
     )
 
-    # extract the final energy from the trajectory file
-    final_energies = []
-    for filename in trajectory_files:
-        with ts.TorchSimTrajectory(filename) as traj:
-            final_energies.append(traj.get_array("potential_energy")[-1])
+    # extract the final energies from the trajectory file
+    with ts.BatchTrajectory(tmp_path / "Cu_trajectories.h5") as trajectories:
+        energies = trajectories.get_series(qty.potential_energy.name)
 
-    assert len(final_energies) == len(trajectory_files)
+    final_energies = [values[-1].item() for _steps, values in energies]
+    assert final_energies == pytest.approx(final_state.energy.tolist(), rel=1e-6)
 
     # relax all of the high temperature states
     relaxed_state = ts.optimize(

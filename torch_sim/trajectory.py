@@ -2,13 +2,14 @@
 
 import bisect
 import contextlib
+import functools
 import itertools
 import json
 import math
 import os
 import pathlib
 from collections.abc import Collection, Generator
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 import h5py
 import numpy as np
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from ase import Atoms
+    from numpy.typing import ArrayLike
 
 _DTYPE_NAMES = ("float32", "float64", "int32", "int64", "bool")
 # numpy and torch dtypes, and bool, mapped to the numpy dtype they are stored as
@@ -32,7 +34,6 @@ _DATA_TYPE_MAP: dict[Any, np.dtype[Any]] = {
 }
 _PYTABLES_SYSTEM_ATTRS = frozenset({"CLASS", "FILTERS", "TITLE", "VERSION"})
 _TARGET_CHUNK_BYTES = 65_536
-_MAX_CHUNK_FRAMES = 1024
 
 
 def _dataset_dtype(node: h5py.Dataset) -> np.dtype[Any]:
@@ -85,10 +86,12 @@ def _read_attr(attrs: h5py.AttributeManager, name: str, *, pytables: bool) -> An
     return value
 
 
-def _chunk_shape(frame_shape: tuple[int, ...], itemsize: int) -> tuple[int, ...]:
-    """Choose a frame-aligned chunk shape targeting ~64 KiB, capped at 1024 frames."""
+def _chunk_shape(
+    frame_shape: tuple[int, ...], itemsize: int, max_frames: int
+) -> tuple[int, ...]:
+    """Choose a frame-aligned chunk shape targeting ~64 KiB, capped at max_frames."""
     frame_bytes = math.prod(frame_shape) * itemsize
-    chunk_frames = min(_MAX_CHUNK_FRAMES, max(1, _TARGET_CHUNK_BYTES // frame_bytes))
+    chunk_frames = min(max_frames, max(1, _TARGET_CHUNK_BYTES // frame_bytes))
     return (chunk_frames, *frame_shape)
 
 
@@ -103,33 +106,19 @@ def _new_file(filename: str | pathlib.Path) -> Generator[None]:
         raise
 
 
-class TorchSimTrajectory:  # noqa: PLR0904
-    """Trajectory storage and retrieval for molecular dynamics simulations.
+class _ArrayFile:
+    """HDF5 file of arrays at ``/data/<name>`` that grow along their first axis.
 
-    This class provides a low-level interface for reading and writing trajectory data
-    to/from HDF5 files. It supports storing SimState objects, raw arrays, and
-    conversion to common molecular modeling formats (ASE, pymatgen).
-
-    Attributes:
-        _file (h5py.File): The HDF5 file handle
-        array_registry (dict): Registry mapping array names to (shape, dtype) tuples
-        type_map (dict): Mapping of numpy/torch dtypes to target numpy dtypes
-
-    Example::
-
-        # Writing a trajectory
-        with TorchSimTrajectory("output.hdf5", mode="w") as traj:
-            for step, state in enumerate(simulation):
-                traj.write_state(state, step)
-
-        # Reading a trajectory
-        with TorchSimTrajectory("output.hdf5", mode="r") as traj:
-            state = traj.get_state(frame=10)
-            atoms = traj.get_atoms(frame=-1)  # Last frame, with momenta if saved
-            structure = traj.get_state(frame=-1).to_structures()[0]  # pymatgen
-            # ASE trajectory file of all frames
-            ase.io.write("output.traj", [traj.get_atoms(idx) for idx in range(len(traj))])
+    The entries at ``/<index group>/<name>`` say what each part of an array belongs to.
     """
+
+    _index_group: ClassVar[str]
+    _index_shape: ClassVar[tuple[int, ...]] = ()  # of one entry
+    _compressed_groups: ClassVar[tuple[str, ...]] = ("data", "steps")
+    _title: ClassVar[str]
+    _hint: ClassVar[str]  # what to do with a file of the other subclass
+    _max_chunk_frames: ClassVar[int] = 1024
+    _file_options: ClassVar[dict[str, Any]] = {}
 
     def __init__(
         self,
@@ -183,7 +172,6 @@ class TorchSimTrajectory:  # noqa: PLR0904
         if mode != "r":
             filename.parent.mkdir(parents=True, exist_ok=True)
         self._filename = str(filename)
-        self._static_arrays: dict[str, np.ndarray] = {}
         creates = mode == "w" or (mode == "a" and not filename.is_file())
         # Files remember their free space, or each compressed chunk that is rewritten
         # after reopening the file (a frame appended) would leave its old copy behind
@@ -191,6 +179,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
             h5py.File(
                 self._filename,
                 mode="w" if mode == "w" else "x",
+                **self._file_options,
                 fs_strategy="fsm",
                 fs_persist=True,
                 fs_threshold=1,
@@ -203,6 +192,10 @@ class TorchSimTrajectory:  # noqa: PLR0904
         try:
             if "header" not in self._file:
                 self._initialize_header(metadata_attrs)
+            if self._index_group not in self._file:
+                raise ValueError(  # noqa: TRY301
+                    f"{self._filename!r} {self._hint}"
+                )
             # Registry of single-frame array shapes and dtypes to validate later writes
             self.array_registry: dict[str, tuple[tuple[int, ...], np.dtype]] = {
                 name: (node.shape[1:], _dataset_dtype(node))
@@ -228,16 +221,188 @@ class TorchSimTrajectory:  # noqa: PLR0904
         return self._datasets[path]
 
     def _initialize_header(self, metadata_attrs: dict[str, Any]) -> None:
-        """Create the header, metadata, data and steps groups of a new file."""
+        """Create the header, metadata, data and index groups of a new file."""
         if self._file.mode == "r":
             raise ValueError(f"Trajectory file {self.filename!r} has no 'header' group")
         # create every group before writing attributes, which may reject values
-        for group in ("header", "metadata", "data", "steps"):
+        for group in ("header", "metadata", "data", self._index_group):
             self._file.create_group(group)
-        self._file["header"].attrs.update(
-            {"program": "TorchSim", "title": "TorchSim Trajectory"}
-        )
+        self._file["header"].attrs.update({"program": "TorchSim", "title": self._title})
         self._file["metadata"].attrs.update(metadata_attrs)
+
+    def _initialize_array(self, name: str, array: np.ndarray) -> None:
+        """Create the datasets for frames like those of ``array`` [n_frames, ...]."""
+        if array.dtype not in self.type_map:
+            raise ValueError(f"Unsupported {array.dtype=}")
+        if "/" in name:
+            raise ValueError(f"Array {name=} must not contain '/'")
+        if 0 in array.shape[1:]:
+            raise ValueError(f"Array {name} has an empty frame shape {array.shape[1:]}")
+
+        self._create_array(name, array.shape[1:], self.type_map[array.dtype])
+
+    def _create_array(self, name: str, shape: tuple[int, ...], dtype: np.dtype) -> None:
+        """Create empty datasets for frames of a shape, and for their index entries."""
+        # frames grow along the first, unlimited axis of both datasets
+        for group, frame_shape, item_type in (
+            ("data", shape, dtype),
+            (self._index_group, self._index_shape, np.dtype(np.int32)),
+        ):
+            self._file[group].create_dataset(
+                name,
+                shape=(0, *frame_shape),
+                maxshape=(None, *frame_shape),
+                dtype=item_type,
+                chunks=_chunk_shape(
+                    frame_shape, item_type.itemsize, self._max_chunk_frames
+                ),
+                **(self._compression_kwargs if group in self._compressed_groups else {}),
+            )
+
+        # in the registry we store the shape of the single-frame array
+        # because the multi-frame array shape will change over time
+        self.array_registry[name] = (shape, dtype)
+
+    def _validate_array(self, name: str, data: np.ndarray) -> None:
+        """Check ``data`` [n_frames, ...] can extend array ``name``, created if new."""
+        if name not in self.array_registry:
+            self._initialize_array(name, data)
+        registered_shape, registered_dtype = self.array_registry[name]
+        if data.shape[1:] != registered_shape:
+            raise ValueError(
+                f"Array {name} shape mismatch. Expected {registered_shape}, "
+                f"got {data.shape}"
+            )
+
+        if data.dtype not in self.type_map:
+            raise ValueError(f"Unsupported {data.dtype=}")
+
+        # Compare mapped target dtypes so coerced writes (e.g. float64 -> float32) match
+        if self.type_map[data.dtype] != self.type_map[registered_dtype]:
+            raise ValueError(
+                f"Array {name} dtype mismatch. Cannot convert {data.dtype} "
+                f"to match stored dtype {registered_dtype}"
+            )
+
+    def _check_same(self, name: str, values: np.ndarray, expected: np.ndarray) -> None:
+        """Raise if a static array of a frame isn't the one on file."""
+        # either may have been rounded to float32
+        if expected.shape != values.shape or not np.allclose(
+            values, expected, rtol=1e-6, atol=1e-6
+        ):
+            hint = "" if name == "pbc" else f", or save all with variable_{name}=True"
+            raise ValueError(
+                f"{self._filename} stores other {name} than a frame to append. Check "
+                f"that the frames belong to the file's systems{hint}."
+            )
+
+    def _extend(self, node: h5py.Dataset, values: np.ndarray) -> None:
+        """Append rows to a dataset."""
+        node.resize(len(node) + len(values), axis=0)
+        node[len(node) - len(values) :] = values
+
+    @property
+    def is_open(self) -> bool:
+        """Whether the underlying HDF5 file handle is currently open."""
+        return bool(self._file)  # h5py handles are falsy once closed
+
+    @property
+    def filename(self) -> str:
+        """Path to the HDF5 file."""
+        return self._filename
+
+    def _serialize_array(self, name: str, data: np.ndarray, index: "ArrayLike") -> None:
+        """Append ``data`` [n_frames, ...] and its ``index`` entries to array ``name``."""
+        int32_info = np.iinfo(np.int32)
+        entries = np.asarray(index)
+        if entries.size and max(-1 - entries.min(), entries.max()) > int32_info.max:
+            raise OverflowError(
+                f"Step values must fit in int32 [{int32_info.min}, {int32_info.max}]"
+            )
+        data_node = self._dataset(f"/data/{name}")
+        index_node = self._dataset(f"/{self._index_group}/{name}")
+        narrows = data.dtype == np.int64 and data_node.dtype == np.int32 and data.size
+        if narrows and max(-1 - int(data.min()), int(data.max())) > int32_info.max:
+            raise OverflowError(f"Values of array {name} must fit in int32")
+        old_lengths = len(data_node), len(index_node)
+        try:
+            for node, values in ((data_node, data), (index_node, entries)):
+                self._extend(node, values)
+        except BaseException:  # incl. KeyboardInterrupt
+            # roll back so an array and its index keep matching lengths
+            for node, length in zip((data_node, index_node), old_lengths, strict=True):
+                node.resize(length, axis=0)
+            raise
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        """Metadata for the trajectory."""
+        attrs = self._file["metadata"].attrs
+        pytables = "PYTABLES_FORMAT_VERSION" in self._file.attrs
+        return {
+            name: _read_attr(attrs, name, pytables=pytables)
+            for name in attrs
+            if not (pytables and name in _PYTABLES_SYSTEM_ATTRS)
+        }
+
+    def close(self) -> None:
+        """Write all data to disk and release the HDF5 file handle."""
+        if self.is_open:
+            self._file.close()
+
+    def __enter__(self) -> Self:
+        """Enter the context, returning the trajectory."""
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        """Close the file when exiting the context."""
+        self.close()
+
+    def flush(self) -> None:
+        """Write all buffered data to disk."""
+        if self.is_open:
+            self._file.flush()
+
+
+class TorchSimTrajectory(_ArrayFile):
+    """Trajectory storage and retrieval for molecular dynamics simulations.
+
+    This class provides a low-level interface for reading and writing trajectory data
+    to/from HDF5 files. It supports storing SimState objects, raw arrays, and
+    conversion to common molecular modeling formats (ASE, pymatgen).
+
+    Attributes:
+        _file (h5py.File): The HDF5 file handle
+        array_registry (dict): Registry mapping array names to (shape, dtype) tuples
+        type_map (dict): Mapping of numpy/torch dtypes to target numpy dtypes
+
+    Example::
+
+        # Writing a trajectory
+        with TorchSimTrajectory("output.hdf5", mode="w") as traj:
+            for step, state in enumerate(simulation):
+                traj.write_state(state, step)
+
+        # Reading a trajectory
+        with TorchSimTrajectory("output.hdf5", mode="r") as traj:
+            state = traj.get_state(frame=10)
+            atoms = traj.get_atoms(frame=-1)  # Last frame, with momenta if saved
+            structure = traj.get_state(frame=-1).to_structures()[0]  # pymatgen
+            # ASE trajectory file of all frames
+            ase.io.write("output.traj", [traj.get_atoms(idx) for idx in range(len(traj))])
+    """
+
+    _index_group = "steps"
+    _title = "TorchSim Trajectory"
+    _hint = (
+        "holds several systems, open it with BatchTrajectory, or a recording with "
+        "their number"
+    )
+
+    @functools.cached_property
+    def _static_arrays(self) -> dict[str, np.ndarray]:
+        """Static arrays on file that frames were compared with."""
+        return {}
 
     def write_arrays(
         self,
@@ -288,58 +453,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
 
     def _append(self, name: str, array: np.ndarray, steps: list[int]) -> None:
         """Append ``array`` [n_frames, ...], creating its datasets if it is new."""
-        if name not in self.array_registry:
-            self._initialize_array(name, array)
-        self._validate_array(name, array, steps)
-        self._serialize_array(name, array, steps)
-
-    def _initialize_array(self, name: str, array: np.ndarray) -> None:
-        """Create empty data and steps datasets for ``array`` [n_frames, ...]."""
-        if array.dtype not in self.type_map:
-            raise ValueError(f"Unsupported {array.dtype=}")
-        if "/" in name:
-            raise ValueError(f"Array {name=} must not contain '/'")
-        if 0 in array.shape[1:]:
-            raise ValueError(f"Array {name} has an empty frame shape {array.shape[1:]}")
-
-        target_dtype = self.type_map[array.dtype]
-        # frames grow along the first, unlimited axis of both datasets
-        for group, frame_shape, dtype in (
-            ("data", array.shape[1:], target_dtype),
-            ("steps", (), np.dtype(np.int32)),
-        ):
-            self._file[group].create_dataset(
-                name,
-                shape=(0, *frame_shape),
-                maxshape=(None, *frame_shape),
-                dtype=dtype,
-                chunks=_chunk_shape(frame_shape, dtype.itemsize),
-                **self._compression_kwargs,
-            )
-
-        # in the registry we store the shape of the single-frame array
-        # because the multi-frame array shape will change over time
-        self.array_registry[name] = (array.shape[1:], target_dtype)
-
-    def _validate_array(self, name: str, data: np.ndarray, steps: list[int]) -> None:
-        """Check ``data`` [n_frames, ...] and ``steps`` can extend array ``name``."""
-        registered_shape, registered_dtype = self.array_registry[name]
-        if data.shape[1:] != registered_shape:
-            raise ValueError(
-                f"Array {name} shape mismatch. Expected {registered_shape}, "
-                f"got {data.shape}"
-            )
-
-        if data.dtype not in self.type_map:
-            raise ValueError(f"Unsupported {data.dtype=}")
-
-        # Compare mapped target dtypes so coerced writes (e.g. float64 -> float32) match
-        if self.type_map[data.dtype] != self.type_map[registered_dtype]:
-            raise ValueError(
-                f"Array {name} dtype mismatch. Cannot convert {data.dtype} "
-                f"to match stored dtype {registered_dtype}"
-            )
-
+        self._validate_array(name, array)
         # Validate step monotonicity, against stored steps via O(1) tail lookup
         if any(later <= step for step, later in itertools.pairwise(steps)):
             raise ValueError(f"{steps=} must increase for array {name}")
@@ -349,42 +463,7 @@ class TorchSimTrajectory:  # noqa: PLR0904
                 f"{steps[0]=} must be greater than the last recorded "
                 f"step {last_step} for array {name}"
             )
-
-    @property
-    def is_open(self) -> bool:
-        """Whether the underlying HDF5 file handle is currently open."""
-        return bool(self._file)  # h5py handles are falsy once closed
-
-    @property
-    def filename(self) -> str:
-        """Path to the HDF5 file."""
-        return self._filename
-
-    def _serialize_array(self, name: str, data: np.ndarray, steps: list[int]) -> None:
-        """Append frames ``data`` [n_frames, ...] and their steps to array ``name``."""
-        int32_info = np.iinfo(np.int32)
-        if any(s < int32_info.min or s > int32_info.max for s in steps):
-            raise OverflowError(
-                f"Step values must fit in int32 [{int32_info.min}, {int32_info.max}]"
-            )
-
-        data_node = self._dataset(f"/data/{name}")
-        steps_node = self._dataset(f"/steps/{name}")
-        narrows = data.dtype == np.int64 and data_node.dtype == np.int32 and data.size
-        if narrows and max(-1 - int(data.min()), int(data.max())) > int32_info.max:
-            raise OverflowError(f"Values of array {name} must fit in int32")
-        steps_array = np.asarray(steps, dtype=np.int32)
-        old_data_len, old_steps_len = data_node.shape[0], steps_node.shape[0]
-        try:
-            data_node.resize(old_data_len + data.shape[0], axis=0)
-            data_node[old_data_len:] = data
-            steps_node.resize(old_steps_len + len(steps_array), axis=0)
-            steps_node[old_steps_len:] = steps_array
-        except BaseException:  # incl. KeyboardInterrupt
-            # roll back so /data and /steps keep equal lengths
-            data_node.resize(old_data_len, axis=0)
-            steps_node.resize(old_steps_len, axis=0)
-            raise
+        self._serialize_array(name, array, steps)
 
     def get_array(
         self,
@@ -583,15 +662,8 @@ class TorchSimTrajectory:  # noqa: PLR0904
         if name in self.array_registry and name not in self._static_arrays:
             self._static_arrays[name] = self.get_array(name).ravel()
         expected = self._static_arrays.get(name, values[0])
-        # either may have been rounded to float32
-        if expected.shape != values[0].shape or not np.allclose(
-            values, expected, rtol=1e-6, atol=1e-6
-        ):
-            hint = "" if name == "pbc" else f", or save all with variable_{name}=True"
-            raise ValueError(
-                f"{self._filename} stores other {name} than a frame to append. Check "
-                f"that the frames belong to the file's system{hint}."
-            )
+        for frame in values:
+            self._check_same(name, frame, expected)
 
     def _get_state_arrays(self, frame: int) -> dict[str, np.ndarray]:
         """Get all available state tensors for a given frame.
@@ -698,35 +770,6 @@ class TorchSimTrajectory:  # noqa: PLR0904
                 arrays["atomic_numbers"], device=device, dtype=torch.int
             ),
         )
-
-    @property
-    def metadata(self) -> dict[str, Any]:
-        """Metadata for the trajectory."""
-        attrs = self._file["metadata"].attrs
-        pytables = "PYTABLES_FORMAT_VERSION" in self._file.attrs
-        return {
-            name: _read_attr(attrs, name, pytables=pytables)
-            for name in attrs
-            if not (pytables and name in _PYTABLES_SYSTEM_ATTRS)
-        }
-
-    def close(self) -> None:
-        """Write all data to disk and release the HDF5 file handle."""
-        if self.is_open:
-            self._file.close()
-
-    def __enter__(self) -> Self:
-        """Enter the context, returning the trajectory."""
-        return self
-
-    def __exit__(self, *exc_info: object) -> None:
-        """Close the file when exiting the context."""
-        self.close()
-
-    def flush(self) -> None:
-        """Write all buffered data to disk."""
-        if self.is_open:
-            self._file.flush()
 
     def __len__(self) -> int:
         """Number of positions frames in the trajectory."""
