@@ -218,17 +218,14 @@ print(f"Number of atoms in last system: {len(final_atoms[3])}")
 """
 ### Batch Trajectory Reporting
 
-When simulating multiple systems, we can save each to its own trajectory file:
+When simulating multiple systems, we can save them all to one trajectory file:
 """
 
-# %% Create individual filenames for each system
-filenames = [f"tmp/batch_traj_{i}.h5" for i in range(len(systems))]
-
-# Run the simulation with batch reporting
+# %% Run the simulation with batch reporting
 final_state = ts.integrate(
     system=systems,
     model=mace_model,
-    trajectory=to_file(filenames, *samples),
+    trajectory=to_file("tmp/batch_trajectory.h5", *samples),
     **nvt_kwargs,
 )
 
@@ -239,8 +236,8 @@ We can analyze each trajectory individually:
 """
 
 # %% Calculate final energy per atom for each system
-for sys_idx, filename in enumerate(filenames):
-    with ts.TorchSimTrajectory(filename) as traj:
+with ts.BatchTrajectory("tmp/batch_trajectory.h5") as trajectories:
+    for sys_idx, traj in enumerate(trajectories):
         final_energy = traj.get_array(qty.potential_energy.name)[-1].item()
         n_atoms = len(traj.get_atoms(-1))
         print(

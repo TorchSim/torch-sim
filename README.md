@@ -52,7 +52,6 @@ from ase.build import bulk
 
 cu_atoms = bulk("Cu", "fcc", a=3.58, cubic=True).repeat((2, 2, 2))
 many_cu_atoms = [cu_atoms] * 50
-trajectory_files = [f"Cu_traj_{idx}.h5" for idx in range(len(many_cu_atoms))]
 
 # run them all simultaneously with batching
 final_state = ts.integrate(
@@ -63,20 +62,18 @@ final_state = ts.integrate(
     temperature=1000,
     integrator=ts.Integrator.nvt_langevin,
     trajectory=to_file(
-        trajectory_files,
+        "Cu_trajectories.h5",
         frames(every=10),
         every(10, qty.potential_energy, qty.kinetic_energy, qty.temperature),
     ),
 )
 final_atoms_list = final_state.to_atoms()
 
-# extract the final energy from the trajectory file
-final_energies = []
-for filename in trajectory_files:
-    with ts.TorchSimTrajectory(filename) as traj:
-        final_energies.append(traj.get_array(qty.potential_energy.name)[-1])
+# extract the final energies from the trajectory file
+with ts.BatchTrajectory("Cu_trajectories.h5") as trajectories:
+    energies = trajectories.get_series(qty.potential_energy.name)
 
-print(final_energies)
+print([values[-1].item() for _steps, values in energies])
 ```
 
 ### Running batched relaxation

@@ -25,6 +25,7 @@ from torch_sim import (
     units,
 )
 from torch_sim.autobatching import Batching, BatchPlan
+from torch_sim.batch_trajectory import BatchTrajectory
 from torch_sim.integrators import (
     INTEGRATOR_REGISTRY,
     Integrator,

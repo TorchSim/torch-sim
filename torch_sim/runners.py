@@ -756,7 +756,8 @@ def integrate[T: SimState](
             A single column shares the schedule across all systems.
         timestep: Integration time step in ps, shared or one per system
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
-            (one filename per input system) or ``in_memory`` (read its ``results``).
+            (one filename per input system or for all) or ``in_memory`` (read its
+            ``results``).
         batching: Settings or a fixed plan. None runs all systems in one batch, or in
             one batch per replica. Later calls with the same replicas reuse the
             memory limit that None found. Pass a new ``Batching`` to probe again.
@@ -1255,7 +1256,8 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             trajectory files, which continue its step count, this needs a step that
             is a multiple of ``steps_between_swaps``.
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
-            (one filename per input system) or ``in_memory`` (read its ``results``).
+            (one filename per input system or for all) or ``in_memory`` (read its
+            ``results``).
         batching: Settings for dynamic replacement of converged groups.
             None runs one batch per device. Later calls with the same replicas reuse
             the memory limit that None found. Pass a new ``Batching`` to probe again.
@@ -1506,8 +1508,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
             if record:
                 # Flush final samples even if initializing the next batch fails.
                 indices = batches.system_indices(batches.retired_idx[-retired.n_groups :])
-                for idx, single in zip(indices, retired.split(), strict=True):
-                    record.finish_system(idx, single, int(step[idx]))
+                record.finish_systems(indices, retired, step[indices].tolist())
             kept = retired if keep_optimizer_state else OptimState.from_state(retired)
             finished += to_device(kept, torch.device("cpu")).split_groups()
             del kept, retired
@@ -1628,7 +1629,8 @@ def static(
         model (ModelInterface | Sequence[ProcessModel]): Model, or one
             ``ProcessModel`` replica per device
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
-            (one filename per input system) or ``in_memory`` (read its ``results``).
+            (one filename per input system or for all) or ``in_memory`` (read its
+            ``results``).
         batching: Settings or a fixed plan. None runs all systems in one batch, or in
             one batch per replica. Later calls with the same replicas reuse the
             memory limit that None found. Pass a new ``Batching`` to probe again.
