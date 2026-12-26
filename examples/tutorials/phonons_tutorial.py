@@ -2,7 +2,6 @@
 # /// script
 # dependencies = [
 #     "torch_sim_atomistic[mace, io]",
-#     "ipython",
 #     "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python",
 #     "seekpath",
 # ]
@@ -19,13 +18,11 @@ Phonopy generates finite-displacement supercells; TorchSim evaluates the forces 
 of them in a single batched model call and hands them back to Phonopy to build the
 force constants.
 
-The band structure needs `seekpath` and the plot needs `matterviz`. When the `CI`
-environment variable is set, plotting is skipped.
+The band structure needs `seekpath` and the plot needs `matterviz`.
 """
 
 # %%
-import os
-
+import matterviz as mv
 import numpy as np
 import torch
 from ase.build import bulk
@@ -37,7 +34,6 @@ import torch_sim as ts
 from torch_sim.models.mace import MaceModel
 
 
-SMOKE_TEST = os.getenv("CI") is not None
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 dtype = torch.float32
 
@@ -165,16 +161,11 @@ print(f"Number of bands: {len(frequencies[0][0])}")
 """
 ## Visualization
 
-When run locally (the docs build has no `matterviz` and skips this cell), `matterviz`
-shows the band structure and the DOS side by side on a shared frequency axis.
+`matterviz` shows the band structure and the DOS side by side on a shared frequency axis.
 """
 
 # %%
-if not SMOKE_TEST:
-    import matterviz as mv
-    from IPython.display import display
-
-    display(mv.bands_and_dos(ph.band_structure, dos))
+mv.bands_and_dos(ph.band_structure, dos)
 
 
 # %% [markdown]

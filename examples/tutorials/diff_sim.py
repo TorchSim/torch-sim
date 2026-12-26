@@ -1,6 +1,9 @@
 # %%
 # /// script
-# dependencies = ["torch_sim_atomistic", "matplotlib"]
+# dependencies = [
+#     "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python",
+#     "torch_sim_atomistic",
+# ]
 # ///
 
 # %% [markdown]
@@ -14,8 +17,8 @@ and perform meta-optimization to find the optimal diameter.
 
 # %%
 import os
+import matterviz as mv
 import torch
-import matplotlib.pyplot as plt
 from torch_sim.state import SimState
 from torch_sim.models.soft_sphere import (
     SoftSphereMultiModel,
@@ -29,73 +32,55 @@ from torch_sim.optimizers.gradient_descent import (
 
 
 # %%
-def finalize_plot(shape: tuple[int, int] = (1, 1)) -> None:
-    """Finalize the plot by setting the size and layout."""
-    plt.gcf().set_size_inches(
-        shape[0] * 1.5 * plt.gcf().get_size_inches()[1],
-        shape[1] * 1.5 * plt.gcf().get_size_inches()[1],
-    )
-    plt.tight_layout()
-
-
-def draw_system(
-    R: torch.Tensor, box_size: float, marker_size: float, color: list[float] | None = None
-) -> None:
-    """Draw a system of particles on the plot."""
-    if color is None:
-        color = [64 / 256] * 3
-    ms = marker_size / box_size
-
-    positions = torch.as_tensor(R).detach().cpu()
-    x_coords = positions[:, 0].numpy()
-    y_coords = positions[:, 1].numpy()
-
-    for x_offset, y_offset in (
-        (0.0, 0.0),
-        (box_size, 0.0),
-        (0.0, box_size),
-        (box_size, box_size),
-        (-box_size, 0.0),
-        (0.0, -box_size),
-        (-box_size, -box_size),
-    ):
-        plt.plot(
-            x_coords + x_offset,
-            y_coords + y_offset,
-            linestyle="none",
-            markeredgewidth=3,
-            marker="o",
-            markersize=float(ms),
-            color=color,
-            fillstyle="none",
-        )
-
-    plt.xlim((0, box_size))
-    plt.ylim((0, box_size))
-    plt.axis("off")
-    plt.gca().set_facecolor((1, 1, 1))
-
-
 def draw_raft(
     positions: torch.Tensor,
     box_size: torch.Tensor,
     diameter: float,
-    marker_size: float,
-    color: list[float] | None = None,
-) -> None:
-    """Draw the small (A) and large (B) bubbles of a raft at their relative sizes."""
-    draw_system(positions[:N_2], float(box_size), diameter * marker_size, color)
-    draw_system(positions[N_2:], float(box_size), marker_size, color)
+    color: str = "gray",
+    width: int = 300,
+) -> mv.widgets.ScatterPlotWidget:
+    """Draw the small (A) and large (B) bubbles of a raft, and their periodic images."""
+    angles = torch.linspace(0, 2 * torch.pi, 33)
+    circle = torch.stack([angles.cos(), angles.sin()], dim=1) / 2
+    diameters = torch.tensor([diameter] * N_2 + [1.0] * N_2)
+    box = float(box_size)
+    shifts = box * torch.cartesian_prod(*[torch.tensor([-1.0, 0.0, 1.0])] * 2)
+    centers = positions[:, None, :2].detach() % box + shifts
+    outlines = centers[:, :, None] + diameters[:, None, None, None] * circle
+    is_visible = ((centers > -0.5) & (centers < box + 0.5)).all(dim=2)
+    points = outlines[is_visible].flatten(0, 1).double().round(decimals=3)
+    x_vals, y_vals = points.T.tolist()
+    axis = {"range": [0, box], "ticks": []}
+    return mv.scatter_plot(
+        [
+            {
+                "x": x_vals,
+                "y": y_vals,
+                "markers": "line",
+                "line_style": {"color": color, "width": 2},
+                "line_breaks": list(range(len(angles), len(x_vals), len(angles))),
+            }
+        ],
+        x_axis=axis,
+        y_axis=axis,
+        display={"x_grid": False, "y_grid": False},
+        padding={"t": 5, "b": 5, "l": 5, "r": 5},
+        show_controls=False,
+        css=f"width: {width}px; height: {width}px",
+    )
 
 
-def plot_mean_std(diameters: torch.Tensor, values: torch.Tensor, ylabel: str) -> None:
+def plot_mean_std(
+    diameters: torch.Tensor, values: torch.Tensor, label: str
+) -> mv.widgets.ScatterPlotWidget:
     """Plot the mean and standard deviation over seeds against the diameter."""
-    mean, std = values.mean(dim=1), values.std(dim=1)
-    plt.plot(diameters, mean, linewidth=3)
-    plt.fill_between(diameters, mean + std, mean - std, alpha=0.4)
-    plt.xlim((0.4, 1.0))
-    plt.xlabel(r"$D$", fontsize=20)
-    plt.ylabel(ylabel, fontsize=20)
+    mean, std = values.mean(dim=1).tolist(), values.std(dim=1).tolist()
+    return mv.scatter_plot(
+        [{"x": diameters.tolist(), "y": mean, "markers": "line"}],
+        error_bands=[{"series": {"type": "series", "series_idx": 0}, "error": std}],
+        x_axis={"label": "D"},
+        y_axis={"label": label},
+    )
 
 
 # %% [markdown]
@@ -112,19 +97,22 @@ U(r_{ij}) = \begin{cases}
 $$
 """
 # %%
-plt.gca().axhline(y=0, color="k")
-plt.xlim((0, 1.5))
-plt.ylim((-0.2, 0.8))
-
-dr = torch.linspace(0, 3.0, 80)
+dr = torch.linspace(0, 1.5, 80)
 _z = torch.zeros_like(dr, dtype=torch.long)
-plt.plot(dr, soft_sphere_pair(dr, _z, _z, sigma=1), "b-", linewidth=3)
-plt.fill_between(dr, soft_sphere_pair(dr, _z, _z), alpha=0.4)
-
-plt.xlabel(r"$r$", fontsize=20)
-plt.ylabel(r"$U(r)$", fontsize=20)
-
-plt.show()
+mv.scatter_plot(
+    [
+        {
+            "x": dr.tolist(),
+            "y": soft_sphere_pair(dr, _z, _z, sigma=1).tolist(),
+            "markers": "line",
+        }
+    ],
+    fill_regions=[
+        {"upper": {"type": "series", "series_idx": 0}, "lower": 0, "fill_opacity": 0.3}
+    ],
+    x_axis={"label": "r"},
+    y_axis={"label": "U(r)"},
+)
 
 # %% [markdown]
 """
@@ -152,7 +140,6 @@ species = torch.tensor([0] * (N_2) + [1] * (N_2), dtype=torch.long)
 SMOKE_TEST = os.getenv("CI") is not None  # shortens all runs in CI
 simulation_steps = 30 if SMOKE_TEST else 1000
 packing_fraction = 0.98
-markersize = 260
 
 
 # %%
@@ -198,17 +185,12 @@ def simulation(
 ## Packing at different diameters.
 """
 # %%
-plt.subplot(1, 2, 1)
+rafts = {}
+for diameter in (1.0, 0.8):
+    box_size, _, bubble_positions = simulation(torch.tensor(diameter))
+    rafts[f"D = {diameter}"] = draw_raft(bubble_positions, box_size, diameter)
+mv.widget_grid(rafts, n_cols=2)
 
-box_size, raft_energy, bubble_positions = simulation(torch.tensor(1.0))
-draw_raft(bubble_positions, box_size, 1.0, markersize)
-finalize_plot((1, 1))
-
-plt.subplot(1, 2, 2)
-
-box_size, raft_energy, bubble_positions = simulation(torch.tensor(0.8))
-draw_raft(bubble_positions, box_size, 0.8, markersize)
-finalize_plot((2, 1))
 # %% [markdown]
 """
 ## Forward simulation for different diameters and seeds.
@@ -227,18 +209,20 @@ for i, d in enumerate(diameters):
         bubble_positions_tensor[i, j] = bubble_positions
     print(f"Diameter {d:.2f}: mean final energy {raft_energy_tensor[i].mean():.4f}")
 # %%
-plot_mean_std(diameters, raft_energy_tensor, r"$U$")
-plt.show()
+plot_mean_std(diameters, raft_energy_tensor, "U")
 # %%
 U_mean = raft_energy_tensor.mean(dim=1)
+rafts = {}
 for i, d in enumerate(diameters):
-    plt.subplot(2, 5, i + 1)
-    c = min(1, max(0, (U_mean[i].item() - 0.4) * 4))
-    draw_raft(
-        bubble_positions_tensor[i, 0], box_size_tensor[i, 0], d.item(), 185, [c, 0, 1 - c]
+    red = round(255 * min(1, max(0, (U_mean[i].item() - 0.4) * 4)))  # high energy
+    rafts[f"D = {d:.2f}"] = draw_raft(
+        bubble_positions_tensor[i, 0],
+        box_size_tensor[i, 0],
+        d.item(),
+        color=f"rgb({red}, 0, {255 - red})",
+        width=130,
     )
-
-finalize_plot((2, 1))
+mv.widget_grid(rafts, n_cols=5)
 
 # %% [markdown]
 """
@@ -264,9 +248,8 @@ for i, d in enumerate(diameters):
         _, dU_dD[i, j] = short_simulation(d, bubble_positions_tensor[i, j])
 
 # %%
-plt.subplot(2, 1, 1)
-plot_mean_std(diameters, dU_dD.detach(), r"$\langle{dU}/{dD}\rangle$")
-plt.subplot(2, 1, 2)
-plot_mean_std(diameters, raft_energy_tensor, r"$U$")
-
-finalize_plot((1, 1))
+plots = {
+    "Gradient of the energy": plot_mean_std(diameters, dU_dD.detach(), "⟨dU/dD⟩"),
+    "Energy": plot_mean_std(diameters, raft_energy_tensor, "U"),
+}
+mv.widget_grid(plots, n_cols=2)
