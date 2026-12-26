@@ -50,8 +50,13 @@ def test_msd_from_trajectory(
             traj.write_state(state, step, variable_cell=cell_noise > 0)
             noise = cell_noise * torch.randn(3, 3, generator=gen, dtype=DTYPE)
             strain = torch.eye(3, dtype=DTYPE) + noise
-            moved = wrapped @ strain.T + velocities
-            path.append(path[-1] + velocities)
+            displacement = velocities.clone()
+            if frame == 0:
+                # Shorter than half the shortest lattice vector, yet more than
+                # half a cell along the second fractional coordinate.
+                displacement[0] = torch.tensor([-0.5, 3.78, 0.0], dtype=DTYPE)
+            moved = wrapped @ strain.T + displacement
+            path.append(path[-1] + displacement)
             cell = strain @ cell
             images = torch.linalg.solve(cell, moved.T).floor().T * torch.tensor(pbc)
             wrapped = moved - images @ cell.T
