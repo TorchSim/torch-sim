@@ -480,9 +480,12 @@ def test_mixed_precision_writes(trajectory: TorchSimTrajectory) -> None:
 def test_invalid_dtype_handling(
     trajectory: TorchSimTrajectory, array: np.ndarray
 ) -> None:
-    """Unsupported dtypes are rejected."""
+    """Rejected arrays don't create datasets."""
     with pytest.raises(ValueError, match=r"Unsupported array.dtype="):
         trajectory.write_arrays({"array": array}, steps=0)
+    with pytest.raises(ValueError, match="must increase for array array"):
+        trajectory.write_arrays({"array": np.ones((2, 3))}, steps=[1, 0])
+    trajectory.write_arrays({"array": np.arange(2)}, steps=0)  # neither set its shape
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])

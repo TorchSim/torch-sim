@@ -230,16 +230,10 @@ class _ArrayFile:
         self._file["header"].attrs.update({"program": "TorchSim", "title": self._title})
         self._file["metadata"].attrs.update(metadata_attrs)
 
-    def _initialize_array(self, name: str, array: np.ndarray) -> None:
-        """Create the datasets for frames like those of ``array`` [n_frames, ...]."""
-        if array.dtype not in self.type_map:
-            raise ValueError(f"Unsupported {array.dtype=}")
-        if "/" in name:
-            raise ValueError(f"Array {name=} must not contain '/'")
-        if 0 in array.shape[1:]:
-            raise ValueError(f"Array {name} has an empty frame shape {array.shape[1:]}")
-
-        self._create_array(name, array.shape[1:], self.type_map[array.dtype])
+    def _initialize_array(self, name: str, data: np.ndarray) -> None:
+        """Create the datasets for valid ``data`` [n_frames, ...] of a new array."""
+        if name not in self.array_registry:
+            self._create_array(name, data.shape[1:], self.type_map[data.dtype])
 
     def _create_array(self, name: str, shape: tuple[int, ...], dtype: np.dtype) -> None:
         """Create empty datasets for frames of a shape, and for their index entries."""
@@ -263,26 +257,38 @@ class _ArrayFile:
         # because the multi-frame array shape will change over time
         self.array_registry[name] = (shape, dtype)
 
-    def _validate_array(self, name: str, data: np.ndarray) -> None:
-        """Check ``data`` [n_frames, ...] can extend array ``name``, created if new."""
-        if name not in self.array_registry:
-            self._initialize_array(name, data)
-        registered_shape, registered_dtype = self.array_registry[name]
-        if data.shape[1:] != registered_shape:
-            raise ValueError(
-                f"Array {name} shape mismatch. Expected {registered_shape}, "
-                f"got {data.shape}"
-            )
-
+    def _validate_array(self, name: str, data: np.ndarray, index: "ArrayLike") -> None:
+        """Check ``data`` [n_frames, ...] and its ``index`` entries fit array ``name``."""
         if data.dtype not in self.type_map:
-            raise ValueError(f"Unsupported {data.dtype=}")
+            raise ValueError(f"Unsupported array.dtype={data.dtype}")
+        dtype = self.type_map[data.dtype]
+        if name in self.array_registry:
+            registered_shape, registered_dtype = self.array_registry[name]
+            if data.shape[1:] != registered_shape:
+                raise ValueError(
+                    f"Array {name} shape mismatch. Expected {registered_shape}, "
+                    f"got {data.shape}"
+                )
+            # Compare mapped dtypes so coerced writes (e.g. float64 -> float32) match
+            if dtype != self.type_map[registered_dtype]:
+                raise ValueError(
+                    f"Array {name} dtype mismatch. Cannot convert {data.dtype} "
+                    f"to match stored dtype {registered_dtype}"
+                )
+            dtype = registered_dtype
+        elif "/" in name:
+            raise ValueError(f"Array {name=} must not contain '/'")
+        elif 0 in data.shape[1:]:
+            raise ValueError(f"Array {name} has an empty frame shape {data.shape[1:]}")
 
-        # Compare mapped target dtypes so coerced writes (e.g. float64 -> float32) match
-        if self.type_map[data.dtype] != self.type_map[registered_dtype]:
-            raise ValueError(
-                f"Array {name} dtype mismatch. Cannot convert {data.dtype} "
-                f"to match stored dtype {registered_dtype}"
+        int32_info, entries = np.iinfo(np.int32), np.asarray(index)
+        if entries.size and max(-1 - entries.min(), entries.max()) > int32_info.max:
+            raise OverflowError(
+                f"Step values must fit in int32 [{int32_info.min}, {int32_info.max}]"
             )
+        narrows = data.dtype == np.int64 and dtype == np.int32 and data.size
+        if narrows and max(-1 - int(data.min()), int(data.max())) > int32_info.max:
+            raise OverflowError(f"Values of array {name} must fit in int32")
 
     def _check_same(self, name: str, values: np.ndarray, expected: np.ndarray) -> None:
         """Raise if a static array of a frame isn't the one on file."""
@@ -312,21 +318,12 @@ class _ArrayFile:
         return self._filename
 
     def _serialize_array(self, name: str, data: np.ndarray, index: "ArrayLike") -> None:
-        """Append ``data`` [n_frames, ...] and its ``index`` entries to array ``name``."""
-        int32_info = np.iinfo(np.int32)
-        entries = np.asarray(index)
-        if entries.size and max(-1 - entries.min(), entries.max()) > int32_info.max:
-            raise OverflowError(
-                f"Step values must fit in int32 [{int32_info.min}, {int32_info.max}]"
-            )
+        """Append valid ``data`` [n_frames, ...] and its ``index`` entries to an array."""
         data_node = self._dataset(f"/data/{name}")
         index_node = self._dataset(f"/{self._index_group}/{name}")
-        narrows = data.dtype == np.int64 and data_node.dtype == np.int32 and data.size
-        if narrows and max(-1 - int(data.min()), int(data.max())) > int32_info.max:
-            raise OverflowError(f"Values of array {name} must fit in int32")
         old_lengths = len(data_node), len(index_node)
         try:
-            for node, values in ((data_node, data), (index_node, entries)):
+            for node, values in ((data_node, data), (index_node, np.asarray(index))):
                 self._extend(node, values)
         except BaseException:  # incl. KeyboardInterrupt
             # roll back so an array and its index keep matching lengths
@@ -453,7 +450,7 @@ class TorchSimTrajectory(_ArrayFile):
 
     def _append(self, name: str, array: np.ndarray, steps: list[int]) -> None:
         """Append ``array`` [n_frames, ...], creating its datasets if it is new."""
-        self._validate_array(name, array)
+        self._validate_array(name, array, steps)
         # Validate step monotonicity, against stored steps via O(1) tail lookup
         if any(later <= step for step, later in itertools.pairwise(steps)):
             raise ValueError(f"{steps=} must increase for array {name}")
@@ -463,6 +460,7 @@ class TorchSimTrajectory(_ArrayFile):
                 f"{steps[0]=} must be greater than the last recorded "
                 f"step {last_step} for array {name}"
             )
+        self._initialize_array(name, array)
         self._serialize_array(name, array, steps)
 
     def get_array(

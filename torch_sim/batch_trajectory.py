@@ -409,7 +409,9 @@ class BatchTrajectory(_ArrayFile):
                 if (wrong := wrong & (counts > 0)).any():
                     system = entries[wrong.argmax(), 0]
                     raise ValueError(f"Array {name} of system {system} has {what}")
-            self._validate_array(name, values)
+            self._validate_array(name, values, entries)
+        for name, values, _ in samples:  # all first, as a frame is missing without them
+            self._initialize_array(name, values)
         for name, values, entries in samples:
             self._serialize_array(name, values, entries)
             self._written.add(name, entries, values)
@@ -568,13 +570,18 @@ class BatchTrajectory(_ArrayFile):
 
     def _join(self, part: str) -> None:
         """Append the samples a model's process wrote to a file of its own."""
-        with BatchTrajectory(part) as other:
+        with BatchTrajectory(part, n_systems=len(self)) as other:
             for name, array in other.array_registry.items():
-                if self.array_registry.setdefault(name, array) != array:
+                if self.array_registry.get(name, array) != array:
                     raise ValueError(
                         f"Array {name} has rows of {array}, others "
                         f"{self.array_registry[name]}"
                     )
+                data = other._dataset(f"/data/{name}")
+                for rows in _chunks(data):
+                    data[rows]  # fails if damaged, before anything is joined
+            for name, array in other.array_registry.items():
+                self.array_registry[name] = array
                 for group in ("data", "samples"):
                     if name not in self._file[group]:  # compressed alike, or not
                         node = other._file[group][name]

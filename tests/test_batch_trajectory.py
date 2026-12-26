@@ -198,6 +198,12 @@ def write_energy(values: Any, steps: Any, systems: Any, **kwargs: Any) -> Callab
         (write_energy(torch.ones(3), [9, 9], [0, 1]), "has 3 rows, expected 2"),
         (write_energy(torch.ones(2, 1), [9, 9], [0, 1]), "shape mismatch"),
         (write_energy(torch.ones(2, dtype=torch.int64), [9, 9], [0, 1]), "dtype"),
+        (
+            lambda batch: batch.write_arrays(
+                {"new": torch.ones(2), "energy": torch.ones(2, 1)}, [9, 9], [0, 1]
+            ),
+            "shape mismatch",
+        ),
         (write_energy(torch.ones(2), [9, 9], [1, 1]), "must be different ones of 3"),
         (write_energy(torch.ones(2), [9, 9], [2, 3]), "must be different ones of 3"),
         (write_energy(torch.ones(2), [8, 9], [0]), "must be different ones of 3"),
@@ -224,6 +230,7 @@ def test_rejected_writes_change_nothing(
         with pytest.raises(ValueError, match=error):
             write(batch)
         assert samples_of(batch) == before
+        assert batch._file["data"].keys() == before.keys()
         assert batch.completed_steps == completed
 
 
@@ -358,20 +365,25 @@ def test_interrupted_join_loses_nothing(
         assert steps == [[0, 2, 4, 7], [0, 2, 4, 7], [0, 1, 2, 3, 7]]
 
 
-@pytest.mark.parametrize("damaged", [False, True])
-def test_part_that_does_not_fit(shared: Path, *, damaged: bool) -> None:
-    """The error names the part, and the file can be used without it."""
-    part = Path(f"{shared}.part-7")
-    if damaged:
-        part.write_bytes(b"not HDF5")
-    else:
-        with BatchTrajectory(part, mode="w", n_systems=3) as batch:
-            batch.write_arrays({"energy": torch.ones(1, 2)}, [6], [1])
+@pytest.mark.parametrize("problem", ["shape", "systems", "chunk", "file"])
+def test_part_that_does_not_fit(shared: Path, problem: str) -> None:
+    """The error names the part, of which nothing is joined, so both stay usable."""
+    part, n_systems = Path(f"{shared}.part-7"), 4 if problem == "systems" else 3
+    values = torch.ones(1, 2) if problem == "shape" else torch.ones(1)
+    with BatchTrajectory(part, mode="w", n_systems=n_systems) as batch:
+        batch.write_arrays({"a_first": torch.ones(1), "energy": values}, [6], [1])
+        batch.flush()
+        chunk = batch._file["data/energy"].id.get_chunk_info(0)
+    content = bytearray(part.read_bytes())
+    if problem == "chunk":
+        content[chunk.byte_offset : chunk.byte_offset + chunk.size] = bytes(chunk.size)
+    part.write_bytes(b"not HDF5" if problem == "file" else content)
     with pytest.raises(ValueError, match=r"Rename the part to go on without it"):
         BatchTrajectory(shared, mode="a")
     renamed = part.rename(f"{part}.bak")
     with BatchTrajectory(shared, mode="a") as batch:
         assert batch.last_written_steps == [4, 5, None]
+        assert "a_first" not in batch.array_registry
     BatchTrajectory(part, mode="w", n_systems=3).close()
     with BatchTrajectory(shared, mode="w", n_systems=3) as batch:
         assert batch.last_written_steps == [None] * 3
