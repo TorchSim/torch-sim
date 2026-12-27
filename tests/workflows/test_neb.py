@@ -1624,18 +1624,38 @@ def test_interpolate_path_idpp_keeps_atoms_apart() -> None:
     assert shortest_distances(idpp).min() > 1.05
 
 
-def test_interpolate_path_idpp_rejects_coinciding_atoms() -> None:
-    """Two atoms that swap places meet in the middle image of an odd number."""
-    start = Atoms("HeAr", positions=[[4, 5, 5], [6, 5, 5]], cell=[10, 10, 10])
-    end = Atoms("HeAr", positions=[[6, 5, 5], [4, 5, 5]], cell=[10, 10, 10])
+@pytest.mark.parametrize("max_pairs", [neb._IDPP_MAX_PAIRS, 1])
+def test_interpolate_path_idpp_rejects_coinciding_atoms(
+    max_pairs: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two atoms that swap places meet in the middle image of an odd number, and the
+    error names their band among all, also when bands are relaxed one by one."""
+    monkeypatch.setattr(neb, "_IDPP_MAX_PAIRS", max_pairs)
+    ethane = rotated_ethane()
+    swap = (
+        Atoms("HeAr", positions=positions, cell=[10, 10, 10])
+        for positions in ([[4, 5, 5], [6, 5, 5]], [[6, 5, 5], [4, 5, 5]])
+    )
+    pairs = [ethane, tuple(swap)]
+    for start, end in pairs:
+        start.pbc = end.pbc = True  # one periodicity for the whole batch
+    starts, ends = (
+        ts.concatenate_states(as_states(*(pair[idx] for pair in pairs))) for idx in (0, 1)
+    )
 
-    with pytest.raises(ValueError, match="atoms 0 and 1 coincide in system 2 of band 0"):
-        interpolate_path(*as_states(start, end), 3, interpolation="idpp")
+    with pytest.raises(ValueError, match="atoms 0 and 1 coincide in system 2 of band 1"):
+        interpolate_path(starts, ends, 3, interpolation="idpp")
 
 
-def test_interpolate_path_idpp_relaxes_batched_bands_alone() -> None:
-    """Bands of different sizes reach the same IDPP band in one batch as alone."""
-    pairs = [rotated_ethane(), vacancy_hop()[:2]]
+# All bands together, the first two together, and every band alone
+@pytest.mark.parametrize("max_pairs", [neb._IDPP_MAX_PAIRS, 2500, 1])
+def test_interpolate_path_idpp_relaxes_batched_bands_alone(
+    max_pairs: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bands of different sizes reach the same IDPP band in one batch as alone, also
+    when the batch is relaxed in groups of bands."""
+    monkeypatch.setattr(neb, "_IDPP_MAX_PAIRS", max_pairs)
+    pairs = [rotated_ethane(), vacancy_hop()[:2], rotated_ethane()]
     for start, end in pairs:
         start.pbc = end.pbc = True  # one periodicity for the whole batch
     starts, ends = (

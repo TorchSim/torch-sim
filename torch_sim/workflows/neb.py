@@ -44,6 +44,9 @@ from torch_sim.workflows._idpp import IDPPModel, coinciding_atoms
 
 # Settings of ASE's idpp_interpolate
 _IDPP_FMAX, _IDPP_MAX_STEPS, _IDPP_SPRING_CONSTANT = 0.1, 100, 0.1
+# Most pairs of atoms relaxed together, about 1 GB in float64. Bands that don't fit
+# together are relaxed one group after another, and a larger band alone.
+_IDPP_MAX_PAIRS = 10_000_000
 
 
 def _minimum_image(
@@ -291,11 +294,52 @@ def interpolate_path(
 def _relax_on_idpp(bands: SimState, *, cell_deformation: bool) -> None:
     """Move the images of linearly interpolated bands to a minimum of the IDPP band.
 
+    Bands are relaxed in groups of at most ``_IDPP_MAX_PAIRS`` pairs of atoms, as the
+    IDPP evaluates all of them.
+
     Args:
         bands (SimState): Bands as built by :func:`interpolate_path`, with equal numbers
             of images, updated in place.
         cell_deformation (bool): Whether the cells change along the bands, so that steps
             between images are measured in fractional coordinates.
+    """
+    n_per_band = bands.n_systems // bands.n_groups
+    n_atoms = bands.n_atoms_per_system[::n_per_band].tolist()
+    chunks: list[list[int]] = [[]]
+    n_pairs = 0
+    for band_idx, n_band_atoms in enumerate(n_atoms):
+        band_pairs = n_per_band * n_band_atoms * (n_band_atoms - 1) // 2
+        if chunks[-1] and n_pairs + band_pairs > _IDPP_MAX_PAIRS:
+            chunks.append([])
+            n_pairs = 0
+        chunks[-1].append(band_idx)
+        n_pairs += band_pairs
+    positions = bands.positions.clone()
+    for chunk in chunks:
+        systems = (
+            torch.tensor(chunk, device=bands.device)[:, None] * n_per_band
+            + torch.arange(n_per_band, device=bands.device)
+        ).flatten()
+        is_in_chunk = torch.zeros(bands.n_systems, dtype=torch.bool, device=bands.device)
+        is_in_chunk[systems] = True
+        positions[is_in_chunk[bands.system_idx]] = _relaxed_on_idpp(
+            bands[systems], chunk, cell_deformation=cell_deformation
+        )
+    bands.positions = positions
+
+
+def _relaxed_on_idpp(
+    bands: SimState, band_indices: list[int], *, cell_deformation: bool
+) -> torch.Tensor:
+    """Positions of bands relaxed together on the IDPP, see :func:`_relax_on_idpp`.
+
+    Args:
+        bands (SimState): Whole bands with equal numbers of images.
+        band_indices (list[int]): Index of every band among all, for errors.
+        cell_deformation (bool): Whether steps are measured in fractional coordinates.
+
+    Returns:
+        torch.Tensor: Relaxed positions, ``(n_atoms, 3)``.
     """
     n_per_band = bands.n_systems // bands.n_groups
     # The IDPP energy divides by distances, and atoms on top of each other have no
@@ -305,8 +349,8 @@ def _relax_on_idpp(bands: SimState, *, cell_deformation: bool) -> None:
         raise ValueError(
             f"IDPP needs the atoms of the linear band apart, but atoms {first_atom} "
             f"and {second_atom} coincide in system {system % n_per_band} of band "
-            f"{system // n_per_band}. Use an even number of images or perturb the "
-            "endpoints."
+            f"{band_indices[system // n_per_band]}. Use an even number of images or "
+            "perturb the endpoints."
         )
     index_in_band = torch.arange(bands.n_systems, device=bands.device) % n_per_band
     first = torch.arange(bands.n_systems, device=bands.device) - index_in_band
@@ -339,7 +383,7 @@ def _relax_on_idpp(bands: SimState, *, cell_deformation: bool) -> None:
             max_steps=_IDPP_MAX_STEPS,
             steps_between_swaps=1,
         )
-    bands.positions = relaxed.positions.to(bands.device)
+    return relaxed.positions.to(bands.device)
 
 
 class _IDPPBandModel(ModelInterface):
