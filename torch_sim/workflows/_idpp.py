@@ -81,6 +81,29 @@ def _pair_vectors(
     return _wrap_displacements(vectors, system, basis, dual, shifts)
 
 
+def coinciding_atoms(
+    state: SimState, min_distance: float = 1e-4
+) -> tuple[int, int, int] | None:
+    """Find two atoms closer than ``min_distance``, which IDPP can't move apart.
+
+    Args:
+        state (SimState): Systems to check.
+        min_distance (float): Shortest allowed distance in Å. Defaults to 1e-4.
+
+    Returns:
+        tuple[int, int, int] | None: The system and the indices within it of the first
+            such pair, or None if all atoms are apart.
+    """
+    pairs = _all_pairs(state.n_atoms_per_system)
+    distance = _pair_vectors(state.positions, state.cell, state.pbc, pairs).norm(dim=1)
+    close = (distance < min_distance).nonzero().flatten()
+    if len(close) == 0:
+        return None
+    first, second, system = (int(index[close[0]]) for index in pairs)
+    offset = int(state.n_atoms_per_system[:system].sum())
+    return system, first - offset, second - offset
+
+
 class IDPPModel(ModelInterface):
     """Image dependent pair potential of the images of NEB bands.
 

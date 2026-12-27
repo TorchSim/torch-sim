@@ -38,7 +38,7 @@ from torch_sim.state import (
 )
 from torch_sim.transforms import _periodic_geometry
 from torch_sim.typing import StateLike
-from torch_sim.workflows._idpp import IDPPModel
+from torch_sim.workflows._idpp import IDPPModel, coinciding_atoms
 
 
 # Settings of ASE's idpp_interpolate
@@ -297,6 +297,16 @@ def _relax_on_idpp(bands: SimState, *, cell_deformation: bool) -> None:
             between images are measured in fractional coordinates.
     """
     n_per_band = bands.n_systems // bands.n_groups
+    # The IDPP energy divides by distances, and atoms on top of each other have no
+    # direction to move apart in
+    if (pair := coinciding_atoms(bands)) is not None:
+        system, first_atom, second_atom = pair
+        raise ValueError(
+            f"IDPP needs the atoms of the linear band apart, but atoms {first_atom} "
+            f"and {second_atom} coincide in system {system % n_per_band} of band "
+            f"{system // n_per_band}. Use an even number of images or perturb the "
+            "endpoints."
+        )
     index_in_band = torch.arange(bands.n_systems, device=bands.device) % n_per_band
     first = torch.arange(bands.n_systems, device=bands.device) - index_in_band
     last = first + n_per_band - 1

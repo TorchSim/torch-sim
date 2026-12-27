@@ -1605,6 +1605,15 @@ def test_interpolate_path_idpp_keeps_atoms_apart() -> None:
     assert shortest_distances(idpp).min() > 1.05
 
 
+def test_interpolate_path_idpp_rejects_coinciding_atoms() -> None:
+    """Two atoms that swap places meet in the middle image of an odd number."""
+    start = Atoms("HeAr", positions=[[4, 5, 5], [6, 5, 5]], cell=[10, 10, 10])
+    end = Atoms("HeAr", positions=[[6, 5, 5], [4, 5, 5]], cell=[10, 10, 10])
+
+    with pytest.raises(ValueError, match="atoms 0 and 1 coincide in system 2 of band 0"):
+        interpolate_path(*as_states(start, end), 3, interpolation="idpp")
+
+
 def test_interpolate_path_idpp_relaxes_batched_bands_alone() -> None:
     """Bands of different sizes reach the same IDPP band in one batch as alone."""
     pairs = [rotated_ethane(), vacancy_hop()[:2]]
