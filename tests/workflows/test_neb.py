@@ -37,6 +37,7 @@ from torch_sim.workflows.neb import (
 
 
 VALLEY_SCALE, VALLEY_CURVE = 5.0, 0.5
+BAR = ts.units.MetalUnits.pressure
 
 
 class DoubleWellModel(ModelInterface):
@@ -356,11 +357,13 @@ def test_run_neb_finds_the_saddle_of_every_band() -> None:
     atomic_numbers = (8, 10, 13)
     initial, final = endpoints(*atomic_numbers)
 
-    result = run_neb(initial, final, DoubleWellModel(), n_images=5, climb=True, fmax=1e-6)
+    result = run_neb(
+        initial, final, DoubleWellModel(), n_images=5, climb=True, force_tol=1e-6
+    )
 
     energy = result.energy.view(3, 7)
     climbers = energy.argmax(dim=1) + 7 * torch.arange(3, device=DEVICE)
-    # Force below fmax puts a climber within fmax / curvature (~1e-7 A) of the saddle,
+    # Forces below 1e-6 put a climber within 1e-6 / curvature (~1e-7 A) of the saddle,
     # where the energy error is second order
     saddles = torch.tensor([[0, -VALLEY_CURVE, 0]] * 3, device=DEVICE, dtype=DTYPE)
     torch.testing.assert_close(result.positions[climbers], saddles, rtol=0, atol=1e-6)
@@ -413,7 +416,7 @@ def test_run_neb_matches_ase_neb_with_fire() -> None:
     n_images, fmax = 4, 1e-3
 
     result = run_neb(
-        initial, final, DoubleWellModel(), n_images=n_images, climb=True, fmax=fmax
+        initial, final, DoubleWellModel(), n_images=n_images, climb=True, force_tol=fmax
     )
 
     for band_idx, (start, end) in enumerate(
@@ -459,7 +462,13 @@ def test_run_neb_matches_ase_for_a_periodic_vacancy_hop(
     n_images, fmax, steps = 3, 0.01, 60
 
     result = run_neb(
-        start, end, lj_model, n_images=n_images, climb=True, fmax=fmax, max_steps=steps
+        start,
+        end,
+        lj_model,
+        n_images=n_images,
+        climb=True,
+        force_tol=fmax,
+        max_steps=steps,
     )
 
     expected = ase_neb_positions(start, end, lj_model, n_images, fmax=fmax, steps=steps)
@@ -502,7 +511,7 @@ def test_run_neb_starts_from_relaxed_endpoints(optimizer: ts.Optimizer) -> None:
         )
         for state in relaxed
     ]
-    kwargs: dict[str, Any] = {"n_images": 3, "climb": True, "fmax": 1e-3}
+    kwargs: dict[str, Any] = {"n_images": 3, "climb": True, "force_tol": 1e-3}
 
     result = run_neb(relaxed[0], relaxed[1], model, **kwargs)
 
@@ -516,7 +525,7 @@ def test_run_neb_batches_bands_one_after_another() -> None:
     result feeds ts.static."""
     model = DoubleWellModel()
     atomic_numbers = (5, 8, 11, 13, 15)
-    kwargs: dict[str, Any] = {"n_images": 4, "climb": True, "fmax": 1e-3}
+    kwargs: dict[str, Any] = {"n_images": 4, "climb": True, "force_tol": 1e-3}
     progress = io.StringIO()
     two_bands_at_a_time = ts.Batching(max_atoms=12)
 
@@ -547,7 +556,7 @@ def test_run_neb_probes_a_model_once(simulated_gpu: SimulatedGpu) -> None:
     policy, model = ts.Batching(metric="n_atoms"), DoubleWellModel()
     for idx in range(2):
         simulated_gpu.tried.clear()
-        run_neb(*endpoints(8, 10), model, n_images=2, fmax=0.1, batching=policy)
+        run_neb(*endpoints(8, 10), model, n_images=2, force_tol=0.1, batching=policy)
         assert bool(simulated_gpu.tried) == (idx == 0)
 
 
@@ -555,13 +564,13 @@ def test_run_neb_freezes_converged_bands() -> None:
     """A band stops moving once converged, so batching it with a slower band doesn't
     change its result, and without climbing its images share the path evenly."""
     model = DoubleWellModel()
-    kwargs: dict[str, Any] = {"n_images": 4, "fmax": 1e-3, "spring_constant": 1.0}
+    kwargs: dict[str, Any] = {"n_images": 4, "force_tol": 1e-3, "spring_constant": 1.0}
     alone = run_neb(*endpoints(5), model, **kwargs)
     batched = run_neb(*endpoints(5, 15), model, **kwargs)
 
     torch.testing.assert_close(batched[:6].positions, alone.positions, rtol=0, atol=1e-14)
     segments = (alone.positions[1:] - alone.positions[:-1]).norm(dim=1)
-    # NEB forces below fmax bound the spring force imbalance between segments
+    # NEB forces below force_tol bound the spring force imbalance between segments
     torch.testing.assert_close(segments, segments.mean().expand(5), rtol=2e-3, atol=0)
     # without a climbing image, no image of an even count sits on the saddle
     assert alone.energy.max() < 0.5 - 1e-3
@@ -586,7 +595,7 @@ def test_run_neb_keeps_fixed_atoms_and_endpoints(optimizer_kwargs: dict) -> None
         final,
         DoubleWellModel(),
         n_images=3,
-        fmax=1e-3,
+        force_tol=1e-3,
         max_steps=3000,
         **optimizer_kwargs,
     )
@@ -607,11 +616,16 @@ def test_optimize_counts_groups_and_systems_that_ran_out_of_steps() -> None:
         UserWarning, match=r"^1 of 2 optimizer groups reached the maximum number"
     ):
         run_neb(
-            *endpoints(5, 20), model, n_images=3, climb=True, fmax=1e-4, max_steps=100
+            *endpoints(5, 20),
+            model,
+            n_images=3,
+            climb=True,
+            force_tol=1e-4,
+            max_steps=100,
         )
     initial, _ = endpoints(5, 20, 8)
     initial.positions[:2] += 0.1  # the third system already sits at its minimum
-    init_fn, fire_step = ts.OPTIM_REGISTRY[ts.Optimizer.fire]
+    init_fn, fire_step = ts.OPTIMIZER_REGISTRY[ts.Optimizer.fire]
     # systems stop at max_steps exactly, also when it isn't a multiple of
     # steps_between_swaps or lies below it, and when the systems run one at a time
     for max_steps, steps_between_swaps, per_batch, n_steps in (
@@ -671,14 +685,14 @@ def forceless_model() -> DoubleWellModel:
     [
         ({"optimizer": ts.Optimizer.lbfgs}, "FIRE and gradient descent"),
         ({"cell_filter": ts.CellFilter.frechet}, "cell filters"),
-        ({"convergence_fn": lambda *_: None}, "set fmax instead"),
+        ({"convergence_fn": lambda *_: None}, "set force_tol instead"),
         ({"trajectory": to_file("a.h5", frames(every=1), mode="a")}, "can't continue"),
         ({"model": forceless_model()}, "model that computes forces"),
         ({"spring_constant": -1.0}, "spring_constant must be finite"),
         ({"spring_constant": float("nan")}, "spring_constant must be finite"),
-        ({"fmax": 0.0}, "fmax must be finite and positive"),
-        ({"fmax": float("nan")}, "fmax must be finite and positive"),
-        ({"fmax": float("inf")}, "fmax must be finite and positive"),
+        ({"force_tol": 0.0}, "force_tol must be finite and positive"),
+        ({"force_tol": float("nan")}, "force_tol must be finite and positive"),
+        ({"force_tol": float("inf")}, "force_tol must be finite and positive"),
         ({"cell_deformation": True}, "model that computes stress"),
         *(
             ({"cell_deformation": True, name: 0.1}, name)
@@ -687,13 +701,13 @@ def forceless_model() -> DoubleWellModel:
         *(
             (
                 dict(zip(("initial", "final"), endpoints(10, 10), strict=True))
-                | {"scalar_pressure": torch.tensor(pressures)},
+                | {"external_pressure": torch.tensor(pressures)},
                 err,
             )
             for pressures, err in (
                 ([0.0, -0.1], "needs cell_deformation=True"),
                 ([0.0, float("nan")], "must be finite"),
-                ([0.0] * 3, "scalar_pressure must have 2 values"),
+                ([0.0] * 3, "external_pressure must have 2 values"),
             )
         ),
         (
@@ -1164,20 +1178,22 @@ def test_run_neb_finds_the_saddle_of_a_cell_deformation(
         n_images=4,
         climb=True,
         cell_deformation=True,
-        scalar_pressure=pressure,
-        fmax=1e-4,
+        external_pressure=pressure / BAR,
+        force_tol=1e-4,
         optimizer=optimizer,
         max_steps=1000,
         **settings,
     )
 
-    enthalpy = (result.energy + result.scalar_pressure * result.volume) / initial.n_atoms
+    enthalpy = (
+        result.energy + result.external_pressure * result.volume
+    ) / initial.n_atoms
     assert (enthalpy.max() - enthalpy[0]).item() == pytest.approx(barrier, abs=1e-7)
     # rotations and translations change no enthalpies
     assert enthalpy[-1].item() == pytest.approx(enthalpy[0].item(), abs=1e-12)
     # the cells don't rotate, which would count as strain
     assert result.cell.tril(-1).abs().max() < 1e-15
-    # fmax applies to the cell forces of G-SSNEB
+    # force_tol applies to the cell forces of G-SSNEB
     volume, n_atoms = result.volume[[0, -1]].mean(), initial.n_atoms
     strain_scale = volume ** (1 / 3) * n_atoms ** (1 / 6)
     stress = result.stress + result.pressure
@@ -1200,10 +1216,11 @@ def test_run_neb_batches_cell_deformations(
     # With an odd number of images, one is the highest. Rounding would decide which of
     # two images at equal energies climbs.
     kwargs: dict[str, Any] = {"n_images": 3, "climb": True, "cell_deformation": True}
-    kwargs |= {"model": smooth_lj_model, "fmax": 1e-3, "max_steps": 1000}
+    kwargs |= {"model": smooth_lj_model, "force_tol": 1e-3, "max_steps": 1000}
     per_band: dict[str, Any] = {
         "max_step": torch.tensor([0.05, 0.2, 0.1], device=DEVICE, dtype=DTYPE),
-        "scalar_pressure": torch.tensor([0.0, 0.01, 0.05], device=DEVICE, dtype=DTYPE),
+        "external_pressure": torch.tensor([0.0, 0.01, 0.05], device=DEVICE, dtype=DTYPE)
+        / BAR,
     }
 
     alone = ts.concatenate_states(
@@ -1262,7 +1279,7 @@ def test_run_neb_evaluates_endpoints_once(
             n_images=3,
             climb=True,
             cell_deformation=cell_deformation,
-            fmax=1e-9,
+            force_tol=1e-9,
             max_steps=4,
             batching=batching,
         )
@@ -1297,7 +1314,7 @@ def test_run_neb_splits_calls_that_run_out_of_memory(
     sheared = fcc_to_fcc_endpoints(3.87, "sheared")
     initial, final = (ts.concatenate_states([state] * 4) for state in sheared)
     kwargs: dict[str, Any] = {"n_images": 3, "climb": True, "cell_deformation": True}
-    kwargs |= {"model": smooth_lj_model, "fmax": 1e-3, "max_steps": 1000}
+    kwargs |= {"model": smooth_lj_model, "force_tol": 1e-3, "max_steps": 1000}
     expected = run_neb(initial, final, **kwargs)
     forward = smooth_lj_model.forward
     n_evaluated: list[int] = []
@@ -1355,7 +1372,7 @@ def test_run_neb_drops_autograd_graphs(*, cell_deformation: bool) -> None:
             model,
             n_images=3,
             cell_deformation=cell_deformation,
-            fmax=1e-9,
+            force_tol=1e-9,
             max_steps=10,
         )
 
@@ -1396,7 +1413,9 @@ def test_run_neb_applies_pressure_like_a_model_that_includes_it() -> None:
 
     with pytest.warns(UserWarning, match="reached the maximum number of steps"):
         result, expected = (
-            run_neb(*ends, neb_model, scalar_pressure=pressure, max_steps=20, **kwargs)
+            run_neb(
+                *ends, neb_model, external_pressure=pressure / BAR, max_steps=20, **kwargs
+            )
             for neb_model, pressure in ((model, pressures), (enthalpy_model, 0.0))
         )
 
@@ -1421,11 +1440,11 @@ def test_run_neb_results_keep_their_pressure(
         cell_filter=ts.CellFilter.unit,
         cell_strain="constant_volume",
     )
-    kwargs: dict[str, Any] = {"model": smooth_lj_model, "n_images": 2, "fmax": 1e-3}
+    kwargs: dict[str, Any] = {"model": smooth_lj_model, "n_images": 2, "force_tol": 1e-3}
     kwargs |= {"cell_deformation": True}
 
-    result = run_neb(initial, final, scalar_pressure=pressure, **kwargs)
-    chained = run_neb(result[0], final, scalar_pressure=pressure, **kwargs)
+    result = run_neb(initial, final, external_pressure=pressure / BAR, **kwargs)
+    chained = run_neb(result[0], final, external_pressure=pressure / BAR, **kwargs)
     relaxed = ts.optimize(
         result[1],
         smooth_lj_model,
@@ -1436,7 +1455,7 @@ def test_run_neb_results_keep_their_pressure(
     torch.testing.assert_close(chained.energy, result.energy, rtol=0, atol=1e-10)
     target = -pressure * torch.eye(3, device=DEVICE, dtype=DTYPE)
     torch.testing.assert_close(relaxed.stress[0], target, rtol=0, atol=1e-5)
-    with pytest.raises(ValueError, match=r"relaxed at pressures \[0.05\], not at"):
+    with pytest.raises(ValueError, match=r"relaxed at \[80108\.8\d+\] bar, not at"):
         run_neb(result[0], final, **kwargs)
 
 
@@ -1459,7 +1478,7 @@ def test_run_neb_couples_atoms_and_cell(smooth_lj_model: PairPotentialModel) -> 
         )
         for atoms in (crystal, hopped)
     )
-    kwargs: dict[str, Any] = {"n_images": 1, "climb": True, "fmax": fmax}
+    kwargs: dict[str, Any] = {"n_images": 1, "climb": True, "force_tol": fmax}
 
     result = run_neb(initial, final, smooth_lj_model, cell_deformation=True, **kwargs)
 
@@ -1497,7 +1516,7 @@ def test_run_neb_keeps_fractional_coordinates_of_fixed_atoms(
             smooth_lj_model,
             n_images=3,
             cell_deformation=True,
-            fmax=1e-8,
+            force_tol=1e-8,
             max_steps=20,
         )
 

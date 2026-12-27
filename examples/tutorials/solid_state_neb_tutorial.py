@@ -47,16 +47,13 @@ one to one, as the path turns each vector of the first cell into the same vector
 second one. The primitive cells of our two structures do: along the path, the angles
 between the vectors open from 60° to 90°.
 
-Relax the atoms and cells of both endpoints at the pressure of the band. TorchSim uses
-eV/Å³ for pressures.
+Relax the atoms and cells of both endpoints at the pressure of the band, which `optimize`
+and `run_neb` take in bar.
 """
 
 # %%
 pressures_gpa = [10, 15, 20]
-pressures = (
-    torch.tensor(pressures_gpa, device=device, dtype=dtype)
-    / ts.units.UnitConversion.eV_per_Ang3_to_GPa
-)
+pressures = 10_000 * torch.tensor(pressures_gpa, device=device, dtype=dtype)
 
 rock_salt, cscl = (
     ts.optimize(
@@ -64,7 +61,7 @@ rock_salt, cscl = (
         model,
         optimizer=ts.Optimizer.fire,
         cell_filter=ts.CellFilter.frechet,
-        scalar_pressure=pressures,
+        external_pressure=pressures,
         convergence_fn=ts.generate_force_convergence_fn(force_tol=1e-4),
     )
     for atoms in (
@@ -77,8 +74,8 @@ rock_salt, cscl = (
 """
 ## Running the bands
 
-`scalar_pressure` takes one value for all bands or one per band. `fmax` applies to the
-forces on atoms and cells.
+`external_pressure` takes one value for all bands or one per band. `force_tol`
+applies to the forces on atoms and cells.
 """
 
 # %%
@@ -90,8 +87,8 @@ bands = run_neb(
     n_images=n_images,
     climb=True,
     cell_deformation=True,
-    scalar_pressure=pressures,
-    fmax=1e-3,
+    external_pressure=pressures,
+    force_tol=1e-3,
 )
 
 # %% [markdown]
@@ -99,11 +96,12 @@ bands = run_neb(
 ## Barriers
 
 Under pressure, barriers are differences of the enthalpy $H = E + PV$ instead of the
-energy. `bands.energy` holds $E$, and `bands.scalar_pressure` the pressure of every image.
+energy. `bands.energy` holds $E$, and `bands.external_pressure` the pressure of every image
+in eV/Å³.
 """
 
 # %%
-enthalpies = bands.energy + bands.scalar_pressure * bands.volume
+enthalpies = bands.energy + bands.external_pressure * bands.volume
 enthalpies = enthalpies.view(len(pressures), n_images + 2)
 profiles = (enthalpies - enthalpies[:, :1]).cpu()
 barriers = profiles.max(dim=1).values

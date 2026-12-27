@@ -38,6 +38,7 @@ from torch_sim.state import (
 )
 from torch_sim.transforms import _periodic_geometry
 from torch_sim.typing import StateLike
+from torch_sim.units import MetalUnits
 from torch_sim.workflows._idpp import IDPPModel, coinciding_atoms
 
 
@@ -132,7 +133,7 @@ def _bare_endpoint(state: SimState) -> SimState:
     """
     state = SimState.from_state(state, group_idx=None)
     state.unseed()
-    for name in (*state._model_output_keys, "scalar_pressure"):  # noqa: SLF001
+    for name in (*state._model_output_keys, "external_pressure"):  # noqa: SLF001
         state.system_extras.pop(name, None)
         state.atom_extras.pop(name, None)
     return state
@@ -651,7 +652,7 @@ class _NEBModel(ModelInterface):
         if self.cell_deformation:
             # An extra, as optimizers first call the model on a state without a target
             # pressure
-            pressure = state.scalar_pressure
+            pressure = state.external_pressure
             external = pressure[:, None, None] * torch.eye(
                 3, device=state.device, dtype=state.dtype
             )
@@ -685,9 +686,9 @@ def run_neb(  # noqa: C901
     spring_constant: float = 0.1,
     climb: bool = False,
     cell_deformation: bool = False,
-    scalar_pressure: float | torch.Tensor = 0.0,
+    external_pressure: float | torch.Tensor = 0.0,
     interpolation: Literal["linear", "idpp"] = "linear",
-    fmax: float = 0.05,
+    force_tol: float = 0.05,
     optimizer: Optimizer = Optimizer.fire,
     **optimize_kwargs: Any,
 ) -> OptimState:
@@ -705,13 +706,13 @@ def run_neb(  # noqa: C901
             G-SSNEB, see :func:`cell_deformation_neb_forces`. Needs fully periodic
             systems and a model that computes stress. Atoms under ``FixAtoms`` keep their
             fractional coordinates. Defaults to False.
-        scalar_pressure (float | torch.Tensor): External pressure in eV/Å³, for all bands
+        external_pressure (float | torch.Tensor): External pressure in bar, for all bands
             or one value per band, which needs ``cell_deformation``. Relax the endpoints
             at the same pressure. Defaults to 0.
         interpolation ("linear" | "idpp"): How to place the initial images, see
             :func:`interpolate_path`. Defaults to "linear".
-        fmax (float): A band converges once every atom's NEB force is below fmax, as
-            well as every row of the cell forces with ``cell_deformation``.
+        force_tol (float): A band converges once the NEB forces of all atoms are below
+            it, and with ``cell_deformation`` all rows of the cell forces too.
         optimizer (Optimizer): FIRE or gradient descent. The quasi-Newton optimizers
             assume forces that are the gradient of the energy, which NEB forces are
             not.
@@ -728,8 +729,8 @@ def run_neb(  # noqa: C901
             ``cell_deformation``, so do ``cell_forces``, unless ``keep_optimizer_state``
             is False, and ``stress`` holds the NEB stress minus the external pressure.
             Barriers under pressure are differences of the enthalpy ``energy +
-            scalar_pressure * volume``, with the pressure of every image stored as the
-            system extra ``scalar_pressure``.
+            external_pressure * volume``, with the pressure of every image stored as the
+            system extra ``external_pressure`` in eV/Å³.
     """
     if optimizer not in {Optimizer.fire, Optimizer.gradient_descent}:
         raise ValueError(f"NEB supports FIRE and gradient descent, got {optimizer!r}.")
@@ -754,10 +755,10 @@ def run_neb(  # noqa: C901
         raise ValueError(
             f"spring_constant must be finite and >= 0, got {spring_constant}"
         )
-    if not (math.isfinite(fmax) and fmax > 0):
-        raise ValueError(f"fmax must be finite and positive, got {fmax}")
+    if not (math.isfinite(force_tol) and force_tol > 0):
+        raise ValueError(f"force_tol must be finite and positive, got {force_tol}")
     if "convergence_fn" in optimize_kwargs:
-        raise ValueError("NEB converges on the NEB forces, set fmax instead.")
+        raise ValueError("NEB converges on the NEB forces, set force_tol instead.")
     initial_state = initialize_state(initial, model.device, model.dtype)
     final_state = initialize_state(final, model.device, model.dtype)
     bands = interpolate_path(
@@ -784,32 +785,32 @@ def run_neb(  # noqa: C901
             "structure."
         )
     pressure = _broadcast_param(
-        scalar_pressure,
+        external_pressure,
         bands.n_groups,
         device=bands.device,
         dtype=bands.dtype,
-        name="scalar_pressure",
-    )
+        name="external_pressure",
+    )[bands.group_idx]
     if not pressure.isfinite().all():
-        raise ValueError(f"scalar_pressure must be finite, got {scalar_pressure}")
+        raise ValueError(f"external_pressure must be finite, got {external_pressure}")
     if pressure.any() and not cell_deformation:
-        raise ValueError("scalar_pressure needs cell_deformation=True.")
+        raise ValueError("external_pressure needs cell_deformation=True.")
     if cell_deformation:
         for end in (initial_state, final_state):
             if not isinstance(end, CellOptimState):
                 continue
-            relaxed_at = end.pressure[:, 0, 0]
-            differs = ~torch.isclose(relaxed_at, pressure)
+            relaxed_at = end.pressure[:, 0, 0] / MetalUnits.pressure
+            differs = ~torch.isclose(relaxed_at, pressure[:: n_images + 2], atol=0.01)
             if (differs & (end.cell_strain == CellStrain.full)).any():
                 raise ValueError(
-                    f"The endpoints were relaxed at pressures {relaxed_at.tolist()}, not "
-                    f"at scalar_pressure={pressure.tolist()}."
+                    f"The endpoints were relaxed at {relaxed_at.tolist()} bar, not at "
+                    f"{external_pressure=}."
                 )
-        bands.system_extras["scalar_pressure"] = pressure[bands.group_idx]
+        bands.system_extras["external_pressure"] = pressure * MetalUnits.pressure
         optimize_kwargs |= {
             "cell_filter": CellFilter.unit,
             "cell_factor": _strain_scale(bands),
-            "scalar_pressure": bands.scalar_pressure,
+            "external_pressure": pressure,
         }
     neb_model = _NEBModel(
         model,
@@ -822,6 +823,6 @@ def run_neb(  # noqa: C901
         bands,
         neb_model,
         optimizer=optimizer,
-        convergence_fn=generate_force_convergence_fn(fmax),
+        convergence_fn=generate_force_convergence_fn(force_tol),
         **optimize_kwargs,
     )

@@ -253,7 +253,7 @@ for step in range(N_steps_npt):
         invariant = ts.npt_nose_hoover_invariant(
             state, kT=kT, external_pressure=target_pressure
         ).item()
-        pressure = to_gpa * ts.get_pressure(
+        pressure = to_gpa * ts.calc_pressure(
             state.stress, kinetic_energy(state), state.volume
         )
         xx, yy, zz = torch.diag(state.cell[0])
@@ -267,7 +267,7 @@ for step in range(N_steps_npt):
     )
 
 final_temp = state.calc_temperature()
-final_pressure = to_gpa * ts.get_pressure(
+final_pressure = to_gpa * ts.calc_pressure(
     state.stress, kinetic_energy(state), state.volume
 )
 print(f"Final temperature: {final_temp.item():.4f} K")

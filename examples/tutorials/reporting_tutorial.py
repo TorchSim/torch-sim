@@ -122,7 +122,7 @@ with ts.TorchSimTrajectory("random_state.h5", mode="r") as traj:
 """
 ## Recording structures and quantities
 
-A recording plan describes a run without opening its files. The runners `integrate`, `optimize` and `static` accept a plan through `trajectory=`. For multiple systems, pass one filename per system, in input order.
+A recording plan describes a run without opening its files. The runners `integrate`, `optimize` and `static` accept a plan through `trajectory=`. For multiple systems, pass one filename for all of them or a list with one per system, in input order.
 """
 
 # %%
@@ -150,6 +150,32 @@ final = ts.integrate(
 with ts.TorchSimTrajectory("md.h5") as traj:
     print(traj.get_steps("positions"))  # [0, 20, 25]
     print(traj.get_steps(qty.temperature.name))  # [0, 10, 20, 25]
+
+# %% [markdown]
+"""
+### Many systems in one file
+
+With one filename for several systems, all of them share a file, which is over a hundred times faster to write for a thousand systems than a file for each. `BatchTrajectory` reads it: `get_series` returns the steps and values of an array for every system, and an index gives the `TorchSimTrajectory` of one system, held in memory. `export_system` writes that to a file of its own.
+"""
+
+# %%
+batch_state = ts.initialize_state(
+    [bulk("Si", "diamond", a=5.43)] * 3, state.device, state.dtype
+)
+ts.integrate(
+    batch_state,
+    lj_model,
+    integrator=ts.Integrator.nvt_langevin,
+    temperature=[100, 200, 300],
+    timestep=0.001,
+    n_steps=20,
+    trajectory=to_file("all.h5", structures, thermo),
+)
+with ts.BatchTrajectory("all.h5") as batch:
+    for steps, values in batch.get_series(qty.temperature.name):
+        print(steps.tolist(), values.flatten().tolist())
+    print(batch[2])
+    print(batch[2].get_atoms(-1))
 
 # %% [markdown]
 """

@@ -40,10 +40,7 @@ from torch_sim.models.einstein import EinsteinModel
 from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.pair_potential import PairPotentialModel
-from torch_sim.quantities import (
-    calc_kinetic_energy,
-    compute_instantaneous_pressure_tensor,
-)
+from torch_sim.quantities import calc_instantaneous_pressure_tensor, calc_kinetic_energy
 from torch_sim.units import MetalUnits
 
 
@@ -54,7 +51,7 @@ MULTI_KT = (
 )
 PRESSURE = torch.tensor(10.0, dtype=DTYPE) * MetalUnits.pressure
 ZERO_PRESSURE = torch.tensor(0.0, dtype=DTYPE) * MetalUnits.pressure
-LANGEVIN_KWARGS = {"alpha": 40 * DT, "cell_alpha": 40 * DT, "b_tau": 1 / (1000 * DT)}
+LANGEVIN_KWARGS = {"gamma": DT, "cell_gamma": DT, "tau_p": 1 / (1000 * DT)}
 CRESCALE_KWARGS = {
     "tau_p": torch.tensor(0.1, dtype=DTYPE),
     "isothermal_compressibility": torch.tensor(1e-4, dtype=DTYPE),
@@ -223,7 +220,7 @@ def test_vrescale_kinetic_energy_statistics(dt_over_tau: float) -> None:
         (
             ts.npt_nose_hoover_init,
             ts.npt_nose_hoover_step,
-            {"t_tau": 0.05, "b_tau": 0.5},
+            {"tau": 0.05, "tau_p": 0.5},
             {"external_pressure": PRESSURE},
         ),
     ],
@@ -567,9 +564,9 @@ def test_initial_temperature_matches_target(
             ts.npt_langevin_step,
             DT * MetalUnits.time,
             {
-                "alpha": DT * MetalUnits.time,
-                "cell_alpha": 10 * DT * MetalUnits.time,
-                "b_tau": 30 * DT * MetalUnits.time,
+                "gamma": DT * MetalUnits.time,
+                "cell_gamma": 10 * DT * MetalUnits.time,
+                "tau_p": 30 * DT * MetalUnits.time,
             },
             {"external_pressure": PRESSURE},
             200,
@@ -801,8 +798,8 @@ def test_npt_nose_hoover_converges_to_equations_of_motion(
     """All variables approach an independent solution of the MTK equations as dt^2."""
     kT = torch.tensor([300.0, 150.0], dtype=DTYPE, device=DEVICE) * MetalUnits.temperature
     pressure = torch.tensor([1e3, 2e4], dtype=DTYPE, device=DEVICE) * MetalUnits.pressure
-    dt, t_tau = torch.tensor([0.2, 2.0], dtype=DTYPE, device=DEVICE)  # 0.2 is 2 fs
-    b_tau = torch.tensor([10.0, 14.0], dtype=DTYPE, device=DEVICE)
+    dt, tau = torch.tensor([0.2, 2.0], dtype=DTYPE, device=DEVICE)  # 0.2 is 2 fs
+    tau_p = torch.tensor([10.0, 14.0], dtype=DTYPE, device=DEVICE)
     # a non-symmetric cell, where a row-vector cell update would show
     deform = torch.tensor(
         [[1.0, 0.03, -0.02], [0.0, 1.01, 0.04], [0.0, 0.0, 0.98]],
@@ -812,7 +809,7 @@ def test_npt_nose_hoover_converges_to_equations_of_motion(
     ar_double_sim_state.cell = deform @ ar_double_sim_state.cell
     ar_double_sim_state.positions = ar_double_sim_state.positions @ deform.T
     ar_double_sim_state.seed(42)
-    coupling: dict[str, Any] = {"chain_length": 1, "t_tau": t_tau, "b_tau": b_tau}
+    coupling: dict[str, Any] = {"chain_length": 1, "tau": tau, "tau_p": tau_p}
     state = ts.npt_nose_hoover_init(
         ar_double_sim_state, smooth_lj_model, kT=kT, dt=dt, cell_dof=cell_dof, **coupling
     )
@@ -821,7 +818,7 @@ def test_npt_nose_hoover_converges_to_equations_of_motion(
         torch.eye(3, device=DEVICE),
     )
     system_idx, masses = state.system_idx, state.masses
-    cell_mass = ((state.n_atoms_per_system + 1) * kT * b_tau**2)[:, None]
+    cell_mass = ((state.n_atoms_per_system + 1) * kT * tau_p**2)[:, None]
     state.cell_momentum = cell_mass * torch.linspace(
         -3e-3, 4e-3, len(basis), device=DEVICE
     )
@@ -838,15 +835,15 @@ def test_npt_nose_hoover_converges_to_equations_of_motion(
         output, volume = smooth_lj_model(moved), torch.linalg.det(cell)
         kwargs: dict[str, Any] = {"masses": masses, "system_idx": system_idx}
         two_kinetic = 2 * calc_kinetic_energy(momenta=momenta, **kwargs)
-        pressure_tensor = compute_instantaneous_pressure_tensor(
-            momenta=momenta, stress=output["stress"], volumes=volume, **kwargs
+        pressure_tensor = calc_instantaneous_pressure_tensor(
+            momenta=momenta, stress=output["stress"], volume=volume, **kwargs
         )
         velocity = torch.einsum("sk,kij->sij", cell_momentum / cell_mass, basis)
-        drag = thermostat_p[:, 0] / (n_dof * kT * t_tau**2)
+        drag = thermostat_p[:, 0] / (n_dof * kT * tau**2)
         drag = drag + torch.einsum("sii->s", velocity) / n_dof
         isotropic = two_kinetic / n_dof - pressure * volume
         force = volume[:, None, None] * pressure_tensor + isotropic[:, None, None] * eye
-        barostat_drag = barostat_p[..., 0] / (kT * b_tau**2)[:, None]
+        barostat_drag = barostat_p[..., 0] / (kT * tau_p**2)[:, None]
         atom_velocity = velocity[system_idx]
         return [
             momenta / masses[:, None]
@@ -897,7 +894,7 @@ def test_npt_nose_hoover_triclinic_cell_equipartition(
     kT = torch.tensor(30.0, dtype=DTYPE) * MetalUnits.temperature
     kwargs: dict[str, Any] = {"model": smooth_lj_model, "dt": dt, "kT": kT}
     state = ts.npt_nose_hoover_init(
-        state, cell_dof="triclinic", t_tau=20 * dt, b_tau=20 * dt, **kwargs
+        state, cell_dof="triclinic", tau=20 * dt, tau_p=20 * dt, **kwargs
     )
     ratios = []
     for _ in range(400):
@@ -1242,7 +1239,7 @@ def test_npt_steps_share_a_bare_pressure_across_systems(
     ("init_fn", "step_fn", "name", "on_init"),
     [
         (ts.nvt_langevin_init, ts.nvt_langevin_step, "gamma", False),
-        (ts.npt_langevin_init, ts.npt_langevin_step, "alpha", True),
+        (ts.npt_langevin_init, ts.npt_langevin_step, "gamma", True),
     ],
 )
 def test_langevin_friction_of_shape_1_is_shared(
@@ -1537,7 +1534,7 @@ def test_compare_single_vs_batched_integrators(
             "npt_langevin_init",
             "npt_langevin_step",
             ("isotropic", "anisotropic", "triclinic"),
-            {"alpha": 0, "cell_alpha": 0},
+            {"gamma": 0, "cell_gamma": 0},
             {},
         ),
         (  # kT = 0 zeroes the barostat noise and makes the thermostat a plain damping
@@ -1602,9 +1599,9 @@ def test_npt_langevin_step(
         dt=dt,
         kT=kT,
         cell_dof=cell_dof,
-        b_tau=0.5,
-        alpha=0,
-        cell_alpha=0,
+        tau_p=0.5,
+        gamma=0,
+        cell_gamma=0,
     )
     # the second system checks the limit of equal principal strains
     strains = torch.tensor([[0.08, -0.12, 0.1], [0.1, 0.1, 0.1]], dtype=DTYPE)
@@ -1710,7 +1707,7 @@ def test_npt_langevin_stationary_cell(cell_dof: Any) -> None:
     model = IdealGas(gas.dtype)
     dt = 1e-5
     state = ts.npt_langevin_init(
-        gas, model, kT=1.0, dt=dt, cell_dof=cell_dof, b_tau=1, alpha=0, cell_alpha=0
+        gas, model, kT=1.0, dt=dt, cell_dof=cell_dof, tau_p=1, gamma=0, cell_gamma=0
     )
     generator = torch.Generator(device=state.device).manual_seed(0)
     state.cell_positions.uniform_(0.01, 0.1, generator=generator)
@@ -1755,7 +1752,7 @@ def test_npt_langevin_samples_ideal_gas_volumes(
         gas.constraints = [ts.constraints.FixCom(system_idx)]
     model = IdealGas()
     state = ts.npt_langevin_init(
-        gas, model, kT=1.0, dt=dt, b_tau=1, cell_alpha=8, cell_dof=cell_dof
+        gas, model, kT=1.0, dt=dt, tau_p=1, cell_gamma=1.6, cell_dof=cell_dof
     )
     samples = []
     for step in range(600):
@@ -1806,7 +1803,7 @@ def test_triclinic_langevin_samples_strains() -> None:
     mean = (n_atoms + 1) * covariance[:, :3].sum(dim=1)  # V**N dV in log strain
 
     state = _cell_batch(n_systems, n_atoms, cell)
-    init_kwargs: dict[str, Any] = {"kT": kT, "dt": dt, "b_tau": 1.0, "cell_alpha": 0.3}
+    init_kwargs: dict[str, Any] = {"kT": kT, "dt": dt, "tau_p": 1.0, "cell_gamma": 2.0}
     md_state = ts.npt_langevin_init(state, model, cell_dof="triclinic", **init_kwargs)
     # start from the target distribution; equal principal strains have no eigh gradient
     noise = md_state.randn((n_systems, 6))
@@ -1857,9 +1854,9 @@ def test_strain_force_atoms_per_system(n_cell_dof: int) -> None:
         cell_positions=torch.zeros(2, n_cell_dof),
         cell_velocities=torch.zeros(2, n_cell_dof),
         cell_masses=torch.ones(2),
-        alpha=torch.ones(2),
-        cell_alpha=torch.ones(2),
-        b_tau=torch.ones(2),
+        gamma=torch.ones(2),
+        cell_gamma=torch.ones(2),
+        tau_p=torch.ones(2),
     )
 
     force = _strain_force(state, torch.zeros(1, 3, 3), torch.ones(2))
@@ -1902,8 +1899,8 @@ def test_strain_force_atoms_per_system(n_cell_dof: int) -> None:
             partial(ts.npt_langevin_init, cell_dof="anisotropic"),
             ts.npt_langevin_step,
             20,
-            # small b_tau to ensure the barostat is active
-            {"alpha": 40 * DT, "cell_alpha": 40 * DT, "b_tau": DT},
+            # small tau_p to ensure the barostat is active
+            {"gamma": DT, "cell_gamma": 100 / DT, "tau_p": DT},
             {"external_pressure": PRESSURE},
             ("positions", "momenta", "cell"),
             id="npt_langevin_anisotropic",
@@ -1912,7 +1909,7 @@ def test_strain_force_atoms_per_system(n_cell_dof: int) -> None:
             partial(ts.npt_langevin_init, cell_dof="triclinic"),
             ts.npt_langevin_step,
             20,
-            {"alpha": 40 * DT, "cell_alpha": 40 * DT, "b_tau": DT},
+            {"gamma": DT, "cell_gamma": 100 / DT, "tau_p": DT},
             {"external_pressure": PRESSURE},
             ("positions", "momenta", "cell", "cell_velocities"),
             id="npt_langevin_triclinic",
@@ -2032,7 +2029,11 @@ def test_npt_langevin_samples_harmonic_atoms() -> None:
     )
     state.seed(0)
     model = _NoNeighborList()  # a spring constant of 1
-    state = ts.npt_langevin_init(state, model, kT=kT / 5, dt=dt, alpha=1.0, b_tau=1e4)
+    default = ts.npt_langevin_init(state, model, kT=kT, dt=dt)
+    for name, scale in (("tau_p", 300), ("gamma", 1 / 100), ("cell_gamma", 1 / 300)):
+        expected = scale * dt ** (1 if name == "tau_p" else -1)
+        assert getattr(default, name).tolist() == pytest.approx([expected] * 2)
+    state = ts.npt_langevin_init(state, model, kT=kT / 5, dt=dt, gamma=1.0, tau_p=1e4)
     for _ in range(80):
         state = ts.npt_langevin_step(state, model, dt=dt, kT=kT, external_pressure=0.0)
     # the cell mass follows the target temperature

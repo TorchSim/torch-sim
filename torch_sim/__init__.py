@@ -25,11 +25,16 @@ from torch_sim import (
     units,
 )
 from torch_sim.autobatching import Batching, BatchPlan
+from torch_sim.batch_trajectory import BatchTrajectory
 from torch_sim.integrators import (
     INTEGRATOR_REGISTRY,
+    BoxedMDState,
     Integrator,
     NVEState,
     NVTNoseHooverState,
+    NVTVRescaleState,
+    bxd_langevin_init,
+    bxd_langevin_step,
     nve_init,
     nve_step,
     nvt_langevin_init,
@@ -42,6 +47,7 @@ from torch_sim.integrators import (
 )
 from torch_sim.integrators.md import MDState
 from torch_sim.integrators.npt import (
+    NPTCRescaleState,
     NPTLangevinState,
     NPTNoseHooverState,
     npt_crescale_init,
@@ -55,7 +61,7 @@ from torch_sim.integrators.npt import (
 )
 from torch_sim.monte_carlo import SwapMCState, swap_mc_init, swap_mc_step
 from torch_sim.optimizers import (
-    OPTIM_REGISTRY,
+    OPTIMIZER_REGISTRY,
     BFGSState,
     FireState,
     GradientDescentState,
@@ -84,11 +90,12 @@ from torch_sim.properties.correlations import CorrelationCalculator
 from torch_sim.quantities import (
     calc_kinetic_energy,
     calc_kT,
+    calc_pressure,
     calc_temperature,
-    get_pressure,
     system_wise_max_force,
 )
 from torch_sim.runners import (
+    FinishedSystems,
     generate_energy_convergence_fn,
     generate_force_convergence_fn,
     integrate,

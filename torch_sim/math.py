@@ -546,7 +546,7 @@ def matrix_log_33(
 def batched_vdot(
     x: torch.Tensor,
     y: torch.Tensor,
-    batch_indices: torch.Tensor,
+    system_idx: torch.Tensor,
     *,
     n_systems: int | None = None,
 ) -> torch.Tensor:
@@ -555,8 +555,8 @@ def batched_vdot(
     Args:
         x: Tensor of shape [N_total_entities, D] (e.g., forces, velocities).
         y: Tensor of shape [N_total_entities, D].
-        batch_indices: Tensor of shape [N_total_entities] indicating batch membership.
-        n_systems: Known output size. When provided, batch_indices are assumed to
+        system_idx: System index of each entity, shape [N_total_entities].
+        n_systems: Known output size. When provided, system_idx are assumed to
             lie in [0, n_systems), avoiding scalar validation and size inference
             that synchronize CUDA tensors with the CPU.
 
@@ -568,18 +568,18 @@ def batched_vdot(
     if (
         x.ndim != 2
         or y.ndim != 2
-        or batch_indices.ndim != 1
+        or system_idx.ndim != 1
         or x.shape != y.shape
-        or x.shape[0] != batch_indices.shape[0]
+        or x.shape[0] != system_idx.shape[0]
     ):
-        raise ValueError(f"Invalid input shapes: {x.shape=}, {batch_indices.shape=}")
+        raise ValueError(f"Invalid input shapes: {x.shape=}, {system_idx.shape=}")
 
     if n_systems is None:
-        if batch_indices.min() < 0:
-            raise ValueError("batch_indices must be non-negative")
-        n_systems = int(batch_indices.max()) + 1
+        if system_idx.min() < 0:
+            raise ValueError("system_idx must be non-negative")
+        n_systems = int(system_idx.max()) + 1
 
-    return _sum_per_system((x * y).sum(dim=1), batch_indices, n_systems)
+    return _sum_per_system((x * y).sum(dim=1), system_idx, n_systems)
 
 
 def _sum_per_system(

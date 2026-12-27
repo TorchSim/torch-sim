@@ -1,17 +1,11 @@
-"""Vesin-based neighbor list implementations.
-
-This module provides high-performance neighbor list calculations using the
-Vesin library. It includes both TorchScript-compatible and standard implementations.
-
-Vesin is available at: https://github.com/Luthaf/vesin
-"""
+"""Neighbor lists from https://github.com/Luthaf/vesin, with and without TorchScript."""
 
 from typing import Any
 
 import torch
 
-from torch_sim import transforms
 from torch_sim.neighbors.utils import _append_self_pairs, normalize_inputs
+from torch_sim.transforms import _pbc_wrap_batched_and_get_lattice_shifts
 
 
 try:
@@ -46,7 +40,7 @@ def _vesin_nl(
     device, dtype = positions.device, positions.dtype
     n_systems = int(system_idx.max().item()) + 1
     cell, pbc = normalize_inputs(cell, pbc, n_systems)
-    wrapped, wrap_shifts = transforms.pbc_wrap_batched_and_get_lattice_shifts(
+    wrapped, wrap_shifts = _pbc_wrap_batched_and_get_lattice_shifts(
         positions, cell, system_idx, pbc
     )
 

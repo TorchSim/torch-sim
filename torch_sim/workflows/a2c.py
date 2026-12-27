@@ -1,11 +1,4 @@
-"""Workflows for generating random packed structures and crystallization.
-
-This module provides functions for:
-- Generating random atomic structures with controlled interatomic distances
-- Extracting and validating crystalline subcells from larger structures
-- Relaxing atomic positions and cell parameters using FIRE optimization
-- Converting between different structural representations
-"""
+"""Generate random packed structures, and crystallize subcells of amorphous ones."""
 
 # ruff: noqa: T201
 import itertools
@@ -21,86 +14,42 @@ from torch_sim import transforms
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.soft_sphere import SoftSphereModel, SoftSphereMultiModel
 from torch_sim.optimizers import FireState
-from torch_sim.quantities import get_pressure
+from torch_sim.quantities import calc_pressure
 
 
 def min_distance(
     positions: torch.Tensor,
     cell: torch.Tensor,
 ) -> torch.Tensor:
-    """Calculate the minimum distance between any pair of atoms in a periodic structure.
-
-    This function computes all pairwise distances between atoms in a periodic system and
-    returns the smallest one, which is zero for atoms at the same position. The distance
-    of an atom to itself does not count.
+    """The smallest periodic distance between two different atoms.
 
     Args:
-        positions: Atomic positions tensor of shape [n_atoms, 3], where each row contains
-            the (x,y,z) coordinates of an atom.
-        cell: Unit cell tensor of shape [3, 3] containing the three lattice vectors that
-            define the periodic boundary conditions.
+        positions: Atomic positions [n_atoms, 3]
+        cell: Unit cell [3, 3] with lattice vectors as columns
 
     Returns:
-        torch.Tensor: The minimum distance between any two different atoms in the
-            structure, considering periodic boundary conditions.
-
-    Note:
-        The function uses periodic boundary conditions by default. This means atoms near
-        the cell boundaries are properly connected to atoms on the opposite side of the
-        cell.
+        torch.Tensor: Scalar distance, zero if two atoms are at the same position
     """
-    # Calculate all pairwise distances between atoms, considering periodic boundaries
-    # Returns both displacement vectors and scalar distances, but we only need distances
     _, distances = transforms.get_pair_displacements(
-        positions=positions,
-        cell=cell,
-        pbc=True,  # Use periodic boundary conditions
+        positions=positions, cell=cell, pbc=True
     )
-
     return distances.min()
 
 
 def get_diameter(composition: Composition) -> float:
-    """Calculate the minimum atomic diameter for a given composition.
-
-    This function estimates the minimum atomic diameter by considering different atomic
-    radii. For multi-element compositions, it finds the minimum possible separation
-    between any pair of atoms by summing their ionic radii. For single elements, it uses
-    element-specific radii: metallic radius for metals, and atomic/ionic radius for
-    non-metals.
-
-    The diameter represents a reasonable estimate for the closest approach between atoms,
-    which is useful for initializing atomic positions or setting cutoff distances in
-    simulations.
+    """Estimate the closest approach of two atoms from element radii.
 
     Args:
-        composition (Composition): A pymatgen Composition object representing the chemical
-            composition. Can contain any number of elements.
+        composition (Composition): Elements to consider
 
     Returns:
-        float: The estimated minimum atomic diameter in Angstroms. For multi-element
-            systems, this is the smallest possible separation between any pair of atoms.
-            For single elements, it is twice the appropriate atomic radius.
+        float: Smallest sum of the ionic radii of two elements in Å, or for a single
+            element, twice its metallic radius if it is a metal, else its atomic one
 
     Examples:
         >>> from pymatgen.core import Composition
-        >>> # Multi-element example: Fe2O3
-        >>> comp = Composition("Fe2O3")
-        >>> diameter = get_diameter(comp)  # Returns minimum Fe-O or O-O separation
-        >>> print(f"{diameter:.2f}")
-        2.11
-
-        >>> # Single-element example: Cu metal
-        >>> comp = Composition("Cu")
-        >>> diameter = get_diameter(comp)  # Returns 2 * metallic radius
-        >>> print(f"{diameter:.2f}")
+        >>> print(f"{get_diameter(Composition('Cu')):.2f}")
         2.56
-
-    Notes:
-        - For multi-element systems, uses ionic radii to handle both metals and non-metals
-        - For single metals, uses metallic radius which better represents bonding
-        - For single non-metals, prefers atomic radius but falls back to ionic if needed
-        - All radii are obtained from pymatgen's element database
     """
     elements = composition.elements
     if len(elements) > 1:  # smallest sum of ionic radii of any pair of elements
@@ -141,34 +90,20 @@ def get_diameter_matrix(
     device: torch.device | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Calculate the matrix of atomic diameters for a given composition.
-
-    This function constructs a symmetric matrix containing the
-    minimum atomic diameters between all pairs of elements in the
-    composition. The diameters are calculated based on:
-    - For metals: metallic radii
-    - For non-metals: atomic radii if available, otherwise ionic radii
-    - For metal-metal pairs: sum of metallic radii
-    - For other pairs: sum of atomic/ionic radii
+    """Estimate the closest approach of the atoms of each pair of elements.
 
     Args:
-        composition (Composition): A pymatgen Composition object representing the chemical
-            composition. The composition can contain any number of elements.
-        device (torch.device | None, optional): PyTorch device to place the output tensor
-            on. If None, uses CPU. Defaults to None.
-        dtype (torch.dtype, optional): PyTorch data type for the output tensor.
-            Defaults to torch.float32.
+        composition (Composition): Elements to consider
+        device (torch.device | None): Device of the matrix. Defaults to the CPU.
+        dtype (torch.dtype): Data type of the matrix. Defaults to torch.float32.
 
     Returns:
-        torch.Tensor: A symmetric matrix of shape [n_elements, n_elements] containing the
-            minimum atomic diameters in Angstroms between each pair of elements. The value
-            at [i,j] represents the minimum separation between elements i and j.
+        torch.Tensor: Symmetric matrix [n_elements, n_elements] with the sum of the
+            metallic radii of two metals and of the atomic radii of other pairs, in Å
 
     Examples:
         >>> from pymatgen.core import Composition
-        >>> comp = Composition("Fe2O3")
-        >>> diameters = get_diameter_matrix(comp)
-        >>> print(diameters)  # Shows Fe-Fe, Fe-O, and O-O separations
+        >>> print(get_diameter_matrix(Composition("Fe2O3")))
         tensor([[2.5200, 2.0000],
                 [2.0000, 1.2000]])
     """
@@ -187,43 +122,30 @@ def random_packed_structure(
     seed: int | None = 42,
     diameter: float | None = None,
     auto_diameter: bool = False,
-    max_iter: int = 100,
+    max_steps: int = 100,
     device: torch.device | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> tuple[FireState, list[np.ndarray]]:
-    """Generates a random packed atomic structure and minimizes atomic overlaps.
+    """Place atoms at random in a cell and push overlapping ones apart.
 
-    This function creates a random atomic structure within a given cell and optionally
-    minimizes atomic overlaps using a soft-sphere potential and FIRE optimization.
+    The overlaps relax with FIRE in a soft-sphere potential.
 
     Args:
-        composition: A pymatgen Composition object specifying the atomic composition
-            (e.g. Fe80B20). The numbers indicate actual atom counts.
-        cell: A 3x3 tensor with the lattice vectors of the triclinic simulation box
-            as columns, in Angstroms. Does not need to be cubic.
-        seed: Random seed for reproducible structure generation. None draws from
-            torch's global generator.
-        diameter: The minimum allowed interatomic distance. Atoms closer than this
-            distance are considered overlapping. Used for soft-sphere potential.
-        auto_diameter: If True, automatically calculates appropriate diameter based
-            on atomic/ionic radii from pymatgen.
-        max_iter: Maximum number of FIRE optimization steps to minimize overlaps.
-            Stops early if minimum distance criterion is met.
-        device: PyTorch device for calculations (CPU/GPU).
-        dtype: PyTorch data type for numerical precision.
+        composition: Number of atoms of each element, e.g. Fe80B20
+        cell: Cell [3, 3] with lattice vectors as columns, in Å
+        seed: Random seed. None draws from torch's global generator.
+        diameter: Distance in Å below which atoms overlap
+        auto_diameter: Whether to estimate the diameter with :func:`get_diameter`
+        max_steps: Maximum number of FIRE steps. Stops early once no atoms are closer
+            than 95% of the diameter.
+        device: Device of the calculation
+        dtype: Data type of the calculation
 
     Returns:
-        The optimized FireState with positions, forces and energies, and a list of
-        the positions before each FIRE step.
+        The final FireState and a list of the positions before each FIRE step
 
     Raises:
-        ValueError: If neither diameter nor auto_diameter is given.
-
-    Notes:
-        - The overlap minimization uses a soft-sphere potential that creates
-          repulsive forces between overlapping atoms.
-        - The FIRE algorithm is used to minimize the potential energy and reduce
-          overlaps.
+        ValueError: If neither diameter nor auto_diameter is given
     """
     if diameter is None and not auto_diameter:
         raise ValueError("random_packed_structure needs diameter or auto_diameter=True")
@@ -270,7 +192,7 @@ def random_packed_structure(
         state = ts.fire_init(state, model)
         print(f"Initial energy: {state.energy.item():.4f}")
         # Run FIRE optimization until convergence or max iterations
-        for _step in range(max_iter):
+        for _step in range(max_steps):
             # Check if minimum distance criterion is met (95% of target diameter)
             if min_distance(state.positions, cell) > diameter * 0.95:
                 break
@@ -291,48 +213,29 @@ def random_packed_structure_multi(
     seed: int | None = 42,
     diameter_matrix: torch.Tensor | None = None,
     auto_diameter: bool = False,
-    max_iter: int = 100,
+    max_steps: int = 100,
     device: torch.device | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> FireState:
-    """Generates a random packed multi-species atomic structure and minimizes overlaps.
-
-    This function creates a random atomic structure with multiple atomic species within a
-    given cell and optionally minimizes atomic overlaps using a species-specific
-    soft-sphere potential and FIRE optimization. The interatomic distances can be
-    controlled separately for each pair of species.
+    """Like :func:`random_packed_structure`, with a diameter for each pair of elements.
 
     Args:
-        composition: A pymatgen Composition object specifying the atomic composition
-            (e.g. Fe80B20). The numbers indicate actual atom counts.
-        cell: A 3x3 tensor with the lattice vectors of the triclinic simulation box
-            as columns, in Angstroms. Does not need to be cubic.
-        seed: Random seed for reproducible structure generation. None draws from
-            torch's global generator. Defaults to 42.
-        diameter_matrix: A symmetric matrix of shape [n_species, n_species] specifying
-            the minimum allowed distance between each pair of species.
-        auto_diameter: If True, automatically calculates appropriate diameters based
-            on atomic/ionic radii from pymatgen. Defaults to False.
-        max_iter: Maximum number of FIRE optimization steps to minimize overlaps.
-            Stops early if minimum distance criterion is met. Defaults to 100.
-        device: PyTorch device for calculations (CPU/GPU).
-        dtype: PyTorch data type for numerical precision. Defaults to torch.float32.
+        composition: Number of atoms of each element, e.g. Fe80B20
+        cell: Cell [3, 3] with lattice vectors as columns, in Å
+        seed: Random seed. None draws from torch's global generator.
+        diameter_matrix: Symmetric matrix [n_species, n_species] of the distances in Å
+            below which atoms overlap
+        auto_diameter: Whether to estimate them with :func:`get_diameter_matrix`
+        max_steps: Maximum number of FIRE steps. Stops early once no atoms are closer
+            than 95% of the smallest diameter.
+        device: Device of the calculation
+        dtype: Data type of the calculation
 
     Returns:
-        FireState: The optimized structure state containing positions, forces,
-            energies and other optimization parameters.
+        FireState: The final state
 
     Raises:
-        ValueError: If neither diameter_matrix nor auto_diameter is given.
-
-    Notes:
-        - The overlap minimization uses a species-specific soft-sphere potential
-          that creates repulsive forces between overlapping atoms.
-        - The FIRE algorithm is used to minimize the potential energy and reduce overlaps.
-        - The minimum distance criterion for convergence is 95% of the smallest diameter
-          in the diameter matrix.
-        - For each species pair (i,j), the diameter_matrix[i,j] specifies the minimum
-          allowed distance between atoms of species i and j.
+        ValueError: If neither diameter_matrix nor auto_diameter is given
     """
     if diameter_matrix is None and not auto_diameter:
         raise ValueError(
@@ -392,7 +295,7 @@ def random_packed_structure_multi(
         state = ts.fire_init(state_dict, model)
         print(f"Initial energy: {state.energy.item():.4f}")
         # Run FIRE optimization until convergence or max iterations
-        for _step in range(max_iter):
+        for _step in range(max_steps):
             # Check if minimum distance criterion is met (95% of smallest target diameter)
             min_dist = min_distance(state.positions, cell)
             if min_dist > diameter_matrix.min() * 0.95:
@@ -413,38 +316,20 @@ def valid_subcell(
     fe_upper_limit: float = 0.0,
     fusion_distance: float = 1.5,
 ) -> bool:
-    """Validate a relaxed subcell structure against physical and numerical criteria.
-
-    This function checks if a relaxed subcell structure meets several validation criteria:
-    1. Formation energy is physically reasonable (not too negative)
-    2. Energy decreased during relaxation (optimization worked properly)
-    3. Final energy is low enough (good convergence)
-    4. Atoms are not too close (no atomic fusion)
+    """Whether a subcell relaxed to a plausible structure.
 
     Args:
-        positions: Atomic positions tensor of shape [n_atoms, 3], where each row contains
-            the (x,y,z) coordinates of an atom.
-        cell: Unit cell tensor of shape [3, 3] containing the three lattice vectors that
-            define the periodic boundary conditions.
-        initial_energy: Total energy of the structure before relaxation, in eV.
-        final_energy: Total energy of the structure after relaxation, in eV.
-        e_tol: Energy tolerance for comparing initial and final energies, in eV.
-            Used to check if optimization reduced the energy. Defaults to 0.001 eV.
-        e_form_lower_limit: Lower limit for formation energy, in eV/atom. Values below
-            this are considered unphysical. Defaults to -5.0 eV/atom.
-        fe_upper_limit: Upper limit for formation energy, in eV/atom. Values above this
-            indicate poor convergence. Defaults to 0.0 eV/atom.
-        fusion_distance: Minimum allowed distance between any pair of atoms, in Å.
-            Distances below this indicate atomic fusion. Defaults to 1.5 Å.
+        positions: Atomic positions [n_atoms, 3]
+        cell: Unit cell [3, 3] with lattice vectors as columns
+        initial_energy: Formation energy before the relaxation, in eV/atom
+        final_energy: Formation energy after the relaxation, in eV/atom
+        e_tol: Tolerance of the energy comparisons, in eV/atom
+        e_form_lower_limit: Lowest formation energy to accept, in eV/atom
+        fe_upper_limit: Highest formation energy to accept, in eV/atom
+        fusion_distance: Smallest distance between two atoms to accept, in Å
 
     Returns:
-        bool: True if the structure passes all validation checks, False otherwise.
-
-    Notes:
-        - The function uses periodic boundary conditions when checking atomic distances
-        - Formation energies are typically negative but not extremely negative
-        - The optimization should reduce energy unless already at a minimum
-        - Atomic fusion (distances < ~1.5 Å) indicates an unphysical structure
+        bool: Whether the energy is within its limits and didn't rise, and no atoms fused
     """
     # Check if formation energy is unphysically negative
     if final_energy < e_form_lower_limit:
@@ -479,41 +364,23 @@ def get_subcells_to_crystallize(
     max_coeff: int | None = None,
     elements: Sequence[str] | None = None,
 ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """Extract subcell structures from a larger structure for crystallization.
-
-    This function slices a large structure (e.g. amorphous) into smaller subcells that
-    can be independently relaxed to find stable crystal structures. It uses a grid-based
-    approach to systematically sample different regions of the structure.
+    """Cut a large, e.g. amorphous, structure into overlapping subcells on a grid.
 
     Args:
-        fractional_positions: Atomic positions tensor of shape [n_atoms, 3],
-            where each row contains the (x,y,z) coordinates of an atom.
-        species: List of chemical element symbols corresponding to each atom position.
-        d_frac: Grid spacing in fractional coordinates used to define subcell boundaries.
-            Smaller values create more overlap between subcells. Defaults to 0.05.
-        n_min: Minimum number of atoms required in a subcell for it to be considered
-            valid. Defaults to 1.
-        n_max: Maximum number of atoms allowed in a subcell. Larger subcells take longer
-            to relax. Defaults to 48.
-        restrict_to_compositions: Optional list of chemical formulas (e.g. ["AB", "AB2"])
-            to restrict which subcell compositions are extracted. Defaults to None.
-        max_coeff: Optional maximum stoichiometric coefficient. If provided, only formulas
-            up to this coefficient are considered (e.g. max_coeff=2 allows AB2 but not
-            AB3). Defaults to None.
-        elements: List of elements to consider when generating stoichiometries. Required
-            if max_coef is provided. Defaults to None.
+        fractional_positions: Fractional positions [n_atoms, 3]
+        species: Element symbol of each atom
+        d_frac: Grid spacing in fractional coordinates. Smaller values give more
+            overlapping subcells.
+        n_min: Minimum number of atoms of a subcell
+        n_max: Maximum number of atoms of a subcell
+        restrict_to_compositions: Formulas to accept, e.g. ["AB", "AB2"]. Defaults to all.
+        max_coeff: Accept all formulas of ``elements`` up to this stoichiometric
+            coefficient too, e.g. 2 for AB2 but not AB3
+        elements: Elements to combine, required with ``max_coeff``
 
     Returns:
-        list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]: Each tuple contains:
-            - indices: Tensor of atom indices included in the subcell
-            - lower: Tensor of lower bounds for subcell in fractional coords [3]
-            - upper: Tensor of upper bounds for subcell in fractional coords [3]
-
-    Notes:
-        - The function uses fractional coordinates internally for consistent slicing
-        - Subcells can overlap, providing redundancy in the search
-        - Composition restrictions help focus on chemically relevant structures
-        - The max_coef parameter is useful for limiting complexity of compositions
+        list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]: The atom indices of each
+            subcell, and its lower and upper bounds in fractional coordinates [3]
     """
     if not 0 < d_frac <= 1:
         raise ValueError(f"{d_frac=} must be in (0, 1]")
@@ -532,11 +399,11 @@ def get_subcells_to_crystallize(
     else:
         restrict_to_compositions: set[str] = set()
 
-    # Generate allowed stoichiometries if max_coef is specified
+    # Generate allowed stoichiometries if max_coeff is specified
     if max_coeff is not None:
         if elements is None:
-            raise ValueError("elements must be provided when max_coef is specified")
-        # Generate all possible stoichiometry combinations up to max_coef
+            raise ValueError("elements must be provided when max_coeff is specified")
+        # Generate all possible stoichiometry combinations up to max_coeff
         stoichs = list(itertools.product(range(max_coeff + 1), repeat=len(elements)))
         stoichs.pop(0)  # Remove the empty composition (0,0,...)
         # Convert stoichiometries to composition formulas
@@ -648,33 +515,43 @@ def get_target_temperature(
     return T_low
 
 
-def _fire_relax(
+def get_relaxed_structure(
     state: ts.SimState,
     model: ModelInterface,
-    max_iter: int,
+    max_steps: int = 200,
     *,
-    cell_filter: ts.CellFilter | None,
-    verbose: bool,
+    cell_filter: ts.CellFilter | None = None,
+    verbose: bool = True,
 ) -> tuple[FireState, dict[str, torch.Tensor], list[float], list[float]]:
-    """Run max_iter FIRE steps, logging the energy and, with a cell filter, the stress.
+    """Relax atomic positions, and cells with a cell filter, for max_steps FIRE steps.
+
+    Args:
+        state: State containing positions, cell and atomic numbers
+        model: Model to compute energies, forces, and stresses
+        max_steps: Number of FIRE steps. Defaults to 200.
+        cell_filter: How to relax the cells too, e.g. ``ts.CellFilter.frechet``.
+            Defaults to None, which keeps them fixed.
+        verbose: Whether to print initial and final energy and pressure. Defaults to True.
 
     Returns:
-        The final state, the logger, and the final energies in eV and pressures in
-        eV/Å³ per system
+        The final state, the energy and, with a cell filter, the stress before each step,
+        and the final energies in eV and pressures in eV/Å³ per system
     """
     device, dtype = model.device, model.dtype
     logger = {
-        "energy": torch.zeros((max_iter, state.n_systems), device=device, dtype=dtype)
+        "energy": torch.zeros((max_steps, state.n_systems), device=device, dtype=dtype)
     }
     if cell_filter is not None:
         logger["stress"] = torch.zeros(
-            (max_iter, state.n_systems, 3, 3), device=device, dtype=dtype
+            (max_steps, state.n_systems, 3, 3), device=device, dtype=dtype
         )
 
     def energies_and_pressures(state: ts.SimState) -> tuple[list[float], list[float]]:
         results = model(state)
         energies = [e.item() for e in results["energy"]]
-        pressures = [p.item() for p in get_pressure(results["stress"], 0.0, state.volume)]
+        pressures = [
+            p.item() for p in calc_pressure(results["stress"], 0.0, state.volume)
+        ]
         return energies, pressures
 
     if verbose:
@@ -685,7 +562,7 @@ def _fire_relax(
         print(message)
 
     state = ts.fire_init(state=state, model=model, cell_filter=cell_filter)
-    for step in range(max_iter):
+    for step in range(max_steps):
         for key, values in logger.items():
             values[step] = getattr(state, key)
         state = ts.fire_step(state=state, model=model)
@@ -697,91 +574,3 @@ def _fire_relax(
             f"Final pressure: {[f'{p:.4f}' for p in final_pressure]} eV/A^3"
         )
     return state, logger, final_energy, final_pressure
-
-
-def get_unit_cell_relaxed_structure(
-    state: ts.SimState,
-    model: ModelInterface,
-    max_iter: int = 200,
-    *,
-    verbose: bool = True,
-) -> tuple[ts.FireState, dict[str, torch.Tensor], list[float], list[float]]:
-    """Relax both atomic positions and cell parameters using FIRE algorithm.
-
-    This function performs geometry optimization of both atomic positions and unit cell
-    parameters simultaneously. Uses the Fast Inertial Relaxation Engine (FIRE) algorithm
-    to minimize forces on atoms and stresses on the cell.
-
-    Args:
-        state: State containing positions, cell and atomic numbers
-        model: Model to compute energies, forces, and stresses
-        max_iter: Maximum number of FIRE iterations. Defaults to 200.
-        verbose: Whether to print initial and final energy and pressure. Defaults to True.
-
-    Returns:
-        tuple containing:
-            - CellFireState: Final state containing relaxed positions, cell and more
-            - dict: Logger with energy and stress trajectories
-            - float: Final energy in eV
-            - float: Final pressure in eV/Å³
-    """
-    return _fire_relax(
-        state, model, max_iter, cell_filter=ts.CellFilter.unit, verbose=verbose
-    )
-
-
-def get_frechet_cell_relaxed_structure(
-    state: ts.SimState,
-    model: ModelInterface,
-    max_iter: int = 200,
-    *,
-    verbose: bool = True,
-) -> tuple[ts.FireState, dict[str, torch.Tensor], list[float], list[float]]:
-    """Relax both atomic positions and cell parameters using FIRE algorithm.
-
-    Like :func:`get_unit_cell_relaxed_structure`, but with the Frechet cell filter.
-
-    Args:
-        state: State containing positions, cell and atomic numbers
-        model: Model to compute energies, forces, and stresses
-        max_iter: Maximum number of FIRE iterations. Defaults to 200.
-        verbose: Whether to print initial and final energy and pressure. Defaults to True.
-
-    Returns:
-        tuple containing:
-            - CellFireState: Final state containing relaxed positions, cell and more
-            - dict: Logger with energy and stress trajectories
-            - float: Final energy in eV
-            - float: Final pressure in eV/Å³
-    """
-    return _fire_relax(
-        state, model, max_iter, cell_filter=ts.CellFilter.frechet, verbose=verbose
-    )
-
-
-def get_relaxed_structure(
-    state: ts.SimState,
-    model: ModelInterface,
-    max_iter: int = 200,
-    *,
-    verbose: bool = True,
-) -> tuple[FireState, dict[str, torch.Tensor], list[float], list[float]]:
-    """Relax atomic positions at fixed cell parameters using FIRE algorithm.
-
-    Does geometry optimization of atomic positions while keeping the unit cell fixed.
-    Uses the Fast Inertial Relaxation Engine (FIRE) algorithm to minimize forces on atoms.
-
-    Args:
-        state: State containing positions, cell and atomic numbers
-        model: Model to compute energies, forces, and stresses
-        max_iter: Maximum number of FIRE iterations. Defaults to 200.
-        verbose: Whether to print initial and final energy and pressure. Defaults to True.
-
-    Returns:
-        tuple containing:
-            - FireState: Final state containing relaxed positions and other quantities
-            - dict: Logger with energy trajectory
-            - float: Final energy in eV
-            - float: Final pressure in eV/Å³
-    """
-    return _fire_relax(state, model, max_iter, cell_filter=None, verbose=verbose)

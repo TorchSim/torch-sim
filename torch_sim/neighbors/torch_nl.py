@@ -1,15 +1,4 @@
-"""Batched neighbor list implementations for multiple systems.
-
-This module provides neighbor list calculations optimized for batched processing
-of multiple atomic systems simultaneously. These implementations are designed for
-use with multiple systems that may have different numbers of atoms.
-
-The API follows the batched convention used in MACE and other models:
-- Requires system_idx to identify which system each atom belongs to
-- Returns (mapping, system_mapping, shifts_idx) tuples
-- mapping: [2, n_neighbors] - pairs of atom indices
-- system_mapping: [n_neighbors] - which system each neighbor pair belongs to
-- shifts_idx: [n_neighbors, 3] - periodic shift indices
+"""Batched neighbor lists in pure PyTorch.
 
 References:
     - https://github.com/felixmusil/torch_nl
@@ -20,6 +9,7 @@ import torch
 
 from torch_sim import transforms
 from torch_sim.neighbors.utils import NeighborListFn, normalize_inputs
+from torch_sim.transforms import _pbc_wrap_batched_and_get_lattice_shifts
 
 
 def strict_nl(
@@ -69,7 +59,7 @@ def _torch_nl(
     """Search wrapped positions with ``build_neighborhood``, then apply ``cutoff``."""
     n_systems = int(system_idx.max().item()) + 1
     cell, pbc = normalize_inputs(cell, pbc, n_systems)
-    wrapped, wrap_shifts = transforms.pbc_wrap_batched_and_get_lattice_shifts(
+    wrapped, wrap_shifts = _pbc_wrap_batched_and_get_lattice_shifts(
         positions, cell, system_idx, pbc
     )
     mapping, system_mapping, shifts_idx = build_neighborhood(
@@ -97,10 +87,7 @@ def torch_nl_n2(
     *,
     self_interaction: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute neighbor lists via a naive neighbor search, then apply a strict `cutoff`.
-
-    This implementation uses a naive O(N²) neighbor search which can be slow for
-    large systems but is simple and works reliably for small to medium systems.
+    """Compute neighbor lists by comparing all pairs, O(N²), for small systems.
 
     Positions are wrapped into the primary cell internally for the search; the
     returned ``shifts_idx`` are corrected so they remain valid for the **original**

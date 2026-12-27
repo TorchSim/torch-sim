@@ -106,7 +106,7 @@ class MDState(SimState):
         self, units: MetalUnits = MetalUnits.temperature
     ) -> torch.Tensor:
         """Temperature per system in ``units`` from the momenta and masses."""
-        return self.calc_kT() / units.temperature
+        return self.calc_kT() / units
 
     def calc_kT(self) -> torch.Tensor:  # noqa: N802
         """Thermal energy per system in energy units from the momenta and masses."""

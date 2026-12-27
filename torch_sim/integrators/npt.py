@@ -124,14 +124,14 @@ class NPTLangevinState(NPTState):
             1, 3 or 6 DOF for an isotropic, anisotropic or triclinic cell
         cell_velocities (torch.Tensor): Strain rate, same shape as cell_positions
         cell_masses (torch.Tensor): Mass of the cell DOF [n_systems]
-        alpha (torch.Tensor): Particle friction [n_systems]
-        cell_alpha (torch.Tensor): Cell friction [n_systems]
-        b_tau (torch.Tensor): Barostat time constant [n_systems]
+        gamma (torch.Tensor): Friction coefficient of the particles [n_systems]
+        cell_gamma (torch.Tensor): Friction coefficient of the cell [n_systems]
+        tau_p (torch.Tensor): Barostat time constant [n_systems]
     """
 
-    alpha: torch.Tensor
-    cell_alpha: torch.Tensor
-    b_tau: torch.Tensor
+    gamma: torch.Tensor
+    cell_gamma: torch.Tensor
+    tau_p: torch.Tensor
 
     reference_cell: torch.Tensor
     cell_positions: torch.Tensor
@@ -143,9 +143,9 @@ class NPTLangevinState(NPTState):
         "cell_velocities",
         "cell_masses",
         "reference_cell",
-        "alpha",
-        "cell_alpha",
-        "b_tau",
+        "gamma",
+        "cell_gamma",
+        "tau_p",
     }
 
     @property
@@ -178,9 +178,9 @@ def _check_langevin_cell(state: NPTLangevinState) -> None:
         )
 
 
-def _cell_mass(state: SimState, kT: torch.Tensor, b_tau: torch.Tensor) -> torch.Tensor:
-    """Barostat mass (N + 1)·kT·τ_b², setting how fast the cell can change."""
-    return (state.n_atoms_per_system + 1) * kT * torch.square(b_tau)
+def _cell_mass(state: SimState, kT: torch.Tensor, tau_p: torch.Tensor) -> torch.Tensor:
+    """Barostat mass (N + 1)·kT·τ_p², setting how fast the cell can change."""
+    return (state.n_atoms_per_system + 1) * kT * torch.square(tau_p)
 
 
 def _strain_matrix(components: torch.Tensor, state: SimState) -> torch.Tensor:
@@ -253,9 +253,9 @@ def npt_langevin_init(
     kT: EnergyArg,
     dt: TimeArg,
     cell_dof: Literal["isotropic", "anisotropic", "triclinic"] | None = None,
-    alpha: PerSystemInverseTimeArg | None = None,
-    cell_alpha: PerSystemInverseTimeArg | None = None,
-    b_tau: PerSystemTimeArg | None = None,
+    gamma: PerSystemInverseTimeArg | None = None,
+    cell_gamma: PerSystemInverseTimeArg | None = None,
+    tau_p: PerSystemTimeArg | None = None,
 ) -> NPTLangevinState:
     """Initialize the NPT Langevin state.
 
@@ -277,14 +277,13 @@ def npt_langevin_init(
             ``"triclinic"`` (lengths and angles). Defaults to that of an
             ``NPTLangevinState``, else to ``"isotropic"``, which liquids need, as
             nothing restores the shape of their cell. Non-periodic axes change too.
-        alpha: Particle friction. The velocity of an atom of mass m is damped over a time
-            m/alpha, in internal units. Defaults to 1/(5·dt).
-        cell_alpha: Cell friction. The strain rate is damped over a time
-            ``cell_masses``/cell_alpha, in internal units, which with the default of
-            1/(30·dt) is far longer than 30 steps.
-        b_tau: Barostat time constant, which sets the cell mass (N + 1)·kT·b_tau².
+        gamma: Friction coefficient of the particles, the rate that damps their
+            velocities as in :func:`nvt_langevin_step`. Defaults to 1/(100·dt).
+        cell_gamma: Friction coefficient of the cell, the rate that damps its strain
+            rate. Defaults to 1/tau_p.
+        tau_p: Barostat time constant, which sets the cell mass (N + 1)·kT·tau_p².
             Defaults to 300·dt. The volume oscillates with a period of
-            2π·b_tau·sqrt(kT/(3·B·v)) for a bulk modulus B and a volume v per atom. Below
+            2π·tau_p·sqrt(kT/(3·B·v)) for a bulk modulus B and a volume v per atom. Below
             about 20·dt the sampled volume fluctuations become too large.
 
     Returns:
@@ -293,7 +292,7 @@ def npt_langevin_init(
     _warn_if_constrained(state, "NPT Langevin")
     kT = _system_tensor("kT", kT, state)
     _check_targets(kT)
-    b_tau = _system_tensor("b_tau", 300 * dt if b_tau is None else b_tau, state)
+    tau_p = _system_tensor("tau_p", 300 * dt if tau_p is None else tau_p, state)
     n_cell_dof = {"isotropic": 1, "anisotropic": 3, "triclinic": 6}[
         cell_dof or "isotropic"
     ]
@@ -314,21 +313,21 @@ def npt_langevin_init(
         state,
         model,
         kT,
-        alpha=_system_tensor("alpha", 1 / (5 * dt) if alpha is None else alpha, state),
-        cell_alpha=_system_tensor(
-            "cell_alpha", 1 / (30 * dt) if cell_alpha is None else cell_alpha, state
+        gamma=_system_tensor("gamma", 1 / (100 * dt) if gamma is None else gamma, state),
+        cell_gamma=_system_tensor(
+            "cell_gamma", 1 / tau_p if cell_gamma is None else cell_gamma, state
         ),
-        b_tau=b_tau,
-        cell_masses=_cell_mass(state, kT, b_tau),
+        tau_p=tau_p,
+        cell_masses=_cell_mass(state, kT, tau_p),
         **cell_fields,
     )
 
 
 def _gjf_coefficients(
-    friction: torch.Tensor, mass: torch.Tensor, dt: torch.Tensor
+    gamma: torch.Tensor, dt: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """GJF a = (1 - x)/(1 + x) and b = 1/(1 + x), with x = friction·dt/(2·mass)."""
-    damping = friction * dt / (2 * mass)
+    """GJF a = (1 - x)/(1 + x) and b = 1/(1 + x), with x = gamma·dt/2."""
+    damping = gamma * dt / 2
     return (1 - damping) / (1 + damping), 1 / (1 + damping)
 
 
@@ -427,18 +426,19 @@ def _npt_langevin_step[State: NPTLangevinState](
         external_pressure = external_pressure.reshape(-1, 1, 1) * eye
     dt = _system_tensor("dt", dt, state)
     kT = _system_tensor("kT", kT, state)
-    state.cell_masses = _cell_mass(state, kT, state.b_tau)
+    state.cell_masses = _cell_mass(state, kT, state.tau_p)
 
     cell_dt, cell_mass = dt[:, None], state.cell_masses[:, None]
-    cell_a, cell_b = _gjf_coefficients(state.cell_alpha[:, None], cell_mass, cell_dt)
+    cell_gamma = state.cell_gamma[:, None]
+    cell_a, cell_b = _gjf_coefficients(cell_gamma, cell_dt)
     atom_dt, masses = dt[state.system_idx, None], state.masses[:, None]
-    alpha, atom_kT = state.alpha[state.system_idx, None], kT[state.system_idx, None]
-    atom_a, atom_b = _gjf_coefficients(alpha, masses, atom_dt)
+    gamma, atom_kT = state.gamma[state.system_idx, None], kT[state.system_idx, None]
+    atom_a, atom_b = _gjf_coefficients(gamma, atom_dt)
 
-    # noise ~ N(0, 2·friction·kT·dt), shared by the position and velocity updates
-    cell_noise = torch.sqrt(2 * state.cell_alpha * kT * dt)[:, None]
+    # noise ~ N(0, 2·gamma·mass·kT·dt), shared by the position and velocity updates
+    cell_noise = torch.sqrt(2 * cell_gamma * cell_mass * kT[:, None] * cell_dt)
     cell_noise = cell_noise * state.randn(state.cell_positions.shape)
-    atom_noise = torch.sqrt(2 * alpha * atom_kT * atom_dt)
+    atom_noise = torch.sqrt(2 * gamma * masses * atom_kT * atom_dt)
     atom_noise = atom_noise * state.randn(state.momenta.shape)
 
     forces, cell_force = state.forces, _strain_force(state, external_pressure, kT)
@@ -534,8 +534,8 @@ def npt_nose_hoover_init(
     dt: TimeArg,
     cell_dof: Literal["isotropic", "anisotropic", "triclinic"] | None = None,
     chain_length: int = 3,
-    t_tau: PerSystemTimeArg | None = None,
-    b_tau: PerSystemTimeArg | None = None,
+    tau: PerSystemTimeArg | None = None,
+    tau_p: PerSystemTimeArg | None = None,
     momenta: PerAtomArg | None = None,
 ) -> NPTNoseHooverState:
     """Initialize the NPT Nose-Hoover state.
@@ -563,11 +563,11 @@ def npt_nose_hoover_init(
             ``NPTNoseHooverState``, else to ``"isotropic"``, which liquids need, as
             nothing restores the shape of their cell. Non-periodic axes change too.
         chain_length: Length of Nose-Hoover chains. Defaults to 3.
-        t_tau: Thermostat relaxation time. Controls how quickly temperature
+        tau: Thermostat relaxation time. Controls how quickly temperature
             equilibrates. Defaults to 10*dt
-        b_tau: Barostat relaxation time. Controls how quickly pressure equilibrates.
+        tau_p: Barostat relaxation time. Controls how quickly pressure equilibrates.
             Defaults to 100*dt. Solids need about 1000*dt: the volume oscillates with
-            a period of 2π·b_tau·sqrt(kT/(3·B·v)) for a bulk modulus B and a volume v
+            a period of 2π·tau_p·sqrt(kT/(3·B·v)) for a bulk modulus B and a volume v
             per atom, which should stay above 20*dt, and the run diverges below 3*dt
         momenta: Initial momenta, sampled from Maxwell-Boltzmann if None
 
@@ -578,11 +578,9 @@ def npt_nose_hoover_init(
     device, dtype = state.device, state.dtype
     dt_tensor = torch.as_tensor(dt, device=device, dtype=dtype)
     kT_tensor = _system_tensor("kT", kT, state)
-    t_tau_tensor = _system_tensor(
-        "t_tau", 10 * dt_tensor if t_tau is None else t_tau, state
-    )
-    b_tau_tensor = _system_tensor(
-        "b_tau", 100 * dt_tensor if b_tau is None else b_tau, state
+    tau_tensor = _system_tensor("tau", 10 * dt_tensor if tau is None else tau, state)
+    tau_p_tensor = _system_tensor(
+        "tau_p", 100 * dt_tensor if tau_p is None else tau_p, state
     )
     n_cell_dof = {"isotropic": 1, "anisotropic": 3, "triclinic": 6}[
         cell_dof or "isotropic"
@@ -593,13 +591,13 @@ def npt_nose_hoover_init(
     barostat = nose_hoover_chain_init(
         torch.ones_like(cell_momentum),
         kT_tensor[:, None],
-        b_tau_tensor[:, None],
+        tau_p_tensor[:, None],
         chain_length,
     )
     thermostat = nose_hoover_chain_init(
         thermostat_dof(state, external_forces=not model.conserves_momentum),
         kT_tensor,
-        t_tau_tensor,
+        tau_tensor,
         chain_length,
     )
     if isinstance(state, NPTNoseHooverState):
@@ -615,7 +613,7 @@ def npt_nose_hoover_init(
         kT_tensor,
         momenta=momenta,
         cell_momentum=cell_momentum,
-        cell_mass=_cell_mass(state, kT_tensor, b_tau_tensor),
+        cell_mass=_cell_mass(state, kT_tensor, tau_p_tensor),
         barostat=barostat,
         thermostat=thermostat,
     )
@@ -659,7 +657,7 @@ def npt_nose_hoover_step(
     :math:`\mathbf{P}_{\text{int}} = \frac{1}{V}\sum_i
     \frac{\mathbf{p}_i\otimes\mathbf{p}_i}{m_i} - \boldsymbol{\sigma}` the internal
     pressure tensor, :math:`N_f = 3N - 3` the degrees of freedom,
-    :math:`W = (N + 1)\,k_BT\,\tau_b^2` the cell mass and :math:`\mathcal{P}` the
+    :math:`W = (N + 1)\,k_BT\,\tau_p^2` the cell mass and :math:`\mathcal{P}` the
     projection onto the cell DOF. For an isotropic cell these are Eqs. 1-6 of Tuckerman
     et al. with :math:`W_\epsilon = d\,W`.
 
@@ -674,8 +672,8 @@ def npt_nose_hoover_step(
     trajectories, though not averages, depend on how the crystal is oriented in it.
 
     Args:
-        model: Model to compute forces and energies
         state: Current system state
+        model: Model to compute forces and energies
         dt: Integration timestep
         kT: Target temperature
         external_pressure: Target external pressure, scalar or [n_systems]
@@ -906,12 +904,12 @@ def _instantaneous_pressure(
     state: NPTCRescaleState, volume: torch.Tensor
 ) -> torch.Tensor:
     """Pressure tensor [n_systems, 3, 3] with the instantaneous kinetic energy."""
-    return ts.quantities.compute_instantaneous_pressure_tensor(
+    return ts.quantities.calc_instantaneous_pressure_tensor(
         momenta=state.momenta,
         masses=state.masses,
         system_idx=state.system_idx,
         stress=state.stress,
-        volumes=volume,
+        volume=volume,
     )
 
 
@@ -1019,12 +1017,12 @@ def _crescale_triclinic_barostat_step(
     return state
 
 
-def compute_average_pressure_tensor(
+def calc_average_pressure_tensor(
     *,
     degrees_of_freedom: torch.Tensor,
     kT: torch.Tensor,
     stress: torch.Tensor,
-    volumes: torch.Tensor,
+    volume: torch.Tensor,
 ) -> torch.Tensor:
     """Internal pressure tensor with the equipartition kinetic energy [n_systems, 3, 3].
 
@@ -1033,9 +1031,9 @@ def compute_average_pressure_tensor(
             the system, shape (n_systems,)
         kT (torch.Tensor): Thermal energy (k_B * T), shape (n_systems,)
         stress (torch.Tensor): Stress tensor of the system, shape (n_systems, 3, 3)
-        volumes (torch.Tensor): Volumes of the systems, shape (n_systems,)
+        volume (torch.Tensor): Volumes of the systems, shape (n_systems,)
     """
-    prefactor = degrees_of_freedom * kT / volumes
+    prefactor = degrees_of_freedom * kT / volume
     identity = torch.eye(3, device=stress.device, dtype=stress.dtype)
     return prefactor[:, None, None] * identity.expand(stress.shape[0], 3, 3) - stress
 
@@ -1047,11 +1045,11 @@ def _crescale_triclinic_average_barostat_step(
     external_pressure: torch.Tensor,
 ) -> NPTCRescaleState:
     volume = state.volume
-    P_int = compute_average_pressure_tensor(
+    P_int = calc_average_pressure_tensor(
         degrees_of_freedom=state.get_number_of_degrees_of_freedom().to(state.dtype) / 3,
         kT=kT,
         stress=state.stress,
-        volumes=volume,
+        volume=volume,
     )
     trace_P_int = torch.einsum("bii->b", P_int)
     rscaling = _crescale_triclinic_scaling(
@@ -1162,8 +1160,10 @@ def npt_crescale_triclinic_step(
 
     **Barostat sub-steps** (3-step volume + deformation update):
 
-    Step 1 -- Propagate :math:`\sqrt{V}` for :math:`\Delta t/2` (same SDE as
-    isotropic, Eq. 7 of [6]_):
+    Step 1 -- Propagate :math:`\lambda = \sqrt{V}` for :math:`\Delta t/2` (same SDE as
+    isotropic, Eq. 7 of [6]_), with the ``isothermal_compressibility`` :math:`\beta_T`,
+    the target pressure :math:`P_0`, the instantaneous pressure tensor
+    :math:`\mathbf{P}_{\text{int}}` and a normal random number :math:`R`:
 
     .. math::
 
@@ -1199,31 +1199,9 @@ def npt_crescale_triclinic_step(
         \mathbf{p}_i &\leftarrow \boldsymbol{\mu}^{-T}\,\mathbf{p}_i \\
         \mathbf{h} &\leftarrow \boldsymbol{\mu}\,\mathbf{h}
 
-    **Variable mapping (equation -> code):**
-
-    ============================================  ================================
-    Equation symbol                               Code variable
-    ============================================  ================================
-    :math:`V`             (volume)                ``volume``
-    :math:`\lambda`       (:math:`\sqrt{V}`)      ``sqrt_vol``
-    :math:`\beta_T`       (compressibility)       ``state.isothermal_compressibility``
-    :math:`\tau_p`        (barostat relax. time)  ``state.tau_p``
-    :math:`P_0`           (target pressure)       ``external_pressure``
-    :math:`\mathbf{P}_{\text{int}}` (press. tensor) ``P_int``
-    :math:`\tilde{\mathbf{A}}`  (deviator drive)  ``a_tilde``
-    :math:`\boldsymbol{\mu}_{\text{dev}}`         ``deformation_matrix``
-    :math:`\boldsymbol{\mu}`  (total scaling)     ``rscaling``
-    :math:`\boldsymbol{\mu}^{-T}` (mom. scaling)  ``vscaling``
-    :math:`\tilde{\mathbf{R}}`  (traceless noise)  ``random_matrix_tilde``
-    :math:`\sigma`        (noise prefactor)       ``prefactor_random_matrix``
-    :math:`k_BT`          (thermal energy)        ``kT``
-    :math:`\Delta t`      (timestep)              ``dt``
-    :math:`\tau`          (thermostat relax.)     ``tau`` (V-Rescale)
-    ============================================  ================================
-
     Args:
-        model: Model to compute forces and energies
         state: Current system state
+        model: Model to compute forces and energies
         dt: Integration timestep
         kT: Target temperature
         external_pressure: Target external pressure, scalar or [n_systems], or a stress
@@ -1327,27 +1305,9 @@ def npt_crescale_isotropic_step(
     where :math:`\mu = (V'/V)^{1/3}` is the isotropic scaling factor and
     :math:`\mathbf{h}` is the cell matrix.
 
-    **Variable mapping (equation -> code):**
-
-    ============================================  ================================
-    Equation symbol                               Code variable
-    ============================================  ================================
-    :math:`V`             (volume)                ``volume``
-    :math:`\lambda`       (:math:`\sqrt{V}`)      ``sqrt_vol``
-    :math:`\beta_T`       (compressibility)       ``state.isothermal_compressibility``
-    :math:`\tau_p`        (barostat relax. time)  ``state.tau_p``
-    :math:`P_0`           (target pressure)       ``external_pressure``
-    :math:`\mathbf{P}_{\text{int}}` (press. tensor) ``P_int``
-    :math:`\text{Tr}(\mathbf{P}_{\text{int}})`   ``trace_P_int``
-    :math:`\mu`           (scaling factor)        ``rscaling``
-    :math:`k_BT`          (thermal energy)        ``kT``
-    :math:`\Delta t`      (timestep)              ``dt``
-    :math:`\tau`          (thermostat relax.)     ``tau`` (V-Rescale)
-    ============================================  ================================
-
     Args:
-        model: Model to compute forces and energies
         state: Current system state
+        model: Model to compute forces and energies
         dt: Integration timestep
         kT: Target temperature
         external_pressure: Target external pressure, scalar or [n_systems]

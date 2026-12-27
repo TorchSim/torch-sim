@@ -11,11 +11,16 @@ A short argon example. Increase sampling times before making predictions::
     atoms = bulk("Ar", "fcc", a=5.26, cubic=True)
     crystal = ts.initialize_state(atoms, dtype=model.dtype)
     crystal.seed(42)
-    omega = free_energy.compute_einstein_frequencies_from_nvt(
-        crystal, model, 30, n_equilibration_steps=100, n_steps=200
+    omega = free_energy.calc_einstein_frequencies_from_nvt(
+        crystal, model, temperature=30, n_equilibration_steps=100, n_steps=200
     )
     result = free_energy.run_switching_from_einstein(
-        crystal, model, 30, frequencies=omega, n_steps=200, n_trajectories=4
+        crystal,
+        model,
+        temperature=30,
+        frequencies=omega,
+        n_steps=200,
+        n_trajectories=4,
     )
     per_atom = result.free_energy / crystal.n_atoms
 
@@ -47,7 +52,7 @@ from torch_sim.steered_md import (
 )
 
 
-def compute_free_energy_jarzynski(work: torch.Tensor, temperature: float) -> torch.Tensor:
+def calc_free_energy_jarzynski(work: torch.Tensor, temperature: float) -> torch.Tensor:
     """Estimate ΔF in eV from total work, averaging over trajectories on axis 0."""
     thermal = thermal_energy(temperature)
     if (
@@ -75,11 +80,11 @@ def _crystal(system: SimState, model: ModelInterface) -> SimState:
     return _sampling_state(system, model)
 
 
-def compute_einstein_frequencies_from_nvt(
+def calc_einstein_frequencies_from_nvt(
     system: SimState,
     model: ModelInterface,
-    temperature: float,
     *,
+    temperature: float,
     n_steps: int = 1000,
     n_equilibration_steps: int = 500,
     timestep: float = 0.001,
@@ -140,7 +145,7 @@ class SwitchingResult:
     @property
     def free_energy(self) -> torch.Tensor:
         """Forward Jarzynski estimate."""
-        return self.reference_free_energy + compute_free_energy_jarzynski(
+        return self.reference_free_energy + calc_free_energy_jarzynski(
             self.forward_work, self.temperature
         )
 
@@ -149,7 +154,7 @@ class SwitchingResult:
         """Reverse Jarzynski estimate, assuming equilibration at the target."""
         if self.reverse_work is None:
             return None
-        return self.reference_free_energy - compute_free_energy_jarzynski(
+        return self.reference_free_energy - calc_free_energy_jarzynski(
             self.reverse_work, self.temperature
         )
 
@@ -165,8 +170,8 @@ class SwitchingResult:
 def run_switching_from_einstein(
     system: SimState,
     model: ModelInterface,
-    temperature: float,
     *,
+    temperature: float,
     frequencies: float | torch.Tensor,
     n_trajectories: int = 10,
     n_steps: int = 1000,
@@ -224,8 +229,8 @@ class ThermodynamicIntegrationResult:
 def run_thermodynamic_integration_from_einstein(
     system: SimState,
     model: ModelInterface,
-    temperature: float,
     *,
+    temperature: float,
     frequencies: float | torch.Tensor,
     lambdas: torch.Tensor,
     n_steps: int = 1000,

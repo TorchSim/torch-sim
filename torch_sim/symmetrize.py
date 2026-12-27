@@ -25,7 +25,7 @@ def _moyo_dataset(
     cell: torch.Tensor,
     positions: torch.Tensor,
     atomic_numbers: torch.Tensor,
-    symprec: float = 1e-4,
+    symprec: float = 0.01,
     angle_tolerance: float | None = None,
 ) -> MoyoDataset:
     """Get MoyoDataset from row-vector cell, Cartesian positions and atomic numbers."""
@@ -57,7 +57,7 @@ def _symmetry_ops(
 
 def get_symmetry_datasets(
     state: SimState,
-    symprec: float = 1e-4,
+    symprec: float = 0.01,
     angle_tolerance: float | None = None,
 ) -> list[MoyoDataset]:
     """Get MoyoDataset for each system in a SimState."""
@@ -113,7 +113,7 @@ def prep_symmetry(
     cell: torch.Tensor,
     positions: torch.Tensor,
     atomic_numbers: torch.Tensor,
-    symprec: float = 1e-4,
+    symprec: float = 0.01,
     angle_tolerance: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Get symmetry rotations and atom mappings for a structure.

@@ -9,7 +9,13 @@ import pytest
 import torch
 
 import torch_sim as ts
-from tests.conftest import DTYPE, ar_state, assert_same_files, assert_same_states
+from tests.conftest import (
+    DTYPE,
+    ar_state,
+    assert_same_files,
+    assert_same_states,
+    open_trajectories,
+)
 from torch_sim.constraints import FixAtoms
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.neighbors import torch_nl_linked_cell
@@ -40,7 +46,7 @@ def test_convergence_interval_survives_short_swaps() -> None:
             optimizer=ts.Optimizer.fire,
             max_steps=6,
             steps_between_swaps=5,
-            convergence_fn=lambda batch, _energy: batch.index != 1,
+            convergence_fn=lambda batch: batch.index != 1,
             batching=ts.Batching(max_atoms=8),
             trajectory=log,
         )
@@ -57,7 +63,7 @@ def test_resumed_optimization_keeps_its_convergence_checks(tmp_path: Path) -> No
     files = [tmp_path / "relax.h5"]
     checked: list[bool] = []
 
-    def converged(batch: SimState, _last: torch.Tensor, *, done: bool) -> torch.Tensor:
+    def converged(batch: SimState, *, done: bool) -> torch.Tensor:
         checked.append(done)
         return torch.full((batch.n_systems,), done)
 
@@ -96,7 +102,7 @@ class Reusing(LennardJonesModel):
     """LJ that returns the same buffer from every call."""
 
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(compute_stress=False)
         self.buffer = torch.empty(1, dtype=self.dtype)
 
     def forward(self, state: SimState, **_kwargs: Any) -> dict[str, torch.Tensor]:
@@ -126,13 +132,16 @@ def test_reused_output_buffers(runner: str) -> None:
         assert torch.equal(output, state.positions[::4, 0])
 
 
+@pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("runner", ["static", "integrate", "optimize"])
-def test_failed_batch_leaves_queued_files_empty(tmp_path: Path, runner: str) -> None:
+def test_failed_batch_leaves_queued_files_empty(
+    tmp_path: Path, runner: str, *, shared: bool
+) -> None:
     """Mode "w" empties every file up front, so a resume cannot reuse an older run's,
     and finished systems are complete on file before the next batch starts."""
     state = ar_state([(1, 1, 1)] * 3)
     state.system_extras["index"] = torch.arange(3)
-    files = [tmp_path / f"queued-{idx}.h5" for idx in range(3)]
+    files = [tmp_path / f"queued-{idx}.h5" for idx in range(1 if shared else 3)]
     for file in files:
         file.write_bytes(b"previous run")
 
@@ -146,8 +155,8 @@ def test_failed_batch_leaves_queued_files_empty(tmp_path: Path, runner: str) -> 
     with pytest.raises(RuntimeError, match="failed batch"):
         run_one_by_one(runner, state, FailsAfterFirst(), n_steps=2, trajectory=plan)
     steps = []
-    for file in files:
-        with TorchSimTrajectory(file) as traj:
+    for trajectory in open_trajectories(files[0] if shared else files):
+        with trajectory as traj:
             steps.append(
                 traj.get_steps("positions").tolist() if traj.array_registry else []
             )
@@ -277,27 +286,38 @@ def test_out_of_memory_model_calls_run_again_in_chunks(
 
 def test_optimize_frees_the_batch_before_a_swap(monkeypatch: pytest.MonkeyPatch) -> None:
     """The systems that stay in a batch don't also survive as a copy once others join
-    them, which would double the memory of their optimizer history."""
+    them, which would double the memory of their optimizer history, nor do those that
+    left."""
     parts: list[weakref.ref] = []
-    select = ts.autobatching._select_systems
+    retire = ts.autobatching._RunningBatch.retire
 
-    def tracked_select(state: SimState, mask: torch.Tensor) -> SimState:
-        parts.append(weakref.ref(part := select(state, mask)))
-        return part
+    def tracked_retire(*args: Any) -> tuple[SimState | None, SimState | None]:
+        remaining, retired = retire(*args)
+        if remaining is not None and retired is not None:
+            parts.extend(map(weakref.ref, (remaining, retired)))
+        return remaining, retired
 
     def step(state: ts.FireState, model: Any) -> ts.FireState:
         assert all(part() is None or part() is state for part in parts)
         return ts.fire_step(state, model)
 
-    monkeypatch.setattr(ts.autobatching, "_select_systems", tracked_select)
+    monkeypatch.setattr(ts.autobatching._RunningBatch, "retire", tracked_retire)
+    state, model = ar_state([(1, 1, 1), (2, 1, 1)] * 4), LennardJonesModel(**ARGON)
+    for warm_up in (state[[0]], state):  # torch keeps the frames of calls it traces
+        ts.fire_init(warm_up, model)
+    # systems further from their minimum take longer
+    noise = torch.rand_like(state.positions, generator=torch.Generator().manual_seed(0))
+    state.positions += 0.05 * (state.system_idx[:, None] + 1) * noise
     ts.optimize(
-        ar_state([(1, 1, 1), (2, 1, 1)] * 4),
-        LennardJonesModel(**ARGON),
+        state,
+        model,
         optimizer=(ts.fire_init, step),
         batching=ts.Batching(max_atoms=24),
         convergence_fn=ts.generate_force_convergence_fn(5e-3),
+        steps_between_swaps=1,
+        keep_optimizer_state=False,
     )
-    assert len(parts) >= 4
+    assert len(parts) >= 8
 
 
 @pytest.mark.skipif(

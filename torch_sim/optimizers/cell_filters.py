@@ -15,6 +15,7 @@ from typing import Annotated, Any, ClassVar, Self
 import torch
 
 import torch_sim.math as tsm
+from torch_sim.integrators.md import PerSystemPressureArg
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers.state import (
     BFGSState,
@@ -166,7 +167,7 @@ def cell_filter_settings(
     cell_filter: CellFilterArg,
     cell_factor: PerSystemArg | None = None,
     cell_strain: CellStrainArg = CellStrain.full,
-    scalar_pressure: PerSystemArg = 0.0,
+    external_pressure: PerSystemPressureArg = 0.0,
     frechet_method: str = "SPS",
 ) -> dict[str, Any]:
     """The cell filter settings a cell optimizer state stores.
@@ -181,7 +182,8 @@ def cell_filter_settings(
         cell_factor: Scale of the cell DOFs relative to the atomic ones, defaults to
             the number of atoms of each system
         cell_strain: A :class:`CellStrain` or its name, for all systems or per system
-        scalar_pressure: Target pressure in eV/Å³
+        external_pressure: Target pressure in eV/Å³, or in bar as a setting of
+            :func:`~torch_sim.runners.optimize`
         frechet_method: Algorithm for the Frechet derivative of the matrix exponential
             that Frechet systems use, ``"SPS"`` or ``"BE"``. A state without Frechet
             systems stores it too, e.g. a batch of an autobatched mixed run.
@@ -204,7 +206,7 @@ def cell_filter_settings(
 
     if cell_factor is None:
         cell_factor = state.n_atoms_per_system
-    pressure = per_system("scalar_pressure", scalar_pressure, dtype)
+    pressure = per_system("external_pressure", external_pressure, dtype)
     eye = torch.eye(3, device=device, dtype=dtype)
     return {
         "cell_filter": cell_filters,
@@ -251,7 +253,7 @@ def check_filter_kwargs(cell_filter: object, filter_kwargs: dict[str, object]) -
     if filter_kwargs and cell_filter is None:
         raise TypeError(
             f"Unexpected init keyword arguments {sorted(filter_kwargs)}: extra init "
-            "kwargs are cell filter options (e.g. scalar_pressure) and need a "
+            "kwargs are cell filter options (e.g. external_pressure) and need a "
             "cell_filter."
         )
 
@@ -336,7 +338,7 @@ def _log_cell_forces(
 _CELL_FORCES = {CellFilter.unit: _unit_cell_forces, CellFilter.frechet: _log_cell_forces}
 
 
-def compute_cell_forces(
+def _set_cell_forces(
     model_output: dict[str, torch.Tensor], state: "AnyCellState"
 ) -> None:
     """Set the cell forces of every system from the stress, as its cell filter does."""
@@ -454,7 +456,7 @@ def _update_from_model(state: OptimState, model: ModelInterface) -> None:
         state.stress = model_output["stress"]
     state.store_model_extras(model_output)
     if isinstance(state, CellOptimState):
-        compute_cell_forces(model_output, state)
+        _set_cell_forces(model_output, state)
 
 
 @dataclass(kw_only=True)
@@ -464,7 +466,7 @@ class CellOptimState(OptimState, DeformGradMixin):
     The cell coordinates, forces and history depend on the filter, cell factor,
     strain mode and pressure. To change one, reinitialize with the others from
     :meth:`cell_filter_kwargs`, e.g. ``fire_init(SimState.from_state(state), model,
-    **state.cell_filter_kwargs() | {"scalar_pressure": 0.01})``. In-place edits of
+    **state.cell_filter_kwargs() | {"external_pressure": 0.01})``. In-place edits of
     these tensors are unsupported.
 
     Attributes:
@@ -500,21 +502,24 @@ class CellOptimState(OptimState, DeformGradMixin):
     def _sized_value(self, name: str, value: object, scope: str) -> object:
         """Reject changes that would invalidate the stored cell coordinates or forces."""
         if name in {"cell_filter", "cell_factor", "cell_strain", "pressure"}:
-            setting = "scalar_pressure" if name == "pressure" else name
+            setting = "external_pressure" if name == "pressure" else name
             raise ValueError(
                 f"Changing {name} invalidates the cell optimizer state. Pass "
                 "SimState.from_state(state), state.cell_filter_kwargs() and the new "
-                f"{setting} to the init instead."
+                f"{setting} to the init instead, e.g. fire_init."
             )
         return super()._sized_value(name, value, scope)
 
     def cell_filter_kwargs(self) -> dict[str, Any]:
-        """The cell filter settings as init kwargs, one value per system."""
+        """One value per system of each cell filter setting, for an init function.
+
+        The pressure is in eV/Å³, while :func:`~torch_sim.runners.optimize` takes bar.
+        """
         return {
             "cell_filter": [CellFilter(code) for code in self.cell_filter.tolist()],
             "cell_factor": self.cell_factor.view(-1).clone(),
             "cell_strain": [CellStrain(code) for code in self.cell_strain.tolist()],
-            "scalar_pressure": self.pressure[:, 0, 0].clone(),
+            "external_pressure": self.pressure[:, 0, 0].clone(),
             "frechet_method": self.frechet_method,
         }
 

@@ -14,11 +14,11 @@ era. By rewriting the core primitives of atomistic simulation in Pytorch, it all
 orders of magnitude acceleration of popular machine learning potentials.
 
 * Automatic batching and GPU memory management allowing significant simulation speedup
-* Support for MACE, Fairchem, SevenNet, MatterSim, and Nequix MLIP models
-* Support for classical lennard jones, morse, and soft-sphere potentials
-* Molecular dynamics integration schemes like NVE, NVT Langevin, and NPT Langevin
-* Relaxation of atomic positions and cell with gradient descent and FIRE
-* Swap monte carlo and hybrid swap monte carlo algorithm
+* Support for MACE, Fairchem, and SevenNet MLIP models
+* Support for classical Lennard-Jones, Morse, and soft-sphere potentials
+* Molecular dynamics in the NVE, NVT, and NPT ensembles with Langevin, Nosé-Hoover, and rescaling thermostats and barostats
+* Relaxation of atomic positions and cell with FIRE, L-BFGS, BFGS, and gradient descent
+* Swap Monte Carlo and hybrid swap Monte Carlo
 * An extensible binary trajectory writing format with support for arbitrary properties
 * A simple and intuitive high-level API for new users
 * Integration with ASE, Pymatgen, and Phonopy
@@ -52,7 +52,6 @@ from ase.build import bulk
 
 cu_atoms = bulk("Cu", "fcc", a=3.58, cubic=True).repeat((2, 2, 2))
 many_cu_atoms = [cu_atoms] * 50
-trajectory_files = [f"Cu_traj_{idx}.h5" for idx in range(len(many_cu_atoms))]
 
 # run them all simultaneously with batching
 final_state = ts.integrate(
@@ -63,20 +62,18 @@ final_state = ts.integrate(
     temperature=1000,
     integrator=ts.Integrator.nvt_langevin,
     trajectory=to_file(
-        trajectory_files,
+        "Cu_trajectories.h5",
         frames(every=10),
         every(10, qty.potential_energy, qty.kinetic_energy, qty.temperature),
     ),
 )
 final_atoms_list = final_state.to_atoms()
 
-# extract the final energy from the trajectory file
-final_energies = []
-for filename in trajectory_files:
-    with ts.TorchSimTrajectory(filename) as traj:
-        final_energies.append(traj.get_array(qty.potential_energy.name)[-1])
+# extract the final energies from the trajectory file
+with ts.BatchTrajectory("Cu_trajectories.h5") as trajectories:
+    energies = trajectories.get_series(qty.potential_energy.name)
 
-print(final_energies)
+print([values[-1].item() for _steps, values in energies])
 ```
 
 ### Running batched relaxation

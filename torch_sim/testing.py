@@ -1,11 +1,6 @@
-"""Testing utilities for torch-sim models.
+"""Compare models with ASE calculators on generated states, here and in other repos.
 
-This module provides reusable testing functions and SimState generators that can be
-used to validate model implementations. These are designed to work both within
-torch-sim's test suite and in external repositories that implement ModelInterface
-models.
-
-Example usage in another repo::
+Example::
 
     import pytest
     import torch
@@ -485,11 +480,9 @@ def assert_model_calculator_consistency(
     stress_rtol: float = ModelTolerance.STANDARD,
     stress_atol: float = ModelTolerance.STANDARD,
 ) -> None:
-    """Assert consistency between model and calculator implementations.
+    """Assert that a model gives the results of an ASE calculator.
 
-    This function validates that a ModelInterface implementation produces
-    the same results as an ASE Calculator implementation for a given
-    simulation state. It compares energies, forces, and optionally stresses.
+    Compares energies and forces, and stresses if the model computes them.
 
     Args:
         model: ModelInterface instance to test

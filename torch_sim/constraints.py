@@ -1,11 +1,6 @@
-"""Constraints for molecular dynamics simulations.
+"""Batched constraints like ASE's, which project positions, momenta, forces and stress.
 
-This module implements constraints inspired by ASE's constraint system,
-adapted for the torch-sim framework with support for batched operations
-and PyTorch tensors.
-
-The constraints affect degrees of freedom counting and modify forces, momenta,
-and positions during MD simulations.
+They also lower the number of degrees of freedom that temperatures count.
 """
 
 from __future__ import annotations
@@ -51,8 +46,7 @@ class Constraint(ABC):
     def adjust_positions(self, state: SimState, new_positions: torch.Tensor) -> None:
         """Adjust positions to satisfy the constraint.
 
-        This method should modify new_positions in-place to ensure the
-        constraint is satisfied.
+        Modifies new_positions in place.
 
         Args:
             state: Current simulation state
@@ -62,8 +56,7 @@ class Constraint(ABC):
     def adjust_momenta(self, state: SimState, momenta: torch.Tensor) -> None:
         """Adjust momenta to satisfy the constraint.
 
-        This method should modify momenta in-place to ensure the constraint
-        is satisfied. By default, it calls adjust_forces with the momenta.
+        Modifies momenta in place. By default, it calls adjust_forces with the momenta.
 
         Args:
             state: Current simulation state
@@ -76,8 +69,7 @@ class Constraint(ABC):
     def adjust_forces(self, state: SimState, forces: torch.Tensor) -> None:
         """Adjust forces to satisfy the constraint.
 
-        This method should modify forces in-place to ensure the constraint
-        is satisfied.
+        Modifies forces in place.
 
         Args:
             state: Current simulation state
@@ -249,11 +241,7 @@ def _mask_constraint_indices(idx: torch.Tensor, mask: torch.Tensor) -> torch.Ten
 
 
 class AtomConstraint(Constraint):
-    """Base class for constraints that act on specific atom indices.
-
-    This class provides common functionality for constraints that operate
-    on a subset of atoms, identified by their indices.
-    """
+    """Base class for constraints that act on a subset of atoms."""
 
     def __init__(
         self,
@@ -326,11 +314,7 @@ class AtomConstraint(Constraint):
 
 
 class SystemConstraint(Constraint):
-    """Base class for constraints that act on specific system indices.
-
-    This class provides common functionality for constraints that operate
-    on a subset of systems, identified by their indices.
-    """
+    """Base class for constraints that act on a subset of systems."""
 
     def __init__(
         self,
@@ -405,8 +389,8 @@ class SystemConstraint(Constraint):
 
 def merge_constraints(
     constraint_lists: Sequence[Sequence[Constraint]],
-    num_atoms_per_state: torch.Tensor,
-    num_systems_per_state: torch.Tensor | None = None,
+    n_atoms_per_state: torch.Tensor,
+    n_systems_per_state: torch.Tensor | None = None,
 ) -> list[Constraint]:
     """Merge constraints from multiple states into a single list.
 
@@ -415,20 +399,20 @@ def merge_constraints(
 
     Args:
         constraint_lists: List of lists of constraints, one list per state
-        num_atoms_per_state: Number of atoms per state
-        num_systems_per_state: Number of systems per state. Falls back to 1
+        n_atoms_per_state: Number of atoms per state
+        n_systems_per_state: Number of systems per state. Falls back to 1
             per state if not provided.
 
     Returns:
         List of merged constraints
     """
-    device, dtype = num_atoms_per_state.device, num_atoms_per_state.dtype
-    atom_offsets = _cumsum_with_zero(num_atoms_per_state[:-1])
-    if num_systems_per_state is None:
-        num_systems_per_state = torch.ones(
+    device, dtype = n_atoms_per_state.device, n_atoms_per_state.dtype
+    atom_offsets = _cumsum_with_zero(n_atoms_per_state[:-1])
+    if n_systems_per_state is None:
+        n_systems_per_state = torch.ones(
             len(constraint_lists), device=device, dtype=dtype
         )
-    system_offsets = _cumsum_with_zero(num_systems_per_state[:-1])
+    system_offsets = _cumsum_with_zero(n_systems_per_state[:-1])
 
     # Reindex each constraint to global coordinates, then group by type
     grouped: dict[type[Constraint], list[Constraint]] = defaultdict(list)

@@ -103,6 +103,7 @@ def calc_temperature(
     velocities: torch.Tensor | None = None,
     system_idx: torch.Tensor | None = None,
     dof_per_system: torch.Tensor | None = None,
+    n_systems: int | None = None,
     units: MetalUnits = MetalUnits.temperature,
 ) -> torch.Tensor:
     """Calculate temperature from momenta/velocities and masses.
@@ -115,6 +116,7 @@ def calc_temperature(
         each particle
         dof_per_system (torch.Tensor | None): Optional tensor indicating
         degrees of freedom per system
+        n_systems (int | None): Number of systems, see :func:`calc_kinetic_energy`
         units (object): Units to return the temperature in
 
     Returns:
@@ -126,6 +128,7 @@ def calc_temperature(
         velocities=velocities,
         system_idx=system_idx,
         dof_per_system=dof_per_system,
+        n_systems=n_systems,
     )
     return kT / units
 
@@ -163,7 +166,7 @@ def calc_kinetic_energy(
     return 0.5 * _sum_per_system(squared_term.sum(dim=-1), system_idx, n_systems)
 
 
-def get_pressure(
+def calc_pressure(
     stress: torch.Tensor,
     kinetic_energy: float | torch.Tensor,
     volume: torch.Tensor,
@@ -191,13 +194,13 @@ def get_pressure(
     return 1 / dim * (kinetic_term - torch.einsum("...ii", stress))
 
 
-def compute_instantaneous_pressure_tensor(
+def calc_instantaneous_pressure_tensor(
     *,
     momenta: torch.Tensor,
     masses: torch.Tensor,
     system_idx: torch.Tensor,
     stress: torch.Tensor,
-    volumes: torch.Tensor,
+    volume: torch.Tensor,
 ) -> torch.Tensor:
     """Instantaneous internal pressure tensor (2·K_ij - W_ij)/V of NPT dynamics.
 
@@ -206,7 +209,7 @@ def compute_instantaneous_pressure_tensor(
         masses (torch.Tensor): Particle masses, shape (n_particles,)
         system_idx (torch.Tensor): Tensor indicating system membership of each particle
         stress (torch.Tensor): Stress tensor of the system, shape (n_systems, 3, 3)
-        volumes (torch.Tensor): Volumes of the systems, shape (n_systems,).
+        volume (torch.Tensor): Volumes of the systems, shape (n_systems,).
             Zero-volume systems get no kinetic contribution.
 
     Returns:
@@ -214,17 +217,17 @@ def compute_instantaneous_pressure_tensor(
     """
     per_atom = torch.einsum("bi,bj,b->bij", momenta, momenta, 1 / masses)
     twice_kinetic_energy = _sum_per_system(per_atom, system_idx, stress.shape[0])
-    return twice_kinetic_energy * inverse_volume(volumes).view(-1, 1, 1) - stress
+    return twice_kinetic_energy * inverse_volume(volume).view(-1, 1, 1) - stress
 
 
 def calc_heat_flux(
-    momenta: torch.Tensor | None,
+    *,
     masses: torch.Tensor,
-    velocities: torch.Tensor | None,
     energies: torch.Tensor,
     stresses: torch.Tensor,
-    batch: torch.Tensor | None = None,
-    *,  # Force keyword arguments for booleans
+    momenta: torch.Tensor | None = None,
+    velocities: torch.Tensor | None = None,
+    system_idx: torch.Tensor | None = None,
     is_centroid_stress: bool = False,
     is_virial_only: bool = False,
 ) -> torch.Tensor:
@@ -262,7 +265,7 @@ def calc_heat_flux(
               \mathbf{r}_{ix}f_{iz}, \mathbf{r}_{iy}f_{iz},
               \mathbf{r}_{iy}f_{ix}, \mathbf{r}_{iz}f_{ix},
               \mathbf{r}_{iz}f_{iy}]`
-        batch: Optional tensor indicating system membership
+        system_idx: Optional tensor indicating system membership of each particle
         is_centroid_stress: Whether stress uses centroid formulation
         is_virial_only: If True, returns only virial part :math:`\mathbf{J}^v`
 
@@ -286,9 +289,9 @@ def calc_heat_flux(
     virial_flux = -torch.sum(stresses[:, stress_idx] * velocities.unsqueeze(-2), dim=-1)
 
     def total(flux: torch.Tensor) -> torch.Tensor:
-        if batch is None:
+        if system_idx is None:
             return torch.sum(flux, dim=0)
-        return _sum_per_system(flux, batch, int(batch.max()) + 1)
+        return _sum_per_system(flux, system_idx, int(system_idx.max()) + 1)
 
     virial_sum = total(virial_flux)
     if is_virial_only:

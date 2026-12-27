@@ -27,9 +27,9 @@ class UniformPolarizationModel(ModelInterface):
 
     def __init__(
         self,
+        *,
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
-        *,
         compute_forces: bool = True,
         compute_stress: bool = True,
         retain_graph: bool = False,

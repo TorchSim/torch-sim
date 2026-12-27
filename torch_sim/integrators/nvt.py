@@ -125,35 +125,15 @@ def nvt_langevin_step[T: MDState](
     with :math:`c_1 = e^{-\gamma\Delta t}` and
     :math:`c_2 = \sqrt{k_BT\,(1-c_1^2)}`.
 
-    **Variable mapping (equation -> code):**
-
-    ============================================  ============================
-    Equation symbol                               Code variable
-    ============================================  ============================
-    :math:`\mathbf{q}`  (positions)               ``state.positions``
-    :math:`\mathbf{p}`  (momenta)                 ``state.momenta``
-    :math:`M`           (mass matrix)             ``state.masses``
-    :math:`\mathbf{F}`  (forces)                  ``state.forces``
-    :math:`\gamma`      (friction coefficient)    ``gamma``
-    :math:`k_BT`        (thermal energy)          ``kT``
-    :math:`\Delta t`    (timestep)                ``dt``
-    :math:`c_1`                                   ``c1`` in ``_ou_step``
-    :math:`c_2`                                   ``c2`` in ``_ou_step``
-    ============================================  ============================
-
     Args:
         state: Current system state containing positions, momenta, forces
-        model: Neural network model that computes energies and forces.
-            Must return a dict with 'energy' and 'forces' keys.
-        dt: Integration timestep, either scalar or shape [n_systems]
-        kT: Target temperature in energy units, either scalar or
-            with shape [n_systems]
-        gamma: Friction coefficient for Langevin thermostat,
-            either scalar or with shape [n_systems]. Defaults to 1/(100*dt).
+        model: Model that computes energies and forces
+        dt: Integration timestep, scalar or [n_systems]
+        kT: Target temperature in energy units, scalar or [n_systems]
+        gamma: Friction coefficient, scalar or [n_systems]. Defaults to 1/(100·dt).
 
     Returns:
-        MDState: Updated state after one complete Langevin step with new positions,
-            momenta, forces, and energy
+        MDState: Updated state
 
     References:
         .. [2] Leimkuhler B, Matthews C. "Efficient molecular dynamics using geodesic
@@ -215,7 +195,7 @@ def nvt_nose_hoover_init(
 
     Args:
         state: Initial system state as SimState
-        model: Neural network model that computes energies and forces
+        model: Model that computes energies and forces
         kT: Target temperature in energy units
         dt: Integration timestep
         tau: Thermostat relaxation time (defaults to 10*dt)
@@ -253,7 +233,7 @@ def nvt_nose_hoover_step(
     *,
     dt: TimeArg,
     kT: EnergyArg,
-    chain_steps: int = 3,
+    chain_steps: int = 2,
     sy_steps: int = 3,
 ) -> NVTNoseHooverState:
     r"""Perform one complete Nose-Hoover chain (NHC) integration step.
@@ -278,7 +258,7 @@ def nvt_nose_hoover_step(
 
     where :math:`K = \sum_i p_i^2/(2m_i)` is the kinetic energy,
     :math:`N_f = 3N - 3` the degrees of freedom, and :math:`Q_j = k_BT\tau^2`
-    (with :math:`Q_1 = N_f k_BT\tau^2`) are the chain masses.
+    (with :math:`Q_1 = N_f k_BT\tau^2`) are the masses of a chain of length :math:`M`.
 
     **Symmetric propagator** (Trotter factorization):
 
@@ -290,35 +270,14 @@ def nvt_nose_hoover_step(
 
     where :math:`i\mathcal{L}_{\text{VV}}` is the velocity Verlet propagator
     and :math:`i\mathcal{L}_{\text{NHC}}` integrates the chain with
-    :math:`n_c \times n_{\text{sy}}` sub-steps (Suzuki-Yoshida decomposition).
-
-    **Variable mapping (equation -> code):**
-
-    ============================================  ============================
-    Equation symbol                               Code variable
-    ============================================  ============================
-    :math:`\mathbf{r}_i`  (positions)             ``state.positions``
-    :math:`\mathbf{p}_i`  (momenta)               ``state.momenta``
-    :math:`m_i`           (masses)                ``state.masses``
-    :math:`\mathbf{F}_i`  (forces)                ``state.forces``
-    :math:`\xi_j`         (chain positions)       ``state.chain.positions``
-    :math:`p_{\xi_j}`     (chain momenta)         ``state.chain.momenta``
-    :math:`Q_j`           (chain masses)           ``state.chain.masses``
-    :math:`N_f`           (degrees of freedom)    ``state.chain.degrees_of_freedom``
-    :math:`\tau`          (relaxation time)        ``state.chain.tau``
-    :math:`k_BT`          (thermal energy)        ``kT``
-    :math:`\Delta t`      (timestep)              ``dt``
-    :math:`M`             (chain length)          ``chain_length``
-    :math:`n_c`           (chain substeps)        ``chain_steps``
-    :math:`n_{\text{sy}}` (SY steps)              ``sy_steps``
-    ============================================  ============================
+    ``chain_steps`` × ``sy_steps`` sub-steps (Suzuki-Yoshida decomposition).
 
     Args:
         state: Current system state containing positions, momenta, forces, and chain
-        model: Neural network model that computes energies and forces
+        model: Model that computes energies and forces
         dt: Integration timestep, scalar or [n_systems]
         kT: Target temperature in energy units, scalar or [n_systems]
-        chain_steps: Number of chain integration substeps per half step (default: 3)
+        chain_steps: Number of chain integration substeps per half step (default: 2)
         sy_steps: Number of Suzuki-Yoshida steps, 1, 3, 5 or 7 (default: 3)
 
     Returns:
@@ -431,8 +390,8 @@ def nvt_vrescale_init(
 
 @dcite("10.1063/1.2408420")
 def nvt_vrescale_step(
-    model: ModelInterface,
     state: NVTVRescaleState,
+    model: ModelInterface,
     *,
     dt: TimeArg,
     kT: EnergyArg,
@@ -450,7 +409,8 @@ def nvt_vrescale_step(
         dK = \frac{\bar{K} - K}{\tau}\,dt
             + 2\sqrt{\frac{K\bar{K}}{N_f\tau}}\,dW
 
-    where :math:`\bar{K} = N_f k_BT/2` is the target kinetic energy.
+    where :math:`\bar{K} = N_f k_BT/2` is the target kinetic energy and :math:`N_f` the
+    number of degrees of freedom.
 
     **Discrete rescaling factor** :math:`\alpha^2 = K'/K` (Eq. 22 of [1]_):
 
@@ -467,38 +427,15 @@ def nvt_vrescale_step(
     :math:`\sum_{i=2}^{N_f} R_i^2 \sim \text{Gamma}\bigl((N_f-1)/2,\,2\bigr)`.
     Momenta are then rescaled as :math:`\mathbf{p} \leftarrow \alpha\,\mathbf{p}`.
 
-    **Variable mapping (equation -> code):**
-
-    ============================================  ============================
-    Equation symbol                               Code variable
-    ============================================  ============================
-    :math:`K`             (kinetic energy)        ``KE_old``
-    :math:`\bar{K}`       (target KE)            ``KE_new``
-    :math:`N_f`           (degrees of freedom)   ``dof``
-    :math:`\tau`          (relaxation time)       ``tau``
-    :math:`k_BT`          (thermal energy)       ``kT``
-    :math:`\Delta t`      (timestep)             ``dt``
-    :math:`e^{-\Delta t/\tau}`                   ``c1``
-    :math:`(1-c_1)\bar{K}/(N_f K)`              ``c2``
-    :math:`R_1`                                  ``r1``
-    :math:`\sum_{i=2}^{N_f} R_i^2`              ``r2``
-    :math:`\alpha^2`      (scale factor)         ``scale``
-    :math:`\alpha`        (velocity rescaling)   ``sqrt(scale)``
-    ============================================  ============================
-
     Args:
-        model: Neural network model that computes energies and forces.
-            Must return a dict with 'energy' and 'forces' keys.
         state: Current system state containing positions, momenta, forces
-        dt: Integration timestep, either scalar or shape [n_systems]
-        kT: Target temperature in energy units, either scalar or
-            with shape [n_systems]
-        tau: Thermostat relaxation time controlling the coupling strength,
-            either scalar or with shape [n_systems]. Defaults to 10*dt.
+        model: Model that computes energies and forces
+        dt: Integration timestep, scalar or [n_systems]
+        kT: Target temperature in energy units, scalar or [n_systems]
+        tau: Thermostat relaxation time, scalar or [n_systems]. Defaults to 10·dt.
 
     Returns:
-        MDState: Updated state after one complete V-Rescale step with new positions,
-            momenta, forces, and energy
+        MDState: Updated state
 
     References:
         .. [1] Bussi G, Donadio D, Parrinello M. "Canonical sampling through velocity

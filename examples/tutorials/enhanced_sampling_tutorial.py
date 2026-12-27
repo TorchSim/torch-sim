@@ -153,7 +153,7 @@ print("Furthest separation of the first walker", walker_distances[:, 0].max().it
 
 BXDE rejects moves below a rising potential-energy floor. A floor that helps reach the saddle can also block the descent into the product well. Compare keeping the floor with switching to plain Langevin dynamics for the last quarter of the run. Both continuations start with the same momenta and random stream.
 
-For a stopping rule based on the number of boundaries, pass `stop_when=lambda state: bool((state.n_floors >= 5).any())` to `ts.integrate`. For an energy target, compare `state.energy_floor` with that energy in eV. The predicate stops the whole batch. Record `state.trial_energy` and `state.rejected` to see which moves were undone. BXDE needs a static potential, so disable deposition with `update_interval=None` when using a fixed RMSD restraint.
+For a stopping rule based on the number of boundaries, pass `stop_when={"five floors": lambda state: state.n_floors >= 5}` to `ts.integrate`. For an energy target, compare `state.energy_floor` with that energy in eV. Each system stops on its own. Record `state.trial_energy` and `state.rejected` to see which moves were undone. BXDE needs a static potential, so disable deposition with `update_interval=None` when using a fixed RMSD restraint.
 """
 
 # %%

@@ -480,9 +480,12 @@ def test_mixed_precision_writes(trajectory: TorchSimTrajectory) -> None:
 def test_invalid_dtype_handling(
     trajectory: TorchSimTrajectory, array: np.ndarray
 ) -> None:
-    """Unsupported dtypes are rejected."""
+    """Rejected arrays don't create datasets."""
     with pytest.raises(ValueError, match=r"Unsupported array.dtype="):
         trajectory.write_arrays({"array": array}, steps=0)
+    with pytest.raises(ValueError, match="must increase for array array"):
+        trajectory.write_arrays({"array": np.ones((2, 3))}, steps=[1, 0])
+    trajectory.write_arrays({"array": np.arange(2)}, steps=0)  # neither set its shape
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -1086,11 +1089,8 @@ def test_integrate_uneven_trajectory_append(
     si_double_sim_state: SimState,
     lj_model: LennardJonesModel,
 ) -> None:
-    """ts.integrate refuses to resume files that disagree on their last step.
-
-    It advances a single step counter for the whole batch, so the caller must
-    truncate the files to a common step explicitly.
-    """
+    """ts.integrate refuses to resume files that disagree on their last step, as it
+    counts one step for all of them. Its advice to resume them apart works."""
     traj_files = integrated_plan.filenames
     with TorchSimTrajectory(traj_files[1], mode="a") as traj:
         traj.truncate_to_step(3)
@@ -1098,10 +1098,16 @@ def test_integrate_uneven_trajectory_append(
     plan = to_file(traj_files, frames(every=1), mode="a")
     with pytest.raises(
         ValueError,
-        match=r"last steps: \{[35], [35]\}\. Cannot resume integration from "
-        r"inconsistent states\. You can truncate",
+        match=r"(?s)last steps: \{[35], [35]\}\. Cannot resume integration from "
+        r"inconsistent states\. Continue systems that share a step with "
+        r"state\[indices\], in their own files or a new one\.$",
     ):
         _integrate(si_double_sim_state, lj_model, plan, n_steps=4)
+    for idx, last_step in enumerate((5, 3)):
+        plan = to_file(traj_files[idx], frames(every=1), mode="a")
+        _integrate(si_double_sim_state[[idx]], lj_model, plan, n_steps=4)
+        with TorchSimTrajectory(traj_files[idx]) as traj:
+            assert traj.last_step == last_step + 4
 
 
 # ----------------------------------------------------------------------------------
@@ -1228,7 +1234,10 @@ def test_sparse_resume(
 
 
 def test_truncate_between_frames(
-    si_sim_state: SimState, lj_model: LennardJonesModel, tmp_path: Path
+    si_sim_state: SimState,
+    lj_model: LennardJonesModel,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Truncating to a step without a frame resumes from the last frame instead."""
     si_sim_state.seed(42)
@@ -1248,6 +1257,22 @@ def test_truncate_between_frames(
     plan.truncate_to_step(15)
     with pytest.raises(ValueError, match="holds samples after its last frame at step 10"):
         _integrate(state, lj_model, plan, 5)
+
+    # nor one of a run that was killed before it wrote the frame of step 20
+    write_state = TorchSimTrajectory.write_state
+
+    def killed(self: TorchSimTrajectory, state: Any, steps: int, **kwargs: Any) -> None:
+        if steps == 20:
+            raise KeyboardInterrupt
+        write_state(self, state, steps, **kwargs)
+
+    both = (frames(every=10), every(10, qty.volume))
+    with monkeypatch.context() as patch:
+        patch.setattr(TorchSimTrajectory, "write_state", killed)
+        with pytest.raises(KeyboardInterrupt):
+            _integrate(si_sim_state, lj_model, to_file(path, *both), 20)
+    with pytest.raises(ValueError, match="holds samples after its last frame at step 10"):
+        _integrate(state, lj_model, to_file(path, *both, mode="a"), 5)
 
 
 def test_truncate_aligns_all_arrays(test_file: Path, random_state: MDState) -> None:

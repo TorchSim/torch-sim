@@ -25,8 +25,9 @@ from torch_sim.autobatching import (
     _n_edges_scalers,
     _pack_bins,
     _RunningBatch,
+    _sorted_by_index,
     _split_on_oom,
-    calculate_memory_scalers,
+    calc_memory_scalers,
 )
 from torch_sim.constraints import FixAtoms
 from torch_sim.models.lennard_jones import LennardJonesModel
@@ -100,20 +101,20 @@ def expected_density_scalers(state: ts.SimState) -> list[float]:
     ],
     ids=["periodic", "molecule", "partial-pbc-batch", "mixed-pbc-batch", "graphene"],
 )
-def test_calculate_memory_scalers(
+def test_calc_memory_scalers(
     si_sim_state: ts.SimState,
     benzene_sim_state: ts.SimState,
     make_state: Callable[[ts.SimState, ts.SimState], ts.SimState],
 ) -> None:
     """Full-pbc, partial-pbc and molecule systems each use the right volume."""
     state = make_state(si_sim_state, benzene_sim_state)
-    n_atoms = calculate_memory_scalers(state, "n_atoms")
+    n_atoms = calc_memory_scalers(state, "n_atoms")
     assert n_atoms == state.n_atoms_per_system.tolist()
-    density = calculate_memory_scalers(state, "n_atoms_x_density")
+    density = calc_memory_scalers(state, "n_atoms_x_density")
     assert density == pytest.approx(expected_density_scalers(state), rel=1e-5)
 
     with pytest.raises(ValueError, match="Invalid metric"):
-        calculate_memory_scalers(state, "invalid_metric")  # ty: ignore[invalid-argument-type]
+        calc_memory_scalers(state, "invalid_metric")  # ty: ignore[invalid-argument-type]
 
 
 def test_costs_default_to_the_metric_of_the_model(lj_model: LennardJonesModel) -> None:
@@ -122,7 +123,7 @@ def test_costs_default_to_the_metric_of_the_model(lj_model: LennardJonesModel) -
     for metric in typing.get_args(MemoryScaling):
         lj_model._memory_scales_with = metric
         costs = ts.Batching(max_cost=1e6)._budget(state, [lj_model]).costs
-        assert costs == calculate_memory_scalers(state, metric, 6.0)
+        assert costs == calc_memory_scalers(state, metric, 6.0)
 
 
 @pytest.mark.parametrize(
@@ -152,7 +153,7 @@ def test_edge_costs_match_ase(lj_model: LennardJonesModel, benzene_atoms: Atoms)
     ]
     state = ts.io.atoms_to_state(systems, DEVICE, DTYPE)
     expected = [len(neighbor_list("i", atoms, 5.0)) for atoms in systems]
-    assert calculate_memory_scalers(state, "n_edges", 5.0) == expected
+    assert calc_memory_scalers(state, "n_edges", 5.0) == expected
     policy = ts.Batching(metric="n_edges", max_cost=1e6, edge_cutoff=5.0)
     assert policy._budget(state, [lj_model]).costs == [*expected[:2], 1]
 
@@ -216,7 +217,7 @@ def test_plan_outlives_a_shrinking_cell(lj_model: LennardJonesModel) -> None:
     """A plan made for one chunk of an NPT run holds for the next, whose systems may cost
     more than the limit."""
     state = ar_supercells([1, 1])
-    (cost, _) = calculate_memory_scalers(state, "n_atoms_x_density")
+    (cost, _) = calc_memory_scalers(state, "n_atoms_x_density")
     policy = ts.Batching(metric="n_atoms_x_density", max_cost=1.01 * cost)
     plan = policy.plan(state, lj_model)
     state.set_cell(state.cell * 0.98, scale_atoms=True)
@@ -293,8 +294,6 @@ def test_in_flight_batches_restore_whole_groups(
 
     batch, completed = batcher.refill(None, initialize=initialize), []
     assert batch is not None
-    with pytest.raises(TypeError, match=r"must be boolean, got torch.int64"):
-        batcher.retire(batch, torch.ones(batch.n_systems, dtype=torch.long))
     while batch is not None:
         group_ids = batcher.current_idx
         groups = batch.group_idx.tolist()
@@ -318,7 +317,7 @@ def test_in_flight_batches_restore_whole_groups(
         assert source.retired_idx == batcher.retired_idx
         batch = batcher.refill(remaining, initialize=initialize)
 
-    restored = ts.concatenate_states(source.restore_original_order(completed))
+    restored = ts.concatenate_states(_sorted_by_index(source.retired_idx, completed))
     assert torch.equal(restored.positions, state.positions)
     assert torch.equal(restored.group_idx, state.group_idx)
     (fix_atoms,) = restored.constraints

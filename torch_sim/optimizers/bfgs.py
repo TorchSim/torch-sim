@@ -1,15 +1,9 @@
-"""BFGS (Broyden-Fletcher-Goldfarb-Shanno) optimizer implementation.
+"""Batched BFGS, which stores each system's full Hessian and so suits small systems.
 
-This module provides a batched BFGS optimizer that maintains the full Hessian
-matrix for each system. This is suitable for systems with a small to moderate
-number of atoms, where the $O(N^2)$ memory cost is acceptable.
-
-The implementation handles batches of systems with different numbers of atoms
-by padding vectors to the maximum number of atoms in the batch. The Hessian
-matrices are similarly padded to shape (n_systems, 3*max_atoms, 3*max_atoms).
-
-Note: When cell_filter is active, forces are transformed using the deformation gradient
-to work in the same scaled coordinate space as ASE's UnitCellFilter/FrechetCellFilter.
+Vectors and Hessians are padded to the largest system of the batch, the Hessians to shape
+(n_systems, 3*max_atoms, 3*max_atoms). A cell filter adds 9 to both dimensions for the
+cell, and forces are in the space scaled by the deformation gradient, as in ASE's
+UnitCellFilter and FrechetCellFilter.
 """
 
 from typing import TYPE_CHECKING, Any

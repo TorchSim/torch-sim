@@ -131,7 +131,7 @@ def pool() -> Iterator[list[ProcessModel]]:
     torch.set_num_threads(n_threads)
 
 
-def never_converged(state: SimState, _last_energy: torch.Tensor) -> torch.Tensor:
+def never_converged(state: SimState) -> torch.Tensor:
     """No system converges."""
     return torch.zeros(state.n_systems, dtype=torch.bool, device=state.device)
 
@@ -175,6 +175,7 @@ def test_replicas_match_a_model_in_this_process(
         return replies[-1]
 
     monkeypatch.setattr(_multi_device, "_result_of", record_reply)
+    monkeypatch.chdir(tmp_path)  # after the replicas started in another directory
     state = ar_state(MIXED_SIZES)
     state.seed(0)
     per_system_values = torch.linspace(0.05, 0.2, state.n_systems)
@@ -195,7 +196,9 @@ def test_replicas_match_a_model_in_this_process(
     results, filenames = [], []
     for model in (Replica(), replicas):
         name = type(model).__name__
-        files = [tmp_path / f"{name}_{idx}.h5" for idx in range(state.n_systems)]
+        files: Any = [Path(f"{name}_{idx}.h5") for idx in range(state.n_systems)]
+        if (model is replicas) == (n_replicas > 1):  # one run writes a shared file
+            files = Path(f"{name}.h5")
         result: Any = state
         for mode in "w" if runner == "static" else "wa":
             _run_on_each(pool, Replica.set_up, n_replicas)
@@ -220,9 +223,59 @@ def test_replicas_match_a_model_in_this_process(
     assert "12/12" in progress
     assert "Batch systems" not in progress
     if runner == "optimize":  # a state per system would take the caller long to unpack
-        finished = [value[0][0] for ended, value in replies if ended]
-        assert len(finished) == 2 * n_replicas  # the run and its resumption
-        assert all(isinstance(systems, SimState) for systems in finished)
+        finished = [value[1] for ended, value in replies if not ended and value[1]]
+        assert all(isinstance(done.state, SimState) for done in finished)
+        # the run and its resumption
+        assert sum(done.state.n_systems for done in finished) == 2 * state.n_systems
+
+
+def is_large(state: SimState) -> torch.Tensor:
+    """Systems of 32 atoms."""
+    return state.n_atoms_per_system == 32
+
+
+@pytest.mark.filterwarnings("ignore:.*stopped early")
+@pytest.mark.parametrize("runner", ["integrate", "optimize"])
+def test_replicas_stop_systems_and_pass_on_finished_ones(
+    runner: str, pool: list[ProcessModel], tmp_path: Path
+) -> None:
+    """Conditions hold in the replicas' processes, while the callback runs in this one and
+    needn't pickle. A shared file has every system up to its last step."""
+    state = ar_state(MIXED_SIZES)
+    state.seed(0)
+    _run_on_each(pool, Replica.set_up)
+    ends: list[dict[int, tuple[int, str]]] = []
+    results = []
+    for model, name in ((Replica(), "here"), (pool, "replicas")):
+        finished: list[ts.FinishedSystems[Any]] = []
+        result = RUNS[runner](
+            state,
+            model,
+            batching=ts.Batching(max_atoms=48),
+            trajectory=to_file(tmp_path / f"{name}.h5", frames(every=2)),
+            stop_when={"large": is_large},
+            on_finish=lambda done, finished=finished: finished.append(done),
+        )
+        results.append(result)
+        ends.append({})
+        for done in finished:
+            assert_same_states(done.state, result[done.system_indices], 0)
+            ends[-1] |= dict(
+                zip(
+                    done.system_indices,
+                    zip(done.steps, done.reasons, strict=True),
+                    strict=True,
+                )
+            )
+        with ts.BatchTrajectory(tmp_path / f"{name}.h5") as batch:
+            last_steps = [ends[-1][idx][0] for idx in range(state.n_systems)]
+            assert batch.last_written_steps == last_steps
+    assert ends[1] == ends[0]
+    first_check = 0 if runner == "integrate" else 5
+    for idx, large in enumerate(is_large(state).tolist()):
+        step, reason = ends[0][idx]
+        assert (step == first_check, reason == "large") == (large, large)
+    assert_same_run(results[1], results[0], atol=1e-12)
 
 
 @each_runner
@@ -338,15 +391,20 @@ def test_replica_failure_surfaces(
     }[runner]
     _run_on_each(pool, Replica.set_up)
     pool[1]._run_job(Replica.set_up, (3, fail_on))
-    plan = to_file(
-        [tmp_path / f"{idx}.h5" for idx in range(state.n_systems)], frames(every=1)
-    )
+    shared = tmp_path / "all.h5"
+    files = [tmp_path / f"{idx}.h5" for idx in range(state.n_systems)]
+    plan = to_file(shared if runner == "integrate" else files, frames(every=1))
     batching = ts.Batching(max_atoms=32)
     with pytest.raises(RuntimeError, match=r"^device failure$") as caught:
         RUNS[runner](state, pool, batching=batching, trajectory=plan, **kwargs)
     assert "in forward" in str(caught.value.__cause__)  # where it was raised
     assert sum(_run_on_each(pool, n_calls)) < most_calls
-    with plan.open():  # HDF5 refuses to truncate a file that is still open
+    if runner == "integrate":  # the samples before the failure are all in one file
+        assert os.listdir(tmp_path) == [shared.name]
+        with ts.BatchTrajectory(shared) as batch:
+            assert sum(len(steps) for steps, _ in batch.get_series("positions")) > 20
+    # HDF5 refuses to truncate a file that is still open
+    with plan.open(state.n_systems):
         pass
     # with steps of its own, which a stop left over from the failed run would end
     assert RUNS["integrate"](state[:3], pool).n_systems == 3
@@ -516,8 +574,6 @@ def test_runners_reject_what_replicas_cannot_run(
         with pytest.raises(ValueError, match=r"(?i)stateful quantities"):
             RUNS[runner](state, models, trajectory=to_file(files, every(1, counter)))
         assert [file.read_bytes() for file in files] == earlier
-    with pytest.raises(ValueError, match=r"stop_when requires .* a single model"):
-        RUNS["integrate"](state, pool[:2], stop_when=lambda _state: True)
     first, second = (model._settings for model in pool[:2])
     for settings, name, value, match in (
         ([first], "dtype", torch.float32, "share their dtype"),
@@ -844,15 +900,16 @@ def test_model_lets_go_of_a_result_before_the_next_batch() -> None:
     batches = [(ar_state([(1, 1, 1)], dtype=torch.float32), [idx]) for idx in range(3)]
     on_device: list[weakref.ref] = []
 
-    def run_batch(_model: Any, batch: SimState, *_args: Any) -> SimState:
+    def run_batch(_model: Any, batch: SimState, indices: list[int], _record: Any) -> Any:
         assert batch.device.type == device.type
         assert not any(ref() for ref in on_device)
         result = batch.clone()
         on_device.append(weakref.ref(result))
-        return result
+        yield indices, result
 
     results = _multi_device.map_batches([model], batches, run_batch, None, None)
-    assert {result.device.type for result in results} == {"cpu"}
+    assert [indices for indices, _ in results] == [[0], [1], [2]]
+    assert {result.device.type for _, result in results} == {"cpu"}
 
 
 @needs_two_gpus

@@ -4,12 +4,14 @@ import contextlib
 import functools
 import inspect
 import logging
+import operator
 import sys
 import typing
 import warnings
+from collections import defaultdict
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
-from itertools import chain
+from itertools import chain, compress
 from typing import Any, ClassVar, Literal, get_args
 
 import numpy as np
@@ -48,10 +50,11 @@ from torch_sim.integrators.nvt import (
     NVTVRescaleState,
     nvt_nose_hoover_step,
 )
+from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.process import ProcessModel, _check_stop
 from torch_sim.optimizers import (
-    OPTIM_REGISTRY,
+    OPTIMIZER_REGISTRY,
     BFGSState,
     CellBFGSState,
     CellFireState,
@@ -81,6 +84,7 @@ from torch_sim.state import (
     DEFERRED,
     SimState,
     _atom_indices,
+    _select_systems,
     concatenate_states,
     detach_state_graph,
     normalized_device,
@@ -94,6 +98,33 @@ logger = logging.getLogger(__name__)
 
 
 type _Batching = Batching | BatchPlan | None
+
+# Reasons to stop a system, and what tells for each system whether they hold
+type _Conditions[T: SimState] = dict[str, Callable[[T], torch.Tensor]]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FinishedSystems[T: SimState]:
+    """Systems of a run that finished together, as ``on_finish`` receives them.
+
+    Attributes:
+        system_indices (list[int]): Position of each system in the run's input.
+        state (SimState): Their final state, on the CPU.
+        steps (list[int]): Last step of each system, counted from the first run's start
+            when resuming from trajectory files.
+        reasons (list[str]): Why each system finished: a condition of ``stop_when``,
+            "completed" in ``integrate``, or "converged", "max_steps" or "diverged" in
+            ``optimize``.
+    """
+
+    system_indices: list[int]
+    state: T
+    steps: list[int]
+    reasons: list[str]
+
+
+type _OnFinish[T: SimState] = Callable[[FinishedSystems[T]], object]
+
 
 # For several replicas without settings. One object, as it keeps what it probed.
 _DEFAULT_BATCHING = Batching()
@@ -138,6 +169,111 @@ def _initial_state(
         )
     home = _multi_device.home_device(model, batching=bool(batching))
     return ts.initialize_state(system, home, model.dtype)
+
+
+def _check_flags(name: str, flags: Any, state: SimState) -> torch.Tensor:
+    """Raise unless a user's function returned one boolean per system."""
+    shape, dtype = getattr(flags, "shape", ()), getattr(flags, "dtype", type(flags))
+    if shape != (state.n_systems,) or dtype != torch.bool:
+        raise TypeError(
+            f"{name} must return a boolean tensor with one value for each of "
+            f"{state.n_systems} systems, got {dtype} of shape {tuple(shape)}"
+        )
+    return flags.to(state.device)
+
+
+def _conditions[T: SimState](stop_when: _Conditions[T] | None) -> _Conditions[T]:
+    """The conditions of a run, checked before it opens any files."""
+    if not isinstance(stop_when, dict | None):
+        raise TypeError(
+            "stop_when must map reasons to functions that return one boolean per "
+            f"system, got {stop_when!r}"
+        )
+    stop_when = stop_when or {}
+    if taken := stop_when.keys() & {"completed", "converged", "diverged", "max_steps"}:
+        raise ValueError(f"stop_when can't use the runners' own reasons {sorted(taken)}")
+    return stop_when
+
+
+def _first_met[T: SimState](state: T, conditions: _Conditions[T]) -> torch.Tensor:
+    """The first condition that any system of each one's group meets.
+
+    Counted from the last condition, which is 1. Zero means none [n_systems].
+    """
+    met = torch.zeros(state.n_systems, dtype=torch.long, device=state.device)
+    for code, reason in enumerate(reversed(conditions), start=1):
+        flags = conditions[reason](state)
+        flags = _check_flags(f"Condition {reason!r}", flags, state)
+        met = torch.where(flags, code, met)
+    groups = met.new_zeros(state.n_groups)
+    return groups.scatter_reduce(0, state.group_idx, met, "amax")[state.group_idx]
+
+
+def _diverged(state: OptimState) -> torch.Tensor:
+    """Systems with non-finite positions or forces, which no optimizer mends.
+
+    Later model calls can hide it, as atoms at NaN have no neighbors and thus no forces.
+    Energies and stresses may recover.
+    """
+    finite = (state.positions.isfinite() & state.forces.isfinite()).all(dim=1)
+    return _sum_per_system((~finite).long(), state.system_idx, state.n_systems) > 0
+
+
+def _group_converged(
+    convergence_fn: Callable[..., Any], state: OptimState
+) -> torch.Tensor:
+    """Systems whose whole group converged."""
+    flags = convergence_fn(state)
+    flags = _check_flags("convergence_fn", flags, state)
+    return ~_any_per_group(~flags, state)[state.group_idx]
+
+
+def _in_order[T: SimState](
+    finished: Sequence[FinishedSystems[T]], given: SimState
+) -> list[T]:
+    """The states of finished systems in the order of the run's input."""
+    states = [done.state for done in finished]
+    order = [idx for done in finished for idx in done.system_indices]
+    if order == sorted(order):
+        return states
+    group_ids = given.group_idx[order].unique_consecutive().tolist()
+    groups = chain.from_iterable(state.split_groups() for state in states)
+    return _sorted_by_index(group_ids, groups)
+
+
+def _by_reason(finished: Sequence[FinishedSystems[Any]]) -> dict[str, list[int]]:
+    """The systems that finished for each reason."""
+    systems: dict[str, list[int]] = defaultdict(list)
+    for done in finished:
+        for idx, reason in zip(done.system_indices, done.reasons, strict=True):
+            systems[reason].append(idx)
+    return systems
+
+
+def _describe_stops(stopped: dict[str, list[int]], n_systems: int) -> str:
+    """Which systems stopped early and why, naming up to ten for each reason."""
+    named = [
+        f"{reason!r} ({', '.join(map(str, sorted(indices)[:10]))}"
+        f"{', ...' if len(indices) > 10 else ''})"
+        for reason, indices in stopped.items()
+    ]
+    n_stopped = sum(map(len, stopped.values()))
+    return f"{n_stopped} of {n_systems} systems stopped early: {', '.join(named)}"
+
+
+def _deliver[T: SimState](
+    on_finish: _OnFinish[T] | None, done: FinishedSystems[T]
+) -> None:
+    """Pass on a copy on the CPU, as the run uses the original for its result."""
+    if on_finish:
+        on_finish(
+            FinishedSystems(
+                system_indices=[*done.system_indices],
+                state=to_device(done.state, torch.device("cpu")).clone(),
+                steps=[*done.steps],
+                reasons=[*done.reasons],
+            )
+        )
 
 
 def _batch_plan(
@@ -297,6 +433,21 @@ def _resolve_integrator(
     return init_func, step_func, init_kwargs, step_kwargs
 
 
+def _convert_units(
+    kwargs: dict[str, Any],
+    units: dict[str, float],
+    scopes: dict[str, ScopeAnnotation],
+    state: SimState,
+) -> None:
+    """Convert the kwargs annotated with a unit from metal units in place."""
+    for name, factor in units.items():
+        if (value := kwargs.get(name)) is not None:
+            tensor = torch.as_tensor(value, dtype=state.dtype, device=state.device)
+            if (scope := scopes.get(name)) and scope.scope == "per-system":
+                _check_system_shape(name, tensor, state.n_systems, scope.value_ndim)
+            kwargs[name] = tensor * factor
+
+
 def _integrator_batch_kwargs(
     func: Callable[..., Any],
     kwargs: dict[str, Any],
@@ -307,12 +458,7 @@ def _integrator_batch_kwargs(
 ) -> Callable[[list[int]], dict[str, Any]]:
     """Convert to internal units and check shapes before opening any files."""
     scopes = _kwarg_scopes(func)
-    for name, factor in _unit_kwargs(func).items():
-        if (value := kwargs.get(name)) is not None:
-            tensor = torch.as_tensor(value, dtype=state.dtype, device=state.device)
-            if (scope := scopes.get(name)) and scope.scope == "per-system":
-                _check_system_shape(name, tensor, state.n_systems, scope.value_ndim)
-            kwargs[name] = tensor * factor
+    _convert_units(kwargs, _unit_kwargs(func), scopes, state)
     kwargs |= _accepted({"dt": dt}, func)
     scopes["dt"] = ScopeAnnotation("per-system")
     return _prepare_batch_kwargs(kwargs, scopes, state, batching=batching)
@@ -391,9 +537,8 @@ def _determine_initial_step_for_integrate[State: SimState](
         raise ValueError(
             f"Trajectory files have different last steps: {last_steps}. "
             "Cannot resume integration from inconsistent states. "
-            "You can truncate the trajectories to the same step using:\n\n"
-            "    trajectory.truncate_to_step(min(trajectory.last_written_steps))\n\n"
-            "before calling integrate again."
+            "Continue systems that share a step with state[indices], in their own files "
+            "or a new one."
         )
     last_step = next(iter(last_steps), None) or 0
     if record and last_step:
@@ -469,7 +614,7 @@ def _write_initial_state[State: SimState](
         record(state, 0)
 
 
-def _integrate_batch[T: SimState](
+def _integrate_batch[T: SimState](  # noqa: C901, PLR0915
     model: ModelInterface,
     batch_state: SimState,
     system_indices: list[int],
@@ -482,47 +627,96 @@ def _integrate_batch[T: SimState](
     kTs: torch.Tensor,  # of each step, and of each system if given
     n_steps: int,
     initial_step: int,
-    stop_when: Callable[[T], bool] | None,
+    conditions: _Conditions[T],
+    stop_together: bool,
+    batched: bool,
+    home: torch.device,  # where the state waits for those of the other batches
     pbar: bool | dict[str, Any],
-) -> T:
-    """Integrate one batch with its own settings and recorder."""
+) -> Generator[tuple[list[int], FinishedSystems[T]], None, None]:
+    """Integrate one batch with its own settings and recorder.
+
+    Yields:
+        The systems that stopped, at each step where a condition held, and the rest.
+    """
     _forget_split(model)  # this batch calls the model on other systems
     device = batch_state.device
-    if system_indices and kTs.ndim == 2 and kTs.shape[1] > 1:
+    kT_per_system = kTs.ndim == 2 and kTs.shape[1] > 1
+    if kT_per_system:
         kTs = kTs[:, system_indices]
-    # Broadcast only after slicing and transferring the compact schedule.
-    systems = (batch_state.n_systems,) if kTs.ndim == 2 else ()
-    kTs = kTs.to(device).expand(max(n_steps, 1), *systems)
+    kTs = kTs.to(device)
     init_kwargs = to_device(init_for_batch(system_indices), device)
     step_kwargs = to_device(step_for_batch(system_indices), device)
     state = init_func(
         state=batch_state,
         model=model,
-        **_accepted({"kT": kTs[0]}, init_func),
+        **_accepted({"kT": _temperature_at(kTs, 0, batch_state.n_systems)}, init_func),
         **init_kwargs,
     )
-    if record and system_indices:
+    if record:
         record.select(system_indices)
     _write_initial_state(record, state)
-    budget = 0 if stop_when is not None and stop_when(state) else n_steps
-    steps = range(initial_step, initial_step + budget)
-    if pbar is not False:
-        desc = f"Batch systems {system_indices}" if system_indices else "Integrate"
-        steps = tqdm(steps, **_tqdm_kwargs(pbar, desc=desc, leave=False))
+
     takes_kT = "kT" in _accepted({"kT": kTs}, step_func)
-    for step in steps:
-        _check_stop()
-        kT = {"kT": kTs[step - initial_step]} if takes_kT else {}
-        state = step_func(state=state, model=model, **kT, **step_kwargs)
-        stop = stop_when is not None and stop_when(state)
-        if record:
-            record(state, step, final=stop or step == initial_step + n_steps - 1)
-        if stop:
-            break
-    # the state waits for those of the other batches, its graph would keep their memory
-    if system_indices and not getattr(model, "retain_graph", False):
-        detach_state_graph(state)
-    return state
+    names = ["completed", *reversed(conditions)]
+    step, last_step = initial_step - 1, initial_step - 1 + n_steps
+    desc = f"Batch systems {system_indices}" if batched else "Integrate"
+    options = _tqdm_kwargs(
+        pbar, total=n_steps, desc=desc, leave=False, disable=pbar is False
+    )
+    with tqdm(**options) as progress:
+        while True:
+            codes: list[int] = []
+            if conditions:
+                met = _first_met(state, conditions)
+                codes = (met.max().expand_as(met) if stop_together else met).tolist()
+            if step == last_step or any(codes):
+                codes = codes or [0] * state.n_systems
+                stops = [step == last_step or code > 0 for code in codes]
+                mask = torch.tensor(stops, device=device)
+                done = state if all(stops) else _select_systems(state, mask)
+                indices = [*compress(system_indices, stops)]
+                if record and step < last_step:  # which writes the final samples
+                    record.finish_systems(indices, done, [step] * len(indices))
+                # it waits for other systems, its graph would keep their memory
+                if not getattr(model, "retain_graph", False):
+                    detach_state_graph(done)
+                yield (
+                    indices,
+                    FinishedSystems(
+                        system_indices=indices,
+                        state=to_device(done, home),
+                        steps=[step] * len(indices),
+                        reasons=[names[code] for code in compress(codes, stops)],
+                    ),
+                )
+                if all(stops):
+                    return
+                del done
+                state = _select_systems(state, ~mask)
+                system_indices = [*compress(system_indices, map(operator.not_, stops))]
+                if record:
+                    record.select(system_indices)
+                step_kwargs = to_device(step_for_batch(system_indices), device)
+                if kT_per_system:
+                    kTs = kTs[:, ~mask]
+            _check_stop()
+            kT = _temperature_at(kTs, step + 1 - initial_step, state.n_systems)
+            state = step_func(
+                state=state,
+                model=model,
+                **({"kT": kT} if takes_kT else {}),
+                **step_kwargs,
+            )
+            step += 1
+            if record:
+                record(state, step, final=step == last_step)
+            progress.update()
+
+
+def _temperature_at(kTs: torch.Tensor, step_idx: int, n_systems: int) -> torch.Tensor:
+    """The temperature of a step from a schedule that may be shared by all of them."""
+    temperature = kTs[step_idx if len(kTs) > 1 else 0]
+    return temperature.expand(n_systems) if temperature.ndim else temperature
 
 
 def _tqdm_kwargs(pbar: bool | dict[str, Any], **defaults: Any) -> dict[str, Any]:  # noqa: FBT001
@@ -562,7 +756,8 @@ def integrate(
     trajectory: Recording[NVEState] | None = None,
     batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[NVEState], bool] | None = None,
+    stop_when: _Conditions[NVEState] | None = None,
+    on_finish: _OnFinish[NVEState] | None = None,
     **integrator_kwargs: Any,
 ) -> NVEState: ...
 
@@ -579,7 +774,8 @@ def integrate(
     trajectory: Recording[NVTVRescaleState] | None = None,
     batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[NVTVRescaleState], bool] | None = None,
+    stop_when: _Conditions[NVTVRescaleState] | None = None,
+    on_finish: _OnFinish[NVTVRescaleState] | None = None,
     **integrator_kwargs: Any,
 ) -> NVTVRescaleState: ...
 
@@ -596,7 +792,8 @@ def integrate(
     trajectory: Recording[NVTNoseHooverState] | None = None,
     batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[NVTNoseHooverState], bool] | None = None,
+    stop_when: _Conditions[NVTNoseHooverState] | None = None,
+    on_finish: _OnFinish[NVTNoseHooverState] | None = None,
     **integrator_kwargs: Any,
 ) -> NVTNoseHooverState: ...
 
@@ -613,7 +810,8 @@ def integrate(
     trajectory: Recording[BoxedMDState] | None = None,
     batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[BoxedMDState], bool] | None = None,
+    stop_when: _Conditions[BoxedMDState] | None = None,
+    on_finish: _OnFinish[BoxedMDState] | None = None,
     **integrator_kwargs: Any,
 ) -> BoxedMDState: ...
 
@@ -630,7 +828,8 @@ def integrate(
     trajectory: Recording[NPTLangevinState] | None = None,
     batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[NPTLangevinState], bool] | None = None,
+    stop_when: _Conditions[NPTLangevinState] | None = None,
+    on_finish: _OnFinish[NPTLangevinState] | None = None,
     **integrator_kwargs: Any,
 ) -> NPTLangevinState: ...
 
@@ -647,7 +846,8 @@ def integrate(
     trajectory: Recording[NPTNoseHooverState] | None = None,
     batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[NPTNoseHooverState], bool] | None = None,
+    stop_when: _Conditions[NPTNoseHooverState] | None = None,
+    on_finish: _OnFinish[NPTNoseHooverState] | None = None,
     **integrator_kwargs: Any,
 ) -> NPTNoseHooverState: ...
 
@@ -666,7 +866,8 @@ def integrate(
     trajectory: Recording[NPTCRescaleState] | None = None,
     batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[NPTCRescaleState], bool] | None = None,
+    stop_when: _Conditions[NPTCRescaleState] | None = None,
+    on_finish: _OnFinish[NPTCRescaleState] | None = None,
     **integrator_kwargs: Any,
 ) -> NPTCRescaleState: ...
 
@@ -683,7 +884,8 @@ def integrate(
     trajectory: Recording[MDState] | None = None,
     batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[MDState], bool] | None = None,
+    stop_when: _Conditions[MDState] | None = None,
+    on_finish: _OnFinish[MDState] | None = None,
     **integrator_kwargs: Any,
 ) -> MDState: ...
 
@@ -700,7 +902,8 @@ def integrate[T: SimState](
     trajectory: Recording[T] | None = None,
     batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[T], bool] | None = None,
+    stop_when: _Conditions[T] | None = None,
+    on_finish: _OnFinish[T] | None = None,
     **integrator_kwargs: Any,
 ) -> T: ...
 
@@ -716,7 +919,8 @@ def integrate[T: SimState](
     trajectory: Recording[T] | None = None,
     batching: _Batching = None,
     pbar: bool | dict[str, Any] = False,
-    stop_when: Callable[[T], bool] | None = None,
+    stop_when: _Conditions[T] | None = None,
+    on_finish: _OnFinish[T] | None = None,
     **integrator_kwargs: Any,
 ) -> T:
     """Simulate a system using a model and integrator.
@@ -756,16 +960,25 @@ def integrate[T: SimState](
             A single column shares the schedule across all systems.
         timestep: Integration time step in ps, shared or one per system
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
-            (one filename per input system) or ``in_memory`` (read its ``results``).
+            (one filename per input system or for all) or ``in_memory`` (read its
+            ``results``).
         batching: Settings or a fixed plan. None runs all systems in one batch, or in
             one batch per replica. Later calls with the same replicas reuse the
             memory limit that None found. Pass a new ``Batching`` to probe again.
         pbar (bool | dict[str, Any], optional): Show a progress bar. If a dict is given,
             it's passed to `tqdm` as kwargs.
-        stop_when: Stop the whole run when this predicate returns true on the
-            initial state or after any step. Requires ``batching=None``.
-            For example, stop BXDE after any system places five boundaries with
-            ``lambda state: bool((state.n_floors >= 5).any())``.
+        stop_when: Conditions that stop single systems, as a mapping from reasons to
+            functions that return one boolean per system of the state they get. They
+            are checked on the initial state and after every step. For example, stop
+            each system that places five BXDE boundaries with
+            ``{"five floors": lambda state: state.n_floors >= 5}``. Groups stop as
+            one, and so do all systems of a batch if the model has
+            ``requires_fixed_batch`` or a recorded quantity is stateful. Random draws
+            of an unseeded state depend on which systems are left. With ``ProcessModel``
+            replicas, conditions must be module-level functions.
+        on_finish: Function that gets the :class:`FinishedSystems` that leave a batch at
+            the same step, e.g. to save them during a long run. It runs in this process
+            and the run waits for it. The state is a copy.
         **integrator_kwargs: Settings of the integrator's init or step function
 
     Returns:
@@ -775,8 +988,7 @@ def integrate[T: SimState](
     model = models[0]
     # close the trajectory files however the run ends, so a failed run can be retried
     with contextlib.ExitStack() as stack:
-        if stop_when is not None and batching:
-            raise ValueError("stop_when requires batching=None and a single model")
+        conditions = _conditions(stop_when)
         if n_steps < 0:
             raise ValueError(f"n_steps must be non-negative, got {n_steps}")
         unit_system = UnitSystem.metal
@@ -803,9 +1015,17 @@ def integrate[T: SimState](
             timestep, dtype=initial_state.dtype, device=initial_state.device
         )
         _check_system_shape("timestep", dt, initial_state.n_systems)
+        stop_together = model.requires_fixed_batch or bool(
+            trajectory and trajectory.stateful
+        )
+        selects = bool(batching or (conditions and not stop_together))
         init_for_batch, step_for_batch = (
             _integrator_batch_kwargs(
-                func, kwargs, dt, initial_state, batching=bool(batching)
+                func,
+                kwargs,
+                dt,
+                initial_state,
+                batching=selects,
             )
             for kwargs, func in ((init_kwargs, init_func), (step_kwargs, step_func))
         )
@@ -818,7 +1038,11 @@ def integrate[T: SimState](
         if step_func is npt_langevin_step:
             step_func = _npt_langevin_step
         plan = _batch_plan(initial_state, models, batching)
-        batches = plan.split(initial_state) if plan else [(initial_state, [])]
+        batches = (
+            plan.split(initial_state)
+            if plan
+            else [(initial_state, list(range(initial_state.n_systems)))]
+        )
 
         record = (
             stack.enter_context(trajectory.open(initial_state.n_systems))
@@ -844,21 +1068,25 @@ def integrate[T: SimState](
             kTs=kTs,
             n_steps=n_steps,
             initial_step=initial_step,
-            stop_when=stop_when,
+            conditions=conditions,
+            stop_together=stop_together,
+            batched=bool(batching),
+            home=initial_state.device,
             # a bar per batch, which a process of its own couldn't draw for the caller
             pbar=not isinstance(model, ProcessModel) and pbar,
         )
-        final_states = _multi_device.map_batches(
-            models, batches, run_batch, record, progress
+        deliver = functools.partial(_deliver, on_finish)
+        results = _multi_device.map_batches(
+            models, batches, run_batch, record, progress, deliver
         )
 
-    if plan:
-        order = list(chain.from_iterable(plan.batches))
-        if order != sorted(order):
-            groups = chain.from_iterable(state.split_groups() for state in final_states)
-            final_states = _sorted_by_index(order, groups)
+    finished = [done for _, done in results]
+    stopped = _by_reason(finished)
+    stopped.pop("completed", None)
+    if stopped:
+        logger.info("integrate: %s", _describe_stops(stopped, initial_state.n_systems))
     logger.info("integrate: complete")
-    return _join(final_states, model.device, given)
+    return _join(_in_order(finished, initial_state), model.device, given)
 
 
 def _batch_value(
@@ -966,11 +1194,7 @@ def _prepare_batch_kwargs(
 
 
 def _forces_converged(
-    state: MDState | FireState,
-    last_energy: torch.Tensor | None = None,  # noqa: ARG001
-    *,
-    force_tol: float,
-    include_cell_forces: bool | None,
+    state: MDState | OptimState, *, force_tol: float, include_cell_forces: bool | None
 ) -> torch.Tensor:
     """Whether each system's largest force, and cell force if any, is below a tol."""
     force_conv = ts.system_wise_max_force(state) < force_tol
@@ -982,11 +1206,9 @@ def _forces_converged(
     return force_conv & (cell_forces.norm(dim=2).amax(dim=1) < force_tol)
 
 
-def _energy_converged(
-    state: MDState | OptimState, last_energy: torch.Tensor, *, energy_tol: float
-) -> torch.Tensor:
-    """Whether each system's energy changed by less than a tolerance since the last."""
-    return torch.abs(state.energy - last_energy) < energy_tol
+def _energy_converged(state: OptimState, *, energy_tol: float) -> torch.Tensor:
+    """Whether each system's energy changed by less than a tolerance in the last step."""
+    return torch.abs(state.energy - state.last_energy) < energy_tol
 
 
 def generate_force_convergence_fn(
@@ -1001,25 +1223,23 @@ def generate_force_convergence_fn(
             optimizer uses a cell filter. True raises if the state has none.
 
     Returns:
-        Convergence function that takes a state and last energy and
-        returns a systemwise boolean function
+        Convergence function that returns one boolean per system of a state
     """
     return functools.partial(
         _forces_converged, force_tol=force_tol, include_cell_forces=include_cell_forces
     )
 
 
-def generate_energy_convergence_fn[T: MDState | OptimState](
+def generate_energy_convergence_fn(
     energy_tol: float = 1e-3,
-) -> Callable[[T, torch.Tensor], torch.Tensor]:
+) -> Callable[[OptimState], torch.Tensor]:
     """Generate an energy-based convergence function for optimize's convergence_fn.
 
     Args:
         energy_tol (float): Energy tolerance for convergence
 
     Returns:
-        Callable[[T, torch.Tensor | None], torch.Tensor]: Convergence function that takes
-            a state and last energy and returns a systemwise boolean function.
+        Convergence function that returns one boolean per system of a state
     """
     return functools.partial(_energy_converged, energy_tol=energy_tol)
 
@@ -1032,14 +1252,15 @@ def optimize(
     *,
     optimizer: Literal[Optimizer.gradient_descent],
     cell_filter: CellFilterArg,
-    convergence_fn: Callable[[CellGradientDescentState, torch.Tensor], torch.Tensor]
-    | None = None,
+    convergence_fn: Callable[[CellGradientDescentState], torch.Tensor] | None = None,
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[CellGradientDescentState] | None = None,
     batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
+    stop_when: _Conditions[CellGradientDescentState] | None = None,
+    on_finish: _OnFinish[CellGradientDescentState] | None = None,
     **optimizer_kwargs: Any,
 ) -> CellGradientDescentState: ...
 
@@ -1050,14 +1271,15 @@ def optimize(
     model: ModelLike,
     *,
     optimizer: Literal[Optimizer.gradient_descent],
-    convergence_fn: Callable[[GradientDescentState, torch.Tensor], torch.Tensor]
-    | None = None,
+    convergence_fn: Callable[[GradientDescentState], torch.Tensor] | None = None,
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[GradientDescentState] | None = None,
     batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
+    stop_when: _Conditions[GradientDescentState] | None = None,
+    on_finish: _OnFinish[GradientDescentState] | None = None,
     **optimizer_kwargs: Any,
 ) -> GradientDescentState: ...
 
@@ -1069,13 +1291,15 @@ def optimize(
     *,
     optimizer: Literal[Optimizer.fire],
     cell_filter: CellFilterArg,
-    convergence_fn: Callable[[CellFireState, torch.Tensor], torch.Tensor] | None = None,
+    convergence_fn: Callable[[CellFireState], torch.Tensor] | None = None,
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[CellFireState] | None = None,
     batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
+    stop_when: _Conditions[CellFireState] | None = None,
+    on_finish: _OnFinish[CellFireState] | None = None,
     **optimizer_kwargs: Any,
 ) -> CellFireState: ...
 
@@ -1086,13 +1310,15 @@ def optimize(
     model: ModelLike,
     *,
     optimizer: Literal[Optimizer.fire],
-    convergence_fn: Callable[[FireState, torch.Tensor], torch.Tensor] | None = None,
+    convergence_fn: Callable[[FireState], torch.Tensor] | None = None,
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[FireState] | None = None,
     batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
+    stop_when: _Conditions[FireState] | None = None,
+    on_finish: _OnFinish[FireState] | None = None,
     **optimizer_kwargs: Any,
 ) -> FireState: ...
 
@@ -1104,13 +1330,15 @@ def optimize(
     *,
     optimizer: Literal[Optimizer.lbfgs],
     cell_filter: CellFilterArg,
-    convergence_fn: Callable[[CellLBFGSState, torch.Tensor], torch.Tensor] | None = None,
+    convergence_fn: Callable[[CellLBFGSState], torch.Tensor] | None = None,
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[CellLBFGSState] | None = None,
     batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
+    stop_when: _Conditions[CellLBFGSState] | None = None,
+    on_finish: _OnFinish[CellLBFGSState] | None = None,
     **optimizer_kwargs: Any,
 ) -> CellLBFGSState: ...
 
@@ -1121,13 +1349,15 @@ def optimize(
     model: ModelLike,
     *,
     optimizer: Literal[Optimizer.lbfgs],
-    convergence_fn: Callable[[LBFGSState, torch.Tensor], torch.Tensor] | None = None,
+    convergence_fn: Callable[[LBFGSState], torch.Tensor] | None = None,
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[LBFGSState] | None = None,
     batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
+    stop_when: _Conditions[LBFGSState] | None = None,
+    on_finish: _OnFinish[LBFGSState] | None = None,
     **optimizer_kwargs: Any,
 ) -> LBFGSState: ...
 
@@ -1139,13 +1369,15 @@ def optimize(
     *,
     optimizer: Literal[Optimizer.bfgs],
     cell_filter: CellFilterArg,
-    convergence_fn: Callable[[CellBFGSState, torch.Tensor], torch.Tensor] | None = None,
+    convergence_fn: Callable[[CellBFGSState], torch.Tensor] | None = None,
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[CellBFGSState] | None = None,
     batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
+    stop_when: _Conditions[CellBFGSState] | None = None,
+    on_finish: _OnFinish[CellBFGSState] | None = None,
     **optimizer_kwargs: Any,
 ) -> CellBFGSState: ...
 
@@ -1156,13 +1388,15 @@ def optimize(
     model: ModelLike,
     *,
     optimizer: Literal[Optimizer.bfgs],
-    convergence_fn: Callable[[BFGSState, torch.Tensor], torch.Tensor] | None = None,
+    convergence_fn: Callable[[BFGSState], torch.Tensor] | None = None,
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[BFGSState] | None = None,
     batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
+    stop_when: _Conditions[BFGSState] | None = None,
+    on_finish: _OnFinish[BFGSState] | None = None,
     **optimizer_kwargs: Any,
 ) -> BFGSState: ...
 
@@ -1173,13 +1407,15 @@ def optimize(
     model: ModelLike,
     *,
     optimizer: Optimizer,
-    convergence_fn: Callable[[OptimState, torch.Tensor], torch.Tensor] | None = None,
+    convergence_fn: Callable[[OptimState], torch.Tensor] | None = None,
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[OptimState] | None = None,
     batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
+    stop_when: _Conditions[OptimState] | None = None,
+    on_finish: _OnFinish[OptimState] | None = None,
     **optimizer_kwargs: Any,
 ) -> OptimState: ...
 
@@ -1190,13 +1426,15 @@ def optimize[T: OptimState](
     model: ModelLike,
     *,
     optimizer: tuple[Callable[..., T], Callable[..., T]],
-    convergence_fn: Callable[[T, torch.Tensor], torch.Tensor] | None = None,
+    convergence_fn: Callable[[T], torch.Tensor] | None = None,
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[T] | None = None,
     batching: Batching | None = None,
     keep_optimizer_state: Literal[True] = True,
     pbar: bool | dict[str, Any] = False,
+    stop_when: _Conditions[T] | None = None,
+    on_finish: _OnFinish[T] | None = None,
     **optimizer_kwargs: Any,
 ) -> T: ...
 
@@ -1207,13 +1445,15 @@ def optimize[T: OptimState](
     model: ModelLike,
     *,
     optimizer: Optimizer | tuple[Callable[..., T], Callable[..., T]],
-    convergence_fn: Callable[[T, torch.Tensor], torch.Tensor] | None = None,
+    convergence_fn: Callable[[T], torch.Tensor] | None = None,
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[T] | None = None,
     batching: Batching | None = None,
     keep_optimizer_state: bool,
     pbar: bool | dict[str, Any] = False,
+    stop_when: _Conditions[T] | None = None,
+    on_finish: _OnFinish[OptimState] | None = None,
     **optimizer_kwargs: Any,
 ) -> OptimState: ...
 
@@ -1223,13 +1463,15 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
     model: ModelLike,
     *,
     optimizer: Optimizer | tuple[Callable[..., T], Callable[..., T]],
-    convergence_fn: Callable[[T, torch.Tensor], torch.Tensor] | None = None,
+    convergence_fn: Callable[[T], torch.Tensor] | None = None,
     max_steps: int = 10_000,
     steps_between_swaps: int = 5,
     trajectory: Recording[T] | None = None,
     batching: Batching | None = None,
     keep_optimizer_state: bool = True,
     pbar: bool | dict[str, Any] = False,
+    stop_when: _Conditions[T] | None = None,
+    on_finish: _OnFinish[OptimState] | None = None,
     **optimizer_kwargs: Any,
 ) -> OptimState:
     """Optimize a system using a model and optimizer.
@@ -1246,16 +1488,17 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         model (ModelInterface | Sequence[ProcessModel]): Model, or one
             ``ProcessModel`` replica per device
         optimizer (Optimizer | tuple): Optimization algorithm function
-        convergence_fn (Callable | None): Condition for convergence, should return a
-            boolean tensor of length n_systems. Defaults to an energy convergence
-            with ``energy_tol=1e-3``. It gets the state and the energies before the
-            last step. With a built-in optimizer, the systems of a resumed state are
-            also checked before they step, on energies and forces from this model, so
-            those that converged in the earlier run take no further step. With
+        convergence_fn (Callable | None): Condition for convergence, a function that
+            returns one boolean per system of the state it gets, whose ``last_energy``
+            holds the energies before the last step. Defaults to an energy convergence
+            with ``energy_tol=1e-3``. With a built-in optimizer, the systems of a resumed
+            state are also checked before they step, on energies and forces from this
+            model, so those that converged in the earlier run take no further step. With
             trajectory files, which continue its step count, this needs a step that
             is a multiple of ``steps_between_swaps``.
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
-            (one filename per input system) or ``in_memory`` (read its ``results``).
+            (one filename per input system or for all) or ``in_memory`` (read its
+            ``results``).
         batching: Settings for dynamic replacement of converged groups.
             None runs one batch per device. Later calls with the same replicas reuse
             the memory limit that None found. Pass a new ``Batching`` to probe again.
@@ -1275,27 +1518,45 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         pbar (bool | dict[str, Any], optional): Show a progress bar over the systems,
             in an interactive shell. If a dict is given, it's passed to `tqdm` as
             kwargs.
+        stop_when: Conditions that stop single systems, e.g. before a collapsing cell
+            fills the memory, as a mapping from reasons to functions that return one
+            boolean per system of the state they get::
+
+                {"collapsed": lambda state: state.volume / state.n_atoms_per_system < 5}
+
+            They are checked along with convergence, every ``steps_between_swaps``
+            steps, and win over it. Optimizer groups stop as one. Systems with
+            non-finite positions or forces always stop, as "diverged". With
+            ``ProcessModel`` replicas, conditions must be module-level functions.
+        on_finish: Function that gets the :class:`FinishedSystems` that leave a batch at
+            the same check, e.g. to save them during a long run. It runs in this process
+            and the run waits for it. The state is a copy.
         **optimizer_kwargs: Keyword arguments for the optimizer's init function, which
             stores every setting on the state (e.g. ``cell_filter``, ``fire_flavor``,
-            ``max_step``). Settings that take one value per system or optimizer group
-            may be tensors in the order of ``system``. A ``system`` that is already
-            this optimizer's state resumes with its stored settings, and passing
-            settings with it raises: initialize ``SimState.from_state(system)``
-            instead. Custom (init, step) tuples continue from any optimizer state
-            unless kwargs are given.
+            ``max_step``), pressures in bar and FIRE's timesteps in internal units.
+            Settings that take one value per system or optimizer group may be tensors
+            in the order of ``system``. A ``system`` that is already this optimizer's
+            state resumes with its stored settings, and passing settings with it raises:
+            initialize ``SimState.from_state(system)`` instead. Custom (init, step)
+            tuples continue from any optimizer state unless kwargs are given.
 
     Returns:
         T: Optimized system state
 
     Notes:
         The state is returned even if max_steps was reached before
-        `convergence_fn` was satisfied. To check per-system convergence,
-        evaluate `convergence_fn(final_state)` on the returned state
+        `convergence_fn` was satisfied, or a system was stopped. A warning says so,
+        and `on_finish` tells the reason for each system.
     """
     if convergence_fn is None:
         convergence_fn = generate_energy_convergence_fn(energy_tol=1e-3)
     elif not callable(convergence_fn):
         raise TypeError(f"convergence_fn must be callable, got {convergence_fn!r}")
+    conditions = {
+        "diverged": _diverged,
+        **_conditions(stop_when),
+        "converged": functools.partial(_group_converged, convergence_fn),
+    }
 
     models, batching = _replicas(model, batching)
     model = models[0]
@@ -1321,7 +1582,7 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             optimizer,
         )
         if isinstance(optimizer, Optimizer):
-            init_fn, step_fn = OPTIM_REGISTRY[optimizer]
+            init_fn, step_fn = OPTIMIZER_REGISTRY[optimizer]
         elif (
             isinstance(optimizer, tuple)
             and len(optimizer) == 2
@@ -1349,6 +1610,8 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             resume = isinstance(initial_state, OptimState) and not optimizer_kwargs
         _check_optimizer_kwargs(optimizer, init_fn, optimizer_kwargs)
         scopes = _kwarg_scopes(cell_filter_settings) | _kwarg_scopes(init_fn)
+        units = _unit_kwargs(cell_filter_settings) | _unit_kwargs(init_fn)
+        _convert_units(optimizer_kwargs, units, scopes, initial_state)
         init_for_batch = _prepare_batch_kwargs(optimizer_kwargs, scopes, initial_state)
         if optimizer_kwargs.get("cell_filter") is not None and not custom:
             # raises for invalid values, before the files of an earlier run are replaced
@@ -1382,15 +1645,23 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
             init_for_batch=init_for_batch,
             step=step,
             step_fn=step_fn,
-            convergence_fn=convergence_fn,
+            conditions=conditions,
             max_steps=max_steps,
             steps_between_swaps=steps_between_swaps,
             keep_optimizer_state=keep_optimizer_state,
         )
-        final_states, n_unconverged = _multi_device.run_in_flight(
-            models, replicas, record, run, progress
+        finished = _multi_device.run_in_flight(
+            models,
+            replicas,
+            record,
+            run,
+            progress,
+            functools.partial(_deliver, on_finish),
         )
-    if n_unconverged:
+    stopped = _by_reason(finished)
+    stopped.pop("converged", None)
+    if unconverged := stopped.pop("max_steps", []):
+        n_unconverged = initial_state.group_idx[unconverged].unique().numel()
         grouped = initial_state.n_groups < initial_state.n_systems
         msg = (
             f"{n_unconverged} of {initial_state.n_groups} "
@@ -1399,8 +1670,12 @@ def optimize[T: OptimState](  # noqa: C901, PLR0915
         )
         warnings.warn(msg, stacklevel=2)
         logger.warning(msg)
+    if stopped:
+        msg = _describe_stops(stopped, initial_state.n_systems)
+        warnings.warn(msg, stacklevel=2)
+        logger.warning(msg)
 
-    result = _join(final_states, model.device, given)
+    result = _join(_in_order(finished, initial_state), model.device, given)
     logger.info("optimize: complete, %d systems returned", result.n_systems)
     return result
 
@@ -1416,20 +1691,22 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
     init_for_batch: Callable[[list[int]], dict[str, Any]],
     step: torch.Tensor,
     step_fn: Callable[..., T],
-    convergence_fn: Callable[[T, torch.Tensor], torch.Tensor],
+    conditions: _Conditions[T],
     max_steps: int,
     steps_between_swaps: int,
     keep_optimizer_state: bool,
-) -> Generator[list[int], tuple[Any, ...], tuple[OptimState, int]]:
-    """Return retired groups in completion order, on the CPU, and the unconverged count.
+) -> Generator[
+    tuple[list[int], FinishedSystems[OptimState] | None], tuple[Any, ...], None
+]:
+    """Optimize a changing batch until no groups are left.
 
     ``step`` counts each system's steps on the CPU and is updated in place. Convergence
     is checked at its multiples of ``steps_between_swaps`` and at ``max_steps``, once
     per step, so systems that resume at such a step are checked before they go on.
 
     Yields:
-        The groups the batch kept, when others retired or may still join. The reply
-        holds those that join.
+        The groups the batch kept, and the systems that retired, on the CPU, when any
+        did or others may still join. The reply holds those that join.
     """
     device = normalized_device(model.device)
     checked = torch.empty_like(step)  # the step of each system's last check
@@ -1440,15 +1717,17 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
         if not resume:
             kwargs = to_device(init_for_batch(indices), device)
             state = detach_state_graph(init_fn(state=state, model=model, **kwargs))
-            # a new optimization has taken no step, whatever the input state had
-            state._last_energy = torch.full_like(state.energy, torch.inf)  # noqa: SLF001
+            # A new optimization has taken no step, whatever the input state had. States
+            # of custom functions that aren't an OptimState hold this as an extra.
+            last_energy = torch.full_like(state.energy, torch.inf)
+            state = state.from_state(state, last_energy=last_energy)
         elif refresh:
             # The energies and forces may be another model's or older than the
             # positions, and decide whether the systems step at all.
             _update_optimizer_state(state, model)
         # Convergence can't be judged without a step, nor on outputs that may be
         # another model's.
-        judge = state._last_energy.isfinite().cpu() & refresh  # noqa: SLF001
+        judge = state.last_energy.isfinite().cpu() & refresh
         checked[indices] = torch.where(judge, -1, step[indices])
         if record:
             previous = record.steps_at_open
@@ -1463,8 +1742,7 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
         return state
 
     state: T | None = batches.refill(None, initialize=start)
-    finished: list[OptimState] = []
-    n_unconverged: torch.Tensor | int = 0
+    names = ["max_steps", *reversed(conditions)]
     while state is not None:
         indices = batches.system_indices(batches.current_idx)
         if record:
@@ -1482,41 +1760,42 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
                 # a step may update it in place, and its graph holds memory
                 last_energy = state.energy.detach().clone()
                 state = step_fn(state=state, model=model)
+                state.last_energy = last_energy
                 active += 1
                 if record:
                     record(state, active.tolist())
-            state._last_energy = last_energy  # noqa: SLF001
             step[indices] = active
             continue
 
         checked[indices] = active
-        n_groups = len(batches.current_idx)
-        # A group steps as one and retires when any member runs out of steps.
-        exceeded = _any_per_group(out_of_steps, state)[state.group_idx]
-        converged = torch.zeros_like(exceeded)
-        if due.any():
-            converged = convergence_fn(state, state._last_energy)  # noqa: SLF001
-            # members whose files end at different steps are due at different times
-            converged &= _any_per_group(due, state)[state.group_idx]
-        # stays on the device
-        n_unconverged += _any_per_group(exceeded & ~converged, state).sum()
+        # A group steps as one and retires when any member runs out of steps. Members
+        # whose files end at different steps are due at different times.
+        exceeded, judged = (
+            _any_per_group(flags, state)[state.group_idx] for flags in (out_of_steps, due)
+        )
+        codes = _first_met(state, conditions) * judged
         # Rebind and delete, or the device holds the last batch while others join it.
-        state, retired = batches.retire(state, converged | exceeded)
+        leaves = exceeded | (codes > 0)
+        state, retired = batches.retire(state, leaves)
+        done = None
         if retired is not None:
+            indices = batches.system_indices(batches.retired_idx[-retired.n_groups :])
+            steps = step[indices].tolist()
             if record:
                 # Flush final samples even if initializing the next batch fails.
-                indices = batches.system_indices(batches.retired_idx[-retired.n_groups :])
-                for idx, single in zip(indices, retired.split(), strict=True):
-                    record.finish_system(idx, single, int(step[idx]))
+                record.finish_systems(indices, retired, steps)
             kept = retired if keep_optimizer_state else OptimState.from_state(retired)
-            finished += to_device(kept, torch.device("cpu")).split_groups()
+            done = FinishedSystems(
+                system_indices=indices,
+                state=to_device(kept, torch.device("cpu")),
+                steps=steps,
+                reasons=[names[code] for code in codes[leaves].tolist()],
+            )
             del kept, retired
         # a check without a swap asks the caller for nothing once no groups are left
-        if batches.pending or len(batches.current_idx) < n_groups:
-            batches.admitted, batches.pending = yield batches.current_idx
+        if batches.pending or done:
+            batches.admitted, batches.pending = yield batches.current_idx, done
         state = batches.refill(state, initialize=start)
-    # Joined, as a model's process would send each state's tensors one by one.
-    return concatenate_states(finished), int(n_unconverged)  # noqa: B901
 
 
 def _add_extra_model_outputs(
@@ -1581,8 +1860,12 @@ def _evaluate_batch(
     record: _Recorder[StaticState],
     *,
     home: torch.device,  # where the properties wait for those of the other batches
-) -> tuple[list[int], list[dict[str, torch.Tensor]]]:
-    """Evaluate and record one batch, returning its systems and their properties."""
+) -> Generator[tuple[list[int], list[dict[str, torch.Tensor]]], None, None]:
+    """Evaluate and record one batch.
+
+    Yields:
+        Its systems and their properties, once.
+    """
     model_outputs = model(batch_state)
     if system_indices:
         record.select(system_indices)
@@ -1602,7 +1885,7 @@ def _evaluate_batch(
     static_state.store_model_extras(model_outputs)
     props = record(static_state, 0, model_outputs=model_outputs)
     _add_extra_model_outputs(props, model_outputs, static_state)
-    return system_indices, _move_props(props, home)
+    yield system_indices, _move_props(props, home)
 
 
 def static(
@@ -1628,7 +1911,8 @@ def static(
         model (ModelInterface | Sequence[ProcessModel]): Model, or one
             ``ProcessModel`` replica per device
         trajectory: Optional recording schedule from ``torch_sim.recording.to_file``
-            (one filename per input system) or ``in_memory`` (read its ``results``).
+            (one filename per input system or for all) or ``in_memory`` (read its
+            ``results``).
         batching: Settings or a fixed plan. None runs all systems in one batch, or in
             one batch per replica. Later calls with the same replicas reuse the
             memory limit that None found. Pass a new ``Batching`` to probe again.

@@ -42,7 +42,9 @@ potential. First, let's set up our model and create an atomic structure:
 """
 
 # %%
+import functools
 import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import torch_sim as ts
@@ -218,17 +220,14 @@ print(f"Number of atoms in last system: {len(final_atoms[3])}")
 """
 ### Batch Trajectory Reporting
 
-When simulating multiple systems, we can save each to its own trajectory file:
+When simulating multiple systems, we can save them all to one trajectory file:
 """
 
-# %% Create individual filenames for each system
-filenames = [f"tmp/batch_traj_{i}.h5" for i in range(len(systems))]
-
-# Run the simulation with batch reporting
+# %% Run the simulation with batch reporting
 final_state = ts.integrate(
     system=systems,
     model=mace_model,
-    trajectory=to_file(filenames, *samples),
+    trajectory=to_file("tmp/batch_trajectory.h5", *samples),
     **nvt_kwargs,
 )
 
@@ -239,8 +238,8 @@ We can analyze each trajectory individually:
 """
 
 # %% Calculate final energy per atom for each system
-for sys_idx, filename in enumerate(filenames):
-    with ts.TorchSimTrajectory(filename) as traj:
+with ts.BatchTrajectory("tmp/batch_trajectory.h5") as trajectories:
+    for sys_idx, traj in enumerate(trajectories):
         final_energy = traj.get_array(qty.potential_energy.name)[-1].item()
         n_atoms = len(traj.get_atoms(-1))
         print(
@@ -280,8 +279,7 @@ that determines when the optimization is converged. By default, the `convergence
 wait until the energy difference between steps is less than 1 meV.
 
 Note that `optimize` returns the final state even if `max_steps` is reached before
-convergence. To check per-system convergence afterwards, evaluate
-`convergence_fn(final_state)` on the returned state.
+convergence, and warns about it.
 
 Let's use the `optimize` function with the FIRE algorithm to relax our structures:
 """
@@ -300,26 +298,21 @@ final_state = ts.optimize(
 """
 ### Custom Convergence Criteria
 
-The `optimize` function allows us to specify custom convergence criteria. The inputs to the
-convergence function are `state` and `last_energy`. The `state` is a `SimState` object
-that contains the current state of the system and the `last_energy` is the energy of the
-previous step. The convergence function should return a boolean tensor of length
-`n_systems`.
+The `optimize` function allows us to specify custom convergence criteria. A convergence
+function takes the current state, whose `last_energy` holds the energies before the last
+step, and returns a boolean tensor of length `n_systems`.
 
 This is how we'd manually define the default `convergence_fn`:
 """
 
 
 # %% Define a convergence function based on energy differences
-def default_energy_convergence(state, last_energy):
+def default_energy_convergence(state):
     # Consider converged when energy change is less than 1 meV
-    energy_diff = torch.abs(last_energy - state.energy)
-    return energy_diff < 1e-3
+    return torch.abs(state.energy - state.last_energy) < 1e-3
 
 
-# we arbitrarily add energy so nothing is converged
-convergence_tensor = default_energy_convergence(final_state, final_state.energy + 1)
-print(f"Any converged? {torch.any(convergence_tensor).item()}")
+print(f"Converged systems: {default_energy_convergence(final_state).tolist()}")
 
 
 # %% [markdown]
@@ -367,6 +360,80 @@ final_state = ts.optimize(
 # Check per-system convergence on the returned state
 convergence_tensor = force_convergence_fn(final_state)
 print(f"Converged systems: {convergence_tensor.tolist()}")
+
+
+# %% [markdown]
+"""
+### Stopping Single Systems and Saving Finished Ones
+
+In a large batch, a cell may collapse until its neighbor list fills the GPU memory and ends the whole run. `stop_when` names conditions that stop only the systems they hold for, while the others go on. Each condition gets the batched state and returns one boolean per system.
+
+`on_finish` receives systems as soon as they leave the batch, with their final state, their last step and the reason they finished: `"converged"`, `"max_steps"`, `"diverged"` for non-finite positions or forces, or the name of a condition. Save them there, and a long job that dies loses only the systems that were still running.
+"""
+
+
+# %%
+def thin_cell(state):
+    # sheared cells can get thin, and need many periodic images, at constant volume
+    heights = 1 / torch.linalg.inv_ex(state.cell).inverse.norm(dim=2)
+    return heights.amin(dim=1) < 1.5  # Å
+
+
+def save(done):
+    # stands for inserting the batch into a database
+    for idx, step, reason in zip(done.system_indices, done.steps, done.reasons):
+        print(f"System {idx} finished at step {step}: {reason}")
+
+
+with ThreadPoolExecutor(max_workers=1) as pool:
+    writes = []
+    final_state = ts.optimize(
+        system=systems,
+        model=mace_model,
+        optimizer=ts.Optimizer.fire,
+        max_steps=20 if SMOKE_TEST else 10_000,
+        cell_filter=ts.CellFilter.unit,
+        stop_when={
+            "collapsed": lambda state: state.volume / state.n_atoms_per_system < 5,
+            "thin cell": thin_cell,
+        },
+        on_finish=lambda done: writes.append(pool.submit(save, done)),
+    )
+for write in writes:
+    write.result()  # raises if it failed
+
+
+# %% [markdown]
+"""
+The run waits for `on_finish`, so hand slow writes to a thread as above. Writes still waiting in a thread are lost if the job dies, so write directly if each system must be safe before the run goes on. Without one, `on_finish=finished.append` collects everything in a list. Conditions are checked along with convergence, every `steps_between_swaps` steps, so choose limits well above a collapse, or check more often.
+
+`integrate` takes both arguments too. It checks conditions on every step. With models in processes of their own (`ProcessModel`), conditions must be module-level functions, while `on_finish` can be any function as it runs in your process.
+
+To change a simulation while it runs, wrap a step function. This one limits the timestep of systems with large forces:
+"""
+
+
+# %%
+@functools.wraps(ts.fire_step)
+def careful_fire_step(state, model, **kwargs):
+    state = ts.fire_step(state, model, **kwargs)
+    limit = torch.where(ts.system_wise_max_force(state) > 1, 0.05, 1.0)
+    state.dt = torch.minimum(state.dt, limit.to(state.dt))
+    return state
+
+
+final_state = ts.optimize(
+    system=systems,
+    model=mace_model,
+    optimizer=(ts.fire_init, careful_fire_step),
+    max_steps=20 if SMOKE_TEST else 10_000,
+)
+
+
+# %% [markdown]
+"""
+`integrate` takes such pairs as `integrator`. Keep `functools.wraps` there, as it reads the units of settings like `gamma` from the wrapped function.
+"""
 
 
 # %% [markdown]
