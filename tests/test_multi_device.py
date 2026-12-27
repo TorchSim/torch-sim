@@ -272,8 +272,9 @@ def test_replicas_stop_systems_and_pass_on_finished_ones(
             assert batch.last_written_steps == last_steps
     assert ends[1] == ends[0]
     first_check = 0 if runner == "integrate" else 5
-    large = is_large(state).nonzero().flatten().tolist()
-    assert [ends[0][idx] for idx in large] == [(first_check, "large")] * 3
+    for idx, large in enumerate(is_large(state).tolist()):
+        step, reason = ends[0][idx]
+        assert (step == first_check, reason == "large") == (large, large)
     assert_same_run(results[1], results[0], atol=1e-12)
 
 

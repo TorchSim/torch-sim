@@ -2,9 +2,9 @@
 
 :class:`PairPotentialModel` turns a pair energy into a model whose forces come from
 autograd. :class:`PairForcesModel` takes pair forces instead, for interactions without an
-energy such as the asymmetric particle-life one. Both call
-``pair_fn(distances, atomic_numbers_i, atomic_numbers_j)`` with 1D tensors of all pairs
-within ``cutoff``. Bind other parameters with :func:`functools.partial`.
+energy such as the asymmetric particle-life one. Both call their function (``pair_fn`` or
+``force_fn``) as ``fn(distances, atomic_numbers_i, atomic_numbers_j)`` with 1D tensors of
+all pairs within ``cutoff``. Bind other parameters with :func:`functools.partial`.
 
 Example::
 

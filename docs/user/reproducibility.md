@@ -86,7 +86,7 @@ Batches of an unseeded state take their noise from the global generator one afte
 
 A seeded state holds one Philox4x32-10 stream per system, a key and a counter stored as integers. The streams follow their systems through slicing, reordering, batching, restarts and device changes, so a system draws the same numbers in any batch and on any device, up to float32 rounding of a few ulp between devices. Copies of a seeded system would draw identical noise, so combining them raises: seed the combined state instead.
 
-Streams take longer to draw from than the global generator: about 0.35 ms instead of 0.01 ms per step on an A100, for up to 16,000 atoms. That adds about 6% to a Lennard-Jones step, and doesn't show next to the forward pass of a machine-learned potential.
+Streams take longer to draw from than the global generator. On an A100, one random number per coordinate took about 0.35 ms instead of 0.01 ms for up to 16,000 atoms. That added about 6% to a Lennard-Jones Langevin step of 64 systems with 32 atoms each, and doesn't show next to the forward pass of a machine-learned potential.
 
 Identical random numbers give identical trajectories only if the model's results don't depend on the batch. Model reductions, hardware differences and user-defined callbacks can still change numerical results.
 

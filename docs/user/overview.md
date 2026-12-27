@@ -2,7 +2,7 @@
 
 ## Runners
 
-Three "runner" functions cover most simulations: `integrate` for molecular dynamics, `optimize` for relaxation and `static` for single-point evaluation. They take the same systems, models, batching and trajectory settings, for all integrators and optimizers. `stop_when` stops single systems that misbehave, and `on_finish` hands over systems as they finish. Settings use the [metal unit system](https://docs.lammps.org/units.html): Å, eV, ps, K and bar. Only FIRE's timesteps are in ASE's unit of about 10.2 fs.
+Three "runner" functions cover most simulations: `integrate` for molecular dynamics, `optimize` for relaxation and `static` for single-point evaluation. They take the same systems, models, batching and trajectory settings, for all integrators and optimizers. `stop_when` stops single systems that misbehave, and `on_finish` hands over systems as they finish. Systems of an optimizer group stop together, as does the whole batch if the model or a recorded quantity needs it to stay the same. Settings use the [metal unit system](https://docs.lammps.org/units.html): Å, eV, ps, K and bar. Only FIRE's timesteps are in ASE's unit of about 10.2 fs.
 
 Learn more in [Introduction to TorchSim](../tutorials/high_level_tutorial.ipynb)
 
@@ -30,6 +30,6 @@ MD trajectories can differ from run to run because of stochastic integrators and
 
 ## High-level vs Low-Level
 
-The runners are built from an `init` and a `step` function per integrator or optimizer, which you can also call yourself. `init` turns a `SimState` into the state of the method, with e.g. the `momenta` of NVT or the timestep of FIRE, and `step` updates it.
+The runners are built from an `init` and a `step` function per integrator or optimizer, which you can also call yourself. `init` turns a `SimState` into the state of the method, with e.g. the `momenta` of NVT or the timestep of FIRE, and `step` updates it. These functions take internal units, e.g. eV/Å³ for pressure instead of the runners' bar.
 
 Learn more in [Fundamentals of TorchSim](../tutorials/low_level_tutorial.ipynb) and [Implementing New Methods](../tutorials/hybrid_swap_tutorial.ipynb)

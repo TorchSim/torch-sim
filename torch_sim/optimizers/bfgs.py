@@ -1,8 +1,9 @@
 """Batched BFGS, which stores each system's full Hessian and so suits small systems.
 
 Vectors and Hessians are padded to the largest system of the batch, the Hessians to shape
-(n_systems, 3*max_atoms, 3*max_atoms). With a cell filter, forces are in the space scaled
-by the deformation gradient, as in ASE's UnitCellFilter and FrechetCellFilter.
+(n_systems, 3*max_atoms, 3*max_atoms). A cell filter adds 9 to both dimensions for the
+cell, and forces are in the space scaled by the deformation gradient, as in ASE's
+UnitCellFilter and FrechetCellFilter.
 """
 
 from typing import TYPE_CHECKING, Any
