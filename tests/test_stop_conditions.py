@@ -22,6 +22,7 @@ INTEGRATORS: dict[str, dict[str, Any]] = {
     "npt_nose_hoover": {"external_pressure": torch.linspace(0, 0.01, N_SYSTEMS)},
 }
 positions = per_atom(lambda state: state.positions, name="xyz")
+last_energy = per_system(lambda state: state.last_energy, name="last_energy")
 
 
 def argon() -> SimState:
@@ -87,8 +88,15 @@ def test_stopped_systems_leave_and_others_go_on(
 ) -> None:
     """Each system ends where its condition first held in a run without conditions, with
     its own settings, and its files end there too."""
-    log = in_memory(every(1, qty.max_force, positions))
+    quantities = [qty.max_force, positions]
+    if name == "optimize":
+        quantities += [qty.potential_energy, last_energy]
+    log = in_memory(every(1, *quantities))
     run(name, trajectory=log)
+    if name == "optimize":
+        for system in log.results:
+            energies = system["potential_energy"].values
+            assert torch.equal(system["last_energy"].values[1:], energies[:-1])
     forces = torch.stack([system["max_force"].values[:, 0] for system in log.results])
     # a limit that some systems pass on the way, some at once and some never
     limit = forces[:, 5:].median()
@@ -260,8 +268,8 @@ def test_conditions_only_judge_systems_at_their_check(tmp_path: Path) -> None:
 def test_finished_systems_arrive_during_the_run_as_copies(
     name: str, tmp_path: Path
 ) -> None:
-    """What the callback does to a state never reaches the result, also of one system. An
-    error of the callback ends the run and leaves complete files."""
+    """What the callback does to its argument never reaches the result, also for one
+    system. An error of the callback ends the run and leaves complete files."""
     model = LennardJonesModel(**ARGON)
     calls: list[int] = []
     model.register_forward_pre_hook(lambda *_args: calls.append(0))
@@ -270,6 +278,8 @@ def test_finished_systems_arrive_during_the_run_as_copies(
     def spoil(done: ts.FinishedSystems[Any]) -> None:
         seen.append(len(calls))
         done.state.positions.fill_(torch.nan)
+        for values in (done.system_indices, done.steps, done.reasons):
+            values.clear()
 
     batching = ts.Batching(max_atoms=28)
     for state, n_batches in ((argon(), 2), (argon()[0], 1)):

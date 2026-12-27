@@ -10,7 +10,7 @@ import typing
 import warnings
 from collections import defaultdict
 from collections.abc import Callable, Generator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from itertools import chain, compress
 from typing import Any, ClassVar, Literal, get_args
 
@@ -264,11 +264,18 @@ def _describe_stops(stopped: dict[str, list[int]], n_systems: int) -> str:
 def _deliver[T: SimState](
     on_finish: _OnFinish[T] | None, finished: Sequence[FinishedSystems[T]]
 ) -> None:
-    """Pass on copies on the CPU, as the run may return the same tensors."""
+    """Pass on copies on the CPU, as the run uses the originals for its result."""
     if on_finish:
         for done in finished:
             state = to_device(done.state, torch.device("cpu")).clone()
-            on_finish(replace(done, state=state))
+            on_finish(
+                FinishedSystems(
+                    system_indices=[*done.system_indices],
+                    state=state,
+                    steps=[*done.steps],
+                    reasons=[*done.reasons],
+                )
+            )
 
 
 def _batch_plan(
@@ -1757,10 +1764,10 @@ def _run_in_flight[T: OptimState](  # noqa: C901, PLR0915
                 # a step may update it in place, and its graph holds memory
                 last_energy = state.energy.detach().clone()
                 state = step_fn(state=state, model=model)
+                state.last_energy = last_energy
                 active += 1
                 if record:
                     record(state, active.tolist())
-            state.last_energy = last_energy
             step[indices] = active
             continue
 

@@ -16,8 +16,8 @@ the kinetic energies cancel from the acceptance probability. Thermostat variable
 such as a Nosé-Hoover chain, belong to the heat bath and stay with the replica, so
 the Nosé-Hoover invariant jumps at accepted exchanges. To follow a walker
 through the ladder with :func:`demux_walkers`, record ``state.replica_walker`` with
-:func:`~torch_sim.recording.per_system` as often as the positions. At constant volume
-all replicas of a ladder share one cell.
+:func:`~torch_sim.recording.per_system` at the same steps as the positions. At constant
+volume all replicas of a ladder share one cell.
 
 Batching keeps the systems of a group in one batch, so each ladder runs
 in a single batch and its replicas share every step. A whole ladder must fit in
