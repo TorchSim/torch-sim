@@ -375,6 +375,8 @@ def _relaxed_on_idpp(
     with warnings.catch_warnings():
         # ASE also stops at the step limit, whether or not the band converged
         warnings.filterwarnings("ignore", message=".*maximum number of steps")
+        # Diverged bands raise below
+        warnings.filterwarnings("ignore", message=".*stopped early: 'diverged'")
         relaxed = optimize(
             band,
             _IDPPBandModel(bands.device, bands.dtype, cell_deformation=cell_deformation),
@@ -383,7 +385,18 @@ def _relaxed_on_idpp(
             max_steps=_IDPP_MAX_STEPS,
             steps_between_swaps=1,
         )
-    return relaxed.positions.to(bands.device)
+    positions = relaxed.positions.to(bands.device)
+    is_finite = (positions.isfinite() & relaxed.forces.isfinite().to(bands.device)).all(
+        dim=1
+    )
+    if not is_finite.all():
+        system = int(bands.system_idx[~is_finite][0])
+        raise ValueError(
+            f"The IDPP relaxation of band {band_indices[system // n_per_band]} diverged. "
+            "Atoms may be too close in the linear band; perturb the endpoints or use "
+            "interpolation='linear'."
+        )
+    return positions
 
 
 class _IDPPBandModel(ModelInterface):

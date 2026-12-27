@@ -1647,6 +1647,19 @@ def test_interpolate_path_idpp_rejects_coinciding_atoms(
         interpolate_path(starts, ends, 3, interpolation="idpp")
 
 
+def test_interpolate_path_idpp_rejects_non_finite_bands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relaxation that diverges raises instead of returning NaN positions."""
+    # Without the check for coinciding atoms, swapping atoms give NaN forces
+    monkeypatch.setattr(neb, "coinciding_atoms", lambda _state: None)
+    start = Atoms("HeAr", positions=[[4, 5, 5], [6, 5, 5]], cell=[10, 10, 10])
+    end = Atoms("HeAr", positions=[[6, 5, 5], [4, 5, 5]], cell=[10, 10, 10])
+
+    with pytest.raises(ValueError, match="relaxation of band 0 diverged"):
+        interpolate_path(*as_states(start, end), 3, interpolation="idpp")
+
+
 # All bands together, the first two together, and every band alone
 @pytest.mark.parametrize("max_pairs", [neb._IDPP_MAX_PAIRS, 2500, 1])
 def test_interpolate_path_idpp_relaxes_batched_bands_alone(
