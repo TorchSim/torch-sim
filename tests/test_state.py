@@ -845,9 +845,9 @@ def _subclass_kwargs(state_cls: type[SimState]) -> dict[str, typing.Any]:
         NPTLangevinState: md
         | {
             "stress": torch.zeros(1, 3, 3),
-            "alpha": torch.ones(1),
-            "cell_alpha": torch.ones(1),
-            "b_tau": torch.ones(1),
+            "gamma": torch.ones(1),
+            "cell_gamma": torch.ones(1),
+            "tau_p": torch.ones(1),
             "reference_cell": torch.eye(3).unsqueeze(0),
             "cell_positions": torch.zeros(1, 3),
             "cell_velocities": torch.zeros(1, 3),

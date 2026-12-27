@@ -1,29 +1,18 @@
-"""Core interfaces for all models in TorchSim.
-
-This module defines the abstract base class that all TorchSim models must implement.
-It establishes a common API for interacting with different force and energy models,
-ensuring consistent behavior regardless of the underlying implementation. The module
-also provides validation utilities to verify model conformance to the interface.
+"""The base class of all TorchSim models, and a check that a model conforms to it.
 
 Example::
 
-    # Creating a custom model that implements the interface
     class MyModel(ModelInterface):
         def __init__(self, device=None, dtype=torch.float64):
-            self._device = device or torch.device(
-                "cuda" if torch.cuda.is_available() else "cpu"
-            )
+            super().__init__()
+            self._device = device or torch.device("cpu")
             self._dtype = dtype
             self._compute_stress = True
             self._compute_forces = True
 
-        def forward(self, positions, cell, batch, atomic_numbers=None, **kwargs):
-            # Implementation that returns energy, forces, and stress
+        def forward(self, state, **kwargs):
+            ...  # compute them from state.positions, state.cell etc.
             return {"energy": energy, "forces": forces, "stress": stress}
-
-Notes:
-    Models must explicitly declare support for stress computation through the
-    compute_stress property, as some integrators require stress calculations.
 """
 
 from __future__ import annotations
@@ -63,23 +52,16 @@ _ADDITIVE_KEYS = (*sorted(_CANONICAL_MODEL_KEYS), "energies", "stresses")
 
 
 class ModelInterface(torch.nn.Module, ABC):
-    """Abstract base class for all simulation models in TorchSim.
-
-    This interface provides a common structure for all energy and force models,
-    ensuring they implement the required methods and properties. It defines how
-    models should process atomic positions and system information to compute energies,
-    forces, and stresses.
+    """Base class of models that compute energies, forces and stresses of a state.
 
     Attributes:
         device (torch.device): Device where the model runs computations.
         dtype (torch.dtype): Data type used for tensor calculations.
         compute_stress (bool): Whether the model calculates stress tensors.
         compute_forces (bool): Whether the model calculates atomic forces.
-        memory_scales_with (MemoryScaling): The metric
-            that the model scales with. "n_atoms" uses only atom count and is suitable
-            for models that have a fixed number of neighbors. "n_atoms_x_density" uses
-            atom count multiplied by number density and is better for models with
-            radial cutoffs. Defaults to "n_atoms_x_density".
+        memory_scales_with (MemoryScaling): What the model's memory scales with, see
+            :func:`~torch_sim.autobatching.calc_memory_scalers`. Defaults to
+            "n_atoms_x_density".
         conserves_momentum (bool): Whether the forces on each system add up to zero, as
             they do if the energy doesn't change when the system is translated. Set it to
             False for external potentials such as walls and tethers. NVE, V-Rescale
@@ -181,19 +163,13 @@ class ModelInterface(torch.nn.Module, ABC):
 
     @abstractmethod
     def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
-        """Calculate energies, forces, and stresses for a atomistic system.
+        """Calculate energies, forces, and stresses of a state.
 
-        This is the main computational method that all model implementations must provide.
-        It takes atomic positions and system information as input and returns a dictionary
-        containing computed physical properties. Call the model itself to run it: that
-        copies the outputs, so this method may return the same tensors on every call.
+        Call the model itself to run it: that copies the outputs, so this method may
+        return the same tensors on every call.
 
         Args:
-            state (SimState): Simulation state containing:
-                - positions: Atomic positions with shape [n_atoms, 3]
-                - cell: Unit cell vectors with shape [n_systems, 3, 3]
-                - system_idx: System indices for each atom with shape [n_atoms]
-                - atomic_numbers: Atomic numbers with shape [n_atoms] (optional)
+            state (SimState): The systems to evaluate
             **kwargs: Additional model-specific parameters.
 
         Returns:
@@ -203,16 +179,6 @@ class ModelInterface(torch.nn.Module, ABC):
                 - "stress": Stress tensor with shape [n_systems, 3, 3] (if
                     compute_stress=True). Systems with zero cell volume get zero stress.
                 - May include additional model-specific outputs
-
-        Examples:
-            ```py
-            # Compute energies and forces with a model
-            output = model(state)
-
-            energy = output["energy"]
-            forces = output["forces"]
-            stress = output.get("stress", None)
-            ```
         """
 
 
@@ -244,12 +210,7 @@ class SumModel(ModelInterface):
     """
 
     def __init__(self, *models: ModelInterface) -> None:
-        """Initialize the sum model.
-
-        Args:
-            models: Two or more :class:`ModelInterface` instances. All must
-                share the same ``device`` and ``dtype``.
-        """
+        """Combine two or more models that share a ``device`` and ``dtype``."""
         super().__init__()
         if len(models) < 2:
             raise ValueError("SumModel requires at least two child models")
@@ -450,11 +411,7 @@ def validate_model_outputs(
     check_detached: bool = True,
     state_modifier: Callable[[SimState], SimState] | None = None,
 ) -> None:
-    """Validate the outputs of a model implementation against the interface requirements.
-
-    Runs a series of tests to ensure a model implementation correctly follows the
-    ModelInterface contract. The tests include creating sample systems, running
-    forward passes, and verifying output shapes and consistency.
+    """Check the output shapes and types of a model, alone and in batches.
 
     Args:
         model (ModelInterface): Model implementation to validate.
@@ -471,20 +428,10 @@ def validate_model_outputs(
         ValueError: If the model doesn't conform to the required interface,
             including issues with output shapes, types, or behavior consistency.
 
-    Example::
-
-        # Create a new model implementation
-        model = MyCustomModel(device=torch.device("cuda"))
-
-        # Validate that it correctly implements the interface
-        validate_model_outputs(model, device=torch.device("cuda"), dtype=torch.float64)
-
     Notes:
         This validator creates small test systems (rattled diamond silicon and HCP
-        magnesium, and primitive BCC iron) for validation. It tests both single and
-        multi-batch processing capabilities. ``compute_stress`` and
-        ``compute_forces`` are switched on where the model allows it, and back off
-        afterwards.
+        magnesium, and primitive BCC iron). ``compute_stress`` and ``compute_forces`` are
+        switched on where the model allows it, and back off afterwards.
     """
     for attr in ("dtype", "device", "compute_stress", "compute_forces"):
         if not hasattr(model, attr):

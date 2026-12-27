@@ -17,8 +17,8 @@ from tests.conftest import (
 )
 from torch_sim.elastic import (
     _equation_matrix,
-    calculate_elastic_moduli,
-    calculate_elastic_tensor,
+    calc_elastic_moduli,
+    calc_elastic_tensor,
     full_3x3_to_voigt_6_stress,
     get_bravais_type,
     get_cart_deformed_cell,
@@ -47,15 +47,15 @@ with ignore_import_warnings(*MACE_WARNINGS) as warning_marks:
 pytestmark = warning_marks
 
 
-def test_calculate_elastic_tensor_requires_full_pbc(
+def test_calc_elastic_tensor_requires_full_pbc(
     benzene_sim_state: ts.SimState, lj_model: LennardJonesModel
 ) -> None:
     """Elastic tensor calculation rejects systems that are not fully periodic."""
     with pytest.raises(ValueError, match="fully periodic"):
-        calculate_elastic_tensor(benzene_sim_state, lj_model)
+        calc_elastic_tensor(benzene_sim_state, lj_model)
 
 
-def test_calculate_elastic_tensor_of_a_batch(lj_model: LennardJonesModel) -> None:
+def test_calc_elastic_tensor_of_a_batch(lj_model: LennardJonesModel) -> None:
     """A batch of plain states gives each system's tensor for its own Bravais type and
     reference pressure, and a float32 state with a float64 model a float32 tensor."""
     cases = [  # the second crystal is compressed, so its reference pressure counts
@@ -67,18 +67,18 @@ def test_calculate_elastic_tensor_of_a_batch(lj_model: LennardJonesModel) -> Non
     bravais_types = [bravais_type for _, bravais_type in cases]
     batch = ts.concatenate_states(states)
     batch.seed(0)  # the deformed copies of a system don't share its random stream
-    elastic_64 = calculate_elastic_tensor(batch, lj_model, bravais_type=bravais_types)
+    elastic_64 = calc_elastic_tensor(batch, lj_model, bravais_type=bravais_types)
     with pytest.raises(ValueError, match="exceeds the limit 1 "):
-        calculate_elastic_tensor(batch, lj_model, batching=ts.Batching(max_atoms=1))
+        calc_elastic_tensor(batch, lj_model, batching=ts.Batching(max_atoms=1))
     assert elastic_64.shape == (3, 6, 6)
     for system_idx, (state, bravais_type) in enumerate(
         zip(states, bravais_types, strict=True)
     ):
-        single = calculate_elastic_tensor(state, lj_model, bravais_type=bravais_type)
+        single = calc_elastic_tensor(state, lj_model, bravais_type=bravais_type)
         # an optimizer state gives the same tensor, its own stress is not used
         opt_state = ts.fire_init(state, lj_model)
         opt_state.stress = opt_state.stress + 1.0
-        from_opt_state = calculate_elastic_tensor(
+        from_opt_state = calc_elastic_tensor(
             opt_state, lj_model, bravais_type=bravais_type
         )
         # measured differences are 0, the tolerance allows for a different summation
@@ -88,39 +88,39 @@ def test_calculate_elastic_tensor_of_a_batch(lj_model: LennardJonesModel) -> Non
     assert elastic_64[0].abs().max() > 0.02
     assert (elastic_64[1] - elastic_64[0]).abs().max() > 0.01
     # the moduli of the batch are those of each tensor alone, bit for bit
-    moduli = calculate_elastic_moduli(elastic_64)
+    moduli = calc_elastic_moduli(elastic_64)
     assert all(modulus.shape == (3,) for modulus in moduli)
     for system_idx in range(3):
-        single_moduli = calculate_elastic_moduli(elastic_64[system_idx])
+        single_moduli = calc_elastic_moduli(elastic_64[system_idx])
         for batched, single in zip(moduli, single_moduli, strict=True):
             assert single.shape == ()
             assert torch.equal(batched[system_idx], single)
     # numpy input runs the same operations on the same values
-    np_moduli = calculate_elastic_moduli(elastic_64.cpu().numpy())
+    np_moduli = calc_elastic_moduli(elastic_64.cpu().numpy())
     for from_numpy, from_tensor in zip(np_moduli, moduli, strict=True):
         assert_same(from_numpy, from_tensor.cpu())
     with pytest.raises(ValueError, match=r"C must have shape \(\.\.\., 6, 6\)"):
-        calculate_elastic_moduli(elastic_64[:, :3, :3])
+        calc_elastic_moduli(elastic_64[:, :3, :3])
 
-    elastic_32 = calculate_elastic_tensor(
+    elastic_32 = calc_elastic_tensor(
         batch.to(dtype=torch.float32), lj_model, bravais_type=bravais_types
     )
     assert elastic_32.dtype == torch.float32
     # float32 strains: 2.8e-8 max difference measured on entries up to 0.028 eV/A^3
     torch.testing.assert_close(elastic_32[0].double(), elastic_64[0], rtol=0, atol=1e-7)
     with pytest.raises(ValueError, match="rank"):
-        calculate_elastic_tensor(
+        calc_elastic_tensor(
             batch.to(dtype=torch.float32),
             lj_model,
             bravais_type=bravais_types,
             max_strain_normal=1e-10,
         )
     with pytest.raises(ValueError, match="max_strain_shear"):
-        calculate_elastic_tensor(batch, lj_model, max_strain_shear=0)
+        calc_elastic_tensor(batch, lj_model, max_strain_shear=0)
     with pytest.raises(ValueError, match="n_deform must be positive"):
-        calculate_elastic_tensor(batch, lj_model, n_deform=0)
+        calc_elastic_tensor(batch, lj_model, n_deform=0)
     with pytest.raises(ValueError, match="bravais_type must have 3 values, got 2"):
-        calculate_elastic_tensor(batch, lj_model, bravais_type=bravais_types[:2])
+        calc_elastic_tensor(batch, lj_model, bravais_type=bravais_types[:2])
 
 
 @pytest.mark.parametrize(
@@ -363,7 +363,7 @@ def mace_model() -> ModelInterface:
 def _relax(state: ts.SimState, model: ModelInterface) -> OptimState:
     """Relax positions and cell to max force < 1e-5 eV/Å and |P| < 0.01 GPa."""
     state = ts.fire_init(
-        state=state, model=model, scalar_pressure=0.0, cell_filter=ts.CellFilter.frechet
+        state=state, model=model, external_pressure=0.0, cell_filter=ts.CellFilter.frechet
     )
     for _ in range(300):
         pressure = (
@@ -410,7 +410,7 @@ def test_elastic_tensor_symmetries(
     assert get_bravais_type(state) == expected_bravais_type, "relaxed"
 
     C_symmetric, C_triclinic = (
-        calculate_elastic_tensor(state=state, model=mace_model, bravais_type=bravais)[0]
+        calc_elastic_tensor(state=state, model=mace_model, bravais_type=bravais)[0]
         * UnitConversion.eV_per_Ang3_to_GPa
         for bravais in (expected_bravais_type, BravaisType.TRICLINIC)
     )
@@ -467,17 +467,17 @@ def test_copper_elastic_properties(
 
     state = _relax(cu_sim_state, mace_model)
     elastic_tensors = (
-        calculate_elastic_tensor(
+        calc_elastic_tensor(
             state=state, model=mace_model, bravais_type=get_bravais_type(state)
         )
         * UnitConversion.eV_per_Ang3_to_GPa
     )
     elastic_tensor = elastic_tensors[0]
-    moduli = calculate_elastic_moduli(elastic_tensors)
+    moduli = calc_elastic_moduli(elastic_tensors)
     assert all(modulus.shape == (state.n_systems,) for modulus in moduli)
     bulk_modulus, shear_modulus = moduli.bulk[0].item(), moduli.shear[0].item()
     # array input gives the same moduli, up to float64 differences between devices
-    np_moduli = calculate_elastic_moduli(elastic_tensors.cpu().numpy())
+    np_moduli = calc_elastic_moduli(elastic_tensors.cpu().numpy())
     torch.testing.assert_close(
         torch.stack(tuple(np_moduli)),
         torch.stack(tuple(moduli)).cpu(),
@@ -485,7 +485,7 @@ def test_copper_elastic_properties(
         atol=0,
     )
     # a single tensor gives 0-d moduli
-    single = calculate_elastic_moduli(elastic_tensor)
+    single = calc_elastic_moduli(elastic_tensor)
     torch.testing.assert_close(single.bulk, moduli.bulk[0], rtol=1e-12, atol=0)
 
     expected_elastic_tensor = torch.tensor(

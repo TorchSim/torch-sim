@@ -1,18 +1,4 @@
-"""Neighbor list implementations for torch-sim.
-
-This module provides multiple neighbor list implementations with automatic
-fallback based on available dependencies. The API supports both single-system
-and batched (multi-system) calculations.
-
-Available Implementations:
-    - Alchemiops: Warp-accelerated neighbor list implementation
-    - Vesin: High-performance neighbor list implementation
-    - TorchNL: Pure PyTorch implementation
-
-Default Neighbor Lists:
-    The module automatically selects the best available implementation:
-    - Priority: alchemiops_nl_n2 > vesin_nl_ts > torch_nl_linked_cell
-"""
+"""Batched neighbor lists, of which :func:`torchsim_nl` picks the best available."""
 
 import torch
 
@@ -54,13 +40,9 @@ def torchsim_nl(
     self_interaction: bool = False,
     max_neighbors: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute neighbor lists with automatic selection of best available implementation.
+    """Compute neighbor lists with the best implementation that is installed.
 
-    This function automatically selects the best available neighbor list implementation
-    based on what's installed. Priority order:
-    1. Alchemiops (NVIDIA CUDA optimized) if available
-    2. Vesin (fast, cross-platform) if available
-    3. torch_nl_linked_cell (pure PyTorch fallback)
+    These are Alchemiops, then Vesin, then torch_nl_linked_cell in pure PyTorch.
 
     Args:
         positions: Atomic positions tensor [n_atoms, 3]

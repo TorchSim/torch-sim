@@ -497,12 +497,9 @@ class HeatFluxAutoCorrelation(_WindowedAutoCorrelation):
             return calc_heat_flux(
                 momenta=state.momenta,
                 masses=state.masses,
-                velocities=None,
                 energies=output["energies"] + kinetic,
                 stresses=voigt * state.volume[state.system_idx, None],
-                batch=state.system_idx,
-                is_centroid_stress=False,
-                is_virial_only=False,
+                system_idx=state.system_idx,
             )
 
         super().__init__(

@@ -1,19 +1,11 @@
-"""Calculation of elastic properties of crystals.
-
-Primary Sources and References for Crystal Elasticity.
+"""Elastic properties of crystals.
 
 - Landau, L.D. & Lifshitz, E.M. "Theory of Elasticity" (Volume 7 of Course of
   Theoretical Physics)
-
 - Teodosiu, C. (1982) "Elastic Models of Crystal Defects"
-
-Review Articles:
-
 - Mouhat, F., & Coudert, F. X. (2014).
   "Necessary and sufficient elastic stability conditions in various crystal systems"
   Physical Review B, 90(22), 224104
-
-Online Resources:
 - Materials Project Documentation
   https://docs.materialsproject.org/methodology/elasticity/
 """
@@ -36,15 +28,10 @@ from torch_sim.typing import BravaisType, ModelLike
 
 @dataclass
 class DeformationRule:
-    """Defines rules for applying deformations based on crystal symmetry.
-
-    This class specifies which axes to deform and how to handle symmetry
-    constraints when calculating elastic properties.
+    """The deformations that determine the elastic constants of a crystal system.
 
     Attributes:
-        axes: List of indices indicating which strain components to consider
-            for the specific crystal symmetry, following Voigt notation:
-            [0=xx, 1=yy, 2=zz, 3=yz, 4=xz, 5=xy]
+        axes: Strain components to apply, [0=xx, 1=yy, 2=zz, 3=yz, 4=xz, 5=xy]
         n_constants: Number of independent elastic constants of the crystal system
     """
 
@@ -55,10 +42,9 @@ class DeformationRule:
 def get_bravais_type(  # noqa: PLR0911
     state: SimState, length_tol: float = 1e-3, angle_tol: float = 0.1
 ) -> BravaisType:
-    """Check and return the crystal system of a structure.
+    """Determine the crystal system from the lattice parameters and angles.
 
-    This function determines the crystal system by analyzing the lattice
-    parameters and angles without using spglib. A hexagonal lattice is checked
+    A hexagonal lattice is checked
     for a trigonal space group when moyopy is available. Crystals whose axes don't lie
     along x, y, z as their type's elastic tensor assumes are treated as triclinic.
 
@@ -546,7 +532,7 @@ def get_elastic_tensor_from_coeffs(  # noqa: PLR0915
     return C
 
 
-def calculate_elastic_tensor(
+def calc_elastic_tensor(
     state: SimState,
     model: ModelLike,
     *,
@@ -658,12 +644,12 @@ class ElasticModuli(NamedTuple):
     pugh: torch.Tensor  # Pugh's ratio K_VRH / G_VRH, dimensionless
 
 
-def calculate_elastic_moduli(C: torch.Tensor | np.ndarray) -> ElasticModuli:
+def calc_elastic_moduli(C: torch.Tensor | np.ndarray) -> ElasticModuli:
     """Calculate elastic moduli from elastic tensors.
 
     Args:
         C: Elastic tensors in Voigt notation, shape (..., 6, 6), e.g. the
-            (n_systems, 6, 6) of :func:`calculate_elastic_tensor` or a single (6, 6)
+            (n_systems, 6, 6) of :func:`calc_elastic_tensor` or a single (6, 6)
 
     Returns:
         ElasticModuli: Bulk and shear modulus, Poisson's and Pugh's ratio, each of

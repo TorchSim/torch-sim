@@ -6,15 +6,16 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import h5py
 import numpy as np
 import pytest
 import torch
 
 import torch_sim as ts
 from tests.conftest import ar_state, assert_same_files
-from torch_sim.batch_trajectory import BatchTrajectory
+from torch_sim.batch_trajectory import BatchTrajectory, _part_prefix
 from torch_sim.models.lennard_jones import LennardJonesModel
-from torch_sim.recording import at, every, frames, to_file
+from torch_sim.recording import at, every, frames, in_memory, per_system, to_file
 from torch_sim.recording import quantities as qty
 from torch_sim.trajectory import TorchSimTrajectory, _ArrayFile
 
@@ -22,7 +23,7 @@ from torch_sim.trajectory import TorchSimTrajectory, _ArrayFile
 SIZES = [(1, 1, 1), (2, 1, 1), (1, 1, 2)]
 
 
-def never_converged(state: ts.SimState, _last_energy: torch.Tensor) -> torch.Tensor:
+def never_converged(state: ts.SimState) -> torch.Tensor:
     """Run an optimizer to its last step."""
     return torch.zeros(state.n_systems, dtype=torch.bool)
 
@@ -288,6 +289,12 @@ def test_interrupted_run_resumes_from_its_frames(
     torch.testing.assert_close(volumes[1].values[0], volumes[1].values[1])
 
 
+def part_of(shared: Path, process: int) -> Path:
+    """The file that a process of the same recording writes."""
+    with h5py.File(shared) as file:
+        return Path(f"{_part_prefix(file)}{process}")
+
+
 def samples_of(batch: BatchTrajectory) -> dict[str, list[tuple[list, list]]]:
     """Steps and values of each array and system."""
     return {
@@ -328,27 +335,27 @@ def test_interrupted_join_loses_nothing(
     """Samples of a killed process are joined once, however often that is interrupted."""
     state = ar_state(SIZES)
     options: Any = {"coerce_to_float32": False, "compress_data": False}
-    with BatchTrajectory(f"{shared}.part-7", mode="w", n_systems=3, **options) as batch:
+    with BatchTrajectory(part_of(shared, 7), mode="w", n_systems=3, **options) as batch:
         batch.write_arrays({"energy64": torch.ones(1).double() / 3}, [6], [1])
         batch.write_arrays({"energy": torch.ones(1)}, [6], [1])
-    with BatchTrajectory(f"{shared}.part-8", mode="w", n_systems=3) as batch:
+    with BatchTrajectory(part_of(shared, 8), mode="w", n_systems=3) as batch:
         for step in range(4):
             batch.write_state(state[2], [step], [2])
             batch.write_arrays({"energy": torch.ones(1) * step}, [step], [2])
         batch.mark_completed([3], [2])
         added = samples_of(batch)
-    with pytest.raises(ValueError, match=r"misses the samples in .*part-7"):
+    with pytest.raises(ValueError, match=r"misses the samples in .*part-\w+-7"):
         BatchTrajectory(shared)
 
-    extend, calls = _ArrayFile._extend, itertools.count()
+    write, calls = h5py.Dataset.__setitem__, itertools.count()
 
-    def interrupted(*args: Any) -> None:
+    def interrupted(*args: Any) -> None:  # when the dataset has already grown
         if next(calls) == n_writes:
             raise OSError("disk full")
-        extend(*args)
+        write(*args)
 
     with monkeypatch.context() as patch:
-        patch.setattr(_ArrayFile, "_extend", interrupted)
+        patch.setattr(h5py.Dataset, "__setitem__", interrupted)
         with pytest.raises(ValueError, match=r"Can't join .*part-"):
             BatchTrajectory(shared, mode="a")
     with BatchTrajectory(shared, mode="a") as batch:
@@ -365,10 +372,78 @@ def test_interrupted_join_loses_nothing(
         assert steps == [[0, 2, 4, 7], [0, 2, 4, 7], [0, 1, 2, 3, 7]]
 
 
+@pytest.mark.parametrize("mode", ["r", "a", "w"])
+def test_files_of_others_are_no_parts(shared: Path, mode: Any) -> None:
+    """Only files that a recording's own processes wrote are joined or removed."""
+    other = Path(f"{shared}.part-7")  # which would fit
+    with BatchTrajectory(other, mode="w", n_systems=3) as batch:
+        batch.write_arrays({"energy": torch.ones(1)}, [9], [1])
+    content = other.read_bytes()
+    if mode == "w":  # overwriting a killed recording drops its parts too
+        BatchTrajectory(part_of(shared, 8), mode="w", n_systems=3).close()
+    with BatchTrajectory(shared, mode=mode, n_systems=3) as batch:
+        assert batch.last_written_steps == ([None] * 3 if mode == "w" else [4, 5, None])
+    assert other.read_bytes() == content
+    assert {*os.listdir(shared.parent)} == {shared.name, other.name}
+
+
+@pytest.mark.parametrize("group", ["samples", "data"])
+def test_interrupted_creation_of_an_array(
+    shared: Path, group: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An array of which only one dataset was created doesn't block the file."""
+    create = h5py.Group.create_dataset
+
+    def interrupted(self: h5py.Group, *args: Any, **kwargs: Any) -> h5py.Dataset:
+        if self.name == f"/{group}":
+            raise OSError("disk full")
+        return create(self, *args, **kwargs)
+
+    def write(name: str, filename: Path = shared) -> None:
+        with BatchTrajectory(filename, mode="a", n_systems=3) as batch:
+            batch.write_arrays({name: torch.ones(1)}, [6], [1])
+
+    write("joined", part_of(shared, 7))
+    for error in ("Can't join", "disk full"):  # in the join, then in a write
+        with monkeypatch.context() as patch:
+            patch.setattr(h5py.Group, "create_dataset", interrupted)
+            with pytest.raises((ValueError, OSError), match=error):
+                write("written")
+        if error == "Can't join":
+            BatchTrajectory(shared, mode="a").close()
+    write("written")
+    with BatchTrajectory(shared) as batch:
+        assert batch.last_steps_of("joined") == batch.last_steps_of("written")
+
+
+def test_quantities_may_reuse_a_buffer() -> None:
+    """A sample is copied before the next quantity overwrites it."""
+    buffer = torch.zeros(3)
+    quantities = [
+        per_system(lambda _state, value=value: buffer.fill_(value), name=f"{value}")
+        for value in (1, 2)
+    ]
+    with (log := in_memory(every(1, *quantities))).open() as record:
+        record(ar_state(SIZES), 0)
+    assert [log.results[0][name].values.item() for name in "12"] == [1, 2]
+
+
+def test_parts_are_joined_from_another_directory(
+    shared: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run may change the working directory of a relative filename."""
+    monkeypatch.chdir(shared.parent)
+    with to_file(shared.name, every(1, qty.volume), mode="a").open(3) as record:
+        with BatchTrajectory(f"{record.part_prefix}7", mode="w", n_systems=3) as part:
+            part.write_arrays({"energy": torch.ones(1)}, [9], [2])
+        monkeypatch.chdir("/")
+    assert BatchTrajectory(shared).last_written_steps == [4, 5, 9]
+
+
 @pytest.mark.parametrize("problem", ["shape", "systems", "chunk", "file"])
 def test_part_that_does_not_fit(shared: Path, problem: str) -> None:
     """The error names the part, of which nothing is joined, so both stay usable."""
-    part, n_systems = Path(f"{shared}.part-7"), 4 if problem == "systems" else 3
+    part, n_systems = part_of(shared, 7), 4 if problem == "systems" else 3
     values = torch.ones(1, 2) if problem == "shape" else torch.ones(1)
     with BatchTrajectory(part, mode="w", n_systems=n_systems) as batch:
         batch.write_arrays({"a_first": torch.ones(1), "energy": values}, [6], [1])
@@ -384,10 +459,9 @@ def test_part_that_does_not_fit(shared: Path, problem: str) -> None:
     with BatchTrajectory(shared, mode="a") as batch:
         assert batch.last_written_steps == [4, 5, None]
         assert "a_first" not in batch.array_registry
-    BatchTrajectory(part, mode="w", n_systems=3).close()
+    renamed.rename(part)
     with BatchTrajectory(shared, mode="w", n_systems=3) as batch:
         assert batch.last_written_steps == [None] * 3
-    assert renamed.is_file()  # mode "w" only removes parts
     assert not part.is_file()
 
 
@@ -429,7 +503,7 @@ def test_torn_step_is_detected_and_repeated(
 def test_process_killed_before_its_first_sample(shared: Path) -> None:
     """The part of a process is a valid file from the start."""
     with BatchTrajectory(shared, mode="a") as batch:
-        part = BatchTrajectory(f"{shared}.part-7", mode="w", n_systems=3)
+        part = BatchTrajectory(part_of(shared, 7), mode="w", n_systems=3)
         part._continue_from(batch._written)
         killed = Path(part.filename).read_bytes()  # what is on disk by now
         part.close()

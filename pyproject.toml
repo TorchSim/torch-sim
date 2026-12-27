@@ -51,12 +51,7 @@ vesin = ["vesin[torch]>=0.5.8"]
 io = ["ase>=3.26", "phonopy>=3.0.0", "pymatgen>=2026.3.23"]
 symmetry = ["moyopy>=0.22.3"]
 mace = ["mace-torch>=0.3.16"]
-# phono3py>=4.0.0: some older 3.x sdists (e.g. 3.2.0) fail to build and break uv resolution.
-# python-dateutil<3: with 3.x, uv backtracks to an old maggma whose pyzmq no longer builds.
-mattersim = ["mattersim>=1.2.5", "phono3py>=4.0.0", "python-dateutil<3"]
 sevenn = ["sevenn[torchsim]>=0.12.1"]
-# Since 0.8.1, openequivariance fails to build without CUDA, HIP or SYCL.
-nequix = ["nequix[torch-sim]>=0.4.5", "openequivariance==0.8.0; sys_platform == 'darwin'"]
 fairchem = ["fairchem-core>=2.27.0"]  # 2.27+ reads per-system pbc
 docs = [
     "autodoc_pydantic==2.2.0",
@@ -208,14 +203,6 @@ conflicts = [
     ],
     [
         { extra = "mace" },
-        { extra = "mattersim" },
-    ],
-    [
-        { extra = "mace" },
-        { extra = "nequix" },
-    ],
-    [
-        { extra = "mace" },
         { extra = "sevenn" },
     ],
 ]
@@ -233,8 +220,6 @@ allowed-unresolved-imports = [
     "fairchem.**",
     "mace.**",
     "huggingface_hub.**",
-    "mattersim.**",
-    "nequix.**",
     "sevenn.**",
     # dependencies of example scripts and of the GPU tests in CI
     "matbench_discovery.**",

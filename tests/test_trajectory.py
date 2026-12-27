@@ -1089,11 +1089,8 @@ def test_integrate_uneven_trajectory_append(
     si_double_sim_state: SimState,
     lj_model: LennardJonesModel,
 ) -> None:
-    """ts.integrate refuses to resume files that disagree on their last step.
-
-    It advances a single step counter for the whole batch, so the caller must
-    truncate the files to a common step explicitly.
-    """
+    """ts.integrate refuses to resume files that disagree on their last step, as it
+    counts one step for all of them. Its advice to resume them apart works."""
     traj_files = integrated_plan.filenames
     with TorchSimTrajectory(traj_files[1], mode="a") as traj:
         traj.truncate_to_step(3)
@@ -1101,10 +1098,16 @@ def test_integrate_uneven_trajectory_append(
     plan = to_file(traj_files, frames(every=1), mode="a")
     with pytest.raises(
         ValueError,
-        match=r"last steps: \{[35], [35]\}\. Cannot resume integration from "
-        r"inconsistent states\. You can truncate",
+        match=r"(?s)last steps: \{[35], [35]\}\. Cannot resume integration from "
+        r"inconsistent states\. Continue systems that share a step with "
+        r"state\[indices\], in their own files or a new one\.$",
     ):
         _integrate(si_double_sim_state, lj_model, plan, n_steps=4)
+    for idx, last_step in enumerate((5, 3)):
+        plan = to_file(traj_files[idx], frames(every=1), mode="a")
+        _integrate(si_double_sim_state[[idx]], lj_model, plan, n_steps=4)
+        with TorchSimTrajectory(traj_files[idx]) as traj:
+            assert traj.last_step == last_step + 4
 
 
 # ----------------------------------------------------------------------------------

@@ -215,7 +215,7 @@ print_relaxation(initial_results, state)
 ## Relaxing the Unit Cell
 
 So far only positions moved. Passing a `cell_filter` to an optimizer's init function
-also relaxes the cell against the stress until the target `scalar_pressure` (default 0)
+also relaxes the cell against the stress until the target `external_pressure` (default 0)
 is reached. `ts.CellFilter.unit` treats the deformation gradient as extra degrees of
 freedom scaled by `cell_factor` (default: number of atoms per system).
 `cell_strain` picks which deformations the cell may undergo: `"full"` (default),

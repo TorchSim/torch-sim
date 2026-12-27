@@ -1,13 +1,7 @@
-"""L-BFGS (Limited-memory BFGS) optimizer implementation.
+"""Batched L-BFGS, which approximates the inverse Hessian from the last few steps.
 
-This module provides a batched L-BFGS optimizer for atomic structure relaxation.
-L-BFGS is a quasi-Newton method that approximates the inverse Hessian using
-a limited history of position and gradient differences, making it memory-efficient
-for large systems while achieving superlinear convergence near the minimum.
-
-When cell_filter is active, forces are transformed using the deformation gradient
-to work in the same scaled coordinate space as ASE's UnitCellFilter/FrechetCellFilter.
-The history pairs are differences in that scaled/fractional space, as in ASE.
+With a cell filter, forces and history pairs are in the space scaled by the deformation
+gradient, as in ASE's UnitCellFilter and FrechetCellFilter.
 """
 
 from typing import TYPE_CHECKING, Any

@@ -14,10 +14,10 @@ configuration, the *walker*: positions, cell, momenta, forces, energy and model
 extras. Momenta that move from temperature T_j to T_i are scaled by sqrt(T_i/T_j), so
 the kinetic energies cancel from the acceptance probability. Thermostat variables,
 such as a Nosé-Hoover chain, belong to the heat bath and stay with the replica, so
-the Nosé-Hoover invariant jumps at accepted exchanges. Trajectory files don't store
-extras, so record ``state.replica_walker`` with a prop calculator at the state cadence
-to follow a walker through the ladder with :func:`demux_walkers`. At constant volume
-all replicas of a ladder share one cell.
+the Nosé-Hoover invariant jumps at accepted exchanges. To follow a walker
+through the ladder with :func:`demux_walkers`, record ``state.replica_walker`` with
+:func:`~torch_sim.recording.per_system` at the same steps as the positions. At constant
+volume all replicas of a ladder share one cell.
 
 Batching keeps the systems of a group in one batch, so each ladder runs
 in a single batch and its replicas share every step. A whole ladder must fit in

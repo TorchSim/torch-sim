@@ -1,9 +1,4 @@
-"""Coordinate transformations and periodic boundary conditions.
-
-This module provides functions for handling coordinate transformations and periodic
-boundary conditions in molecular simulations, including matrix inversions and
-general PBC wrapping.
-"""
+"""Coordinate transformations and periodic boundary conditions."""
 
 from collections.abc import Callable
 from functools import wraps
@@ -13,78 +8,6 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 from torch_sim.math import _sum_per_system
-
-
-def get_fractional_coordinates(
-    positions: torch.Tensor, cell: torch.Tensor
-) -> torch.Tensor:
-    """Convert Cartesian coordinates to fractional coordinates.
-
-    Args:
-        positions (torch.Tensor): Atomic positions in Cartesian coordinates.
-            Shape: [..., 3] where ... represents optional system dimensions.
-        cell (torch.Tensor): Unit cell matrix with lattice vectors as rows.
-            Shape: [..., 3, 3] where ... matches positions' system dimensions.
-
-    Returns:
-        torch.Tensor: Atomic positions in fractional coordinates with same shape as input
-            positions. Each component will be in range [0,1) for positions
-            inside the cell.
-
-    Example:
-        >>> pos = torch.tensor([[1.0, 1.0, 1.0], [2.0, 0.0, 0.0]])
-        >>> cell = torch.tensor([[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]])
-        >>> frac = get_fractional_coordinates(pos, cell)
-        >>> print(frac)
-        tensor([[0.2500, 0.2500, 0.2500],
-                [0.5000, 0.0000, 0.0000]])
-    """
-    if cell.ndim == 3:
-        # without system indices, atoms can't be assigned to one of several cells
-        if cell.shape[0] != 1:
-            raise NotImplementedError(
-                f"Multiple system cell tensors with shape {cell.shape} are not yet "
-                "supported in get_fractional_coordinates, call it once per system."
-            )
-        cell = cell.squeeze(0)
-    return torch.linalg.solve(cell.mT, positions.mT).mT
-
-
-def inverse_box(box: torch.Tensor) -> torch.Tensor:
-    """Compute the inverse of an affine transformation.
-
-    Args:
-        box (torch.Tensor): A scalar (0-dim or 1-element tensor), a 1D tensor of
-            scaling factors or a 2D linear transformation matrix.
-
-    Returns:
-        torch.Tensor: The element-wise reciprocal of a scalar or vector, or the
-            matrix inverse of a matrix, with the same shape as the input.
-
-    Raises:
-        ValueError: If the input tensor has more than 2 dimensions.
-        torch.linalg.LinAlgError: If matrix is singular (non-invertible).
-
-    Examples:
-        >>> # Scalar inverse
-        >>> inverse_box(torch.tensor(2.0))
-        tensor(0.5000)
-
-        >>> # Vector inverse (element-wise)
-        >>> inverse_box(torch.tensor([2.0, 4.0]))
-        tensor([0.5000, 0.2500])
-
-        >>> # Matrix inverse
-        >>> mat = torch.tensor([[1.0, 2.0], [0.0, 1.0]])
-        >>> inverse_box(mat)
-        tensor([[ 1., -2.],
-                [ 0.,  1.]])
-    """
-    if box.ndim <= 1 or box.numel() == 1:
-        return 1 / box
-    if box.ndim == 2:
-        return torch.linalg.inv(box)
-    raise ValueError(f"Box must be either: a scalar, a vector, or a matrix. Found {box}.")
 
 
 def check_pbc_shape(pbc: torch.Tensor, n_systems: int) -> None:
@@ -180,13 +103,13 @@ def pbc_wrap_batched(
             f"match number of cells ({cell.shape[0]})"
         )
     check_pbc_shape(pbc, n_systems)
-    wrapped, _ = pbc_wrap_batched_and_get_lattice_shifts(
+    wrapped, _ = _pbc_wrap_batched_and_get_lattice_shifts(
         positions, cell.mT, system_idx, pbc
     )
     return wrapped
 
 
-def pbc_wrap_batched_and_get_lattice_shifts(
+def _pbc_wrap_batched_and_get_lattice_shifts(
     positions: torch.Tensor,
     cell: torch.Tensor,
     system_idx: torch.Tensor,
@@ -249,7 +172,8 @@ def minimum_image_displacement(
 
     Args:
         dr (torch.Tensor): Displacement vectors [N, 3] or [N, N, 3].
-        cell (Optional[torch.Tensor]): Unit cell matrix [3, 3].
+        cell (Optional[torch.Tensor]): Unit cell matrix [3, 3] with lattice vectors as
+            columns.
         pbc (Optional[torch.Tensor]): Boolean tensor of shape (3,) indicating
             periodic boundary conditions in each dimension, or (1, 3) as in the state
             of a single system.
@@ -390,7 +314,8 @@ def get_pair_displacements(
 
     Args:
         positions (torch.Tensor): Atomic positions [N, 3].
-        cell (Optional[torch.Tensor]): Unit cell matrix [3, 3].
+        cell (Optional[torch.Tensor]): Unit cell matrix [3, 3] with lattice vectors as
+            columns.
         pbc (Optional[torch.Tensor]): Boolean tensor of shape (3,) indicating
             periodic boundary conditions in each dimension.
         pairs (Optional[Tuple[torch.Tensor, torch.Tensor]]):
@@ -481,7 +406,7 @@ def wrap_positions(
 
     Args:
         positions (torch.Tensor): Atomic positions [N, 3].
-        cell (torch.Tensor): Unit cell matrix [3, 3] with lattice vectors as rows. Open
+        cell (torch.Tensor): Unit cell matrix [3, 3] with lattice vectors as columns. Open
             axes may have a zero vector.
         pbc (Union[bool, list[bool], torch.Tensor]): Whether to apply
             periodic boundary conditions.
@@ -498,16 +423,16 @@ def wrap_positions(
     if isinstance(pbc, bool):
         pbc = [pbc] * 3
     pbc = torch.as_tensor(pbc, dtype=torch.bool, device=positions.device)
-    cell = complete_cell(cell[None], pbc[None])[0]
+    cell = complete_cell(cell.mT[None], pbc[None])[0].mT
 
     shift = torch.where(pbc, center_tensor - 0.5 - eps, 0.0)
-    fractional = torch.linalg.solve(cell.T, positions.T).T - shift
+    fractional = torch.linalg.solve(cell, positions.mT).mT - shift
     if pretty_translation:
         center_shift = torch.where(pbc, center_tensor - 0.5, 0.0)
         fractional = translate_pretty(fractional, pbc) + center_shift
     else:
         fractional = torch.where(pbc, (fractional % 1.0) + shift, fractional)
-    return torch.matmul(fractional, cell)
+    return fractional @ cell.mT
 
 
 def get_number_of_cell_repeats(
@@ -517,8 +442,7 @@ def get_number_of_cell_repeats(
 
     Args:
         cutoff (float): The cutoff distance for interactions.
-        cell (torch.Tensor): A tensor of shape (n_cells, 3, 3)
-            representing the unit cell matrices.
+        cell (torch.Tensor): Row-vector cells of shape (n_cells, 3, 3)
         pbc (torch.Tensor): A tensor of shape (n_cells, 3)
             indicating whether periodic boundary conditions are
             applied in each dimension.
@@ -540,18 +464,15 @@ def get_number_of_cell_repeats(
 
 
 def compute_distances_with_cell_shifts(
-    pos: torch.Tensor,
+    positions: torch.Tensor,
     mapping: torch.Tensor,
     cell_shifts: torch.Tensor | None,
 ) -> torch.Tensor:
     """Compute distances between pairs of positions, optionally including cell shifts.
 
     Args:
-        pos (torch.Tensor): A tensor of shape (n_atoms, 3)
-            representing the positions of atoms.
-        mapping (torch.Tensor): A tensor of shape (2, n_pairs) that
-            specifies pairs of indices in `pos` for which to compute
-            distances.
+        positions (torch.Tensor): Positions of the atoms (n_atoms, 3)
+        mapping (torch.Tensor): Atom indices of each pair (2, n_pairs)
         cell_shifts (Optional[torch.Tensor]): A tensor of shape (n_pairs, 3)
             representing the shifts to apply to the distances for
             periodic boundary conditions. If None, no shifts are applied.
@@ -565,7 +486,7 @@ def compute_distances_with_cell_shifts(
     if mapping.shape[0] != 2:
         raise ValueError(f"Mapping must have 2 rows, got {mapping.shape[0]}")
 
-    dr = pos[mapping[1]] - pos[mapping[0]]
+    dr = positions[mapping[1]] - positions[mapping[0]]
     if cell_shifts is not None:
         dr = dr + cell_shifts
     return dr.norm(p=2, dim=1)
@@ -577,8 +498,7 @@ def compute_cell_shifts(
     """Convert integer shift indices to Cartesian cell shifts.
 
     Args:
-        cell (torch.Tensor): A tensor of shape (n_cells, 3, 3)
-            representing the unit cell matrices.
+        cell (torch.Tensor): Row-vector cells of shape (n_cells, 3, 3)
         shifts_idx (torch.Tensor): A tensor of shape (n_shifts, 3)
             representing the indices for shifts.
         system_mapping (torch.Tensor): A tensor of shape (n_systems,)
@@ -999,21 +919,11 @@ def multiplicative_isotropic_cutoff(
     r_onset: float | torch.Tensor,
     r_cutoff: float | torch.Tensor,
 ) -> Callable[..., torch.Tensor]:
-    """Creates a smoothly truncated version of an isotropic function.
+    """Take a function of the distance smoothly to zero between two distances.
 
-    Takes an isotropic function f(r) and constructs a new function f'(r) that smoothly
-    transitions to zero between r_onset and r_cutoff. The resulting function is C¹
-    continuous (continuous in both value and first derivative).
-
-    The truncation is achieved by multiplying the original function by a smooth
-    switching function S(r) where:
-    - S(r) = 1 for r < r_onset
-    - S(r) = 0 for r > r_cutoff
-    - S(r) smoothly transitions between 1 and 0 for r_onset < r < r_cutoff
-
-    The switching function follows the form used in HOOMD-blue:
+    Multiplies it by the switching function of HOOMD-blue, whose value and first
+    derivative are continuous: 1 below ro = r_onset, 0 above rc = r_cutoff, and in between
     S(r) = (rc² - r²)² * (rc² + 2r² - 3ro²) / (rc² - ro²)³
-    where rc = r_cutoff and ro = r_onset
 
     Args:
         fn: Function to be truncated. Should take a tensor of distances [n, m]
@@ -1022,8 +932,7 @@ def multiplicative_isotropic_cutoff(
         r_cutoff: Distance at which the function becomes zero.
 
     Returns:
-        A new function with the same signature as fn that smoothly goes to zero
-        between r_onset and r_cutoff.
+        A function with the same signature as fn
 
     References:
         HOOMD-blue documentation:

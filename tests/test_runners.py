@@ -19,7 +19,13 @@ from ase.build.bulk import bulk
 import torch_sim as ts
 from tests.conftest import DEVICE, DTYPE, ar_state, assert_same
 from torch_sim.constraints import FixAtoms
-from torch_sim.integrators.md import MDState, NoseHooverChain, PerSystemStressArg, TimeArg
+from torch_sim.integrators.md import (
+    MDState,
+    NoseHooverChain,
+    PerSystemPressureArg,
+    PerSystemStressArg,
+    TimeArg,
+)
 from torch_sim.integrators.npt import NPTLangevinState, _check_system_shape
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.models.pair_potential import PairPotentialModel
@@ -397,14 +403,14 @@ def test_integrate_resume_keeps_init_settings_and_rejects_new_ones(
         "timestep": 0.002,
     }
     first = ts.integrate(
-        ar_double_sim_state, lj_model, alpha=7.0, external_pressure=0.0, **kwargs
+        ar_double_sim_state, lj_model, gamma=7.0, external_pressure=0.0, **kwargs
     )
-    expected_alpha = torch.full_like(first.alpha, 7.0 / ts.units.MetalUnits.time)
-    torch.testing.assert_close(first.alpha, expected_alpha, rtol=1e-15, atol=0)
+    expected_gamma = torch.full_like(first.gamma, 7.0 / ts.units.MetalUnits.time)
+    torch.testing.assert_close(first.gamma, expected_gamma, rtol=1e-15, atol=0)
     resumed = ts.integrate(first, lj_model, external_pressure=1.0, **kwargs)
-    assert torch.equal(resumed.alpha, first.alpha)
-    with pytest.raises(ValueError, match=r"so \['alpha'\] can't be applied to it"):
-        ts.integrate(first, lj_model, alpha=7.0, external_pressure=0.0, **kwargs)
+    assert torch.equal(resumed.gamma, first.gamma)
+    with pytest.raises(ValueError, match=r"so \['gamma'\] can't be applied to it"):
+        ts.integrate(first, lj_model, gamma=7.0, external_pressure=0.0, **kwargs)
     # rounding a state to float32 is no edit of its cell
     rounded = first.to(dtype=torch.float32).to(dtype=torch.float64)
     ts.integrate(rounded, lj_model, external_pressure=0.0, **kwargs)
@@ -421,10 +427,10 @@ def test_integrate_resume_keeps_init_settings_and_rejects_new_ones(
         timestep=0.002,
     )
     restarted = ts.integrate(
-        nve_state, lj_model, alpha=3.0, external_pressure=0.0, **kwargs
+        nve_state, lj_model, gamma=3.0, external_pressure=0.0, **kwargs
     )
-    expected_alpha = torch.full_like(first.alpha, 3.0 / ts.units.MetalUnits.time)
-    torch.testing.assert_close(restarted.alpha, expected_alpha, rtol=1e-15, atol=0)
+    expected_gamma = torch.full_like(first.gamma, 3.0 / ts.units.MetalUnits.time)
+    torch.testing.assert_close(restarted.gamma, expected_gamma, rtol=1e-15, atol=0)
     # only the exact state type resumes: an NVEState is an MDState subclass, so
     # nvt_langevin, whose init builds a plain MDState, initializes it
     langevin = ts.integrate(
@@ -768,10 +774,10 @@ def test_optimize_keeps_the_last_energy_of_an_in_place_step(
         state.energy.requires_grad_()
         return state
 
-    def converged(state: ts.FireState, last_energy: torch.Tensor) -> torch.Tensor:
-        assert not last_energy.requires_grad
-        deltas.append((state.energy - last_energy).item())
-        return torch.ones_like(last_energy, dtype=torch.bool)
+    def converged(state: ts.FireState) -> torch.Tensor:
+        assert not state.last_energy.requires_grad
+        deltas.append((state.energy - state.last_energy).item())
+        return torch.ones_like(state.last_energy, dtype=torch.bool)
 
     ts.optimize(
         ar_supercell_sim_state,
@@ -1039,6 +1045,7 @@ def test_optimize_per_system_kwargs_follow_their_systems(
     state = ts.concatenate_states([si_sim_state, ar_supercell_sim_state, si_sim_state])
     state.group_idx = torch.tensor(group_idx, device=DEVICE)
     cell_factor = torch.tensor([10.0, 20.0, 30.0], device=DEVICE, dtype=DTYPE)
+    pressure = 1e4 * cell_factor  # bar
     dt_start = torch.tensor([0.01, 0.02, 0.03], device=DEVICE, dtype=DTYPE)
     dt_start = dt_start[: state.n_groups]
     max_step = 2 * dt_start
@@ -1050,6 +1057,7 @@ def test_optimize_per_system_kwargs_follow_their_systems(
         max_steps=1,
         cell_filter=cell_filters,
         cell_factor=cell_factor,
+        external_pressure=pressure,
         dt_start=dt_start,
         max_step=max_step,
     )
@@ -1059,6 +1067,9 @@ def test_optimize_per_system_kwargs_follow_their_systems(
         ts.CellFilter.unit,
     ]
     assert torch.equal(final_state.cell_factor.flatten(), cell_factor)
+    # stored in eV/Å³
+    expected = pressure * ts.units.MetalUnits.pressure
+    assert_same(final_state.pressure[:, 0, 0], expected)
     assert torch.equal(final_state.dt, dt_start)  # FIRE's first step keeps dt
     assert torch.equal(final_state.max_step, max_step)
     with pytest.raises(ValueError, match="dt_start must have"):
@@ -1104,6 +1115,26 @@ def test_optimize_per_system_kwargs_follow_their_systems(
             max_steps=1,
             dt_start=torch.full((state.n_systems,), 0.01, device=DEVICE, dtype=DTYPE),
         )
+
+    # pressures of custom functions are converted once too
+    def pressure_init(
+        state: SimState,
+        model: LennardJonesModel,
+        *,
+        external_pressure: PerSystemPressureArg,
+    ) -> ts.optimizers.FireState:
+        return ts.fire_init(
+            state, model, cell_filter="unit", external_pressure=external_pressure
+        )
+
+    custom = ts.optimize(
+        state,
+        lj_model,
+        optimizer=(pressure_init, ts.fire_step),
+        max_steps=1,
+        external_pressure=pressure,
+    )
+    assert_same(custom.pressure[:, 0, 0], expected)
 
 
 def test_optimize_reused_energy_buffer(
@@ -1533,7 +1564,7 @@ def test_failed_runs_close_trajectory_files(
 
     nve = ts.Integrator.nve
     md_init, _ = ts.integrators.INTEGRATOR_REGISTRY[nve]
-    opt_init, opt_step = ts.optimizers.OPTIM_REGISTRY[ts.Optimizer.fire]
+    opt_init, opt_step = ts.optimizers.OPTIMIZER_REGISTRY[ts.Optimizer.fire]
     md_kwargs = {"n_steps": 2, "temperature": 300.0, "timestep": 0.001}
     integrate = functools.partial(ts.integrate, **md_kwargs)
     # run, error message, whether it fails in setup (before any files open)
@@ -1818,6 +1849,14 @@ def test_runners_are_typed_by_state(
     def cell_force(state: CellFireState) -> torch.Tensor:
         return state.cell_forces
 
+    def heavy_cell(state: NPTLangevinState) -> torch.Tensor:
+        return state.cell_masses < 0
+
+    def slow(state: CellFireState) -> torch.Tensor:
+        return state.cell_forces.amax(dim=(1, 2)) < 0
+
+    finished_md: list[ts.FinishedSystems[NPTLangevinState]] = []
+    finished_fire: list[ts.FinishedSystems[CellFireState]] = []
     md = functools.partial(dict, n_steps=1, temperature=10, timestep=0.001)
     npt = ts.integrate(
         ar_supercell_sim_state,
@@ -1825,6 +1864,8 @@ def test_runners_are_typed_by_state(
         integrator=ts.Integrator.npt_langevin,
         trajectory=to_file(tmp_path / "npt.h5", every(1, cell_mass, qty.temperature)),
         external_pressure=0.0,
+        stop_when={"heavy": heavy_cell},
+        on_finish=finished_md.append,
         **md(),
     )
     assert_type(npt, NPTLangevinState)
@@ -1843,10 +1884,14 @@ def test_runners_are_typed_by_state(
         optimizer=ts.Optimizer.fire,
         cell_filter=ts.CellFilter.frechet,
         trajectory=to_file(tmp_path / "cell.h5", every(1, cell_force, fire_dt)),
+        stop_when={"slow": slow},
+        on_finish=finished_fire.append,
         max_steps=1,
     )
     assert_type(cell_fire, CellFireState)
     assert isinstance(cell_fire, CellFireState)
+    assert isinstance(finished_md[0].state, NPTLangevinState)
+    assert isinstance(finished_fire[0].state, CellFireState)
     for file, names in {
         "npt": {"cell_mass", "temperature"},
         "fire": {"fire_dt", "max_force"},
@@ -2026,7 +2071,7 @@ def test_optimize_resumes_with_partial_batch(
         device=systems.device,
     )
     filenames = [tmp_path / f"resume_{idx}.h5" for idx in range(n_systems)]
-    never_converged = lambda state, _energy: torch.zeros(  # noqa: E731
+    never_converged = lambda state: torch.zeros(  # noqa: E731
         state.n_systems, dtype=torch.bool, device=state.device
     )
 
@@ -2085,7 +2130,7 @@ def test_optimize_resumes_with_partial_batch(
             systems,
             lj_model,
             optimizer=ts.Optimizer.fire,
-            convergence_fn=lambda state, _energy: ~never_converged(state, _energy),
+            convergence_fn=lambda state: ~never_converged(state),
             max_steps=30,
             trajectory=to_file(filenames, frames(every=1), mode="a"),
         )
@@ -2144,7 +2189,7 @@ def test_optimize_from_optimizer_state(
     expanded.set_cell(1.05 * expanded.cell, scale_atoms=True)
     run = functools.partial(ts.optimize, model=lj_model, max_steps=20)
     first = run(expanded, optimizer=FIRE_OPT, **(first_kwargs or {}))
-    init_fn, step_fn = ts.optimizers.OPTIM_REGISTRY[second_optimizer]
+    init_fn, step_fn = ts.optimizers.OPTIMIZER_REGISTRY[second_optimizer]
     n_init_calls = 0
 
     @functools.wraps(init_fn)  # optimize checks its settings against the signature
@@ -2154,7 +2199,7 @@ def test_optimize_from_optimizer_state(
         return init_fn(**kwargs)
 
     monkeypatch.setitem(
-        ts.optimizers.OPTIM_REGISTRY, second_optimizer, (counting_init, step_fn)
+        ts.optimizers.OPTIMIZER_REGISTRY, second_optimizer, (counting_init, step_fn)
     )
     if expected_type is ValueError:
         with pytest.raises(ValueError, match="resumes with the settings it stores"):
@@ -2290,7 +2335,7 @@ def test_generate_force_convergence_fn(
     include_cell_forces: bool | None,
     has_cell_forces: bool,
 ) -> None:
-    """A bool per system, ignoring last_energy, or an error without needed cell forces."""
+    """A bool per system, or an error without needed cell forces."""
     model_output = lj_model(ar_supercell_sim_state)
     ar_md_state = MDState.from_state(
         ar_supercell_sim_state,
@@ -2313,8 +2358,6 @@ def test_generate_force_convergence_fn(
     assert isinstance(result, torch.Tensor)
     assert result.dtype == torch.bool
     assert result.shape == (ar_md_state.n_systems,)
-    for last_energy in (None, torch.tensor([1.0])):
-        assert torch.equal(convergence_fn(ar_md_state, last_energy=last_energy), result)
 
 
 @pytest.mark.parametrize(
@@ -2412,8 +2455,11 @@ def test_finished_batches_keep_no_graph(
     batching = ts.Batching(max_atoms=ar_double_sim_state.n_atoms // 2)
     props = ts.static(ar_double_sim_state, lj_model, batching=batching)
     assert [p["potential_energy"].requires_grad for p in props] == [retain_graph] * 2
-    final = run_nve(ar_double_sim_state, lj_model, n_steps=1, batching=batching)
-    assert final.energy.requires_grad == retain_graph
+    first = {"first": lambda state: torch.arange(state.n_systems) < state.n_systems - 1}
+    options: tuple[dict[str, Any], ...] = {"batching": batching}, {"stop_when": first}
+    for kwargs in options:
+        final = run_nve(ar_double_sim_state, lj_model, n_steps=1, **kwargs)
+        assert final.energy.requires_grad == retain_graph
     force_convergence = ts.generate_force_convergence_fn(force_tol=100)
     relaxed = ts.optimize(
         ar_double_sim_state,

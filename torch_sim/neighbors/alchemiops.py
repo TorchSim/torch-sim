@@ -1,10 +1,4 @@
-"""Alchemiops-based neighbor list implementations.
-
-This module provides neighbor lists via nvalchemiops
-(``nvalchemiops.torch.neighbors``). Supports naive N^2 and cell-list algorithms.
-
-nvalchemiops is available at: https://github.com/NVIDIA/nvalchemiops
-"""
+"""Neighbor lists from https://github.com/NVIDIA/nvalchemiops, naive N² and cell-list."""
 
 from collections.abc import Callable
 

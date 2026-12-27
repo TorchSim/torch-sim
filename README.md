@@ -14,11 +14,11 @@ era. By rewriting the core primitives of atomistic simulation in Pytorch, it all
 orders of magnitude acceleration of popular machine learning potentials.
 
 * Automatic batching and GPU memory management allowing significant simulation speedup
-* Support for MACE, Fairchem, SevenNet, MatterSim, and Nequix MLIP models
-* Support for classical lennard jones, morse, and soft-sphere potentials
-* Molecular dynamics integration schemes like NVE, NVT Langevin, and NPT Langevin
-* Relaxation of atomic positions and cell with gradient descent and FIRE
-* Swap monte carlo and hybrid swap monte carlo algorithm
+* Support for MACE, Fairchem, and SevenNet MLIP models
+* Support for classical Lennard-Jones, Morse, and soft-sphere potentials
+* Molecular dynamics in the NVE, NVT, and NPT ensembles with Langevin, Nosé-Hoover, and rescaling thermostats and barostats
+* Relaxation of atomic positions and cell with FIRE, L-BFGS, BFGS, and gradient descent
+* Swap Monte Carlo and hybrid swap Monte Carlo
 * An extensible binary trajectory writing format with support for arbitrary properties
 * A simple and intuitive high-level API for new users
 * Integration with ASE, Pymatgen, and Phonopy

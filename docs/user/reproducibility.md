@@ -37,7 +37,7 @@ torch.use_deterministic_algorithms(True)
 
 If deterministic mode raises a CuBLAS error, ensure `CUBLAS_WORKSPACE_CONFIG` is set before running your script.
 
-One of the main reasons for seeding the global states is to control the determinism of any `ModelInterface` being used to make predictions. It should be noted that models may implement their own PRNG solutions that do not draw from global seeds. As such, setting the global seeds doesn't necessarily ensure deterministic behavior. Please check each model being used on a case-by-case basis if determinism is critical to your workflow.
+The global seeds matter for models that draw random numbers. Some models have random number generators of their own, so check yours if you need determinism.
 
 ## Seeding TorchSim SimStates
 
@@ -86,7 +86,7 @@ Batches of an unseeded state take their noise from the global generator one afte
 
 A seeded state holds one Philox4x32-10 stream per system, a key and a counter stored as integers. The streams follow their systems through slicing, reordering, batching, restarts and device changes, so a system draws the same numbers in any batch and on any device, up to float32 rounding of a few ulp between devices. Copies of a seeded system would draw identical noise, so combining them raises: seed the combined state instead.
 
-Streams cost more per draw than the global generator. On an A100 one normal number per coordinate took about 0.35 ms for 32 to 16,000 atoms, against 0.01 ms, which added about 6% to a Lennard-Jones Langevin step of 64 systems of 32 atoms. On a CPU it took 0.05 ms for a few hundred atoms and 1.1 ms for 16,000, against 0.007 ms and 0.3 ms. On an Apple GPU, for which the numbers are drawn on the CPU, it took 0.6 to 1.7 ms, against about 0.01 ms. Next to the forward pass of a machine-learned potential this doesn't show.
+Streams take longer to draw from than the global generator. On an A100, one random number per coordinate took about 0.35 ms instead of 0.01 ms for up to 16,000 atoms. That added about 6% to a Lennard-Jones Langevin step of 64 systems with 32 atoms each, and doesn't show next to the forward pass of a machine-learned potential.
 
 Identical random numbers give identical trajectories only if the model's results don't depend on the batch. Model reductions, hardware differences and user-defined callbacks can still change numerical results.
 

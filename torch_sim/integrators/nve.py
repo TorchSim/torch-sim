@@ -66,18 +66,6 @@ def nve_step[T: MDState](state: T, model: ModelInterface, *, dt: TimeArg) -> T:
         \mathbf{p}_i(t + \Delta t) &= \mathbf{p}_i(t + \Delta t/2)
             + \frac{\Delta t}{2}\,\mathbf{F}_i(t + \Delta t)
 
-    **Variable mapping (equation -> code):**
-
-    ============================================  ============================
-    Equation symbol                               Code variable
-    ============================================  ============================
-    :math:`\mathbf{r}_i`  (positions)             ``state.positions``
-    :math:`\mathbf{p}_i`  (momenta)               ``state.momenta``
-    :math:`m_i`           (masses)                ``state.masses``
-    :math:`\mathbf{F}_i`  (forces)                ``state.forces``
-    :math:`\Delta t`      (timestep)              ``dt``
-    ============================================  ============================
-
     Symplectic, time-reversible and second-order accurate, O(dt²).
 
     Args:

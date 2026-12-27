@@ -54,8 +54,8 @@ def fire_init(
         state: Input SimState
         model: Model that computes energies, forces, and optionally stress
         fire_flavor: Optimization flavor ("vv_fire" or "ase_fire")
-        dt_start: Initial timestep
-        dt_max: Maximum allowed timestep
+        dt_start: Initial timestep in internal units of about 10.2 fs, as in ASE
+        dt_max: Maximum timestep, in the same units
         n_min: Minimum steps before timestep increase
         f_inc: Factor for timestep increase when power is positive
         f_dec: Factor for timestep decrease when power is negative

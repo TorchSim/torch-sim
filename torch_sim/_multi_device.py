@@ -105,9 +105,11 @@ def _run_jobs(  # noqa: C901
         steps, reply = job(model, record, *args[0]), None
         try:
             while True:
-                reply = answers[0](steps.send(reply))
-        except StopIteration as done:
-            return [done.value]
+                try:
+                    request = steps.send(reply)
+                except StopIteration as done:
+                    return [done.value]
+                reply = answers[0](request)
         finally:
             _warn_of_splits(model)
 
@@ -217,50 +219,71 @@ def _in_process(
     return value, samples, warned  # noqa: B901
 
 
+# Runs a batch, yielding systems and their result as they finish
+type _RunBatch[R] = Callable[
+    [ModelInterface, SimState, list[int], Any], Iterable[tuple[list[int], R]]
+]
+
+
 def _run_batches[R](
-    model: ModelInterface,
-    record: _Recorder[Any] | None,
-    run_batch: Callable[[ModelInterface, SimState, list[int], Any], R],
+    model: ModelInterface, record: _Recorder[Any] | None, run_batch: _RunBatch[R]
 ) -> Generator[tuple[int, list[int], R] | None, Any, None]:
-    """Run the batches the caller hands out, each in reply to the last one's result.
+    """Run the batches the caller hands out, each in reply to the last one's end.
 
     Yields:
-        The index, systems and result of a batch, or None to get the first one.
+        The batch index, systems and result of what finished, or None to get the first
+        batch.
     """
     device = normalized_device(model.device)
-    done = None
-    while (batch := (yield done)) is not None:
+    batch = yield None
+    while batch is not None:
         index, (state, indices) = batch
-        result = run_batch(model, to_device(state, device), indices, record)
-        done = index, indices, to_device(result, state.device)
-        del result  # or the device holds it during the next batch
+        for finished, result in run_batch(
+            model, to_device(state, device), indices, record
+        ):
+            done = index, finished, to_device(result, state.device)
+            del result  # or the device holds it during the next batch
+            batch = yield done
 
 
 def map_batches[R](
     models: Sequence[ModelInterface],
     batches: Iterable[tuple[SimState, list[int]]],
-    run_batch: Callable[[ModelInterface, SimState, list[int], Any], R],
+    run_batch: _RunBatch[R],
     record: _Recorder[Any] | None,
     progress: Callable[[int], object] | None,
-) -> list[R]:
-    """Run each batch once, returning results in batch order where the batches come from.
+    on_result: Callable[[R], object] | None = None,
+) -> list[tuple[list[int], R]]:
+    """Run each batch once, returning systems and results in batch order.
 
-    ``progress`` counts the systems of each finished batch.
+    The results are where the batches come from. ``progress`` counts systems as they
+    finish, and ``on_result`` gets their result.
     """
     pending = enumerate(batches)  # slices each batch as it is handed out
-    results: dict[int, R] = {}
+    results: dict[int, list[tuple[list[int], R]]] = {}
+    n_running: dict[int, int] = {}  # systems of each batch
 
     def next_batch(done: tuple[int, list[int], R] | None) -> tuple[Any, ...] | None:
         if done is not None:
-            index, indices, results[index] = done
+            index, indices, result = done
+            results[index].append((indices, result))
             if progress:
                 progress(len(indices))
-        return next(pending, None)
+            if on_result:
+                on_result(result)
+            n_running[index] -= len(indices)
+            if n_running[index]:
+                return None  # the rest of the batch goes on
+        batch = next(pending, None)
+        if batch is not None:
+            index, (_state, indices) = batch
+            results[index], n_running[index] = [], len(indices)
+        return batch
 
     n_models = len(models)
     answers = [next_batch] * n_models
     _run_jobs(models, _run_batches, [(run_batch,)] * n_models, answers, record)
-    return [results[index] for index in range(len(results))]
+    return [done for index in range(len(results)) for done in results[index]]
 
 
 def run_in_flight[T: SimState](
@@ -269,26 +292,26 @@ def run_in_flight[T: SimState](
     record: _Recorder[Any] | None,
     run: _Job,
     progress: Callable[[int], object] | None,
-) -> tuple[list[T], int]:
+    on_result: Callable[[Any], object],
+) -> list[Any]:
     """Optimize a batch on each model, which takes pending groups as its own retire.
 
     Returns:
-        The retired groups on the CPU, in the input order, and the number that didn't
-        converge.
+        What each batch passed on whenever systems retired, which ``on_result`` got too
+        and ``progress`` counts.
     """
+    finished: list[Any] = []
 
-    def admit(batches: _InFlightBatches[T], kept: list[int]) -> tuple[Any, ...]:
-        n_retired = len(batches.retired_idx)
-        reply = batches._admit_for(kept)  # noqa: SLF001
-        if progress:
-            retired = batches.retired_idx[n_retired:]
-            progress(len(batches.system_indices(retired)))
-        return reply
+    def admit(batches: _InFlightBatches[T], request: tuple[list[int], Any]) -> Any:
+        kept, done = request
+        if done:
+            finished.append(done)
+            if progress:
+                progress(len(done.system_indices))
+            on_result(done)
+        return batches._admit_for(kept)  # noqa: SLF001
 
     args = [(_RunningBatch(batches),) for batches in replicas]
     answers = [functools.partial(admit, batches) for batches in replicas]
-    results = _run_jobs(models, run, args, answers, record)
-    first = replicas[0]
-    first.retired_idx = [idx for batches in replicas for idx in batches.retired_idx]
-    states = [group for retired, _ in results for group in retired.split_groups()]
-    return first.restore_original_order(states), sum(count for _, count in results)
+    _run_jobs(models, run, args, answers, record)
+    return finished

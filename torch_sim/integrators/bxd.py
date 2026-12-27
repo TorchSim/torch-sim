@@ -22,11 +22,11 @@ continues its run. Use with :func:`~torch_sim.runners.integrate`::
         timestep=0.001,
         temperature=300,
         window_steps=10,
-        stop_when=lambda state: bool((state.n_floors >= 5).any()),
+        stop_when={"five floors": lambda state: state.n_floors >= 5},
     )
 
-For an energy threshold instead, use e.g. ``(state.energy_floor >= 0.2).any()``
-with energies in eV. To release the floor and let products relax, pass the
+For an energy threshold instead, use e.g. ``state.energy_floor >= 0.2`` with
+energies in eV. To release the floor and let products relax, pass the
 returned state to ``ts.integrate`` with ``Integrator.nvt_langevin``.
 """
 
