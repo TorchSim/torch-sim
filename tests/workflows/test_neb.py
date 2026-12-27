@@ -1660,15 +1660,33 @@ def test_interpolate_path_idpp_rejects_non_finite_bands(
         interpolate_path(*as_states(start, end), 3, interpolation="idpp")
 
 
-# All bands together, the first two together, and every band alone
-@pytest.mark.parametrize("max_pairs", [neb._IDPP_MAX_PAIRS, 2500, 1])
+# Bands of 140, 140 and 105 pairs: together, the first two, the last two, or alone
+@pytest.mark.parametrize(
+    ("max_pairs", "groups"),
+    [
+        (neb._IDPP_MAX_PAIRS, [[0, 1, 2]]),
+        (280, [[0, 1], [2]]),
+        (245, [[0], [1, 2]]),
+        (1, [[0], [1], [2]]),
+    ],
+)
 def test_interpolate_path_idpp_relaxes_batched_bands_alone(
-    max_pairs: int, monkeypatch: pytest.MonkeyPatch
+    max_pairs: int, groups: list[list[int]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Bands of different sizes reach the same IDPP band in one batch as alone, also
     when the batch is relaxed in groups of bands."""
     monkeypatch.setattr(neb, "_IDPP_MAX_PAIRS", max_pairs)
-    pairs = [rotated_ethane(), vacancy_hop()[:2], rotated_ethane()]
+    relaxed_groups = []
+    relax = neb._relaxed_on_idpp
+
+    def recording_relax(
+        bands: ts.SimState, band_indices: list[int], **kwargs: Any
+    ) -> torch.Tensor:
+        relaxed_groups.append(band_indices)
+        return relax(bands, band_indices, **kwargs)
+
+    monkeypatch.setattr(neb, "_relaxed_on_idpp", recording_relax)
+    pairs = [rotated_ethane(), rotated_ethane(), vacancy_hop()[:2]]
     for start, end in pairs:
         start.pbc = end.pbc = True  # one periodicity for the whole batch
     starts, ends = (
@@ -1677,6 +1695,7 @@ def test_interpolate_path_idpp_relaxes_batched_bands_alone(
 
     batched = interpolate_path(starts, ends, 3, interpolation="idpp")
 
+    assert relaxed_groups == groups
     alone = [
         interpolate_path(*as_states(start, end), 3, interpolation="idpp")
         for start, end in pairs
