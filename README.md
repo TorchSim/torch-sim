@@ -14,7 +14,7 @@ era. By rewriting the core primitives of atomistic simulation in Pytorch, it all
 orders of magnitude acceleration of popular machine learning potentials.
 
 * Automatic batching and GPU memory management allowing significant simulation speedup
-* Support for MACE, Fairchem, SevenNet, and MatterSim MLIP models
+* Support for MACE, Fairchem, and SevenNet MLIP models
 * Support for classical Lennard-Jones, Morse, and soft-sphere potentials
 * Molecular dynamics in the NVE, NVT, and NPT ensembles with Langevin, Nosé-Hoover, and rescaling thermostats and barostats
 * Relaxation of atomic positions and cell with FIRE, L-BFGS, BFGS, and gradient descent

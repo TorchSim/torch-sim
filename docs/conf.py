@@ -66,7 +66,6 @@ myst_enable_extensions = [
 autodoc_mock_imports = [
     "fairchem",
     "mace",
-    "mattersim",
     "sevenn",
 ]
 

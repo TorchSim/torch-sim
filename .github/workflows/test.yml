@@ -109,7 +109,7 @@ jobs:
 
       - name: Install torch_sim with model dependencies
         run: |
-          # setuptools <82 provides pkg_resources needed by mattersim and fairchem (via torchtnt).
+          # setuptools <82 provides pkg_resources needed by fairchem (via torchtnt).
           # setuptools 82+ removed pkg_resources. Remove pin once those packages migrate.
           uv pip install -e ".[test,${{ matrix.model.name }}]" "setuptools>=70,<82" --resolution=${{ matrix.version.resolution }} --system
 
