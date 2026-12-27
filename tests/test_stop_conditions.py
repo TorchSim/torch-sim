@@ -291,12 +291,14 @@ def test_finished_systems_arrive_during_the_run_as_copies(
         seen.clear()
         calls.clear()
 
+    names = iter(["first"])
+
     def fail(_done: ts.FinishedSystems[Any]) -> None:
-        raise RuntimeError("no database")
+        next(names)  # whose StopIteration mustn't pass for the end of the run
 
     files = [tmp_path / f"{idx}.h5" for idx in range(N_SYSTEMS)]
     plan = to_file(files, frames(every=N_STEPS))
-    with pytest.raises(RuntimeError, match="no database"):
+    with pytest.raises(StopIteration):
         run(name, on_finish=fail, trajectory=plan, **kwargs)
     completed = []
     for file in files:

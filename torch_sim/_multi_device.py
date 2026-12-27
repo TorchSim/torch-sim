@@ -105,9 +105,11 @@ def _run_jobs(  # noqa: C901
         steps, reply = job(model, record, *args[0]), None
         try:
             while True:
-                reply = answers[0](steps.send(reply))
-        except StopIteration as done:
-            return [done.value]
+                try:
+                    request = steps.send(reply)
+                except StopIteration as done:
+                    return [done.value]
+                reply = answers[0](request)
         finally:
             _warn_of_splits(model)
 
