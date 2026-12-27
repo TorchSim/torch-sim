@@ -262,20 +262,18 @@ def _describe_stops(stopped: dict[str, list[int]], n_systems: int) -> str:
 
 
 def _deliver[T: SimState](
-    on_finish: _OnFinish[T] | None, finished: Sequence[FinishedSystems[T]]
+    on_finish: _OnFinish[T] | None, done: FinishedSystems[T]
 ) -> None:
-    """Pass on copies on the CPU, as the run uses the originals for its result."""
+    """Pass on a copy on the CPU, as the run uses the original for its result."""
     if on_finish:
-        for done in finished:
-            state = to_device(done.state, torch.device("cpu")).clone()
-            on_finish(
-                FinishedSystems(
-                    system_indices=[*done.system_indices],
-                    state=state,
-                    steps=[*done.steps],
-                    reasons=[*done.reasons],
-                )
+        on_finish(
+            FinishedSystems(
+                system_indices=[*done.system_indices],
+                state=to_device(done.state, torch.device("cpu")).clone(),
+                steps=[*done.steps],
+                reasons=[*done.reasons],
             )
+        )
 
 
 def _batch_plan(
@@ -636,11 +634,11 @@ def _integrate_batch[T: SimState](  # noqa: C901, PLR0915
     batched: bool,
     home: torch.device,  # where the state waits for those of the other batches
     pbar: bool | dict[str, Any],
-) -> list[FinishedSystems[T]]:
+) -> Generator[tuple[list[int], FinishedSystems[T]], None, None]:
     """Integrate one batch with its own settings and recorder.
 
-    Returns:
-        The systems that stopped at each step where a condition held, and the rest.
+    Yields:
+        The systems that stopped, at each step where a condition held, and the rest.
     """
     _forget_split(model)  # this batch calls the model on other systems
     device = batch_state.device
@@ -663,7 +661,6 @@ def _integrate_batch[T: SimState](  # noqa: C901, PLR0915
     takes_kT = "kT" in _accepted({"kT": kTs}, step_func)
     names = ["completed", *reversed(conditions)]
     step, last_step = initial_step - 1, initial_step - 1 + n_steps
-    finished: list[FinishedSystems[T]] = []
     desc = f"Batch systems {system_indices}" if batched else "Integrate"
     options = _tqdm_kwargs(
         pbar, total=n_steps, desc=desc, leave=False, disable=pbar is False
@@ -685,16 +682,18 @@ def _integrate_batch[T: SimState](  # noqa: C901, PLR0915
                 # it waits for other systems, its graph would keep their memory
                 if not getattr(model, "retain_graph", False):
                     detach_state_graph(done)
-                finished.append(
+                yield (
+                    indices,
                     FinishedSystems(
                         system_indices=indices,
                         state=to_device(done, home),
                         steps=[step] * len(indices),
                         reasons=[names[code] for code in compress(codes, stops)],
-                    )
+                    ),
                 )
                 if all(stops):
-                    return finished
+                    return
+                del done
                 state = _select_systems(state, ~mask)
                 system_indices = [*compress(system_indices, map(operator.not_, stops))]
                 if record:
@@ -979,10 +978,9 @@ def integrate[T: SimState](
             ``requires_fixed_batch`` or a recorded quantity is stateful. Random draws
             of an unseeded state depend on which systems are left. With ``ProcessModel``
             replicas, conditions must be module-level functions.
-        on_finish: Function that gets :class:`FinishedSystems` when a batch ends, once
-            for each step where any stopped and once for the rest, e.g. to save them
-            during a long run. It runs in this process and the run waits for it. The
-            state is a copy.
+        on_finish: Function that gets the :class:`FinishedSystems` that leave a batch at
+            the same step, e.g. to save them during a long run. It runs in this process
+            and the run waits for it. The state is a copy.
         **integrator_kwargs: Settings of the integrator's init or step function
 
     Returns:
@@ -1080,11 +1078,11 @@ def integrate[T: SimState](
             pbar=not isinstance(model, ProcessModel) and pbar,
         )
         deliver = functools.partial(_deliver, on_finish)
-        batches_done = _multi_device.map_batches(
+        results = _multi_device.map_batches(
             models, batches, run_batch, record, progress, deliver
         )
 
-    finished = [*chain.from_iterable(batches_done)]
+    finished = [done for _, done in results]
     stopped = _by_reason(finished)
     stopped.pop("completed", None)
     if stopped:
@@ -1864,8 +1862,12 @@ def _evaluate_batch(
     record: _Recorder[StaticState],
     *,
     home: torch.device,  # where the properties wait for those of the other batches
-) -> tuple[list[int], list[dict[str, torch.Tensor]]]:
-    """Evaluate and record one batch, returning its systems and their properties."""
+) -> Generator[tuple[list[int], list[dict[str, torch.Tensor]]], None, None]:
+    """Evaluate and record one batch.
+
+    Yields:
+        Its systems and their properties, once.
+    """
     model_outputs = model(batch_state)
     if system_indices:
         record.select(system_indices)
@@ -1885,7 +1887,7 @@ def _evaluate_batch(
     static_state.store_model_extras(model_outputs)
     props = record(static_state, 0, model_outputs=model_outputs)
     _add_extra_model_outputs(props, model_outputs, static_state)
-    return system_indices, _move_props(props, home)
+    yield system_indices, _move_props(props, home)
 
 
 def static(

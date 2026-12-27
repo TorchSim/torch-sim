@@ -407,7 +407,7 @@ for write in writes:
 """
 The run waits for `on_finish`, so hand slow writes to a thread as above. Writes still waiting in a thread are lost if the job dies, so write directly if each system must be safe before the run goes on. Without one, `on_finish=finished.append` collects everything in a list. Conditions are checked along with convergence, every `steps_between_swaps` steps, so choose limits well above a collapse, or check more often.
 
-`integrate` takes both arguments too. It checks conditions on every step, and passes on each batch when it ends. With models in processes of their own (`ProcessModel`), conditions must be module-level functions, while `on_finish` can be any function as it runs in your process.
+`integrate` takes both arguments too. It checks conditions on every step. With models in processes of their own (`ProcessModel`), conditions must be module-level functions, while `on_finish` can be any function as it runs in your process.
 
 To change a simulation while it runs, wrap a step function. This one limits the timestep of systems with large forces:
 """

@@ -263,7 +263,7 @@ def test_conditions_only_judge_systems_at_their_check(tmp_path: Path) -> None:
     assert outcomes(finished) == [(5, "any"), (10, "any")]
 
 
-@pytest.mark.filterwarnings("ignore:.*without converging")
+@pytest.mark.filterwarnings("ignore:.*(without converging|stopped early)")
 @each_run
 def test_finished_systems_arrive_during_the_run_as_copies(
     name: str, tmp_path: Path
@@ -281,12 +281,18 @@ def test_finished_systems_arrive_during_the_run_as_copies(
         for values in (done.system_indices, done.steps, done.reasons):
             values.clear()
 
-    batching = ts.Batching(max_atoms=28)
-    for state, n_batches in ((argon(), 2), (argon()[0], 1)):
-        kwargs: dict[str, Any] = {"model": model, "batching": batching}
+    batches: dict[str, Any] = {"batching": ts.Batching(max_atoms=28)}
+    stops = {"stop_when": {"small": lambda state: state.n_atoms_per_system == 4}}
+    # a stopped system arrives before the others of its batch go on
+    for state, settings, n_arrivals in (
+        (argon(), batches, 2),
+        (argon(), stops, 2),
+        (argon()[0], batches, 1),
+    ):
+        kwargs: dict[str, Any] = {"model": model, **settings}
         final = run(name, state, on_finish=spoil, **kwargs)
-        assert len(seen) >= n_batches
-        assert (seen[0] < len(calls)) == (n_batches > 1)
+        assert len(seen) >= n_arrivals
+        assert (seen[0] < len(calls)) == (n_arrivals > 1)
         assert_same_states(final, run(name, state, **kwargs), 0)
         seen.clear()
         calls.clear()

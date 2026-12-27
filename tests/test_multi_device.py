@@ -900,15 +900,16 @@ def test_model_lets_go_of_a_result_before_the_next_batch() -> None:
     batches = [(ar_state([(1, 1, 1)], dtype=torch.float32), [idx]) for idx in range(3)]
     on_device: list[weakref.ref] = []
 
-    def run_batch(_model: Any, batch: SimState, *_args: Any) -> SimState:
+    def run_batch(_model: Any, batch: SimState, indices: list[int], _record: Any) -> Any:
         assert batch.device.type == device.type
         assert not any(ref() for ref in on_device)
         result = batch.clone()
         on_device.append(weakref.ref(result))
-        return result
+        yield indices, result
 
     results = _multi_device.map_batches([model], batches, run_batch, None, None)
-    assert {result.device.type for result in results} == {"cpu"}
+    assert [indices for indices, _ in results] == [[0], [1], [2]]
+    assert {result.device.type for _, result in results} == {"cpu"}
 
 
 @needs_two_gpus
