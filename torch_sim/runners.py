@@ -538,9 +538,7 @@ def _determine_initial_step_for_integrate[State: SimState](
             f"Trajectory files have different last steps: {last_steps}. "
             "Cannot resume integration from inconsistent states. "
             "Continue systems that share a step with state[indices], in their own files "
-            "or a new one, or truncate all to the same step using:\n\n"
-            "    trajectory.truncate_to_step(min(trajectory.last_written_steps))\n\n"
-            "before calling integrate again."
+            "or a new one."
         )
     last_step = next(iter(last_steps), None) or 0
     if record and last_step:
