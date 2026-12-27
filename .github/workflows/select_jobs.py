@@ -18,7 +18,6 @@ MODEL_TESTS = (
     ("mace", "tests/test_elastic.py"),
     ("mace", "tests/test_optimizers_vs_ase.py"),
     ("mattersim", "tests/models/test_mattersim.py"),
-    ("nequix", "tests/models/test_nequix.py"),
     ("sevenn", "tests/models/test_sevennet.py"),
 )
 # wrapper module of each model extra
@@ -26,7 +25,6 @@ MODEL_SOURCES = {
     "fairchem": "torch_sim/models/fairchem.py",
     "mace": "torch_sim/models/mace.py",
     "mattersim": "torch_sim/models/mattersim.py",
-    "nequix": "torch_sim/models/nequix.py",
     "sevenn": "torch_sim/models/sevennet.py",
 }
 # files no test job reads: prose, docs and tutorials (built and run by the docs

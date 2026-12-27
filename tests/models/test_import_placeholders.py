@@ -12,7 +12,6 @@ from torch_sim.models.interface import _ImportFailedModel
         ("fairchem", "FairChemModel"),
         ("mace", "MaceModel"),
         ("mattersim", "MatterSimModel"),
-        ("nequix", "NequixModel"),
         ("sevennet", "SevenNetModel"),
     ],
 )
