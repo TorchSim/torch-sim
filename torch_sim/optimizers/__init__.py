@@ -1,9 +1,4 @@
-"""Optimizers for geometry relaxations.
-
-This module provides optimization algorithms for atomic structures in a batched format,
-enabling efficient relaxation of multiple atomic structures simultaneously. Cell
-relaxation is a per-system cell filter setting of the optimizer states.
-"""
+"""Batched optimizers of atomic positions, and of cells with a cell filter."""
 
 from collections.abc import Callable
 from enum import StrEnum
@@ -44,7 +39,9 @@ class Optimizer(StrEnum):
     bfgs = "bfgs"
 
 
-OPTIM_REGISTRY: Final[dict[Optimizer, tuple[Callable[..., Any], Callable[..., Any]]]] = {
+OPTIMIZER_REGISTRY: Final[
+    dict[Optimizer, tuple[Callable[..., Any], Callable[..., Any]]]
+] = {
     Optimizer.gradient_descent: (gradient_descent_init, gradient_descent_step),
     Optimizer.fire: (fire_init, fire_step),
     Optimizer.lbfgs: (lbfgs_init, lbfgs_step),

@@ -23,8 +23,8 @@ from torch_sim.trajectory import TorchSimTrajectory
 from torch_sim.units import MetalUnits
 from torch_sim.workflows.free_energy_prediction import (
     _replicas,
-    compute_einstein_frequencies_from_nvt,
-    compute_free_energy_jarzynski,
+    calc_einstein_frequencies_from_nvt,
+    calc_free_energy_jarzynski,
     run_switching_from_einstein,
     run_thermodynamic_integration_from_einstein,
 )
@@ -50,15 +50,15 @@ def test_jarzynski_total_work() -> None:
     )
     expected = work.new_tensor([thermal * math.log(8 / 5), -1000])
     torch.testing.assert_close(
-        compute_free_energy_jarzynski(work, 300), expected, atol=1e-17, rtol=3e-16
+        calc_free_energy_jarzynski(work, 300), expected, atol=1e-17, rtol=3e-16
     )
-    assert compute_free_energy_jarzynski(work.new_zeros(7), 300) == 0
+    assert calc_free_energy_jarzynski(work.new_zeros(7), 300) == 0
     half = torch.full((70_000,), -2500, dtype=torch.float16)
-    assert compute_free_energy_jarzynski(half, 300) == -2500
+    assert calc_free_energy_jarzynski(half, 300) == -2500
     with pytest.raises(ValueError, match="work"):
-        compute_free_energy_jarzynski(work[:0], 300)
+        calc_free_energy_jarzynski(work[:0], 300)
     with pytest.raises(ValueError, match="temperature"):
-        compute_free_energy_jarzynski(work, 0)
+        calc_free_energy_jarzynski(work, 0)
 
 
 @pytest.mark.parametrize(
@@ -152,7 +152,9 @@ def test_offset_switching(crystal: ts.SimState, *, reverse: bool) -> None:
     frequencies = crystal.positions.new_tensor([0.3, 0.5])
     batch, _ = _replicas(crystal, frequencies, 3)
     target = EinsteinModel(batch, frequencies.repeat(3), reference_energy=0.75)
-    switch = partial(run_switching_from_einstein, crystal, target, 300, n_trajectories=3)
+    switch = partial(
+        run_switching_from_einstein, crystal, target, temperature=300, n_trajectories=3
+    )
     with pytest.raises(ValueError, match="frequencies"):
         switch(frequencies=target.frequencies)
     result = switch(
@@ -227,8 +229,8 @@ def test_frequency_estimate(crystal: ts.SimState) -> None:
     center = (frames * state.masses[:, None]).sum(1, keepdim=True) / state.masses.sum()
     variance = (frames - center).var(0).sum(-1)
     expected = (3 * thermal / (variance * state.masses)).sqrt()
-    actual = compute_einstein_frequencies_from_nvt(
-        crystal, target, 300, n_steps=10, n_equilibration_steps=2
+    actual = calc_einstein_frequencies_from_nvt(
+        crystal, target, temperature=300, n_steps=10, n_equilibration_steps=2
     )
     torch.testing.assert_close(actual, expected, rtol=2e-13, atol=0)
 
@@ -267,14 +269,14 @@ def test_retain_graph_and_invalid_protocol(crystal: ts.SimState, tmp_path: Path)
     assert not result.final_state.positions.requires_grad
     assert not result.energy_difference.requires_grad
     assert torch.equal(result.final_state.clone().positions, result.final_state.positions)
-    frequencies = compute_einstein_frequencies_from_nvt(
-        crystal, target, 300, n_steps=3, n_equilibration_steps=1
+    frequencies = calc_einstein_frequencies_from_nvt(
+        crystal, target, temperature=300, n_steps=3, n_equilibration_steps=1
     )
     assert not frequencies.requires_grad
     switched = run_switching_from_einstein(
         crystal,
         target,
-        300,
+        temperature=300,
         frequencies=0.3,
         n_steps=3,
         n_trajectories=2,
@@ -293,9 +295,9 @@ def test_retain_graph_and_invalid_protocol(crystal: ts.SimState, tmp_path: Path)
         run_switching_from_einstein(
             crystal,
             SumModel(reference, ParticleLifeModel(sigma=4.5, device=DEVICE)),
-            300,
+            temperature=300,
             frequencies=1,
         )
     crystal.pbc[:] = False
     with pytest.raises(ValueError, match="fully periodic"):
-        run_switching_from_einstein(crystal, target, 300, frequencies=1)
+        run_switching_from_einstein(crystal, target, temperature=300, frequencies=1)

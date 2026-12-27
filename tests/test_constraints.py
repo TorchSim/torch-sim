@@ -615,7 +615,7 @@ def test_single_atom_system_keeps_com_dof(lj_model: LennardJonesModel) -> None:
     vrescale = ts.nvt_vrescale_init(state, lj_model, kT=KT)
     nose_hoover = ts.nvt_nose_hoover_init(state, lj_model, kT=KT, dt=DT)
     for md_state in (
-        ts.nvt_vrescale_step(lj_model, vrescale, dt=DT, kT=KT),
+        ts.nvt_vrescale_step(vrescale, lj_model, dt=DT, kT=KT),
         ts.nvt_nose_hoover_step(nose_hoover, lj_model, dt=DT, kT=KT),
     ):
         assert md_state.get_number_of_degrees_of_freedom().tolist() == [3, 9]

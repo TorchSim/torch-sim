@@ -11,12 +11,12 @@ from torch import Tensor
 from tests.conftest import DEVICE, DTYPE
 from torch_sim.quantities import (
     calc_heat_flux,
+    calc_instantaneous_pressure_tensor,
     calc_kinetic_energy,
     calc_kT,
+    calc_pressure,
     calc_temperature,
     cell_volume,
-    compute_instantaneous_pressure_tensor,
-    get_pressure,
 )
 from torch_sim.units import MetalUnits
 
@@ -35,7 +35,9 @@ _FLUX_STRESS = torch.cat(
             {"is_virial_only": True}, -torch.tensor([1.0, 4.0, 9.0]), id="virial_only"
         ),
         pytest.param(
-            {"batch": torch.tensor([0, 0, 1])}, torch.zeros(2, 3), id="batched_cancels"
+            {"system_idx": torch.tensor([0, 0, 1])},
+            torch.zeros(2, 3),
+            id="batched_cancels",
         ),
         # distinct components: the convective flux minus the full per-atom stress matrix
         # times v, with rows (1 4 5), (4 2 6), (5 6 3) in Voigt and (1 4 5), (7 2 6),
@@ -68,7 +70,7 @@ _FLUX_STRESS = torch.cat(
                 (9, {}, [-540.0, -617.0, -298.0], "centroid_off_diagonal"),
                 (
                     9,
-                    {"is_virial_only": True, "batch": torch.tensor([0])},
+                    {"is_virial_only": True, "system_idx": torch.tensor([0])},
                     [[-541.0, -627.0, -398.0]],
                     "centroid_virial_batched",
                 ),
@@ -234,12 +236,12 @@ def test_cell_volume_handedness_invariant() -> None:
     assert cell_volume(cell[0]).shape == ()
 
 
-def test_get_pressure_zero_volume() -> None:
+def test_calc_pressure_zero_volume() -> None:
     """Zero-volume systems get no kinetic term; periodic systems keep theirs."""
     stress = torch.diag_embed(torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))
     kinetic_energy = torch.tensor([6.0, 6.0])
     volume = torch.tensor([2.0, 0.0], requires_grad=True)
-    pressure = get_pressure(stress, kinetic_energy, volume)
+    pressure = calc_pressure(stress, kinetic_energy, volume)
     # periodic: (2 * 6 / 2 - 6) / 3 = 0; zero volume: -15 / 3 = -5
     torch.testing.assert_close(pressure, torch.tensor([0.0, -5.0]))
     # dP/dV = -2 K / (3 V^2) for the periodic system, zero for the zero-volume one
@@ -251,12 +253,12 @@ def test_instantaneous_pressure_tensor_zero_volume() -> None:
     """Zero-volume systems get no kinetic term in the NPT pressure tensor."""
     momenta = torch.tensor([[1.0, 2.0, 0.0], [0.0, 2.0, 0.0]])
     stress = torch.diag_embed(torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))
-    pressure = compute_instantaneous_pressure_tensor(
+    pressure = calc_instantaneous_pressure_tensor(
         momenta=momenta,
         masses=torch.tensor([2.0, 1.0]),
         system_idx=torch.tensor([0, 1]),
         stress=stress,
-        volumes=torch.tensor([2.0, 0.0]),
+        volume=torch.tensor([2.0, 0.0]),
     )
     # periodic: p p^T / (m V) - stress, off-diagonal too; zero volume: -stress
     expected = -stress

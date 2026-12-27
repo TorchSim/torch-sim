@@ -1101,8 +1101,8 @@ def test_integrate_uneven_trajectory_append(
     plan = to_file(traj_files, frames(every=1), mode="a")
     with pytest.raises(
         ValueError,
-        match=r"last steps: \{[35], [35]\}\. Cannot resume integration from "
-        r"inconsistent states\. You can truncate",
+        match=r"(?s)last steps: \{[35], [35]\}\. Cannot resume integration from "
+        r"inconsistent states\. Continue systems that share a step .*truncate_to_step",
     ):
         _integrate(si_double_sim_state, lj_model, plan, n_steps=4)
 

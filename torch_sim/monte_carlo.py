@@ -1,8 +1,4 @@
-"""Propagators for Monte Carlo simulations.
-
-This module provides functionality for performing Monte Carlo simulations,
-particularly focused on swap Monte Carlo for atomic systems. It includes
-implementations of the Metropolis criterion and swap generation for batched systems.
+"""Swap Monte Carlo of batched systems with the Metropolis criterion.
 
 The `swap_mc_init` and `swap_mc_step` functions can be used with `integrate`.
 
@@ -30,10 +26,6 @@ from torch_sim.state import SimState, _starts
 @dataclass(kw_only=True)
 class SwapMCState(SimState):
     """State for Monte Carlo simulations with swap moves.
-
-    This class extends the SimState to include properties specific to Monte Carlo
-    simulations, such as the system energy and records of permutations applied
-    during the simulation.
 
     Attributes:
         energy (torch.Tensor): Energy of the system with shape [batch_size]

@@ -286,7 +286,7 @@ def test_stepping_a_split_state_leaves_its_parent_alone(
     cell_filter: ts.CellFilter | None,
 ) -> None:
     """Split states share their parent's tensors, which no step may overwrite."""
-    init, step = ts.OPTIM_REGISTRY[optimizer]
+    init, step = ts.OPTIMIZER_REGISTRY[optimizer]
     ar_double_sim_state.positions += 0.05 * torch.sin(ar_double_sim_state.positions)
     state = init(ar_double_sim_state, lj_model, cell_filter=cell_filter, **kwargs)
     for _ in range(2):  # before the first step and after it
@@ -445,7 +445,7 @@ def test_cell_filter_constraints_keep_model_dtype(
     ("init_fn", "kwargs", "match"),
     [
         (ts.fire_init, {"max_history": 5}, "need a cell_filter"),
-        (ts.lbfgs_init, {"scalar_pressure": 0.1}, "need a cell_filter"),
+        (ts.lbfgs_init, {"external_pressure": 0.1}, "need a cell_filter"),
         (ts.gradient_descent_init, {"cell_lr": 0.1}, "need a cell_filter"),
         (
             ts.fire_init,
@@ -582,7 +582,7 @@ def test_simple_optimizer_init_with_dict(
     lj_model: ModelInterface,
 ) -> None:
     """Test simple optimizer init_fn with a SimState."""
-    init_fn, _ = ts.OPTIM_REGISTRY[optimizer_fn]
+    init_fn, _ = ts.OPTIMIZER_REGISTRY[optimizer_fn]
     opt_state = init_fn(model=lj_model, state=ar_supercell_sim_state)
     assert isinstance(opt_state, expected_state_type)
     assert opt_state.energy is not None
@@ -761,7 +761,7 @@ def test_diverged_system_leaves_its_batch_alone(
     diverging = healthy.clone()
     diverging.atomic_numbers = torch.full_like(diverging.atomic_numbers, xenon)
 
-    init_fn, step_fn = ts.OPTIM_REGISTRY[optimizer]
+    init_fn, step_fn = ts.OPTIMIZER_REGISTRY[optimizer]
     kwargs = {} if cell_filter is None else {"cell_filter": cell_filter}
     results = []
     for state in (healthy, ts.concatenate_states([healthy, diverging])):
@@ -836,7 +836,7 @@ def test_cell_optimizer_init_cell_factor(
     lj_model: ModelInterface,
 ) -> None:
     """Cell optimizer inits store cell_factor, defaulting to the atoms per system."""
-    init_fn, _ = ts.OPTIM_REGISTRY[optimizer_fn]
+    init_fn, _ = ts.OPTIMIZER_REGISTRY[optimizer_fn]
     opt_state = init_fn(
         model=lj_model,
         state=ar_supercell_sim_state,
@@ -921,7 +921,7 @@ def test_unit_cell_forces_are_projected_after_deform_grad_transform(
         dtype=DTYPE,
     )
     state.reference_cell = deformation @ state.cell
-    ts.optimizers.cell_filters.compute_cell_forces(lj_model(state), state)
+    ts.optimizers.cell_filters._set_cell_forces(lj_model(state), state)
 
     cell_forces = state.cell_forces[0]
     if cell_strain == "fixed":
@@ -949,13 +949,13 @@ def test_batch_mixes_cell_filter_settings(
     per_system: dict[str, list[Any]] = {
         "cell_filter": ["unit", ts.CellFilter.frechet],
         "cell_strain": ["constant_volume", ts.CellStrain.hydrostatic],
-        "scalar_pressure": [0.0, 0.01],
+        "external_pressure": [0.0, 0.01],
         "cell_factor": [20.0, 5.0],
     }
     batch_kwargs: dict[str, Any] = {
         name: per_system[name] for name in ("cell_filter", "cell_strain")
     }
-    for name in ("scalar_pressure", "cell_factor"):
+    for name in ("external_pressure", "cell_factor"):
         batch_kwargs[name] = torch.tensor(per_system[name], device=DEVICE, dtype=DTYPE)
 
     singles = [
@@ -988,13 +988,13 @@ def test_batch_mixes_cell_filter_settings(
         start.clone(),
         lj_model,
         **init_kwargs,
-        **batch_kwargs | {"scalar_pressure": new_pressure},
+        **batch_kwargs | {"external_pressure": new_pressure},
     )
     reinitialized = init_fn(
         ts.SimState.from_state(batched),
         lj_model,
         **init_kwargs,
-        **batched.cell_filter_kwargs() | {"scalar_pressure": new_pressure},
+        **batched.cell_filter_kwargs() | {"external_pressure": new_pressure},
     )
     second = init_fn(
         systems[1].clone(), lj_model, **init_kwargs, **batched[1].cell_filter_kwargs()
@@ -1122,7 +1122,7 @@ def test_frechet_clamps_extreme_deformation(
 ) -> None:
     """Frechet cell steps warn at the caller, clamp extreme log-space deformation (far
     beyond MAX_LOG_DEFORM = 2) and keep positions and cell finite."""
-    init_fn, step_fn = ts.OPTIM_REGISTRY[optimizer]
+    init_fn, step_fn = ts.OPTIMIZER_REGISTRY[optimizer]
     state = init_fn(
         state=ar_supercell_sim_state, model=lj_model, cell_filter=ts.CellFilter.frechet
     )

@@ -119,7 +119,7 @@ bands = run_neb(
     model,
     n_images=n_images,
     climb=True,
-    fmax=0.01,
+    force_tol=0.01,
     batching=batching,
 )
 
@@ -127,7 +127,7 @@ bands = run_neb(
 """
 The result holds the bands one after another, each band's images in order. Its
 `energy` is the true energy of every image, while `forces` holds the NEB forces, which
-are below `fmax` once a band has converged.
+are below `force_tol` once a band has converged.
 """
 
 # %%

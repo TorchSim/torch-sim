@@ -1,10 +1,12 @@
 """One HDF5 file for the trajectories of many systems."""
 
+import contextlib
 import functools
 import glob
 import itertools
 import operator
 import os
+import secrets
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -124,16 +126,15 @@ class BatchTrajectory(_ArrayFile):
                 before it joined their samples, which mode "a" does
         """
         self._read_entries: dict[str, np.ndarray] = {}
-        parts = _parts(filename)
-        if mode == "r" and parts:
-            raise ValueError(
-                f"{filename} misses the samples in {parts}, of a run that is still going "
-                "or was killed. In the latter case open the file with mode='a' once"
-            )
         creates = mode == "w" or (mode == "a" and not os.path.isfile(filename))
         if creates and n_systems is None:  # before it overwrites a file
             raise ValueError("A new file needs n_systems")
         self._n_systems = n_systems
+        replaced: list[str] = []
+        if mode == "w" and os.path.isfile(filename):
+            # any file may be overwritten, also a damaged one or one of another kind
+            with contextlib.suppress(OSError, KeyError), h5py.File(filename) as file:
+                replaced = _parts(_part_prefix(file))
         super().__init__(
             filename,
             mode=mode,
@@ -143,36 +144,44 @@ class BatchTrajectory(_ArrayFile):
             metadata=metadata,
         )
         try:
-            self._prepare(parts, join=mode == "a")
+            self._prepare(mode)
         except BaseException:
             self.close()
             raise
+        for part in replaced:
+            os.remove(part)
 
-    def _prepare(self, parts: list[str], *, join: bool) -> None:
-        """Check the number of systems, and join or drop what models' processes wrote."""
+    def _prepare(self, mode: Literal["w", "a", "r"]) -> None:
+        """Check the number of systems, and join what models' processes wrote."""
         if self._n_systems not in {None, len(self)}:
             raise ValueError(
                 f"{self.filename} holds {len(self)} systems, expected {self._n_systems}"
             )
-        if join:
+        parts = _parts(_part_prefix(self._file))
+        if mode == "r" and parts:
+            raise ValueError(
+                f"{self.filename} misses the samples in {parts}, of a run that is still "
+                "going or was killed. In the latter case open the file with mode='a' once"
+            )
+        if mode == "a":
             self._drop_loose_rows()
         for part in parts:
-            if join:
-                try:
-                    self._join(part)
-                except (OSError, ValueError, RuntimeError, KeyError) as error:
-                    raise ValueError(
-                        f"Can't join {part} to {self.filename}, which keeps its samples. "
-                        "Rename the part to go on without it. It is a file like this one"
-                    ) from error
+            try:
+                self._join(part)
+            except (OSError, ValueError, RuntimeError, KeyError) as error:
+                raise ValueError(
+                    f"Can't join {part} to {self.filename}, which keeps its samples. "
+                    "Rename the part to go on without it. It is a file like this one"
+                ) from error
             os.remove(part)
 
     def _initialize_header(self, metadata_attrs: dict[str, Any]) -> None:
-        """Also create the completed steps of all systems."""
+        """Also create the completed steps of all systems, and a name for the parts."""
         if self._n_systems is None:
             raise ValueError("A new file needs n_systems")
         super()._initialize_header(metadata_attrs)
         self._file["header"]["completed_steps"] = np.full(self._n_systems, -1)
+        self._file["header"].attrs["recording"] = secrets.token_hex(8)
 
     def __len__(self) -> int:
         """Number of systems, also of those without samples."""
@@ -582,7 +591,7 @@ class BatchTrajectory(_ArrayFile):
                     data[rows]  # fails if damaged, before anything is joined
             for name, array in other.array_registry.items():
                 self.array_registry[name] = array
-                for group in ("data", "samples"):
+                for group in ("samples", "data"):  # as in _create_array
                     if name not in self._file[group]:  # compressed alike, or not
                         node = other._file[group][name]
                         self._file[group].create_dataset_like(
@@ -605,9 +614,17 @@ class BatchTrajectory(_ArrayFile):
         self.flush()
 
 
-def _parts(filename: str | Path) -> list[str]:
+def _part_prefix(file: h5py.File) -> str:
+    """How the parts of a batch file are named, up to the id of the process.
+
+    The name holds the random id of the recording, so that no other file is a part.
+    """
+    return f"{file.filename}.part-{file['header'].attrs['recording']}-"
+
+
+def _parts(prefix: str) -> list[str]:
     """Files with samples of a batch trajectory that a model's process wrote."""
-    parts = glob.glob(f"{glob.escape(os.fspath(filename))}.part-*")
+    parts = glob.glob(f"{glob.escape(prefix)}*")
     return sorted(part for part in parts if part.rpartition("-")[2].isdigit())
 
 

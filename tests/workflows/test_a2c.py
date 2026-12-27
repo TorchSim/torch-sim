@@ -78,7 +78,7 @@ def test_get_diameter_matrix_parametrized(
 
 
 @pytest.mark.parametrize(
-    ("composition_str", "cell_length", "shear", "diameter_kwargs", "max_iter"),
+    ("composition_str", "cell_length", "shear", "diameter_kwargs", "max_steps"),
     [
         ("Cu4", 5.0, 0.0, {"diameter": 2.5}, 1),
         ("Cu4", 5.0, 0.0, {"diameter": 2.5}, 2),
@@ -92,7 +92,7 @@ def test_random_packed_structure(
     cell_length: float,
     shear: float,
     diameter_kwargs: dict,
-    max_iter: int,
+    max_steps: int,
 ) -> None:
     """Overlap minimization starts inside the cell and logs every FIRE step."""
     comp = Composition(composition_str)
@@ -103,7 +103,7 @@ def test_random_packed_structure(
         composition=comp,
         cell=cell,
         seed=42,
-        max_iter=max_iter,
+        max_steps=max_steps,
         device=DEVICE,
         dtype=DTYPE,
         **diameter_kwargs,
@@ -118,7 +118,7 @@ def test_random_packed_structure(
     assert 0 <= start_frac.min() < 0.2
     assert 0.8 < start_frac.max() <= 1
     # too few steps to meet the minimum distance criterion early
-    assert len(log) == max_iter
+    assert len(log) == max_steps
     assert state.energy.shape == (1,)
     assert state.atomic_numbers.shape == (comp.num_atoms,)
 
@@ -136,7 +136,7 @@ def test_random_packed_structure_seed(packer: Callable, seed: int | None) -> Non
             cell,
             seed=seed,
             auto_diameter=True,
-            max_iter=1,
+            max_steps=1,
             device=DEVICE,
             dtype=DTYPE,
         )[0].positions
@@ -268,16 +268,9 @@ def test_get_target_temperature(step: int, expected_temp: float) -> None:
     assert abs(temp - expected_temp) < 1.0
 
 
-@pytest.mark.parametrize("max_iter", [1, 2, 3])
-@pytest.mark.parametrize(
-    "relax_fn",
-    [
-        a2c.get_relaxed_structure,
-        a2c.get_unit_cell_relaxed_structure,
-        a2c.get_frechet_cell_relaxed_structure,
-    ],
-)
-def test_relaxed_structure(relax_fn: Callable, max_iter: int) -> None:
+@pytest.mark.parametrize("max_steps", [1, 2, 3])
+@pytest.mark.parametrize("cell_filter", [None, ts.CellFilter.unit, ts.CellFilter.frechet])
+def test_relaxed_structure(cell_filter: ts.CellFilter | None, max_steps: int) -> None:
     """Relax a batch of two systems for a few FIRE steps and check the outputs."""
     positions = torch.tensor(
         [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 1.5, 0.0]], device=DEVICE, dtype=DTYPE
@@ -294,17 +287,17 @@ def test_relaxed_structure(relax_fn: Callable, max_iter: int) -> None:
     )
     state = ts.concatenate_states([system] * 2)
 
-    relaxed_state, logger, final_energy, final_pressure = relax_fn(
-        state=state, model=model, max_iter=max_iter
+    relaxed_state, logger, final_energy, final_pressure = a2c.get_relaxed_structure(
+        state=state, model=model, max_steps=max_steps, cell_filter=cell_filter
     )
 
     assert isinstance(relaxed_state, ts.FireState)
-    relaxes_cell = relax_fn is not a2c.get_relaxed_structure
+    relaxes_cell = cell_filter is not None
     assert isinstance(relaxed_state, CellFireState) == relaxes_cell
     assert torch.equal(relaxed_state.cell, state.cell) != relaxes_cell
     initial, final = model(state), model(relaxed_state)
     # the log starts at the initial energy and ends one step before the final one
-    assert logger["energy"].shape == (max_iter, 2)
+    assert logger["energy"].shape == (max_steps, 2)
     torch.testing.assert_close(logger["energy"][0], initial["energy"])
     assert_same(torch.tensor(final_energy, dtype=DTYPE), final["energy"].cpu())
     assert all(energy < initial["energy"][0].item() for energy in final_energy)

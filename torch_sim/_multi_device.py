@@ -242,10 +242,12 @@ def map_batches[R](
     run_batch: Callable[[ModelInterface, SimState, list[int], Any], R],
     record: _Recorder[Any] | None,
     progress: Callable[[int], object] | None,
+    on_result: Callable[[R], object] | None = None,
 ) -> list[R]:
     """Run each batch once, returning results in batch order where the batches come from.
 
-    ``progress`` counts the systems of each finished batch.
+    ``progress`` counts the systems of each finished batch, whose result ``on_result``
+    gets.
     """
     pending = enumerate(batches)  # slices each batch as it is handed out
     results: dict[int, R] = {}
@@ -255,6 +257,8 @@ def map_batches[R](
             index, indices, results[index] = done
             if progress:
                 progress(len(indices))
+            if on_result:
+                on_result(results[index])
         return next(pending, None)
 
     n_models = len(models)
@@ -269,26 +273,26 @@ def run_in_flight[T: SimState](
     record: _Recorder[Any] | None,
     run: _Job,
     progress: Callable[[int], object] | None,
-) -> tuple[list[T], int]:
+    on_result: Callable[[list[Any]], object],
+) -> list[Any]:
     """Optimize a batch on each model, which takes pending groups as its own retire.
 
     Returns:
-        The retired groups on the CPU, in the input order, and the number that didn't
-        converge.
+        What each batch passed on whenever systems retired, which ``on_result`` got too
+        and ``progress`` counts.
     """
+    finished: list[Any] = []
 
-    def admit(batches: _InFlightBatches[T], kept: list[int]) -> tuple[Any, ...]:
-        n_retired = len(batches.retired_idx)
-        reply = batches._admit_for(kept)  # noqa: SLF001
-        if progress:
-            retired = batches.retired_idx[n_retired:]
-            progress(len(batches.system_indices(retired)))
-        return reply
+    def admit(batches: _InFlightBatches[T], request: tuple[list[int], Any]) -> Any:
+        kept, done = request
+        if done:
+            finished.append(done)
+            if progress:
+                progress(len(done.system_indices))
+            on_result([done])
+        return batches._admit_for(kept)  # noqa: SLF001
 
     args = [(_RunningBatch(batches),) for batches in replicas]
     answers = [functools.partial(admit, batches) for batches in replicas]
-    results = _run_jobs(models, run, args, answers, record)
-    first = replicas[0]
-    first.retired_idx = [idx for batches in replicas for idx in batches.retired_idx]
-    states = [group for retired, _ in results for group in retired.split_groups()]
-    return first.restore_original_order(states), sum(count for _, count in results)
+    _run_jobs(models, run, args, answers, record)
+    return finished

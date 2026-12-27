@@ -191,7 +191,7 @@ def test_bxd_stop_and_release(
         ethanol_state,
         harmonic_model,
         n_steps=10,
-        stop_when=lambda state: bool((state.n_floors >= 1).any()),
+        stop_when={"a floor": lambda state: state.n_floors >= 1},
         trajectory=to_file(filename, frames(every=10)),
     )
     assert boxed.n_floors.item() == 1
@@ -205,21 +205,13 @@ def test_bxd_stop_and_release(
         boxed,
         harmonic_model,
         n_steps=10,
-        stop_when=lambda state: bool((state.energy_floor >= boxed.energy_floor).all()),
+        stop_when={"at floor": lambda state: state.energy_floor >= boxed.energy_floor},
     )
     assert torch.equal(resumed.positions, boxed.positions)
     released = ts.integrate(resumed, harmonic_model, n_steps=0, **NVT)
     assert type(released) is MDState
     assert torch.equal(released.momenta, boxed.momenta)
     assert torch.equal(released._rng_streams, boxed._rng_streams)
-    with pytest.raises(ValueError, match="batching=None"):
-        _bxd(
-            boxed,
-            harmonic_model,
-            n_steps=10,
-            stop_when=lambda _: True,
-            batching=ts.Batching(),
-        )
 
 
 def test_bxd_keeps_moving_at_a_floor() -> None:

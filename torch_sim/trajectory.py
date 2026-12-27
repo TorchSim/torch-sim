@@ -237,11 +237,14 @@ class _ArrayFile:
 
     def _create_array(self, name: str, shape: tuple[int, ...], dtype: np.dtype) -> None:
         """Create empty datasets for frames of a shape, and for their index entries."""
-        # frames grow along the first, unlimited axis of both datasets
+        # frames grow along the first, unlimited axis of both datasets. The index is
+        # first, as an array exists once it has data
         for group, frame_shape, item_type in (
-            ("data", shape, dtype),
             (self._index_group, self._index_shape, np.dtype(np.int32)),
+            ("data", shape, dtype),
         ):
+            if name in self._file[group]:  # its creation was interrupted
+                del self._file[group][name]
             self._file[group].create_dataset(
                 name,
                 shape=(0, *frame_shape),
@@ -304,8 +307,13 @@ class _ArrayFile:
 
     def _extend(self, node: h5py.Dataset, values: np.ndarray) -> None:
         """Append rows to a dataset."""
-        node.resize(len(node) + len(values), axis=0)
-        node[len(node) - len(values) :] = values
+        length = len(node)
+        try:
+            node.resize(length + len(values), axis=0)
+            node[length:] = values
+        except BaseException:  # or empty rows would count
+            node.resize(length, axis=0)
+            raise
 
     @property
     def is_open(self) -> bool:
@@ -362,11 +370,7 @@ class _ArrayFile:
 
 
 class TorchSimTrajectory(_ArrayFile):
-    """Trajectory storage and retrieval for molecular dynamics simulations.
-
-    This class provides a low-level interface for reading and writing trajectory data
-    to/from HDF5 files. It supports storing SimState objects, raw arrays, and
-    conversion to common molecular modeling formats (ASE, pymatgen).
+    """An HDF5 file with the states and any other arrays of one system's trajectory.
 
     Attributes:
         _file (h5py.File): The HDF5 file handle
@@ -408,19 +412,11 @@ class TorchSimTrajectory(_ArrayFile):
     ) -> None:
         """Write arrays to the trajectory file.
 
-        This function is used to write arrays to the trajectory file. If steps is an
-        integer, we assume that the arrays in data are for a single frame. If steps is
-        a list, we assume that the arrays in data are for multiple frames. This
-        determines whether we pad arrays with a first dimension of size 1.
-
-        We also validate that the arrays are compatible with the existing arrays in the
-        file and that the steps are monotonically increasing.
-
         Args:
             data (Mapping[str, np.ndarray | np.generic | torch.Tensor]): Map of array
-                names to numpy arrays or torch tensors with shapes [n_frames, ...]
-            steps (int | list[int]): Step number(s) for the frame(s) being written.
-                If steps is an integer, arrays will be treated as single frame data.
+                names to numpy arrays or torch tensors with shapes [n_frames, ...],
+                or [...] for a single frame
+            steps (int | list[int]): Step of each frame, or of the single frame
 
         Raises:
             ValueError: If array shapes or dtypes don't match existing arrays,

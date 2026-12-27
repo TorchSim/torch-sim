@@ -12,7 +12,13 @@ from typing import TYPE_CHECKING, Generic, Literal, NamedTuple
 import numpy as np
 import torch
 
-from torch_sim.batch_trajectory import BatchTrajectory, Series, _is_batch_file, _parts
+from torch_sim.batch_trajectory import (
+    BatchTrajectory,
+    Series,
+    _is_batch_file,
+    _part_prefix,
+    _parts,
+)
 from torch_sim.recording._schedule import State_contra
 from torch_sim.state import SimState
 from torch_sim.trajectory import TorchSimTrajectory, _to_numpy
@@ -83,12 +89,14 @@ class Recording(Generic[State_contra]):  # noqa: UP046
             raise ValueError(f"Expected 1 or {n_systems} filenames, got {n_files}")
         # systems that the only file holds, or 0 if each has its own
         n_shared = n_systems if n_files == 1 and n_systems not in {None, 1} else 0
+        recorder = _Recorder(self, stack := ExitStack(), n_shared=n_shared)
         try:
-            with ExitStack() as stack:
-                yield _Recorder(self, stack, n_shared=n_shared)
+            with stack:
+                yield recorder
         finally:
-            if n_shared and _parts(self.filenames[0]):  # of models in their own processes
-                BatchTrajectory(self.filenames[0], mode="a").close()
+            # join what models in their own processes wrote
+            if n_shared and _parts(recorder.part_prefix):
+                BatchTrajectory(recorder._filenames[0], mode="a").close()  # noqa: SLF001
 
     @property
     def last_written_steps(self) -> list[int | None]:
@@ -246,6 +254,7 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
         if n_shared:
             with self._open(BatchTrajectory, self._filenames[0], plan.mode) as batch:
                 self._written = batch._written  # noqa: SLF001
+                self.part_prefix = _part_prefix(batch._file)  # noqa: SLF001
                 self.steps_at_open = batch.last_written_steps
                 for idx, frame in enumerate(batch.interrupted_steps):
                     if frame is not None:
@@ -329,7 +338,7 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
         if os.getpid() == self._process:
             batch = self._open(BatchTrajectory, name, "a")
         else:
-            batch = self._open(BatchTrajectory, f"{name}.part-{os.getpid()}", "w")
+            batch = self._open(BatchTrajectory, f"{self.part_prefix}{os.getpid()}", "w")
         batch._continue_from(self._written)  # noqa: SLF001
         return batch
 
@@ -405,8 +414,6 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
             for idx in sample.systems:
                 values[idx][name] = parts[idx]
             if self._keep:
-                # clone, as the next step may overwrite the state in place, and each
-                # part, as a view would keep the values of systems that aren't due
                 parts = split(sample.value.detach().cpu(), sample.scope)
                 kept = {indices[idx]: (steps[idx], parts[idx]) for idx in sample.systems}
                 self._append(name, kept)
@@ -444,7 +451,8 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
                 if systems:
                     if isinstance(qty.source, str) and model_outputs is None:
                         model_outputs = state.model_outputs
-                    value = qty(state, model_outputs=model_outputs)
+                    # copied, as other quantities may reuse its buffer
+                    value = qty(state, model_outputs=model_outputs).clone()
                     sampled[qty.name] = _Sampled(value, systems, qty.scope)
         return sampled, frame
 
@@ -458,6 +466,7 @@ class _Recorder(Generic[State_contra]):  # noqa: UP046
                     f"{tuple(value.shape)}"
                 )
             steps.append(step)
+            # copied, as a view would keep the values of systems that aren't due
             values.append(value.clone())
 
 

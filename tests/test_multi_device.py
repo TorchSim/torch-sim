@@ -131,7 +131,7 @@ def pool() -> Iterator[list[ProcessModel]]:
     torch.set_num_threads(n_threads)
 
 
-def never_converged(state: SimState, _last_energy: torch.Tensor) -> torch.Tensor:
+def never_converged(state: SimState) -> torch.Tensor:
     """No system converges."""
     return torch.zeros(state.n_systems, dtype=torch.bool, device=state.device)
 
@@ -223,9 +223,58 @@ def test_replicas_match_a_model_in_this_process(
     assert "12/12" in progress
     assert "Batch systems" not in progress
     if runner == "optimize":  # a state per system would take the caller long to unpack
-        finished = [value[0][0] for ended, value in replies if ended]
-        assert len(finished) == 2 * n_replicas  # the run and its resumption
-        assert all(isinstance(systems, SimState) for systems in finished)
+        finished = [value[1] for ended, value in replies if not ended and value[1]]
+        assert all(isinstance(done.state, SimState) for done in finished)
+        # the run and its resumption
+        assert sum(done.state.n_systems for done in finished) == 2 * state.n_systems
+
+
+def is_large(state: SimState) -> torch.Tensor:
+    """Systems of 32 atoms."""
+    return state.n_atoms_per_system == 32
+
+
+@pytest.mark.filterwarnings("ignore:.*stopped early")
+@pytest.mark.parametrize("runner", ["integrate", "optimize"])
+def test_replicas_stop_systems_and_pass_on_finished_ones(
+    runner: str, pool: list[ProcessModel], tmp_path: Path
+) -> None:
+    """Conditions hold in the replicas' processes, while the callback runs in this one and
+    needn't pickle. A shared file has every system up to its last step."""
+    state = ar_state(MIXED_SIZES)
+    state.seed(0)
+    _run_on_each(pool, Replica.set_up)
+    ends: list[dict[int, tuple[int, str]]] = []
+    results = []
+    for model, name in ((Replica(), "here"), (pool, "replicas")):
+        finished: list[ts.FinishedSystems[Any]] = []
+        result = RUNS[runner](
+            state,
+            model,
+            batching=ts.Batching(max_atoms=48),
+            trajectory=to_file(tmp_path / f"{name}.h5", frames(every=2)),
+            stop_when={"large": is_large},
+            on_finish=lambda done, finished=finished: finished.append(done),
+        )
+        results.append(result)
+        ends.append({})
+        for done in finished:
+            assert_same_states(done.state, result[done.system_indices], 0)
+            ends[-1] |= dict(
+                zip(
+                    done.system_indices,
+                    zip(done.steps, done.reasons, strict=True),
+                    strict=True,
+                )
+            )
+        with ts.BatchTrajectory(tmp_path / f"{name}.h5") as batch:
+            last_steps = [ends[-1][idx][0] for idx in range(state.n_systems)]
+            assert batch.last_written_steps == last_steps
+    assert ends[1] == ends[0]
+    first_check = 0 if runner == "integrate" else 5
+    large = is_large(state).nonzero().flatten().tolist()
+    assert [ends[0][idx] for idx in large] == [(first_check, "large")] * 3
+    assert_same_run(results[1], results[0], atol=1e-12)
 
 
 @each_runner
@@ -524,8 +573,6 @@ def test_runners_reject_what_replicas_cannot_run(
         with pytest.raises(ValueError, match=r"(?i)stateful quantities"):
             RUNS[runner](state, models, trajectory=to_file(files, every(1, counter)))
         assert [file.read_bytes() for file in files] == earlier
-    with pytest.raises(ValueError, match=r"stop_when requires .* a single model"):
-        RUNS["integrate"](state, pool[:2], stop_when=lambda _state: True)
     first, second = (model._settings for model in pool[:2])
     for settings, name, value, match in (
         ([first], "dtype", torch.float32, "share their dtype"),

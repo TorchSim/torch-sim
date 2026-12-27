@@ -1,28 +1,10 @@
-"""General batched pair potential and pair forces models.
+"""Batched models from functions of the distances and elements of pairs of atoms.
 
-This module provides :class:`PairPotentialModel`, a flexible wrapper that turns any
-pairwise energy function into a full TorchSim model with forces (via autograd) and
-optional stress / per-atom output.  It generalises Lennard-Jones, Morse, soft-sphere,
-and similar potentials that depend only on pairwise distances and atomic numbers.
-
-It also provides :class:`PairForcesModel` for potentials defined directly as forces
-(e.g. the asymmetric particle-life interaction) that cannot be expressed as the
-gradient of a scalar energy.
-
-The pair function signature required by :class:`PairPotentialModel` is:
-``pair_fn(distances, atomic_numbers_i, atomic_numbers_j) -> pair_energies``,
-where all arguments are 1-D tensors of length n_pairs and the return value is a
-1-D tensor of pair energies. Additional parameters (e.g., ``sigma``, ``epsilon``)
-can be bound using :func:`functools.partial`.
-
-Notes:
-    - The ``cutoff`` parameter determines the neighbor list construction range.
-      Pairs beyond the cutoff are excluded from energy/force calculations. If your
-      potential has its own natural cutoff (e.g., WCA potential), ensure the model's
-      ``cutoff`` is at least as large.
-    - The ``atomic_numbers_i`` and ``atomic_numbers_j`` arguments are provided for
-      type-dependent potentials, but can be ignored (e.g., with ``# noqa: ARG001``)
-      for type-independent potentials like Lennard-Jones.
+:class:`PairPotentialModel` turns a pair energy into a model whose forces come from
+autograd. :class:`PairForcesModel` takes pair forces instead, for interactions without an
+energy such as the asymmetric particle-life one. Both call
+``pair_fn(distances, atomic_numbers_i, atomic_numbers_j)`` with 1D tensors of all pairs
+within ``cutoff``. Bind other parameters with :func:`functools.partial`.
 
 Example::
 
@@ -215,7 +197,7 @@ class PairPotentialModel(ModelInterface):
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
         compute_forces: bool = True,
-        compute_stress: bool = False,
+        compute_stress: bool = True,
         per_atom_energies: bool = False,
         per_atom_stresses: bool = False,
         neighbor_list_fn: NeighborListFn = torchsim_nl,
@@ -232,7 +214,7 @@ class PairPotentialModel(ModelInterface):
             device: Device for computations. Defaults to CPU.
             dtype: Floating-point dtype. Defaults to torch.float64.
             compute_forces: Whether to compute atomic forces. Defaults to True.
-            compute_stress: Whether to compute the stress tensor. Defaults to False.
+            compute_stress: Whether to compute the stress tensor. Defaults to True.
             per_atom_energies: Whether to return per-atom energies. Defaults to False.
             per_atom_stresses: Whether to return per-atom stresses.
             neighbor_list_fn: Neighbor-list constructor. Defaults to torchsim_nl.
@@ -383,7 +365,7 @@ class PairForcesModel(ModelInterface):
         cutoff: float,
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
-        compute_stress: bool = False,
+        compute_stress: bool = True,
         per_atom_stresses: bool = False,
         neighbor_list_fn: NeighborListFn = torchsim_nl,
         reduce_to_half_list: bool = False,
@@ -397,7 +379,7 @@ class PairForcesModel(ModelInterface):
             cutoff: Interaction cutoff distance.
             device: Device for computations. Defaults to CPU.
             dtype: Floating-point dtype. Defaults to torch.float64.
-            compute_stress: Whether to compute the virial stress tensor.
+            compute_stress: Whether to compute the virial stress tensor. Defaults to True.
             per_atom_stresses: Whether to return per-atom stresses.
             neighbor_list_fn: Neighbor-list constructor. Defaults to torchsim_nl.
             reduce_to_half_list: If True, reduce the full neighbor list to i < j pairs

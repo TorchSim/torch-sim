@@ -129,7 +129,7 @@ print(f"Stress is a systemwise property with shape: {model_outputs['stress'].sha
 All optimizers and integrators have an associated `init_fn` and a `step_fn`.
 The `init_fn` function returns the initialized optimizer-specific state,
 while the `step_fn` function updates the simulation state. The formal pairings
-are stored in the `ts.INTEGRATOR_REGISTRY` and `ts.OPTIM_REGISTRY` dictionaries.
+are stored in the `ts.INTEGRATOR_REGISTRY` and `ts.OPTIMIZER_REGISTRY` dictionaries.
 
 ### Unit Cell Fire
 

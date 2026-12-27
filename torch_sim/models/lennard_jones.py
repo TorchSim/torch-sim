@@ -90,11 +90,11 @@ class LennardJonesModel(PairPotentialModel):
         self,
         sigma: float = 1.0,
         epsilon: float = 1.0,
+        *,
         device: torch.device | None = None,
         dtype: torch.dtype = torch.float64,
-        *,
         compute_forces: bool = True,
-        compute_stress: bool = False,
+        compute_stress: bool = True,
         per_atom_energies: bool = False,
         per_atom_stresses: bool = False,
         neighbor_list_fn: NeighborListFn = torchsim_nl,
@@ -109,7 +109,7 @@ class LennardJonesModel(PairPotentialModel):
             device: Device for computations. Defaults to CPU.
             dtype: Floating-point dtype. Defaults to torch.float64.
             compute_forces: Whether to compute atomic forces. Defaults to True.
-            compute_stress: Whether to compute the stress tensor. Defaults to False.
+            compute_stress: Whether to compute the stress tensor. Defaults to True.
             per_atom_energies: Whether to return per-atom energies. Defaults to False.
             per_atom_stresses: Whether to return per-atom stresses. Defaults to False.
             neighbor_list_fn: Neighbor-list constructor. Defaults to torchsim_nl.

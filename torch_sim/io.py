@@ -1,16 +1,4 @@
-"""Input/output utilities for atomistic systems.
-
-This module provides functions for converting between different structural
-representations. It includes utilities for converting ASE Atoms objects,
-Pymatgen Structures, and PhonopyAtoms objects to SimState objects and vice versa.
-
-The module handles:
-
-* Converting between ASE Atoms and SimState
-* Converting between Pymatgen Structure and SimState
-* Converting between PhonopyAtoms and SimState
-* Batched conversions for multiple structures
-"""
+"""Convert SimState to and from ASE Atoms, pymatgen Structure and PhonopyAtoms."""
 
 from __future__ import annotations
 
@@ -451,7 +439,7 @@ def atoms_to_state(
     path="pymatgen",
 )
 def structures_to_state(
-    structure: Structure | list[Structure],
+    structures: Structure | list[Structure],
     device: torch.device | None = None,
     dtype: torch.dtype | None = None,
     *,
@@ -461,7 +449,7 @@ def structures_to_state(
     """Create a SimState from pymatgen Structure(s).
 
     Args:
-        structure (Structure | list[Structure]): Single Structure or list of
+        structures (Structure | list[Structure]): Single Structure or list of
             Structure objects
         device (torch.device): Device to create tensors on
         dtype (torch.dtype): Data type for tensors (typically torch.float32 or
@@ -493,7 +481,7 @@ def structures_to_state(
             "Pymatgen is required for structures_to_state conversion"
         ) from None
 
-    struct_list = [structure] if isinstance(structure, Structure) else structure
+    struct_list = [structures] if isinstance(structures, Structure) else structures
 
     if not all(struct.is_ordered for struct in struct_list):
         raise ValueError("Disordered structures are not supported")

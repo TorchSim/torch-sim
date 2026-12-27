@@ -25,7 +25,7 @@ import os
 
 import torch
 import torch_sim as ts
-from torch_sim.autobatching import calculate_memory_scalers
+from torch_sim.autobatching import calc_memory_scalers
 from ase.build import bulk
 
 
@@ -42,10 +42,10 @@ device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 state = ts.initialize_state(many_cu_atoms, device=device, dtype=torch.float64)
 
 # Calculate memory scaling factor based on atom count
-atom_metric = calculate_memory_scalers(state, memory_scales_with="n_atoms")
+atom_metric = calc_memory_scalers(state, metric="n_atoms")
 
 # Calculate memory scaling based on atom count and density
-density_metric = calculate_memory_scalers(state, memory_scales_with="n_atoms_x_density")
+density_metric = calc_memory_scalers(state, metric="n_atoms_x_density")
 
 print(f"Atom-based memory metric: {atom_metric}")
 print(f"Density-based memory metric: {[f'{m:.2f}' for m in density_metric]}")
@@ -216,7 +216,7 @@ print(f"Relaxed {relaxed_state.n_systems} systems with {len(replicas)} replicas"
 
 # %% [markdown]
 """
-A recording passed as `trajectory` is written by the replicas' processes, also if all systems share one file. Quantities declared `stateful` and `stop_when` need one fixed batch on a single model. A replica's process lives until `close()` or the end of the script.
+A recording passed as `trajectory` is written by the replicas' processes, also if all systems share one file. Quantities declared `stateful` need one fixed batch on a single model. The conditions of `stop_when` run in the replicas' processes and `on_finish` in yours. A replica's process lives until `close()` or the end of the script.
 """
 
 # %%

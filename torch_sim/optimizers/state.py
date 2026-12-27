@@ -10,12 +10,7 @@ from torch_sim.state import DEFERRED, SimState
 
 @dataclass(kw_only=True)
 class OptimState(SimState):
-    """Unified state class for optimization algorithms.
-
-    This class extends SimState to store and track the evolution of system state
-    during optimization. It maintains the energies, forces, and optional cell
-    optimization state needed for structure relaxation.
-    """
+    """State with the energies, forces and stresses that optimizers need."""
 
     forces: torch.Tensor
     energy: torch.Tensor
@@ -23,10 +18,10 @@ class OptimState(SimState):
     _model_forces: torch.Tensor = DEFERRED
     # Energy before the last step that ts.optimize took, infinite if it took none. A
     # resumed system is judged with it, so a converged one takes no further step.
-    _last_energy: torch.Tensor = DEFERRED
+    last_energy: torch.Tensor = DEFERRED
 
     _atom_attributes: ClassVar[set[str]] = {"forces", "_model_forces"}
-    _system_attributes: ClassVar[set[str]] = {"energy", "stress", "_last_energy"}
+    _system_attributes: ClassVar[set[str]] = {"energy", "stress", "last_energy"}
 
     @classmethod
     def from_state(cls, state: SimState, **additional_attrs: Any) -> Self:
@@ -46,8 +41,8 @@ class OptimState(SimState):
 
     def __post_init__(self) -> None:
         """Validate the state and constrain the forces."""
-        if self._last_energy is DEFERRED:
-            self._last_energy = torch.full_like(self.energy, torch.inf)
+        if self.last_energy is DEFERRED:
+            self.last_energy = torch.full_like(self.energy, torch.inf)
         super().__post_init__()
         # A split can drop the constraints on some systems. Unconstrained states
         # need only one tensor, even after cloning or concatenating.

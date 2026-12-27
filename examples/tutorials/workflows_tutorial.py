@@ -176,7 +176,7 @@ for step in range(300):
 # %% [markdown]
 """
 `get_bravais_type` detects the lattice symmetry, which determines how many independent
-strain patterns `calculate_elastic_tensor` has to apply. It returns one 6x6 tensor in
+strain patterns `calc_elastic_tensor` has to apply. It returns one 6x6 tensor in
 Voigt notation per system of the state, converted here from eV/Å³ to GPa.
 """
 
@@ -184,7 +184,7 @@ Voigt notation per system of the state, converted here from eV/Å³ to GPa.
 bravais_type = ts.elastic.get_bravais_type(state)
 print(f"Bravais lattice type: {bravais_type}")
 
-elastic_tensors = ts.elastic.calculate_elastic_tensor(
+elastic_tensors = ts.elastic.calc_elastic_tensor(
     state=state, model=model, bravais_type=bravais_type
 )
 elastic_tensor = elastic_tensors[0] * unit_conv.eV_per_Ang3_to_GPa
@@ -202,8 +202,8 @@ expected for copper.
 """
 
 # %%
-bulk_modulus, shear_modulus, poisson_ratio, pugh_ratio = (
-    ts.elastic.calculate_elastic_moduli(elastic_tensor)
+bulk_modulus, shear_modulus, poisson_ratio, pugh_ratio = ts.elastic.calc_elastic_moduli(
+    elastic_tensor
 )
 material_type = "ductile" if pugh_ratio > 1.75 else "brittle"
 

@@ -1,7 +1,7 @@
 """Automatic batching and GPU memory management.
 
 ``Batching`` holds the settings the runners batch with, and ``BatchPlan`` the fixed
-batches of one input. ``calculate_memory_scalers`` returns the metrics that memory
+batches of one input. ``calc_memory_scalers`` returns the metrics that memory
 is estimated from.
 
 Notes:
@@ -225,67 +225,39 @@ def _occupied_volume(state: SimState) -> torch.Tensor:
     return cell_volume(cell)
 
 
-def calculate_memory_scalers(
+def calc_memory_scalers(
     state: SimState,
-    memory_scales_with: MemoryScaling = "n_atoms_x_density",
-    cutoff: float = 6.0,
+    metric: MemoryScaling = "n_atoms_x_density",
+    edge_cutoff: float = 6.0,
 ) -> list[float]:
-    """Calculate a metric that estimates memory requirements for each system in a state.
-
-    Provides different scaling metrics that correlate with memory usage.
-    Models with radial neighbor cutoffs generally scale with "n_atoms_x_density",
-    while models with a fixed number of neighbors scale with "n_atoms".
-    For molecular systems, "n_edges" gives the most accurate estimate by computing
-    the actual neighbor list edge count using the provided cutoff.
-    The choice of metric can significantly impact the accuracy of memory requirement
-    estimations for different types of simulation systems.
-
-    The density counts the cell along periodic axes, and the extent of the atoms plus
-    2 Å along the others, whose cell vectors are arbitrary.
+    """Estimate the memory that each system needs, up to a factor.
 
     Args:
-        state (SimState): State to calculate metric for, with shape information
-            specific to the SimState instance.
-        memory_scales_with ("n_atoms_x_density" | "n_atoms" | "n_edges"): Type of
-            metric to use. "n_atoms" uses only atom count and is suitable for models
-            that have a fixed number of neighbors. "n_atoms_x_density" uses atom count
-            multiplied by number density and is better for models with radial cutoffs.
-            "n_edges" computes the actual neighbor list edge count, which is the most
-            accurate metric overall but more expensive to compute than the alternatives;
-            strongly recommended for molecular systems. Defaults to "n_atoms_x_density".
-        cutoff (float): Neighbor list cutoff distance in Angstroms. Only used when
-            memory_scales_with="n_edges". Should match the model's cutoff for best
-            accuracy. Defaults to 6.0.
+        state (SimState): Systems to estimate the memory of
+        metric ("n_atoms_x_density" | "n_atoms" | "n_edges"): "n_atoms" suits models with
+            a fixed number of neighbors and "n_atoms_x_density" those with a radial
+            cutoff. The density counts the cell along periodic axes, and the extent of
+            the atoms plus 2 Å along the others, whose cell vectors are arbitrary.
+            "n_edges" counts the edges of the actual neighbor list, which takes longer
+            but is the most accurate, above all for molecules.
+        edge_cutoff (float): Neighbor list cutoff in Å for "n_edges", ideally the model's.
 
     Returns:
-        list[float]: Calculated metric value for each system.
+        list[float]: Metric of each system
 
     Raises:
-        ValueError: If an invalid metric type is provided.
-
-    Example::
-
-        # Calculate memory scaling factor based on atom count
-        metrics = calculate_memory_scalers(state, memory_scales_with="n_atoms")
-
-        # Calculate memory scaling factor based on atom count and density
-        metrics = calculate_memory_scalers(state, memory_scales_with="n_atoms_x_density")
-
-        # Calculate memory scaling factor based on actual neighbor list edge count
-        metrics = calculate_memory_scalers(
-            state, memory_scales_with="n_edges", cutoff=5.0
-        )
+        ValueError: If the metric is unknown
     """
-    if memory_scales_with == "n_atoms":
+    if metric == "n_atoms":
         return state.n_atoms_per_system.tolist()
-    if memory_scales_with == "n_atoms_x_density":
+    if metric == "n_atoms_x_density":
         n_atoms = state.n_atoms_per_system.to(state.dtype)
         volume = _occupied_volume(state) / 1000  # A^3 -> nm^3
         return torch.where(volume > 0, n_atoms * n_atoms / volume, n_atoms).tolist()
-    if memory_scales_with == "n_edges":
-        return _n_edges_scalers(state, cutoff)
+    if metric == "n_edges":
+        return _n_edges_scalers(state, edge_cutoff)
     raise ValueError(
-        f"Invalid metric: {memory_scales_with}, must be one of {get_args(MemoryScaling)}"
+        f"Invalid metric: {metric}, must be one of {get_args(MemoryScaling)}"
     )
 
 
@@ -322,7 +294,7 @@ def _costs(
         edges = edges or _n_edges_scalers(*args)
         system_costs = list(map(max, edges, state.n_atoms_per_system.tolist()))
     else:
-        system_costs = calculate_memory_scalers(state, metric)
+        system_costs = calc_memory_scalers(state, metric)
     costs = torch.zeros(state.n_groups, dtype=torch.float64)
     system_costs = torch.tensor(system_costs, dtype=torch.float64)
     return costs.index_add_(0, state.group_idx.cpu(), system_costs).tolist()
@@ -943,10 +915,6 @@ class _InFlightBatches[T: SimState](_Batches[T]):
         arrivals = self._admit_groups()
         return (self.current_idx[len(kept) :], arrivals), bool(self._pending)
 
-    def restore_original_order(self, completed_states: Sequence[T]) -> list[T]:
-        """Reorder the retired groups to the bound state's order."""
-        return _sorted_by_index(self.retired_idx, completed_states)
-
 
 class _RunningBatch[T: SimState]:
     """The batch where the model runs, maybe in a process of its own.
@@ -979,11 +947,6 @@ class _RunningBatch[T: SimState]:
             tuple[SimState | None, SimState | None]: The groups that stay and those
                 that retired, each None if there are none.
         """
-        if converged.shape != (state.n_systems,) or converged.dtype != torch.bool:
-            raise TypeError(
-                f"Convergence flags must be boolean, got {converged.dtype} of shape "
-                f"{tuple(converged.shape)} for {state.n_systems} systems"
-            )
         stays = _any_per_group(~converged, state)
         kept = stays.tolist()
         if all(kept):

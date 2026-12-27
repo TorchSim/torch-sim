@@ -853,10 +853,8 @@ class SimState:
     def from_state(cls, state: "SimState", **additional_attrs: Any) -> Self:
         """Create a new state from an existing state with additional attributes.
 
-        This method copies attributes from the source state that are valid for the
-        target state class, and adds any additional attributes needed. It supports
-        upcasting (SimState -> MDState), downcasting (MDState -> SimState), and
-        cross-casting (MDState -> OptimState) between state types.
+        Attributes that the class doesn't have are dropped. This converts between any two
+        state types, e.g. SimState to MDState, back, or MDState to OptimState.
 
         Args:
             state: Source state to copy base attributes from
@@ -964,10 +962,7 @@ class SimState:
         return _split_state(self, by="group")
 
     def pop(self, system_indices: int | list[int] | slice | torch.Tensor) -> list[Self]:
-        """Pop off states with the specified system indices.
-
-        This method modifies the original state object by removing the specified
-        systems and returns the removed systems as separate SimState objects.
+        """Remove systems from this state in place and return them.
 
         Args:
             system_indices (int | list[int] | slice | torch.Tensor): The system indices
@@ -975,9 +970,6 @@ class SimState:
 
         Returns:
             list[SimState]: Popped SimState objects, one per system index
-
-        Notes:
-            This method modifies the original SimState in-place.
         """
         system_indices = _normalize_system_indices(
             system_indices, self.n_systems, self.device

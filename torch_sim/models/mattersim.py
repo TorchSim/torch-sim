@@ -1,12 +1,4 @@
-"""Wrapper for MatterSim models in TorchSim.
-
-This module re-exports the MatterSim package's torch-sim integration for
-convenient importing. The actual implementation is maintained in the
-``mattersim`` package (``mattersim.torchsim``).
-
-References:
-    - MatterSim: https://github.com/microsoft/mattersim
-"""
+"""The MatterSim model, which lives in https://github.com/microsoft/mattersim."""
 
 from torch_sim.models.interface import _ImportFailedModel, _warn_import_failure
 

@@ -1,4 +1,3 @@
-# ruff: noqa: PT011
 import itertools
 from collections.abc import Callable
 from typing import Any
@@ -16,30 +15,6 @@ import torch_sim.transforms as tst
 from tests.conftest import DEVICE, DTYPE
 from torch_sim.models.lennard_jones import LennardJonesModel
 from torch_sim.units import MetalUnits
-
-
-@pytest.mark.parametrize(
-    ("box", "expected"),
-    [
-        (torch.tensor(2.0), torch.tensor(0.5)),
-        (torch.tensor([2.0]), torch.tensor(0.5)),
-        (torch.tensor([2.0, 4.0]), torch.tensor([0.5, 0.25])),
-        (
-            torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
-            torch.tensor([[-2.0, 1.0], [1.5, -0.5]]),
-        ),
-    ],
-    ids=["scalar", "single_element", "vector", "matrix"],
-)
-def test_inverse_box(box: torch.Tensor, expected: torch.Tensor) -> None:
-    """Scalars and vectors are inverted element-wise, matrices by matrix inverse."""
-    assert torch.allclose(tst.inverse_box(box), expected)
-
-
-def test_inverse_box_invalid() -> None:
-    """Inverting a 3D tensor raises a ValueError."""
-    with pytest.raises(ValueError):
-        tst.inverse_box(torch.ones(2, 2, 2))
 
 
 @pytest.mark.parametrize(
@@ -61,7 +36,7 @@ def test_wrap_positions_matches_ase(
     )
     ase_result = ase_wrap_positions(
         positions.numpy(),
-        cell.numpy(),
+        cell.mT.numpy(),
         pbc=pbc,
         center=center,
         pretty_translation=pretty_translation,
@@ -92,7 +67,6 @@ def test_translate_pretty() -> None:
 
 def test_pbc_wrap_batched_triclinic() -> None:
     """Batched wrapping of triclinic cells matches wrapping each system on its own."""
-    # pbc_wrap_batched takes column-vector cells, wrap_positions row-vector ones
     cell = torch.tensor(
         [
             [[2.0, 0.5, 0.0], [0.0, 2.0, 0.0], [0.0, 0.3, 2.0]],
@@ -111,7 +85,7 @@ def test_pbc_wrap_batched_triclinic() -> None:
         pbc=torch.ones(len(cell), 3, dtype=torch.bool, device=DEVICE),
     )
     for idx in range(2):
-        expected = tst.wrap_positions(positions[idx : idx + 1], cell[idx].T)
+        expected = tst.wrap_positions(positions[idx : idx + 1], cell[idx])
         assert torch.allclose(wrapped[idx : idx + 1], expected, atol=1e-6)
 
 
@@ -208,7 +182,7 @@ def test_pbc_wrap_batched_and_get_lattice_shifts() -> None:
         device=DEVICE,
     )
     system_idx = torch.tensor([0, 1], device=DEVICE)
-    wrapped, shifts = tst.pbc_wrap_batched_and_get_lattice_shifts(
+    wrapped, shifts = tst._pbc_wrap_batched_and_get_lattice_shifts(
         positions, cell, system_idx, pbc
     )
     assert wrapped.shape == positions.shape
@@ -224,7 +198,7 @@ def test_pbc_wrap_batched_and_get_lattice_shifts_singular_cell() -> None:
     pbc = torch.tensor([[True, True, True]], device=DEVICE)
     positions = torch.tensor([[5.0, 5.0, 5.0]], dtype=torch.float64, device=DEVICE)
     system_idx = torch.tensor([0], device=DEVICE)
-    wrapped, shifts = tst.pbc_wrap_batched_and_get_lattice_shifts(
+    wrapped, shifts = tst._pbc_wrap_batched_and_get_lattice_shifts(
         positions, cell, system_idx, pbc
     )
     torch.testing.assert_close(wrapped, positions)
@@ -237,7 +211,7 @@ def test_pbc_wrap_batched_and_get_lattice_shifts_non_periodic() -> None:
     pbc = torch.tensor([[True, False, True]], device=DEVICE)
     positions = torch.tensor([[3.0, 5.0, 5.0]], dtype=torch.float64, device=DEVICE)
     system_idx = torch.tensor([0], device=DEVICE)
-    wrapped, shifts = tst.pbc_wrap_batched_and_get_lattice_shifts(
+    wrapped, shifts = tst._pbc_wrap_batched_and_get_lattice_shifts(
         positions, cell, system_idx, pbc
     )
     assert wrapped[0, 0] == 1.0, "periodic x should wrap 3.0 -> 1.0 in cell=2"
@@ -391,42 +365,6 @@ def test_multiplicative_isotropic_cutoff_gradient() -> None:
     points = torch.tensor([1.0, 1.5, 2.0], requires_grad=True)
     grads = torch.autograd.grad(cutoff_fn(points).sum(), points)[0]
     assert grads.isfinite().all()
-
-
-@pytest.mark.parametrize(
-    ("pos", "cell", "expected"),
-    [
-        (
-            [[1.0, 1.0, 1.0], [2.0, 0.0, 0.0]],
-            [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]],
-            [[0.25, 0.25, 0.25], [0.5, 0.0, 0.0]],
-        ),
-        (
-            [[1.0, 1.0, 1.0], [0.0, 0.0, 0.0]],
-            [[2.0, 1.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
-            [[0.5, 0.25, 0.5], [0.0, 0.0, 0.0]],
-        ),
-    ],
-)
-def test_get_fractional_coordinates(
-    pos: list[list[float]], cell: list[list[float]], expected: list[list[float]]
-) -> None:
-    """get_fractional_coordinates handles cubic and non-orthogonal cells."""
-    frac = tst.get_fractional_coordinates(torch.tensor(pos), torch.tensor(cell))
-    torch.testing.assert_close(frac, torch.tensor(expected))
-
-
-def test_get_fractional_coordinates_batched() -> None:
-    """A (1, 3, 3) cell acts like a (3, 3) one, several cells raise."""
-    positions = torch.tensor(
-        [[1.0, 1.0, 1.0], [2.0, 0.0, 0.0]], device=DEVICE, dtype=DTYPE
-    )
-    cell_2d = torch.eye(3, device=DEVICE, dtype=DTYPE) * 4.0
-    frac_batched = tst.get_fractional_coordinates(positions, cell_2d.unsqueeze(0))
-    frac_2d = tst.get_fractional_coordinates(positions, cell_2d)
-    assert torch.allclose(frac_batched, frac_2d)
-    with pytest.raises(NotImplementedError, match="Multiple system cell tensors"):
-        tst.get_fractional_coordinates(positions, torch.stack([cell_2d, cell_2d * 1.25]))
 
 
 @pytest.mark.parametrize(

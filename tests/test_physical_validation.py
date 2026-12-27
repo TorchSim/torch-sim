@@ -257,8 +257,8 @@ def _npt_integrator(
                 kT=kT,
                 dt=dt,
                 cell_dof=cell_dof,
-                t_tau=10 * dt,
-                b_tau=100 * dt,
+                tau=10 * dt,
+                tau_p=100 * dt,
             ),
             partial(ts.npt_nose_hoover_step, **step_kwargs),
         )
