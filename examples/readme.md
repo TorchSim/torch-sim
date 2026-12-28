@@ -24,8 +24,7 @@ it is appended at the end.
 ## Example Execution
 
 Tutorials are tested in CI, which keeps the documentation up to date and helps catch
-edge cases. Each tutorial declares its dependencies at the top. With the `CI`
-environment variable set, longer tutorials run fewer steps.
+edge cases. Each tutorial declares its dependencies at the top.
 
 To run a tutorial locally:
 
@@ -36,7 +35,6 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 # pick any of the tutorials
 uv run --with-editable . examples/tutorials/high_level_tutorial.py
 uv run --with-editable . examples/tutorials/optimization_tutorial.py
-CI=1 uv run --with-editable . examples/tutorials/dynamics_tutorial.py  # fewer steps
 ```
 
 ## Benchmarking Scripts

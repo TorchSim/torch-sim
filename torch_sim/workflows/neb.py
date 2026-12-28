@@ -35,7 +35,7 @@ from torch_sim.state import (
     initialize_state,
     require_full_pbc,
 )
-from torch_sim.transforms import _periodic_geometry
+from torch_sim.transforms import _mean_translation, _periodic_geometry
 from torch_sim.typing import StateLike
 from torch_sim.units import MetalUnits
 
@@ -219,11 +219,7 @@ def interpolate_path(
         fractional = _transform(dual, raw_displacement, system_idx)
     # Which images are closest depends on the net translation, and the mean of the
     # displacements on the images. Their circular mean does not, so it comes first.
-    angles = 2 * math.pi * fractional
-    translation = torch.atan2(
-        _sum_per_system(angles.sin(), system_idx, n_bands),
-        _sum_per_system(angles.cos(), system_idx, n_bands),
-    ) / (2 * math.pi)
+    translation = _mean_translation(fractional, system_idx, n_bands)
     translation = translation * can_translate[:, None]
     displacement = raw_displacement - _transform(
         basis, translation[system_idx], system_idx

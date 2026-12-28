@@ -7,7 +7,11 @@ import torch
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
 from torch_sim.state import SimState, require_full_pbc
-from torch_sim.transforms import _periodic_geometry, _wrap_displacements
+from torch_sim.transforms import (
+    _mean_translation,
+    _periodic_geometry,
+    _wrap_displacements,
+)
 from torch_sim.units import BaseConstant, MetalUnits, UnitConversion
 
 
@@ -27,13 +31,6 @@ def thermal_energy(temperature: float) -> float:
 
 
 _LAYOUT = ("masses", "system_idx", "atomic_numbers", "cell", "pbc")
-
-
-def _first_atoms(reference: SimState) -> torch.Tensor:
-    """First atom of each atom's system. Wrapping relative to it ignores rigid drift."""
-    require_full_pbc(reference, "A freely translating Einstein crystal")
-    systems = torch.arange(reference.n_systems, device=reference.device)
-    return torch.searchsorted(reference.system_idx, systems)[reference.system_idx]
 
 
 class EinsteinModel(ModelInterface):
@@ -68,10 +65,9 @@ class EinsteinModel(ModelInterface):
     _shifts: torch.Tensor | None
     _lengths: torch.Tensor | None
     _inverse_lengths: torch.Tensor
-    _anchors: torch.Tensor | None
     requires_fixed_batch = True
 
-    def __init__(
+    def __init__(  # noqa: C901
         self,
         reference: SimState,
         frequencies: float | torch.Tensor,
@@ -98,8 +94,8 @@ class EinsteinModel(ModelInterface):
         for name in _LAYOUT:
             self.register_buffer(name, getattr(reference, name).detach().clone())
         self.register_buffer("sites", reference.positions.detach().clone())
-        anchors = _first_atoms(reference) if free_translation else None
-        self.register_buffer("_anchors", anchors)
+        if free_translation:
+            require_full_pbc(reference, "A freely translating Einstein crystal")
         self.conserves_momentum = free_translation
         basis, dual, shifts = _periodic_geometry(self.cell.to(self.sites), self.pbc)
         self.register_buffer("_basis", basis)
@@ -161,8 +157,14 @@ class EinsteinModel(ModelInterface):
         """Return potential energy per system and optionally the forces."""
         self._check_layout(state)
         displacement = state.positions - self.sites
-        if self._anchors is not None:
-            displacement = displacement - displacement[self._anchors]
+        if self.conserves_momentum:
+            # Drift must not change the images. Which ones to use has no gradient.
+            fractional = self._dual[self.system_idx] @ displacement.detach()[..., None]
+            drift = _mean_translation(
+                fractional.squeeze(-1), self.system_idx, len(self.cell)
+            )
+            drift = (self._basis @ drift[..., None]).squeeze(-1)
+            displacement = displacement - drift[self.system_idx]
         if self._lengths is not None:
             images = (displacement * self._inverse_lengths).round()
             displacement = displacement - images * self._lengths
@@ -171,7 +173,7 @@ class EinsteinModel(ModelInterface):
                 displacement, self.system_idx, self._basis, self._dual, self._shifts
             )
         springs = self.spring_constants
-        if self._anchors is not None:
+        if self.conserves_momentum:
             weighted = self._sum(springs[:, None] * displacement)
             center = weighted / self._sum(springs)[:, None]
             displacement = displacement - center[self.system_idx]
@@ -193,7 +195,7 @@ class EinsteinModel(ModelInterface):
         axes = self._basis / lengths.masked_fill(~self.pbc, 1)[:, None, :]
         cross = (axes.mT @ axes) * (1 - eye)
         orthogonal = cross.abs().amax(dim=(1, 2)) <= 8 * torch.finfo(self.dtype).eps
-        if self._anchors is not None:
+        if self.conserves_momentum:
             orthogonal = torch.zeros_like(orthogonal)  # the mean couples the intervals
         if not self.pbc.all():
             # Complete the active orthonormal directions with free Gaussian axes.
@@ -223,7 +225,7 @@ class EinsteinModel(ModelInterface):
             3 * torch.log(_HBAR * self.frequencies / thermal) - probability.log().sum(-1)
         )
         energy = self.reference_energy + self._sum(atomic)
-        if self._anchors is not None:
+        if self.conserves_momentum:
             # Replace the Gaussian integral over the mean displacement by the volume.
             stiffness = self._sum(self.spring_constants) / (2 * math.pi * thermal)
             volume = torch.linalg.det(self.cell).abs()
@@ -242,7 +244,7 @@ class EinsteinModel(ModelInterface):
         sample.positions = self.sites + (
             axes[self.system_idx] @ displacement[..., None]
         ).squeeze(-1)
-        if self._anchors is not None:  # place each crystal anywhere in its cell
+        if self.conserves_momentum:  # place each crystal anywhere in its cell
             shift = self.cell @ sample.rand((len(self.cell), 3, 1))
             sample.positions = sample.positions + shift.squeeze(-1)[self.system_idx]
         return sample

@@ -107,7 +107,9 @@ def msd_from_trajectory(
     weights = (masses / masses.sum()).split(chunk_size)
     for weight, part in zip(weights, parts, strict=True):
         path = unwrap(part)
-        if ((path - path[:1]).abs().amax(dim=(0, 2)) < 1e-4).any():  # an atom is fixed
+        # an atom is fixed, or fixed relative to a varying cell
+        moved = [(xyz - xyz[:1]).abs().amax(dim=(0, 2)) for xyz in (part, path)]
+        if (torch.cat(moved) < 1e-4).any():
             center.zero_()
             break
         center += (weight @ path)[:, None]

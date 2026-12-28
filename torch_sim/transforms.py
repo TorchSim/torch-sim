@@ -1019,6 +1019,17 @@ def safe_mask(
     return torch.where(mask, fn(masked), torch.full_like(operand, placeholder))
 
 
+def _mean_translation(
+    fractional: torch.Tensor, system_idx: torch.Tensor, n_systems: int
+) -> torch.Tensor:
+    """Circular mean of each system's fractional displacements, whatever their images."""
+    angles = 2 * torch.pi * fractional
+    return torch.atan2(
+        _sum_per_system(angles.sin(), system_idx, n_systems),
+        _sum_per_system(angles.cos(), system_idx, n_systems),
+    ) / (2 * torch.pi)
+
+
 def unwrap_positions(
     positions: torch.Tensor,
     cells: torch.Tensor,

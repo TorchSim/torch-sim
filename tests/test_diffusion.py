@@ -99,6 +99,23 @@ def test_msd_from_trajectory(
                 )
 
 
+def test_msd_of_atom_fixed_in_varying_cell(tmp_path: Path) -> None:
+    """An atom that stays put while the cell grows keeps the center of mass in place."""
+    with ts.TorchSimTrajectory(tmp_path / "msd.h5", mode="w") as traj:
+        for step, (length, second) in enumerate([(10, 4), (11, 4.5)]):
+            state = ts.SimState(
+                positions=torch.tensor([[2, 0, 0], [second, 0, 0]], dtype=DTYPE),
+                masses=torch.ones(2, dtype=DTYPE),
+                cell=torch.diag(torch.tensor([length, 10, 10], dtype=DTYPE))[None],
+                pbc=True,
+                atomic_numbers=torch.ones(2, dtype=torch.int),
+            )
+            traj.write_state(state, step, variable_cell=True)
+        msd = msd_from_trajectory(traj)[:, 1]
+    # relative to the cell, whose growth would move the atoms by 0.2 and 0.4 Å
+    torch.testing.assert_close(msd, msd.new_tensor([0.2**2, 0.1**2]), rtol=1e-5, atol=0)
+
+
 @pytest.mark.parametrize(
     "device",
     [

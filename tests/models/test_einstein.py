@@ -157,6 +157,25 @@ def test_free_translation(sites: ts.SimState, skew: float) -> None:
         EinsteinModel(sites, 1, free_translation=True)
 
 
+@pytest.mark.parametrize(
+    ("offsets", "expected"), [((0, 5, 1), 7), ((5, 1, -1), 28 / 3)], ids=str
+)
+def test_translation_across_images(offsets: tuple[int, ...], expected: float) -> None:
+    """Energies stay continuous as any one atom moves past half the cell."""
+    state = ts.SimState(
+        positions=torch.zeros(3, 3, dtype=torch.float64),
+        masses=torch.ones(3, dtype=torch.float64),
+        cell=10 * torch.eye(3, dtype=torch.float64)[None],
+        pbc=True,
+        atomic_numbers=torch.ones(3, dtype=torch.int),
+    )
+    model = EinsteinModel(state, 1, free_translation=True)
+    for shift in (-1e-9, 1e-9):
+        state.positions[:, 0] = torch.tensor(offsets)
+        state.positions[offsets.index(5), 0] += shift
+        assert model(state)["energy"].item() == pytest.approx(expected, abs=1e-7)
+
+
 @pytest.mark.parametrize("frequency", [0.0, -1.0, math.nan, math.inf, torch.ones(3)])
 def test_invalid_frequencies(sites: ts.SimState, frequency: float | torch.Tensor) -> None:
     """Reject invalid or incorrectly sized spring inputs."""
