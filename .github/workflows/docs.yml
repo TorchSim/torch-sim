@@ -105,21 +105,40 @@ jobs:
         run: sphinx-build -j auto docs docs_build
 
       - name: Upload build artifact
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
-          path: ./docs_build
+          name: docs
+          path: docs_build
 
   deploy:
     if: github.repository_owner == 'TorchSim' && github.ref == 'refs/heads/main'
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     needs: build-docs
-    permissions:
-      pages: write
-      id-token: write
     runs-on: ubuntu-latest
     steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: docs
+          path: docs_build
+
+      # GitHub serves https://torchsim.github.io from the repository of that name
+      - uses: actions/checkout@v7
+        with:
+          repository: TorchSim/torchsim.github.io
+          ssh-key: ${{ secrets.DOCS_DEPLOY_KEY }}
+          path: site
+
+      - name: Deploy to torchsim.github.io
+        run: |
+          rsync -a --delete --exclude .git docs_build/ site/
+          cd site
+          touch .nojekyll # or GitHub drops folders that start with an underscore
+          # 404.html forwards old links to pages, but not images or Sphinx inventories
+          mkdir -p torch-sim/_static
+          cp objects.inv torch-sim/
+          cp _static/torch-sim-pkg-treemap.svg torch-sim/_static/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          # a single commit, so that the repository doesn't grow with every build
+          git commit -q --amend --reset-author -m "Docs of TorchSim/torch-sim@$GITHUB_SHA"
+          git push --force

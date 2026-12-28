@@ -125,13 +125,13 @@ uv pip install .
 
 ## Examples
 
-To understand how TorchSim works, start with the [comprehensive tutorials](https://torchsim.github.io/torch-sim/user/overview.html) in the documentation.
+To understand how TorchSim works, start with the [comprehensive tutorials](https://torchsim.github.io/user/overview.html) in the documentation.
 
 ## Core Modules
 
-TorchSim's package structure is summarized in the [API reference](https://torchsim.github.io/torch-sim/reference/index.html) documentation and drawn as a treemap below.
+TorchSim's package structure is summarized in the [API reference](https://torchsim.github.io/reference/index.html) documentation and drawn as a treemap below.
 
-![TorchSim package treemap](https://torchsim.github.io/torch-sim/_static/torch-sim-pkg-treemap.svg)
+![TorchSim package treemap](https://torchsim.github.io/_static/torch-sim-pkg-treemap.svg)
 
 ## Contributing
 
