@@ -29,7 +29,8 @@ def mean_squared_displacement(
 
     Args:
         positions: Positions in equally spaced frames, shape ``(n_frames, n_atoms, 3)``,
-            unwrapped with :func:`~torch_sim.transforms.unwrap_positions`
+            unwrapped with :func:`~torch_sim.transforms.unwrap_positions`. Subtract the
+            center of mass if the system drifts as a whole, as under Langevin dynamics.
         max_lag: Largest lag in frames. Defaults to all.
 
     Returns:
@@ -69,6 +70,9 @@ def msd_from_trajectory(
     cell between frames. For larger steps in a fixed cell, pass the saved positions to
     :func:`mean_squared_displacement`, as TorchSim's integrators never wrap them.
 
+    MSDs are relative to the center of mass, whose drift under Langevin dynamics is not
+    diffusion, unless atoms are held fixed.
+
     Args:
         trajectory: Trajectory of one system
         max_lag: Largest lag in frames. Defaults to all.
@@ -90,17 +94,25 @@ def msd_from_trajectory(
     cells = cells[:, None].double()
     pbc = torch.as_tensor(trajectory.get_array("pbc")).reshape(1, 3)
     chunk_size = _ATOM_FRAMES_PER_CHUNK // (len(positions) + 1) + 1
+    parts = positions.split(chunk_size, dim=1)
+
+    def unwrap(part: torch.Tensor) -> torch.Tensor:
+        system_idx = torch.zeros(part.shape[1], dtype=torch.long)
+        return unwrap_positions(part.double(), cells, system_idx, pbc=pbc)
+
+    masses = trajectory.get_array("masses")
+    # Per-frame weights would shift all atoms when a mass changes and none moves
+    masses = torch.as_tensor(masses[frames][0] if len(masses) > 1 else masses[0]).double()
+    center = torch.zeros(len(positions), 1, 3, dtype=torch.float64)
+    weights = (masses / masses.sum()).split(chunk_size)
+    for weight, part in zip(weights, parts, strict=True):
+        path = unwrap(part)
+        # an atom is fixed, or fixed relative to a varying cell
+        moved = [(xyz - xyz[:1]).abs().amax(dim=(0, 2)) for xyz in (part, path)]
+        if (torch.cat(moved) < 1e-4).any():
+            center.zero_()
+            break
+        center += (weight @ path)[:, None]
     return torch.cat(
-        [
-            mean_squared_displacement(
-                unwrap_positions(
-                    part.double(),
-                    cells,
-                    torch.zeros(part.shape[1], dtype=torch.long),
-                    pbc=pbc,
-                ),
-                max_lag,
-            )
-            for part in positions.split(chunk_size, dim=1)
-        ]
+        [mean_squared_displacement(unwrap(part) - center, max_lag) for part in parts]
     )

@@ -61,6 +61,9 @@ jobs:
 
       - name: Execute tutorials
         if: steps.tutorials.outputs.cache-hit != 'true'
+        env:
+          # raised inside torch, e3nn and mace, they would show up on the pages
+          PYTHONWARNINGS: 'ignore::FutureWarning,ignore::DeprecationWarning,ignore:Environment variable TORCH_FORCE'
         run: |
           cp -r examples/tutorials docs/
           jupytext --set-formats "py:percent,ipynb" docs/tutorials/*.py
@@ -73,14 +76,22 @@ jobs:
           # go first so that only short ones are left at the end; unlisted ones follow.
           # Kernels use Unix sockets, each its own: they pick free TCP ports before they
           # bind them, so another process could take one in between.
-          slowest=(diff_sim high_level_tutorial optimization_tutorial low_level_tutorial
-            dynamics_tutorial autobatching_tutorial workflows_tutorial hybrid_swap_tutorial)
+          slowest=(diff_sim dynamics_tutorial optimization_tutorial hybrid_swap_tutorial
+            high_level_tutorial autobatching_tutorial low_level_tutorial)
           { printf '%s\n' "${slowest[@]}"; basename -s .ipynb docs/tutorials/*.ipynb; } |
             awk '!seen[$0]++' | OMP_NUM_THREADS=1 xargs -P 4 -n 1 bash -c \
             'start=$SECONDS; jupyter nbconvert --to notebook --execute --inplace \
               --log-level WARN --KernelManager.transport=ipc \
               --KernelManager.ip="$RUNNER_TEMP/$1" "docs/tutorials/$1.ipynb" &&
               echo "$((SECONDS - start))s $1"' _
+          # drop the notices that Warp, mace and moyo print from the pages
+          notices='^(Warp CUDA warning|cuequivariance or|Using .* MACE|Omitted .* symmetry operations)'
+          for notebook in docs/tutorials/*.ipynb; do
+            jq --arg notices "$notices" '(.cells[] | select(.outputs).outputs) |= [.[]
+              | if .text then .text |= map(select(test($notices) | not)) end
+              | select(.text != [])]' "$notebook" > notebook.json
+            mv notebook.json "$notebook"
+          done
           rm docs/tutorials/*.py
           rm docs/tutorials/*.h5*
           rm docs/tutorials/*.traj*

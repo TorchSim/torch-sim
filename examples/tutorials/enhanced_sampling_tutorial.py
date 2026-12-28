@@ -1,3 +1,12 @@
+# %%
+# /// script
+# dependencies = [
+#     "torch_sim_atomistic[io]",
+#     "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python",
+# ]
+# ///
+
+
 # %% [markdown]
 """
 # Exploring a double well with enhanced sampling
@@ -9,9 +18,9 @@ This is an exploration test. A biased first-passage time cannot be interpreted a
 
 # %%
 import io
-import os
 from typing import Any
 
+import matterviz as mv
 import torch
 import torch_sim as ts
 from ase import Atoms
@@ -31,8 +40,7 @@ from torch_sim.models.interface import ModelInterface, SumModel
 from torch_sim.recording import every, in_memory, per_system
 
 
-SMOKE_TEST = os.getenv("CI") is not None
-N_SYSTEMS = 4 if SMOKE_TEST else 128
+N_SYSTEMS = 128
 N_STEPS = 2000
 BARRIER = 0.18  # eV
 
@@ -170,6 +178,24 @@ print("Method          1.5 Å   1.9 Å")
 for name, distances in paths.items():
     furthest = distances.amax(dim=0)
     print(f"{name:15} {(furthest >= 1.5).sum():5}   {(furthest >= 1.9).sum():5}")
+
+times = torch.arange(0, N_STEPS + 1, 10) / 1000  # ps
+curves = [
+    {
+        "x": times.tolist(),
+        "y": (100 * (path.cummax(dim=0).values >= 1.9).double().mean(dim=1))[
+            ::10
+        ].tolist(),
+        "label": name,
+        "markers": "line",
+    }
+    for name, path in paths.items()
+]
+mv.scatter_plot(
+    curves,
+    x_axis={"label": "Time (ps)"},
+    y_axis={"label": "Systems that reached the longer well (%)"},
+)
 
 # %% [markdown]
 """

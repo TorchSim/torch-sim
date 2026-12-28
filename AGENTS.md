@@ -12,7 +12,7 @@
 - Install with `uv pip install -e ".[test]"`, adding a model's extra (e.g. `".[test,mace]"`) to run its tests.
 - Run tests with `uv run pytest tests/<path>`. Model tests live in `tests/models/test_<model>.py` and are built from the helpers in `tests/models/conftest.py`.
 - Lint, format and type-check with `prek run --all-files` (ruff, ty, typos, rumdl).
-- Tutorials in `examples/tutorials/` are percent-format scripts that the docs build executes. Keep them fast when `CI` is set (`SMOKE_TEST`).
+- Tutorials in `examples/tutorials/` are percent-format scripts that the docs build executes. The pages show their real results, so choose systems and run lengths that take at most two minutes on one CPU core instead of shortening runs in CI.
 
 ## Tests
 

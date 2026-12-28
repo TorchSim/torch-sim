@@ -15,6 +15,7 @@ from typing import Annotated, Any, ClassVar, Self
 import torch
 
 import torch_sim.math as tsm
+from torch_sim._duecredit import dcite
 from torch_sim.integrators.md import PerSystemPressureArg
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers.state import (
@@ -338,6 +339,7 @@ def _log_cell_forces(
 _CELL_FORCES = {CellFilter.unit: _unit_cell_forces, CellFilter.frechet: _log_cell_forces}
 
 
+@dcite("10.1103/PhysRevB.59.235", "Joint relaxation of atoms and cell")
 def _set_cell_forces(
     model_output: dict[str, torch.Tensor], state: "AnyCellState"
 ) -> None:

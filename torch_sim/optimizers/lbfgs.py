@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from torch_sim._duecredit import dcite
 from torch_sim.optimizers.cell_filters import (
     CellFilterArg,
     CellLBFGSState,
@@ -136,6 +137,7 @@ def lbfgs_init(
     )
 
 
+@dcite("10.1007/BF01589116", "L-BFGS")
 def lbfgs_step(  # noqa: PLR0915
     state: "LBFGSState | CellLBFGSState", model: "ModelInterface"
 ) -> "LBFGSState | CellLBFGSState":

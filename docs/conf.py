@@ -102,7 +102,6 @@ latex_elements = {
 }
 language = "en"
 html_static_path = ["_static"]
-html_css_files = ["custom.css", "github.css"]
 suppress_warnings = ["etoc.toctree"]
 
 # autodoc options

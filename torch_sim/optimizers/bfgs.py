@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from torch_sim._duecredit import dcite
 from torch_sim.optimizers.cell_filters import (
     CellBFGSState,
     CellFilterArg,
@@ -91,6 +92,7 @@ def bfgs_init(
     )
 
 
+@dcite("10.1007/978-0-387-40065-5", "BFGS")
 def bfgs_step(  # noqa: PLR0915
     state: "BFGSState | CellBFGSState",
     model: "ModelInterface",

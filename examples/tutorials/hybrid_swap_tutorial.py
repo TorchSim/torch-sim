@@ -1,7 +1,8 @@
 # %%
 # /// script
 # dependencies = [
-#     "torch_sim_atomistic[mace, io]"
+#     "torch_sim_atomistic[mace, io]",
+#     "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python"
 # ]
 # ///
 
@@ -32,8 +33,10 @@ for this example, but any TorchSim compatible model would work.
 # %%
 import random
 
+import matterviz as mv
 import torch
 import torch_sim as ts
+from ase.neighborlist import neighbor_list
 from mace.calculators.foundations_models import mace_mp
 from torch_sim.integrators.md import MDState
 from torch_sim.models.mace import MaceModel
@@ -137,22 +140,57 @@ This creates a simulation that can both:
 """
 
 # %%
+initial_atoms = hybrid_state.to_atoms()[0]
 unswapped = torch.arange(hybrid_state.n_atoms, device=hybrid_state.device)
-n_accepted = 0
-for step in range(100):
+accepted_steps = []
+energies = []
+for step in range(500):
     if step % 10 == 0:  # Attempt swap Monte Carlo move
         hybrid_state = ts.swap_mc_step(state=hybrid_state, model=mace_model, kT=kT)
         if (hybrid_state.last_permutation != unswapped).any():
-            n_accepted += 1
+            accepted_steps.append(step)
     else:  # Perform MD step
         hybrid_state = ts.nvt_langevin_step(
             state=hybrid_state, model=mace_model, dt=0.002 * MetalUnits.time, kT=kT
         )
 
-    if step % 20 == 0:
-        print(f"Step {step}: Energy = {hybrid_state.energy.item():.3f} eV")
+    energies.append(hybrid_state.energy.item())
 
-print(f"Accepted {n_accepted} of 10 swaps")
+print(f"Accepted {len(accepted_steps)} of 50 swaps")
+mv.scatter_plot(
+    [
+        {"x": list(range(500)), "y": energies, "label": "MD", "markers": "line"},
+        {
+            "x": accepted_steps,
+            "y": [energies[step] for step in accepted_steps],
+            "label": "Accepted swap",
+            "markers": "points",
+        },
+    ],
+    x_axis={"label": "Step"},
+    y_axis={"label": "Potential energy (eV)"},
+)
+
+# %% [markdown]
+"""
+Each atom in the fully ordered crystal has 8 nearest neighbors of the other element. In a
+random alloy, about half of the neighbors are. The accepted swaps increase this fraction:
+"""
+
+
+# %%
+def unlike_fraction(atoms):
+    """Fraction of nearest neighbor pairs that are of different elements."""
+    first, second = neighbor_list("ij", atoms, 3.1)
+    return (atoms.numbers[first] != atoms.numbers[second]).mean()
+
+
+final_atoms = hybrid_state.to_atoms()[0]
+structures = {
+    f"{name}: {unlike_fraction(atoms):.0%} unlike neighbors": mv.structure(atoms)
+    for name, atoms in {"Before": initial_atoms, "After": final_atoms}.items()
+}
+mv.widget_grid(structures, n_cols=2)
 
 
 # %% [markdown]

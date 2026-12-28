@@ -4,6 +4,7 @@ from typing import Any
 
 import torch
 
+from torch_sim._duecredit import dcite
 from torch_sim.neighbors.utils import _append_self_pairs, normalize_inputs
 from torch_sim.transforms import _pbc_wrap_batched_and_get_lattice_shifts
 
@@ -86,6 +87,7 @@ def _vesin_nl(
     return mapping, system_mapping, shifts_idx
 
 
+@dcite("10.1063/5.0304911", "vesin neighbor lists")
 def vesin_nl(
     positions: torch.Tensor,
     cell: torch.Tensor,
@@ -129,6 +131,7 @@ def vesin_nl(
     )
 
 
+@dcite("10.1063/5.0304911", "vesin neighbor lists")
 def vesin_nl_ts(
     positions: torch.Tensor,
     cell: torch.Tensor,

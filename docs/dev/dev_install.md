@@ -60,9 +60,11 @@ uv run python -m http.server -d docs_build
 
 To locally generate the tutorials, they must be copied to the docs folder,
 converted to `.ipynb` files, and executed. Then the .py files and any generated
-trajectory files must be cleaned up.
+trajectory files must be cleaned up. Running them also needs MACE, seekpath and matterviz.
 
 ```bash
+uv pip install -e ".[docs,mace]" seekpath \
+  "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python" && \
 cp -r examples/tutorials docs/ && \
 uv run jupytext --set-formats "py:percent,ipynb" docs/tutorials/*.py && \
 uv run jupytext --set-kernel python3 docs/tutorials/*.py && \
