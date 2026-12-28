@@ -29,7 +29,8 @@ def mean_squared_displacement(
 
     Args:
         positions: Positions in equally spaced frames, shape ``(n_frames, n_atoms, 3)``,
-            unwrapped with :func:`~torch_sim.transforms.unwrap_positions`
+            unwrapped with :func:`~torch_sim.transforms.unwrap_positions`. Subtract the
+            center of mass if the system drifts as a whole, as under Langevin dynamics.
         max_lag: Largest lag in frames. Defaults to all.
 
     Returns:
@@ -69,6 +70,9 @@ def msd_from_trajectory(
     cell between frames. For larger steps in a fixed cell, pass the saved positions to
     :func:`mean_squared_displacement`, as TorchSim's integrators never wrap them.
 
+    MSDs are relative to the center of mass, whose drift under Langevin dynamics is not
+    diffusion, unless atoms are held fixed.
+
     Args:
         trajectory: Trajectory of one system
         max_lag: Largest lag in frames. Defaults to all.
@@ -90,17 +94,24 @@ def msd_from_trajectory(
     cells = cells[:, None].double()
     pbc = torch.as_tensor(trajectory.get_array("pbc")).reshape(1, 3)
     chunk_size = _ATOM_FRAMES_PER_CHUNK // (len(positions) + 1) + 1
-    return torch.cat(
+    unwrapped = torch.cat(
         [
-            mean_squared_displacement(
-                unwrap_positions(
-                    part.double(),
-                    cells,
-                    torch.zeros(part.shape[1], dtype=torch.long),
-                    pbc=pbc,
-                ),
-                max_lag,
+            unwrap_positions(
+                part.double(),
+                cells,
+                torch.zeros(part.shape[1], dtype=torch.long),
+                pbc=pbc,
             )
             for part in positions.split(chunk_size, dim=1)
+        ],
+        dim=1,
+    )
+    if not (positions == positions[:1]).all(dim=2).all(dim=0).any():
+        masses = torch.as_tensor(trajectory.get_array("masses"))[0].double()
+        unwrapped -= (masses / masses.sum() @ unwrapped)[:, None]
+    return torch.cat(
+        [
+            mean_squared_displacement(part, max_lag)
+            for part in unwrapped.split(chunk_size, dim=1)
         ]
     )

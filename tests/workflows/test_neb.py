@@ -46,6 +46,8 @@ class DoubleWellModel(ModelInterface):
     have different barriers whatever their group or batch position.
     """
 
+    conserves_momentum = False  # an external potential
+
     def __init__(self) -> None:
         super().__init__()
         self._device, self._dtype = DEVICE, DTYPE
@@ -470,6 +472,31 @@ def test_run_neb_matches_ase_for_a_periodic_vacancy_hop(
     barrier = result.energy.max() - result.energy[0]
     # ASE's barrier too, the fixed atoms raise it from 0.031 eV without constraints
     assert barrier.item() == pytest.approx(0.0825, abs=1e-4)
+
+
+@pytest.mark.parametrize("pbc", [True, [True, True, False]])
+def test_run_neb_ignores_drift_between_endpoints(
+    lj_model: LennardJonesModel, *, pbc: bool | list[bool]
+) -> None:
+    """A rigid shift of the final endpoint costs no energy, so it changes nothing."""
+    start = bulk("Ar", "fcc", a=5.26, cubic=True).repeat((2, 2, 2))
+    start.pbc = pbc
+    end = start.copy()
+    end.positions[1] = start.positions[0]
+    start, end = start[1:], end[1:]
+    drifted = end.copy()
+    drifted.positions += [0.3, -5.2, 0.4]  # the second one is almost half the cell
+    drifted.wrap()
+
+    expected, result = (
+        run_neb(start, final, lj_model, n_images=3, climb=True, max_steps=20)
+        for final in (end, drifted)
+    )
+
+    torch.testing.assert_close(result.positions, expected.positions, rtol=0, atol=1e-10)
+    torch.testing.assert_close(result.energy, expected.energy, rtol=0, atol=1e-12)
+    net_translation = result[4].positions.mean(dim=0) - result[0].positions.mean(dim=0)
+    assert net_translation.abs().max() < 1e-13
 
 
 @pytest.mark.parametrize("optimizer", [ts.Optimizer.fire, ts.Optimizer.gradient_descent])

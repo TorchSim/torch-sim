@@ -112,6 +112,43 @@ def test_einstein_free_energy_and_sampling(sites: ts.SimState, *, periodic: bool
     assert bool(((sample.positions - state.positions).abs() < 0.1).all()) == periodic
 
 
+@pytest.mark.parametrize("skew", [0.0, 2.0])
+def test_free_translation(sites: ts.SimState, skew: float) -> None:
+    """Rigid drift and rewrapping cost nothing, and the volume enters the free energy."""
+    sites.cell[0, 0, 1] = skew
+    state = ts.concatenate_states([sites, sites])
+    frequencies = state.positions.new_tensor([1, 2, 1, 2])
+    model = EinsteinModel(state, frequencies, free_translation=True)
+    assert model.conserves_momentum
+    assert not EinsteinModel(state, frequencies).conserves_momentum
+    # a relative displacement of 0.3 Å along y stretches springs of 1 and 8 in series
+    state.positions[3, 1] += 0.3
+    state.positions[2:] += state.positions.new_tensor([4.9, -7.0, 23.0])
+    state.positions[2] += state.row_vector_cell[1, 1]
+    state.positions.requires_grad_()
+    result = model(state)
+    expected = state.positions.new_tensor([0, 0.5 * 8 / 9 * 0.3**2])
+    torch.testing.assert_close(result["energy"], expected, atol=1e-14, rtol=0)
+    (gradient,) = torch.autograd.grad(result["energy"].sum(), state.positions)
+    torch.testing.assert_close(result["forces"], -gradient, atol=1e-14, rtol=0)
+    assert result["forces"].view(2, 2, 3).sum(1).abs().max() < 1e-14
+
+    # Two atoms: free motion through the volume times one relative oscillator.
+    thermal = 300 * MetalUnits.temperature
+    hbar = 6.626070040e-34 / (2 * math.pi * 1.6021766208e-19 * 1e-12) * MetalUnits.time
+    momenta = sum(1.5 * math.log(m * thermal / (2 * math.pi * hbar**2)) for m in (1, 2))
+    relative = 1.5 * math.log(2 * math.pi * thermal / (8 / 9))
+    exact = -thermal * (math.log(1000) + momenta + relative)
+    torch.testing.assert_close(
+        model.free_energy(300), state.positions.new_full((2,), exact), atol=1e-13, rtol=0
+    )
+    with pytest.raises(ValueError, match="freely translating"):
+        EinsteinModel(sites, 0.01, free_translation=True).free_energy(300)
+    sites.pbc[0, 0] = False
+    with pytest.raises(ValueError, match="fully periodic"):
+        EinsteinModel(sites, 1, free_translation=True)
+
+
 @pytest.mark.parametrize("frequency", [0.0, -1.0, math.nan, math.inf, torch.ones(3)])
 def test_invalid_frequencies(sites: ts.SimState, frequency: float | torch.Tensor) -> None:
     """Reject invalid or incorrectly sized spring inputs."""

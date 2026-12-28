@@ -26,7 +26,8 @@ A short argon example. Increase sampling times before making predictions::
 
 Normalize total eV only after estimation. Check convergence in switching
 time, replica count, window spacing and sampling time. The crystal must stay
-in its solid basin. No indistinguishability, center-of-mass or finite-size
+in its solid basin but may drift as a whole. The free energy covers translation
+through the full cell with labeled atoms. No indistinguishability or finite-size
 corrections are applied.
 """
 
@@ -36,6 +37,7 @@ from functools import partial
 
 import torch
 
+from torch_sim._duecredit import dcite
 from torch_sim.integrators.nvt import nvt_langevin_init, nvt_langevin_step
 from torch_sim.models.einstein import EinsteinModel, thermal_energy
 from torch_sim.models.interface import ModelInterface
@@ -52,6 +54,7 @@ from torch_sim.steered_md import (
 )
 
 
+@dcite("10.1103/PhysRevLett.78.2690", "Jarzynski equality")
 def calc_free_energy_jarzynski(work: torch.Tensor, temperature: float) -> torch.Tensor:
     """Estimate ΔF in eV from total work, averaging over trajectories on axis 0."""
     thermal = thermal_energy(temperature)
@@ -130,7 +133,8 @@ def _replicas(
         elif omega.shape not in {(), (1,)}:
             raise ValueError("frequencies must be scalar or one per site of one crystal")
         system = _copies(system, count)
-    return system, EinsteinModel(system, frequencies)
+    # Real crystals drift at no cost, so springs that resist drift never converge.
+    return system, EinsteinModel(system, frequencies, free_translation=True)
 
 
 @dataclass(frozen=True)
@@ -167,6 +171,7 @@ class SwitchingResult:
         return self.reference_free_energy + work_difference / 2
 
 
+@dcite("10.1063/1.448024", "Frenkel-Ladd free energies from an Einstein crystal")
 def run_switching_from_einstein(
     system: SimState,
     model: ModelInterface,
@@ -226,6 +231,7 @@ class ThermodynamicIntegrationResult:
         )
 
 
+@dcite("10.1063/1.448024", "Frenkel-Ladd free energies from an Einstein crystal")
 def run_thermodynamic_integration_from_einstein(
     system: SimState,
     model: ModelInterface,

@@ -151,7 +151,10 @@ def test_offset_switching(crystal: ts.SimState, *, reverse: bool) -> None:
     """A constant shift is recovered with either direction and a nonlinear schedule."""
     frequencies = crystal.positions.new_tensor([0.3, 0.5])
     batch, _ = _replicas(crystal, frequencies, 3)
-    target = EinsteinModel(batch, frequencies.repeat(3), reference_energy=0.75)
+    # like any real crystal, the target may drift at no cost in energy
+    target = EinsteinModel(
+        batch, frequencies.repeat(3), reference_energy=0.75, free_translation=True
+    )
     switch = partial(
         run_switching_from_einstein, crystal, target, temperature=300, n_trajectories=3
     )
@@ -194,7 +197,8 @@ def test_equilibrium_windows(crystal: ts.SimState, *, parallel: bool) -> None:
         n_equilibration_steps=2,
         run_parallel=parallel,
     )
-    target = EinsteinModel(batch, 0.4, reference_energy=-1.25)
+    model = partial(EinsteinModel, batch, free_translation=True)
+    target = model(0.4, reference_energy=-1.25)
     result = integrate(target)
     torch.testing.assert_close(
         result.mean_energy_difference, torch.full_like(grid, -1.25), rtol=0, atol=3e-16
@@ -203,7 +207,7 @@ def test_equilibrium_windows(crystal: ts.SimState, *, parallel: bool) -> None:
         result.free_energy, target.free_energy(300)[0], rtol=0, atol=5e-16
     )
     # A changing derivative catches accidentally averaging equilibration samples.
-    reference, target = EinsteinModel(batch, 0.4), EinsteinModel(batch, 0.8)
+    reference, target = model(0.4), model(0.8)
     state = reference.sample(batch, 300)
     means = []
     for window in grid.split(batch.n_systems):

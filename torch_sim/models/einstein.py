@@ -6,7 +6,7 @@ import torch
 
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
-from torch_sim.state import SimState
+from torch_sim.state import SimState, require_full_pbc
 from torch_sim.transforms import _periodic_geometry, _wrap_displacements
 from torch_sim.units import BaseConstant, MetalUnits, UnitConversion
 
@@ -29,6 +29,13 @@ def thermal_energy(temperature: float) -> float:
 _LAYOUT = ("masses", "system_idx", "atomic_numbers", "cell", "pbc")
 
 
+def _first_atoms(reference: SimState) -> torch.Tensor:
+    """First atom of each atom's system. Wrapping relative to it ignores rigid drift."""
+    require_full_pbc(reference, "A freely translating Einstein crystal")
+    systems = torch.arange(reference.n_systems, device=reference.device)
+    return torch.searchsorted(reference.system_idx, systems)[reference.system_idx]
+
+
 class EinsteinModel(ModelInterface):
     """Independent 3D oscillators tied to labeled sites in a fixed cell.
 
@@ -41,6 +48,11 @@ class EinsteinModel(ModelInterface):
     unbounded Gaussian approximation requires each periodic face to be at least
     eight standard deviations from the site. This bounds the omitted probability
     below 4e-15 per site by the union bound over the six faces.
+
+    With ``free_translation``, displacements are relative to their spring-weighted
+    mean in each system. The energy then ignores rigid drift, as in a real crystal,
+    and the free energy includes translation through the whole cell. This uses the
+    unbounded Gaussian in every cell.
     """
 
     sites: torch.Tensor
@@ -56,8 +68,8 @@ class EinsteinModel(ModelInterface):
     _shifts: torch.Tensor | None
     _lengths: torch.Tensor | None
     _inverse_lengths: torch.Tensor
+    _anchors: torch.Tensor | None
     requires_fixed_batch = True
-    conserves_momentum = False
 
     def __init__(
         self,
@@ -65,12 +77,14 @@ class EinsteinModel(ModelInterface):
         frequencies: float | torch.Tensor,
         *,
         reference_energy: float | torch.Tensor = 0.0,
+        free_translation: bool = False,
         compute_forces: bool = True,
     ) -> None:
         """Snapshot the sites, frequencies and optional energy offset in eV.
 
         Frequencies are shared or per atom in inverse internal time units
         (divide rad/ps by MetalUnits.time). Offsets are shared or per system.
+        Set free_translation to let each fully periodic crystal drift at no cost.
         """
         super().__init__()
         self._compute_forces, self._compute_stress = compute_forces, False
@@ -84,6 +98,9 @@ class EinsteinModel(ModelInterface):
         for name in _LAYOUT:
             self.register_buffer(name, getattr(reference, name).detach().clone())
         self.register_buffer("sites", reference.positions.detach().clone())
+        anchors = _first_atoms(reference) if free_translation else None
+        self.register_buffer("_anchors", anchors)
+        self.conserves_momentum = free_translation
         basis, dual, shifts = _periodic_geometry(self.cell.to(self.sites), self.pbc)
         self.register_buffer("_basis", basis)
         self.register_buffer("_dual", dual)
@@ -144,6 +161,8 @@ class EinsteinModel(ModelInterface):
         """Return potential energy per system and optionally the forces."""
         self._check_layout(state)
         displacement = state.positions - self.sites
+        if self._anchors is not None:
+            displacement = displacement - displacement[self._anchors]
         if self._lengths is not None:
             images = (displacement * self._inverse_lengths).round()
             displacement = displacement - images * self._lengths
@@ -152,12 +171,19 @@ class EinsteinModel(ModelInterface):
                 displacement, self.system_idx, self._basis, self._dual, self._shifts
             )
         springs = self.spring_constants
+        if self._anchors is not None:
+            weighted = self._sum(springs[:, None] * displacement)
+            center = weighted / self._sum(springs)[:, None]
+            displacement = displacement - center[self.system_idx]
         atomic = 0.5 * springs * displacement.square().sum(-1)
-        energy = _sum_per_system(atomic, self.system_idx, state.n_systems)
-        output = {"energy": self.reference_energy + energy}
+        output = {"energy": self.reference_energy + self._sum(atomic)}
         if self.compute_forces:
             output["forces"] = -springs[:, None] * displacement
         return output
+
+    def _sum(self, values: torch.Tensor) -> torch.Tensor:
+        """Sum atomic values within each system."""
+        return _sum_per_system(values, self.system_idx, len(self.cell))
 
     def _domain(self, thermal: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Gaussian widths, retained probability per axis, and local axes as columns."""
@@ -167,6 +193,8 @@ class EinsteinModel(ModelInterface):
         axes = self._basis / lengths.masked_fill(~self.pbc, 1)[:, None, :]
         cross = (axes.mT @ axes) * (1 - eye)
         orthogonal = cross.abs().amax(dim=(1, 2)) <= 8 * torch.finfo(self.dtype).eps
+        if self._anchors is not None:
+            orthogonal = torch.zeros_like(orthogonal)  # the mean couples the intervals
         if not self.pbc.all():
             # Complete the active orthonormal directions with free Gaussian axes.
             order = (~self.pbc).long().argsort(dim=1, stable=True)
@@ -178,7 +206,8 @@ class EinsteinModel(ModelInterface):
             narrow = heights[self.system_idx] < 16 * widths
             if (narrow & (self.pbc & ~orthogonal[:, None])[self.system_idx]).any():
                 raise ValueError(
-                    "Skew cells need at least eight Gaussian widths per half-height. "
+                    "Skew or freely translating cells need at least eight Gaussian "
+                    "widths per half-height. "
                     "Enlarge the supercell or increase frequencies."
                 )
         finite = self.pbc & orthogonal[:, None]
@@ -193,9 +222,13 @@ class EinsteinModel(ModelInterface):
         atomic = thermal * (
             3 * torch.log(_HBAR * self.frequencies / thermal) - probability.log().sum(-1)
         )
-        return self.reference_energy + _sum_per_system(
-            atomic, self.system_idx, len(self.cell)
-        )
+        energy = self.reference_energy + self._sum(atomic)
+        if self._anchors is not None:
+            # Replace the Gaussian integral over the mean displacement by the volume.
+            stiffness = self._sum(self.spring_constants) / (2 * math.pi * thermal)
+            volume = torch.linalg.det(self.cell).abs()
+            energy = energy - thermal * (volume.log() + 1.5 * stiffness.log())
+        return energy
 
     def sample(self, state: SimState, temperature: float) -> SimState:
         """Draw equilibrium positions at T in K without advancing the input's streams."""

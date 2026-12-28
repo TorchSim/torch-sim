@@ -26,13 +26,17 @@ def test_msd_from_trajectory(
     """MSDs of wrapped frames match a direct sum over the origins of unwrapped paths.
 
     Each step strains the wrapped positions x and the cell by a random A, as a barostat
-    does, and moves the atoms by v. The unwrapped path moves by v only. The slab has no
-    third lattice vector, as ASE builds them.
+    does, and moves the atoms by v. The unwrapped path moves by v only, relative to the
+    center of mass. The slab has no third lattice vector, as ASE builds them, and a fixed
+    atom, so its center of mass moves by diffusion alone.
     """
     monkeypatch.setattr(diffusion, "_ATOM_FRAMES_PER_CHUNK", 200)  # a few atoms
     n_atoms, max_lag = 10, 30
     gen = torch.Generator().manual_seed(0)
     velocities = 0.3 * torch.randn(n_atoms, 3, generator=gen, dtype=DTYPE)
+    masses = torch.arange(1, n_atoms + 1, dtype=DTYPE)
+    if has_fixed_atom := not all(pbc):
+        velocities[1] = 0
     cell, wrapped = CELL, torch.rand(n_atoms, 3, generator=gen, dtype=DTYPE) @ CELL.T
     path = [wrapped]
     filename = tmp_path / "msd.h5"
@@ -40,7 +44,7 @@ def test_msd_from_trajectory(
         for frame in range(80):
             state = ts.SimState(
                 positions=wrapped,
-                masses=torch.ones(n_atoms, dtype=DTYPE),
+                masses=masses,
                 cell=(cell * torch.tensor(pbc))[None],
                 pbc=pbc,
                 atomic_numbers=torch.ones(n_atoms, dtype=torch.int),
@@ -62,6 +66,8 @@ def test_msd_from_trajectory(
             wrapped = moved - images @ cell.T
     unwrapped = torch.stack(path[:-1])
     assert (unwrapped[-1] - unwrapped[0]).abs().max() > 10  # atoms cross the cell
+    if not has_fixed_atom:
+        unwrapped -= (masses / masses.sum() @ unwrapped)[:, None]
 
     with ts.TorchSimTrajectory(filename) as traj:
         with pytest.raises(ValueError, match=r"got intervals of \[1, 2\] steps"):
