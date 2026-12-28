@@ -35,6 +35,7 @@ from typing import ClassVar
 
 import torch
 
+from torch_sim._duecredit import dcite
 from torch_sim.integrators.md import (
     EnergyArg,
     MDState,
@@ -205,6 +206,7 @@ def bxd_langevin_init(
     return boxed
 
 
+@dcite("10.1021/acs.jctc.8b00515", "Boxed MD in energy space (BXDE)")
 def bxd_langevin_step(
     state: BoxedMDState,
     model: ModelInterface,

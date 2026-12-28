@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from torch_sim.optimizers import FireFlavor
 
 
-@dcite("10.1103/PhysRevLett.97.170201")
+@dcite("10.1103/PhysRevLett.97.170201", "FIRE optimizer")
 def fire_init(
     state: SimState,
     model: "ModelInterface",

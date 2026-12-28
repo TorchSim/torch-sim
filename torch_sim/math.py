@@ -81,7 +81,7 @@ def expm_frechet(
     raise ValueError(f"Unknown {method=}")
 
 
-@dcite("10.1137/080716426")
+@dcite("10.1137/080716426", "Fréchet derivative of the matrix exponential")
 def expm_frechet_sps(
     A: torch.Tensor, E: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -162,7 +162,7 @@ def expm_frechet_sps(
     return R, L
 
 
-@dcite("10.1137/1.9780898717778")
+@dcite("10.1137/1.9780898717778", "Functions of matrices")
 def expm_frechet_block_enlarge(
     A: torch.Tensor, E: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -383,7 +383,7 @@ def _process_matrix_log_case(
     return _matrix_log_case3(T_sub, eig[:, 0:1], eig[:, 1:2], eig[:, 2:3], num_tol)
 
 
-@dcite("10.1137/1.9780898717778")
+@dcite("10.1137/1.9780898717778", "Functions of matrices")
 def _log_near_identity(delta: torch.Tensor, eye: torch.Tensor) -> torch.Tensor:
     """Gregory series for log(I + delta) when ||delta||_inf <= 1/4.
 
@@ -400,7 +400,7 @@ def _log_near_identity(delta: torch.Tensor, eye: torch.Tensor) -> torch.Tensor:
     return 2 * series
 
 
-@dcite("10.1007/s10659-008-9169-x")
+@dcite("10.1007/s10659-008-9169-x", "Logarithm of a tensor")
 def _log_by_eigenvalues(T: torch.Tensor) -> torch.Tensor:
     """Compute the logarithm of a batch of 3x3 matrices using their eigenvalues."""
     num_tol = 1e-16 if T.dtype == torch.float64 else 1e-8

@@ -20,6 +20,7 @@ import numpy as np
 import torch
 
 import torch_sim as ts
+from torch_sim._duecredit import dcite
 from torch_sim._multi_device import as_replicas
 from torch_sim.autobatching import Batching, BatchPlan
 from torch_sim.state import SimState, require_full_pbc
@@ -438,6 +439,7 @@ def get_elastic_coeffs(
     return Cij, (Bij, residuals, rank, singular_values)
 
 
+@dcite("10.1103/PhysRevB.90.224104", "Elastic tensor of each crystal system")
 def get_elastic_tensor_from_coeffs(  # noqa: PLR0915
     Cij: torch.Tensor,
     bravais_type: BravaisType,
@@ -532,6 +534,7 @@ def get_elastic_tensor_from_coeffs(  # noqa: PLR0915
     return C
 
 
+@dcite("10.5281/zenodo.593721", "Elastic, whose strain-stress fit this follows")
 def calc_elastic_tensor(
     state: SimState,
     model: ModelLike,
@@ -644,6 +647,7 @@ class ElasticModuli(NamedTuple):
     pugh: torch.Tensor  # Pugh's ratio K_VRH / G_VRH, dimensionless
 
 
+@dcite("10.1088/0370-1298/65/5/307", "Voigt-Reuss-Hill averages")
 def calc_elastic_moduli(C: torch.Tensor | np.ndarray) -> ElasticModuli:
     """Calculate elastic moduli from elastic tensors.
 

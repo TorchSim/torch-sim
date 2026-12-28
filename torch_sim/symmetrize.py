@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, ClassVar, Self
 
 import torch
 
+from torch_sim._duecredit import dcite
+
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -21,6 +23,7 @@ if TYPE_CHECKING:
     from torch_sim.state import SimState
 
 
+@dcite("10.6084/m9.figshare.31081162.v1", "moyo symmetry finder")
 def _moyo_dataset(
     cell: torch.Tensor,
     positions: torch.Tensor,

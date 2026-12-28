@@ -2,6 +2,7 @@
 
 from typing import ClassVar
 
+from torch_sim._duecredit import dcite
 from torch_sim.integrators.md import (
     EnergyArg,
     MDState,
@@ -47,6 +48,7 @@ def nve_init(
     return _init_md_state(NVEState, state, model, kT)
 
 
+@dcite("10.1063/1.442716", "Velocity Verlet integrator")
 def nve_step[T: MDState](state: T, model: ModelInterface, *, dt: TimeArg) -> T:
     r"""Perform one complete NVE (microcanonical) integration step.
 

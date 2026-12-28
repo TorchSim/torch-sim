@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 import torch_sim as ts
+from torch_sim._duecredit import dcite
 from torch_sim.enhanced_sampling.descriptors import Descriptor
 from torch_sim.enhanced_sampling.metadynamics import _BiasModel
 from torch_sim.enhanced_sampling.skewencoder import (
@@ -449,6 +450,7 @@ def _check_stiffness(
         )
 
 
+@dcite("10.1038/s41467-026-69586-8", "Loxodynamics")
 def run_loxodynamics(
     system: StateLike,
     model: ModelInterface,

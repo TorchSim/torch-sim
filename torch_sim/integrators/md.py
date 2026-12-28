@@ -570,9 +570,9 @@ def _nose_hoover_chain_substep(
     return momenta_scale, KE, replace(chain, positions=xi, momenta=p_xi)
 
 
-@dcite("10.1063/1.463940")
-@dcite("10.2183/pjab.69.161")
-@dcite("10.1016/0375-9601(90)90092-3")
+@dcite("10.1063/1.463940", "Nosé-Hoover chains")
+@dcite("10.2183/pjab.69.161", "Suzuki decomposition")
+@dcite("10.1016/0375-9601(90)90092-3", "Yoshida integrator")
 def nose_hoover_chain_half_step(
     kinetic_energy: torch.Tensor,
     chain: NoseHooverChain,

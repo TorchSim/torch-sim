@@ -17,6 +17,7 @@ from typing import ClassVar
 
 import torch
 
+from torch_sim._duecredit import dcite
 from torch_sim.constraints import FixAtoms, FixCom, _movable_atoms
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import ModelInterface
@@ -122,6 +123,7 @@ def generate_swaps(state: SimState, uniform: torch.Tensor | None = None) -> torc
     return zeroed_swaps + system_starts.unsqueeze(1)
 
 
+@dcite("10.1063/1.1699114", "Metropolis criterion")
 def metropolis_criterion(
     energy_new: torch.Tensor,
     energy_old: torch.Tensor,

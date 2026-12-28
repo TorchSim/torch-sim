@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from torch_sim._duecredit import dcite
 from torch_sim.integrators.bxd import BoxedMDState
 from torch_sim.math import _sum_per_system
 from torch_sim.models.interface import _ADDITIVE_KEYS, ModelInterface
@@ -87,6 +88,7 @@ class LogFermiWallModel(_BiasModel):
     _default_label = SystemExtras.LOG_FERMI_WALL_ENERGY.value
     conserves_momentum = False
 
+    @dcite("10.1021/acs.jctc.9b00143", "log-Fermi wall potential")
     def __init__(
         self,
         radius: float | Sequence[float] | torch.Tensor,
@@ -176,6 +178,7 @@ def _sum_atoms(
     return sums.index_add_(1, system_idx, values)
 
 
+@dcite("10.1107/S0567739476001873", "Kabsch alignment")
 def _kabsch(
     current: torch.Tensor, refs: torch.Tensor, system_idx: torch.Tensor, n_systems: int
 ) -> torch.Tensor:
@@ -239,6 +242,7 @@ class RMSDBiasModel(_BiasModel):
     refs: torch.Tensor | None
     _layout: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
 
+    @dcite("10.1021/acs.jctc.9b00143", "RMSD metadynamics")
     def __init__(
         self,
         k_push: float | Sequence[float] | torch.Tensor,

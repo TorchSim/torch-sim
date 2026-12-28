@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Self, override
 
 import torch
 
+from torch_sim._duecredit import dcite
 from torch_sim.math import _sum_per_system
 from torch_sim.symmetrize import SymmetryAverage
 
@@ -561,6 +562,7 @@ class FixCom(SystemConstraint):
         masses = state.masses.unsqueeze(-1) * movable
         momenta -= self._ratio_of_sums(state, momenta * movable, masses) * masses
 
+    @dcite("10.1021/jp9722824", "Forces with a fixed center of mass")
     def adjust_forces(self, state: SimState, forces: torch.Tensor) -> None:
         """Remove net force to prevent center of mass acceleration.
 
