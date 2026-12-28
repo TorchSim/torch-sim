@@ -94,24 +94,18 @@ def msd_from_trajectory(
     cells = cells[:, None].double()
     pbc = torch.as_tensor(trajectory.get_array("pbc")).reshape(1, 3)
     chunk_size = _ATOM_FRAMES_PER_CHUNK // (len(positions) + 1) + 1
-    unwrapped = torch.cat(
-        [
-            unwrap_positions(
-                part.double(),
-                cells,
-                torch.zeros(part.shape[1], dtype=torch.long),
-                pbc=pbc,
-            )
-            for part in positions.split(chunk_size, dim=1)
-        ],
-        dim=1,
-    )
+    parts = positions.split(chunk_size, dim=1)
+
+    def unwrap(part: torch.Tensor) -> torch.Tensor:
+        system_idx = torch.zeros(part.shape[1], dtype=torch.long)
+        return unwrap_positions(part.double(), cells, system_idx, pbc=pbc)
+
+    center = torch.zeros(len(positions), 1, 3, dtype=torch.float64)
     if not (positions == positions[:1]).all(dim=2).all(dim=0).any():
         masses = torch.as_tensor(trajectory.get_array("masses"))[0].double()
-        unwrapped -= (masses / masses.sum() @ unwrapped)[:, None]
+        weights = (masses / masses.sum()).split(chunk_size)
+        for weight, part in zip(weights, parts, strict=True):
+            center += (weight @ unwrap(part))[:, None]
     return torch.cat(
-        [
-            mean_squared_displacement(part, max_lag)
-            for part in unwrapped.split(chunk_size, dim=1)
-        ]
+        [mean_squared_displacement(unwrap(part) - center, max_lag) for part in parts]
     )

@@ -242,4 +242,7 @@ class EinsteinModel(ModelInterface):
         sample.positions = self.sites + (
             axes[self.system_idx] @ displacement[..., None]
         ).squeeze(-1)
+        if self._anchors is not None:  # place each crystal anywhere in its cell
+            shift = self.cell @ sample.rand((len(self.cell), 3, 1))
+            sample.positions = sample.positions + shift.squeeze(-1)[self.system_idx]
         return sample

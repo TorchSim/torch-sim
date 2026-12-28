@@ -142,6 +142,14 @@ def test_free_translation(sites: ts.SimState, skew: float) -> None:
     torch.testing.assert_close(
         model.free_energy(300), state.positions.new_full((2,), exact), atol=1e-13, rtol=0
     )
+    # samples are spread evenly over the cell
+    batch = ts.concatenate_states([sites] * 2000)
+    batch.seed(0)
+    reference = EinsteinModel(batch, 1, free_translation=True)
+    sample = reference.sample(batch, 300)
+    shifts = (sample.positions - batch.positions)[::2] @ torch.linalg.inv(sites.cell[0]).T
+    phases = torch.exp(2j * math.pi * shifts)
+    assert phases.mean(dim=0).abs().max() < 0.1  # 1 if samples stayed at their sites
     with pytest.raises(ValueError, match="freely translating"):
         EinsteinModel(sites, 0.01, free_translation=True).free_energy(300)
     sites.pbc[0, 0] = False
