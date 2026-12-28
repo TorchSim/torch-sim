@@ -1653,7 +1653,8 @@ def test_idpp_matches_ase(
 
 
 @pytest.mark.parametrize(
-    ("max_pairs", "n_bands_together"), [(10_000_000, [3]), (600, [2, 1]), (1, [1, 1, 1])]
+    ("max_pairs", "n_bands_together"),
+    [(10_000_000, [3]), (600, [2, 1]), (245, [1, 2]), (1, [1, 1, 1])],
 )
 def test_idpp_interpolation_matches_ase(
     max_pairs: int, n_bands_together: list[int], monkeypatch: pytest.MonkeyPatch
@@ -1661,6 +1662,7 @@ def test_idpp_interpolation_matches_ase(
     """Each band of a batch takes the same FIRE steps as ASE's idpp_interpolate and stops
     once it converges, however many are relaxed together."""
     monkeypatch.setattr(neb, "_IDPP_MAX_PAIRS", max_pairs)
+    monkeypatch.setattr(neb, "_IDPP_NUDGE", 0)  # ASE has none
     model_class, n_bands = neb._IDPPModel, []
 
     def recording_model(bands: ts.SimState, **kwargs: Any) -> ModelInterface:
@@ -1722,20 +1724,62 @@ def test_idpp_interpolation_of_deforming_cells() -> None:
     )
 
 
+@pytest.mark.parametrize("cell_deformation", [False, True])
+@pytest.mark.parametrize("n_images", [4, 5])
+def test_idpp_interpolation_of_colliding_atoms(
+    n_images: int, lj_model: LennardJonesModel, *, cell_deformation: bool
+) -> None:
+    """Atoms that meet head-on, in an image or between two, pass each other, so that NEB
+    converges. Fixed atoms and other bands are left alone."""
+    crystal = bulk("Ar", "fcc", a=5.26, cubic=True).repeat(2)
+    swapped = crystal.copy()
+    swapped.positions[[0, 1]] = swapped.positions[[1, 0]]
+    # The first atom moves across the second, which is fixed
+    before, after = (
+        Atoms("Ar2", [[x_pos, 9, 9], [9, 9, 9]], cell=[18] * 3, pbc=True)
+        for x_pos in (5, 13)
+    )
+    for atoms in (before, after):
+        atoms.set_constraint(ASEFixAtoms([1]))
+    settings: dict[str, Any] = {
+        "interpolation": "idpp",
+        "cell_deformation": cell_deformation,
+    }
+
+    bands = interpolate_path(
+        *as_bands(rotated_ethane(), (crystal, swapped), (before, after)),
+        n_images,
+        **settings,
+    )
+
+    ethane, _, across = (bands[bands.group_idx == idx] for idx in range(3))
+    alone = interpolate_path(*as_bands(rotated_ethane()), n_images, **settings)
+    torch.testing.assert_close(ethane.positions, alone.positions)
+    assert (across.positions[1::2] == 9).all()
+    shortest = neb._IDPPModel(bands, cell_deformation=cell_deformation).shortest_distance
+    assert shortest[n_images + 2 :].min() > 2.3
+    relaxed = run_neb(
+        *as_bands((crystal, swapped)),
+        lj_model,
+        n_images=n_images,
+        max_steps=150,
+        **settings,
+    )
+    assert relaxed.forces.norm(dim=1).max() < 0.05
+
+
 def test_idpp_interpolation_rejects_coinciding_atoms(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Atoms that trade places meet in the middle image. The error names their band among
-    all, even if bands are relaxed one by one."""
+    """The error for atoms on top of each other names their band among all, even if bands
+    are relaxed one by one."""
     monkeypatch.setattr(neb, "_IDPP_MAX_PAIRS", 1)
-    start = Atoms("He2", [[4, 5, 5], [6, 5.005, 5]], cell=[10, 10, 10], pbc=True)
-    end = Atoms("He2", [[6, 5, 5], [4, 5.005, 5]], cell=[10, 10, 10], pbc=True)
-    ends = [
-        state.to(dtype=torch.float32)
-        for state in as_bands(rotated_ethane(), (start, end))
-    ]
-    with pytest.raises(ValueError, match=r"Atoms of bands \[1\] \(nearly\) coincide"):
-        interpolate_path(*ends, 3, interpolation="idpp")
+    start = Atoms("He2", [[4, 5, 5], [6, 5, 5]], cell=[10, 10, 10], pbc=True)
+    end = Atoms("He2", [[4, 5, 5], [4, 5.05, 5]], cell=[10, 10, 10], pbc=True)
+    with pytest.raises(ValueError, match=r"ends of bands \[1\] are closer than 0.1 Å"):
+        interpolate_path(
+            *as_bands(rotated_ethane(), (start, end)), 3, interpolation="idpp"
+        )
 
 
 def test_run_neb_starts_from_the_idpp_band(lj_model: LennardJonesModel) -> None:

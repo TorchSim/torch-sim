@@ -19,6 +19,7 @@ from itertools import starmap
 from typing import Any, Literal
 
 import torch
+from torch.nn.functional import normalize
 
 from torch_sim._duecredit import dcite
 from torch_sim.autobatching import _split_on_oom
@@ -50,7 +51,9 @@ _IDPP_FMAX, _IDPP_MAX_STEPS, _IDPP_SPRING_CONSTANT = 0.1, 100, 0.1
 # Bands are relaxed together up to about this many pairs of atoms, which take about 1 GB.
 # Finding the closest images in tilted cells takes 2 kB per pair, so goes slice by slice.
 _IDPP_MAX_PAIRS, _IDPP_SLICE = 10_000_000, 200_000
-_IDPP_MIN_DISTANCE = 0.01  # in Å, closer atoms repel each other too much for float32
+# Atoms that would meet within 0.1 Å first move 0.4 Å sideways each. IDPP would keep them
+# on their line. After smaller nudges, it throws them too far apart for NEB to converge.
+_IDPP_MIN_DISTANCE, _IDPP_NUDGE = 0.1, 0.4
 
 
 def _minimum_image(
@@ -198,8 +201,9 @@ def interpolate_path(
             lines, which can push atoms together. "idpp" then moves them apart with up to
             100 FIRE steps on the image dependent pair potential of Smidstrup et al., J.
             Chem. Phys. 140, 214106 (2014), as ASE's idpp_interpolate. It evaluates all
-            pairs of atoms and keeps cells and endpoints. Atoms that trade places on a
-            straight line need an offset to pass each other. Defaults to "linear".
+            pairs of atoms and keeps cells and endpoints. Atoms that would meet
+            head-on, as when they trade places, first move 0.4 Å sideways. Defaults to
+            "linear".
 
     Returns:
         SimState: Bands of ``n_images + 2`` consecutive systems each, one
@@ -303,13 +307,15 @@ def _relax_on_idpp(bands: SimState, *, cell_deformation: bool) -> SimState:
         in_chunk = chunk_idx == chunk
         state = bands[in_chunk]
         model = _IDPPModel(state, cell_deformation=cell_deformation)
-        if (too_close := model.shortest_distance < _IDPP_MIN_DISTANCE).any():
+        is_end = _is_endpoint(state.group_idx)
+        too_close = is_end & (model.shortest_distance < _IDPP_MIN_DISTANCE)
+        if too_close.any():
             band_idx = bands.group_idx[in_chunk][too_close].unique().tolist()
             raise ValueError(
-                f"Atoms of bands {band_idx} (nearly) coincide in the linear "
-                "interpolation that IDPP starts from. Displace them at one of the "
-                "endpoints so that they pass each other."
+                f"Atoms at the ends of bands {band_idx} are closer than "
+                f"{_IDPP_MIN_DISTANCE} Å"
             )
+        model.separate_colliding_atoms(state)
         state = fire_init(state, model)
         relaxed, atom_band = state.positions, state.group_idx[state.system_idx]
         is_active = torch.ones(state.n_groups, dtype=torch.bool, device=state.device)
@@ -385,6 +391,25 @@ class _IDPPModel(ModelInterface):
             vectors.split(_IDPP_SLICE), system_idx.split(_IDPP_SLICE), strict=True
         )
         return torch.cat([_wrap_displacements(*some, *self.geometry) for some in slices])
+
+    def separate_colliding_atoms(self, state: SimState) -> None:
+        """Move atoms sideways that would meet, in an image or between two.
+
+        Those that trade places in a relaxed crystal do. Expects linear bands.
+        """
+        steps = _atom_steps(state, cell_deformation=self.cell_deformation)
+        step = steps[self.second] - steps[self.first]
+        vectors = self._vectors(state, self.first, self.second, self.pair_system)
+        # Closest approach, at most one image before or after this one
+        time = -(vectors * step).sum(1) / step.square().sum(1)
+        approach = vectors + time.nan_to_num().clamp(-1, 1)[:, None] * step
+        collide = approach.norm(dim=1) < _IDPP_MIN_DISTANCE
+        # Any direction works that is the same in all images
+        sideways = step[collide].cross(step.new_tensor([[0.3, 0.5, 0.8]]), dim=1)
+        nudge = _IDPP_NUDGE * normalize(sideways)
+        positions = state.positions.index_add(0, self.second[collide], nudge)
+        positions.index_add_(0, self.first[collide], nudge, alpha=-1)
+        state.set_constrained_positions(positions)
 
     def idpp(self, state: SimState) -> tuple[torch.Tensor, torch.Tensor]:
         """Energies of the systems and forces on their atoms."""
