@@ -106,7 +106,9 @@ initial, final = (
 
 `run_neb` builds the bands with `interpolate_path` and optimizes them with
 `ts.optimize`. Each band holds `n_images + 2` systems, the endpoints included, which
-stay fixed. Further keyword arguments go to `ts.optimize`. Here, a batch limit with
+stay fixed. If straight lines between the endpoints push atoms together, pass
+`interpolation="idpp"` to start from bands that keep them apart.
+Further keyword arguments go to `ts.optimize`. Here, a batch limit with
 room for two bands shows the batching: the third band starts when the first one has
 converged.
 """

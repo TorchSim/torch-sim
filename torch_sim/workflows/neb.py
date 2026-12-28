@@ -15,7 +15,6 @@ together with the atoms, as in the generalized solid-state NEB (G-SSNEB).
 """
 
 import math
-import warnings
 from itertools import starmap
 from typing import Any, Literal
 
@@ -28,6 +27,7 @@ from torch_sim.math import _sum_per_system, batched_vdot
 from torch_sim.models.interface import ModelInterface
 from torch_sim.optimizers import CellOptimState, Optimizer, OptimState
 from torch_sim.optimizers.cell_filters import CellFilter, CellStrain, _broadcast_param
+from torch_sim.optimizers.fire import fire_init, fire_step
 from torch_sim.recording import Recording
 from torch_sim.runners import generate_force_convergence_fn, optimize
 from torch_sim.state import (
@@ -36,17 +36,21 @@ from torch_sim.state import (
     initialize_state,
     require_full_pbc,
 )
-from torch_sim.transforms import _mean_translation, _periodic_geometry
+from torch_sim.transforms import (
+    _mean_translation,
+    _periodic_geometry,
+    _wrap_displacements,
+)
 from torch_sim.typing import StateLike
 from torch_sim.units import MetalUnits
-from torch_sim.workflows._idpp import IDPPModel, coinciding_atoms
 
 
 # Settings of ASE's idpp_interpolate
 _IDPP_FMAX, _IDPP_MAX_STEPS, _IDPP_SPRING_CONSTANT = 0.1, 100, 0.1
-# Most pairs of atoms relaxed together, about 1 GB in float64. Bands that don't fit
-# together are relaxed one group after another, and a larger band alone.
-_IDPP_MAX_PAIRS = 10_000_000
+# Bands are relaxed together up to about this many pairs of atoms, which take about 1 GB.
+# Finding the closest images in tilted cells takes 2 kB per pair, so goes slice by slice.
+_IDPP_MAX_PAIRS, _IDPP_SLICE = 10_000_000, 200_000
+_IDPP_MIN_DISTANCE = 0.01  # in Å, closer atoms repel each other too much for float32
 
 
 def _minimum_image(
@@ -118,16 +122,6 @@ def _validate_endpoints(  # noqa: C901
                 )
 
 
-def _validate_band_settings(n_images: int, interpolation: str) -> None:
-    """Check the number of images and the interpolation of bands."""
-    if isinstance(n_images, bool) or not isinstance(n_images, int) or n_images < 1:
-        raise ValueError(f"n_images must be a positive integer, got {n_images!r}")
-    if interpolation not in {"linear", "idpp"}:
-        raise ValueError(
-            f'interpolation must be "linear" or "idpp", got {interpolation!r}'
-        )
-
-
 def _bare_endpoint(state: SimState) -> SimState:
     """Copy endpoints without the results of earlier runs, which may differ between ends.
 
@@ -182,8 +176,8 @@ def interpolate_path(
     n_images: int,
     *,
     cell_deformation: bool = False,
-    interpolation: Literal["linear", "idpp"] = "linear",
     remove_translation: bool = False,
+    interpolation: Literal["linear", "idpp"] = "linear",
 ) -> SimState:
     """Interpolate NEB bands between batched endpoints.
 
@@ -196,19 +190,16 @@ def interpolate_path(
         cell_deformation (bool): Whether to also interpolate the cells, whose lattice
             vectors must correspond one by one. Atoms then follow straight lines in
             fractional coordinates. Defaults to False, which needs equal cells.
-        interpolation ("linear" | "idpp"): How to place the images. "linear" spaces
-            them evenly on straight lines. "idpp" then relaxes them with NEB forces on
-            the image dependent pair potential of Smidstrup et al., J. Chem. Phys. 140,
-            214106 (2014), whose target distances between all pairs of atoms are
-            interpolated between those of the endpoints. That keeps atoms apart that
-            straight lines would push together. The relaxation uses FIRE with the
-            settings of ASE's idpp_interpolate: it stops once every NEB force is below
-            0.1 eV/Å or after 100 steps. Cells and endpoints stay as they are.
-            Defaults to "linear".
         remove_translation (bool): Whether to shift ``final`` to remove the net
             translation of the atoms, unless the system has ``FixAtoms``. It costs no
             energy but bends the path. ``cell_deformation`` always does. Defaults to
             False, as an external potential depends on it.
+        interpolation ("linear" | "idpp"): "linear" spaces images evenly on straight
+            lines, which can push atoms together. "idpp" then moves them apart with up to
+            100 FIRE steps on the image dependent pair potential of Smidstrup et al., J.
+            Chem. Phys. 140, 214106 (2014), as ASE's idpp_interpolate. It evaluates all
+            pairs of atoms and keeps cells and endpoints. Atoms that trade places on a
+            straight line need an offset to pass each other. Defaults to "linear".
 
     Returns:
         SimState: Bands of ``n_images + 2`` consecutive systems each, one
@@ -220,7 +211,10 @@ def interpolate_path(
     """
     initial, final = _bare_endpoint(initial), _bare_endpoint(final)
     _validate_endpoints(initial, final, cell_deformation=cell_deformation)
-    _validate_band_settings(n_images, interpolation)
+    if isinstance(n_images, bool) or not isinstance(n_images, int) or n_images < 1:
+        raise ValueError(f"n_images must be a positive integer, got {n_images!r}")
+    if interpolation not in {"linear", "idpp"}:
+        raise ValueError(f"{interpolation=} must be 'linear' or 'idpp'")
 
     system_idx, n_bands = initial.system_idx, initial.n_systems
     fixed_atoms = [
@@ -291,149 +285,138 @@ def interpolate_path(
     bands.group_idx = torch.arange(n_bands, device=initial.device).repeat_interleave(
         n_per_band
     )
-    if interpolation == "idpp":
-        _relax_on_idpp(bands, cell_deformation=cell_deformation)
+    linear = interpolation == "linear"
+    return bands if linear else _relax_on_idpp(bands, cell_deformation=cell_deformation)
+
+
+def _relax_on_idpp(bands: SimState, *, cell_deformation: bool) -> SimState:
+    """Relax the images of linear bands in place, as ASE's idpp_interpolate with FIRE."""
+    n_atoms = bands.n_atoms_per_system
+    n_pairs = (n_atoms * (n_atoms - 1) // 2).cumsum(0)
+    n_per_band = bands.n_systems // bands.n_groups
+    # Whole bands, whose last system decides
+    chunk_idx = (n_pairs[n_per_band - 1 :: n_per_band] // _IDPP_MAX_PAIRS)[
+        bands.group_idx
+    ]
+    positions = bands.positions.clone()
+    for chunk in chunk_idx.unique():
+        in_chunk = chunk_idx == chunk
+        state = bands[in_chunk]
+        model = _IDPPModel(state, cell_deformation=cell_deformation)
+        if (too_close := model.shortest_distance < _IDPP_MIN_DISTANCE).any():
+            band_idx = bands.group_idx[in_chunk][too_close].unique().tolist()
+            raise ValueError(
+                f"Atoms of bands {band_idx} (nearly) coincide in the linear "
+                "interpolation that IDPP starts from. Displace them at one of the "
+                "endpoints so that they pass each other."
+            )
+        state = fire_init(state, model)
+        relaxed, atom_band = state.positions, state.group_idx[state.system_idx]
+        is_active = torch.ones(state.n_groups, dtype=torch.bool, device=state.device)
+        for _ in range(_IDPP_MAX_STEPS):
+            force_max = state.forces.new_zeros(state.n_groups).scatter_reduce(
+                0, atom_band, state.forces.norm(dim=1), reduce="amax"
+            )
+            is_active &= ~(force_max < _IDPP_FMAX)  # NaN forces are not converged
+            if not is_active.any():
+                break
+            state = fire_step(state, model)
+            # Converged bands keep their positions, whatever they are batched with
+            relaxed = torch.where(is_active[atom_band, None], state.positions, relaxed)
+        positions[in_chunk[bands.system_idx]] = relaxed
+    bands.positions = positions
     return bands
 
 
-def _relax_on_idpp(bands: SimState, *, cell_deformation: bool) -> None:
-    """Move the images of linearly interpolated bands to a minimum of the IDPP band.
+class _IDPPModel(ModelInterface):
+    """NEB forces of a fixed batch of bands on the image dependent pair potential (IDPP).
 
-    Bands are relaxed in groups of at most ``_IDPP_MAX_PAIRS`` pairs of atoms, as the
-    IDPP evaluates all of them.
-
-    Args:
-        bands (SimState): Bands as built by :func:`interpolate_path`, with equal numbers
-            of images, updated in place.
-        cell_deformation (bool): Whether the cells change along the bands, so that steps
-            between images are measured in fractional coordinates.
-    """
-    n_per_band = bands.n_systems // bands.n_groups
-    n_atoms = bands.n_atoms_per_system[::n_per_band].tolist()
-    chunks: list[list[int]] = [[]]
-    n_pairs = 0
-    for band_idx, n_band_atoms in enumerate(n_atoms):
-        band_pairs = n_per_band * n_band_atoms * (n_band_atoms - 1) // 2
-        if chunks[-1] and n_pairs + band_pairs > _IDPP_MAX_PAIRS:
-            chunks.append([])
-            n_pairs = 0
-        chunks[-1].append(band_idx)
-        n_pairs += band_pairs
-    positions = bands.positions.clone()
-    for chunk in chunks:
-        systems = (
-            torch.tensor(chunk, device=bands.device)[:, None] * n_per_band
-            + torch.arange(n_per_band, device=bands.device)
-        ).flatten()
-        is_in_chunk = torch.zeros(bands.n_systems, dtype=torch.bool, device=bands.device)
-        is_in_chunk[systems] = True
-        positions[is_in_chunk[bands.system_idx]] = _relaxed_on_idpp(
-            bands[systems], chunk, cell_deformation=cell_deformation
-        )
-    bands.positions = positions
-
-
-def _relaxed_on_idpp(
-    bands: SimState, band_indices: list[int], *, cell_deformation: bool
-) -> torch.Tensor:
-    """Positions of bands relaxed together on the IDPP, see :func:`_relax_on_idpp`.
-
-    Args:
-        bands (SimState): Whole bands with equal numbers of images.
-        band_indices (list[int]): Index of every band among all, for errors.
-        cell_deformation (bool): Whether steps are measured in fractional coordinates.
-
-    Returns:
-        torch.Tensor: Relaxed positions, ``(n_atoms, 3)``.
-    """
-    n_per_band = bands.n_systems // bands.n_groups
-    # The IDPP energy divides by distances, and atoms on top of each other have no
-    # direction to move apart in
-    if (pair := coinciding_atoms(bands)) is not None:
-        system, first_atom, second_atom = pair
-        raise ValueError(
-            f"IDPP needs the atoms of the linear band apart, but atoms {first_atom} "
-            f"and {second_atom} coincide in system {system % n_per_band} of band "
-            f"{band_indices[system // n_per_band]}. Use an even number of images or "
-            "perturb the endpoints."
-        )
-    index_in_band = torch.arange(bands.n_systems, device=bands.device) % n_per_band
-    first = torch.arange(bands.n_systems, device=bands.device) - index_in_band
-    last = first + n_per_band - 1
-    # Images of a band have the same atoms, so an atom's copy in another image is
-    # as many atom counts away as there are images in between
-    n_atoms = bands.n_atoms_per_system[bands.system_idx]
-    atom_range = torch.arange(bands.n_atoms, device=bands.device)
-    atom_index_in_band = index_in_band[bands.system_idx]
-
-    band = bands.clone()
-    band.atom_extras["idpp_initial_positions"] = bands.positions[
-        atom_range - atom_index_in_band * n_atoms
-    ]
-    band.atom_extras["idpp_final_positions"] = bands.positions[
-        atom_range + (n_per_band - 1 - atom_index_in_band) * n_atoms
-    ]
-    band.system_extras["idpp_initial_cell"] = bands.cell[first]
-    band.system_extras["idpp_final_cell"] = bands.cell[last]
-    band.system_extras["idpp_fraction"] = index_in_band.to(bands.dtype) / (n_per_band - 1)
-
-    with warnings.catch_warnings():
-        # ASE also stops at the step limit, whether or not the band converged
-        warnings.filterwarnings("ignore", message=".*maximum number of steps")
-        # Diverged bands raise below
-        warnings.filterwarnings("ignore", message=".*stopped early: 'diverged'")
-        relaxed = optimize(
-            band,
-            _IDPPBandModel(bands.device, bands.dtype, cell_deformation=cell_deformation),
-            optimizer=Optimizer.fire,
-            convergence_fn=generate_force_convergence_fn(_IDPP_FMAX),
-            max_steps=_IDPP_MAX_STEPS,
-            steps_between_swaps=1,
-        )
-    positions = relaxed.positions.to(bands.device)
-    is_finite = (positions.isfinite() & relaxed.forces.isfinite().to(bands.device)).all(
-        dim=1
-    )
-    if not is_finite.all():
-        system = int(bands.system_idx[~is_finite][0])
-        raise ValueError(
-            f"The IDPP relaxation of band {band_indices[system // n_per_band]} diverged. "
-            "Atoms may be too close in the linear band; perturb the endpoints or use "
-            "interpolation='linear'."
-        )
-    return positions
-
-
-class _IDPPBandModel(ModelInterface):
-    """NEB forces of bands on the image dependent pair potential, see :class:`IDPPModel`.
-
-    The endpoints are cheap to evaluate, so unlike :class:`_NEBModel` it evaluates the
-    whole band, and their extras give every image its target distances.
+    The energy of an image is ``sum((d - target)**2 / d**4)`` over the shortest periodic
+    distances ``d`` between all pairs of its atoms, with targets interpolated between
+    those of the endpoints.
     """
 
-    def __init__(
-        self, device: torch.device, dtype: torch.dtype, *, cell_deformation: bool
-    ) -> None:
+    def __init__(self, bands: SimState, *, cell_deformation: bool) -> None:
         super().__init__()
-        self.idpp = IDPPModel(device, dtype)
-        self._device, self._dtype = device, dtype
+        self._device, self._dtype = bands.device, bands.dtype
         self._compute_forces, self._compute_stress = True, False
-        self._memory_scales_with = self.idpp.memory_scales_with
         self.cell_deformation = cell_deformation
+        self.geometry = (
+            _periodic_geometry(bands.cell, bands.pbc) if bands.pbc.any() else None
+        )
+        n_per_band = bands.n_systems // bands.n_groups
+        fraction = torch.linspace(0, 1, n_per_band, device=self.device, dtype=self.dtype)
+        n_atoms_per_system = bands.n_atoms_per_system
+        offsets = n_atoms_per_system.cumsum(0) - n_atoms_per_system
+        self.shortest_distance = bands.positions.new_full((bands.n_systems,), torch.inf)
+        parts = []
+        for n_atoms in n_atoms_per_system.unique().tolist():
+            systems = (n_atoms_per_system == n_atoms).nonzero()
+            # All pairs of atoms, (2, n_systems, n_pairs)
+            pairs = torch.triu_indices(n_atoms, n_atoms, offset=1, device=self.device)
+            pairs = offsets[systems] + pairs[:, None]
+            system_idx = systems.expand(pairs.shape[1:])
+            vectors = self._vectors(bands, *pairs.flatten(1), system_idx.flatten())
+            distance = vectors.norm(dim=1).view(system_idx.shape)
+            if n_atoms > 1:
+                self.shortest_distance[systems[:, 0]] = distance.amin(dim=1)
+            distance = distance.unflatten(0, (-1, n_per_band))
+            target = torch.lerp(distance[:, :1], distance[:, -1:], fraction[:, None])
+            # Endpoints are at the minimum of their energy, zero
+            is_image = ~_is_endpoint(bands.group_idx)[systems[:, 0]]
+            values = (*pairs, system_idx, target.flatten(0, 1))
+            parts.append([value[is_image].flatten() for value in values])
+        self.first, self.second, self.pair_system, self.target = map(
+            torch.cat, zip(*parts, strict=True)
+        )
 
-    def forward(self, state: SimState, **kwargs: Any) -> dict[str, torch.Tensor]:
-        output = self.idpp(state, **kwargs)
+    def _vectors(
+        self,
+        state: SimState,
+        first: torch.Tensor,
+        second: torch.Tensor,
+        system_idx: torch.Tensor,
+    ) -> torch.Tensor:
+        """Shortest vectors from the first to the second atoms of pairs."""
+        vectors = state.positions[second] - state.positions[first]
+        if self.geometry is None:
+            return vectors
+        slices = zip(
+            vectors.split(_IDPP_SLICE), system_idx.split(_IDPP_SLICE), strict=True
+        )
+        return torch.cat([_wrap_displacements(*some, *self.geometry) for some in slices])
+
+    def idpp(self, state: SimState) -> tuple[torch.Tensor, torch.Tensor]:
+        """Energies of the systems and forces on their atoms."""
+        vectors = self._vectors(state, self.first, self.second, self.pair_system)
+        distance = vectors.norm(dim=1)
+        excess = distance - self.target
+        energy = _sum_per_system(
+            excess**2 / distance**4, self.pair_system, state.n_systems
+        )
+        # -dE/dd / d, along the vector from the first to the second atom
+        scale = 2 * excess * (2 * excess - distance) / distance**6
+        pair_forces = scale[:, None] * vectors
+        forces = torch.zeros_like(state.positions)
+        forces.index_add_(0, self.second, pair_forces)
+        forces.index_add_(0, self.first, pair_forces, alpha=-1)
+        return energy, forces
+
+    @dcite("10.1063/1.4878664", description="Image dependent pair potential")
+    def forward(self, state: SimState, **_kwargs: Any) -> dict[str, torch.Tensor]:
+        """Energies and NEB forces, which are zero on the endpoints."""
+        energy, forces = self.idpp(state)
         forces = _project_forces(
             state,
-            output["energy"],
-            output["forces"],
+            energy,
+            forces,
             _atom_steps(state, cell_deformation=self.cell_deformation),
             state.system_idx,
             state.n_atoms_per_system[state.system_idx],
             spring_constant=_IDPP_SPRING_CONSTANT,
             climb=False,
         )
-        return {**output, "forces": forces}
+        return {"energy": energy, "forces": forces}
 
 
 def _atom_steps(state: SimState, *, cell_deformation: bool) -> torch.Tensor:
@@ -837,8 +820,8 @@ def run_neb(  # noqa: C901
         final_state,
         n_images,
         cell_deformation=cell_deformation,
-        interpolation=interpolation,
         remove_translation=model.conserves_momentum,
+        interpolation=interpolation,
     )
     first, last = (
         bands[torch.arange(idx, bands.n_systems, n_images + 2)]

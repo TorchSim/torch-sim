@@ -15,7 +15,7 @@ from ase.cell import Cell
 from ase.constraints import FixAtoms as ASEFixAtoms
 from ase.geometry import find_mic
 from ase.mep import NEB as ASENEB
-from ase.mep.neb import ImprovedTangentMethod, NEBState, idpp_interpolate
+from ase.mep.neb import IDPP, ImprovedTangentMethod, NEBState, idpp_interpolate
 from ase.optimize import FIRE
 from scipy.optimize import minimize, minimize_scalar
 from scipy.spatial.transform import Rotation
@@ -432,13 +432,11 @@ def test_run_neb_matches_ase_neb_with_fire() -> None:
         )
 
 
-def vacancy_hop() -> tuple[Atoms, Atoms, int]:
-    """Endpoints of a vacancy hop across the boundary of a triclinic argon cell.
-
-    Returns:
-        tuple[Atoms, Atoms, int]: Both ends and the index of the hopping atom in the
-            crystal before the vacancy was made at index 0.
-    """
+def test_run_neb_matches_ase_for_a_periodic_vacancy_hop(
+    lj_model: LennardJonesModel,
+) -> None:
+    """A vacancy hop across the boundary of a triclinic cell, with fixed atoms, takes
+    the same steps as ASE's NEB."""
     crystal = bulk("Ar", "fcc", a=5.26).repeat((2, 2, 2))
     distances = crystal.get_distances(0, range(len(crystal)), mic=True)
     raw_distances = np.linalg.norm(crystal.positions - crystal.positions[0], axis=1)
@@ -449,15 +447,6 @@ def vacancy_hop() -> tuple[Atoms, Atoms, int]:
     end.positions[hopper] = crystal.positions[0]
     start, end = start[1:], end[1:]
     end.wrap()
-    return start, end, hopper
-
-
-def test_run_neb_matches_ase_for_a_periodic_vacancy_hop(
-    lj_model: LennardJonesModel,
-) -> None:
-    """A vacancy hop across the boundary of a triclinic cell, with fixed atoms, takes
-    the same steps as ASE's NEB."""
-    start, end, hopper = vacancy_hop()
     fixed = [idx for idx in range(len(start)) if idx != hopper - 1][:3]
     for atoms in (start, end):
         atoms.set_constraint(ASEFixAtoms(fixed))
@@ -753,7 +742,7 @@ def forceless_model() -> DoubleWellModel:
             r"bands \[0\] are the same structure",
         ),
         ({"cell_deformation": True, "cell_filter": "unit"}, "cell filters"),
-        ({"interpolation": "cubic"}, "interpolation must be"),
+        ({"interpolation": "cubic"}, "must be 'linear' or 'idpp'"),
     ],
 )
 def test_run_neb_rejects_unsupported_settings(kwargs: dict, match: str) -> None:
@@ -1565,213 +1554,194 @@ def test_run_neb_keeps_fractional_coordinates_of_fixed_atoms(
     assert (moved[1:4, 1] - fractional[1]).norm(dim=1).min() > 1e-3
 
 
+def as_bands(*bands: tuple[Atoms, Atoms]) -> list[ts.SimState]:
+    """The batched initial and final endpoints of bands."""
+    return [
+        ts.concatenate_states([ts.io.atoms_to_state(end, DEVICE, DTYPE) for end in ends])
+        for ends in zip(*bands, strict=True)
+    ]
+
+
 def rotated_ethane() -> tuple[Atoms, Atoms]:
     """Ethane before and after turning one methyl group by 120 degrees.
 
-    Straight lines move its hydrogens across the C-C axis, 0.65 Å from each other.
+    Straight lines move its hydrogens to 0.65 Å from each other.
     """
-    start = molecule("C2H6")
-    start.center(vacuum=5.0)
+    start = molecule("C2H6", vacuum=5, pbc=True)
     end = start.copy()
-    carbon = start.positions[0]
-    axis = start.positions[1] - carbon
     methyl = [2, 3, 4]  # the hydrogens bonded to the first carbon
-    turn = Rotation.from_rotvec(np.radians(120) * axis / np.linalg.norm(axis))
-    end.positions[methyl] = turn.apply(start.positions[methyl] - carbon) + carbon
+    turned = end[[0, *methyl]]
+    turned.rotate(120, start.positions[1] - start.positions[0], start.positions[0])
+    end.positions[methyl] = turned.positions[1:]
     return start, end
 
 
-def shortest_distances(bands: ts.SimState) -> np.ndarray:
-    """The shortest distance between two atoms of every system."""
-    distances = []
-    for atoms in bands.to_atoms():
-        pairs = atoms.get_all_distances(mic=True)
-        np.fill_diagonal(pairs, np.inf)
-        distances.append(pairs.min())
-    return np.array(distances)
+def swapped_neighbors(n_repeats: int, seed: int, fixed: list[int]) -> tuple[Atoms, Atoms]:
+    """Two atoms of a triclinic argon crystal trade places across its boundary.
 
-
-def as_states(*atoms: Atoms) -> list[ts.SimState]:
-    return [ts.io.atoms_to_state(item, DEVICE, DTYPE) for item in atoms]
-
-
-def rattled_vacancy_hop() -> tuple[Atoms, Atoms]:
-    """The vacancy hop with the same noise on both ends.
-
-    In the perfect crystal, two periodic images of some pairs of atoms are equally
-    close, and which one a minimum image takes decides the direction of their force.
+    Noise makes periodic images differ in length and the atoms miss each other.
     """
-    start, end, _ = vacancy_hop()
-    noise = np.random.default_rng(0).normal(0, 0.05, start.positions.shape)
-    start.positions += noise
-    end.positions += noise
-    return start, end
-
-
-def constrained_vacancy_hop() -> tuple[Atoms, Atoms]:
-    """The rattled vacancy hop with three atoms other than the hopping one fixed."""
-    hopper = vacancy_hop()[2] - 1  # its index after removing the vacancy
-    start, end = rattled_vacancy_hop()
-    fixed = [idx for idx in range(len(start)) if idx != hopper][:3]
+    start = bulk("Ar", "fcc", a=5.26).repeat((2, 3, n_repeats))
+    rng = np.random.default_rng(seed)
+    start.positions += rng.normal(0, 0.1, start.positions.shape)
+    end = start.copy()
+    hop = start.get_distance(0, n_repeats, mic=True, vector=True)
+    end.positions[[0, n_repeats]] += [hop, -hop]
+    movable = np.setdiff1d(range(len(start)), fixed)
+    end.positions[movable] += rng.normal(0, 0.1, (len(movable), 3))
     for atoms in (start, end):
         atoms.set_constraint(ASEFixAtoms(fixed))
+    end.wrap()
     return start, end
 
 
-@pytest.mark.parametrize(
-    ("endpoints_fn", "fmax"),
-    # The IDPP forces of the vacancy hop start below ASE's fmax of 0.1. ASE then takes
-    # no step, while optimize checks convergence after the first one.
-    [
-        (rotated_ethane, neb._IDPP_FMAX),
-        (rattled_vacancy_hop, 1e-3),
-        (constrained_vacancy_hop, 1e-3),
-    ],
-    ids=["ethane", "vacancy_hop", "fixed_atoms"],
-)
-def test_interpolate_path_idpp_matches_ase_with_fire(
-    endpoints_fn: Any, fmax: float, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("pbc", [True, [True, True, False], False])
+def test_idpp_matches_ase(
+    monkeypatch: pytest.MonkeyPatch, *, pbc: bool | list[bool]
 ) -> None:
-    """The IDPP band takes the same FIRE steps as ASE's idpp_interpolate."""
-    start, end = endpoints_fn()
-    n_images = 4
-    monkeypatch.setattr(neb, "_IDPP_FMAX", fmax)
-
-    bands = interpolate_path(*as_states(start, end), n_images, interpolation="idpp")
-
-    images = [start.copy() for _ in range(n_images + 1)] + [end.copy()]
-    ase_band = ASENEB(images, k=0.1, method="improvedtangent")
-    ase_band.interpolate(mic=True)
-    # ASE's default optimizer is MDMin, which TorchSim doesn't have
-    idpp_interpolate(ase_band, optimizer=FIRE, mic=True, fmax=fmax, traj=None, log=None)
-    expected = np.concatenate([image.positions for image in images[:-1]])
-    # The final endpoint doesn't move, and may be another periodic image of it
-    positions = bands.positions[: -len(start)].cpu().numpy()
-    np.testing.assert_allclose(positions, expected, rtol=0, atol=1e-10)
-
-
-def test_interpolate_path_idpp_keeps_atoms_apart() -> None:
-    """Where straight lines push atoms together, the IDPP band keeps them apart."""
-    ends = as_states(*rotated_ethane())
-
-    linear = interpolate_path(*ends, 5)
-    idpp = interpolate_path(*ends, 5, interpolation="idpp")
-
-    # The C-H bond, 1.09 Å, is the shortest distance at both ends
-    assert shortest_distances(linear)[1:-1].min() < 0.7
-    assert shortest_distances(idpp).min() > 1.05
-
-
-@pytest.mark.parametrize("max_pairs", [neb._IDPP_MAX_PAIRS, 1])
-def test_interpolate_path_idpp_rejects_coinciding_atoms(
-    max_pairs: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Two atoms that swap places meet in the middle image of an odd number, and the
-    error names their band among all, also when bands are relaxed one by one."""
-    monkeypatch.setattr(neb, "_IDPP_MAX_PAIRS", max_pairs)
-    ethane = rotated_ethane()
-    swap = (
-        Atoms("HeAr", positions=positions, cell=[10, 10, 10])
-        for positions in ([[4, 5, 5], [6, 5, 5]], [[6, 5, 5], [4, 5, 5]])
+    """Images of bands with different sizes and cells, which may deform, have the
+    energies and forces of ASE's IDPP calculator."""
+    monkeypatch.setattr(neb, "_IDPP_SLICE", 100)
+    rng = np.random.default_rng(0)
+    square, skewed = (
+        np.diag([7.2, 3.6, 3.6]),
+        [[7.2, 0, 0], [0.9, 3.6, 0], [-0.4, 0.6, 4]],
     )
-    pairs = [ethane, tuple(swap)]
-    for start, end in pairs:
-        start.pbc = end.pbc = True  # one periodicity for the whole batch
-    starts, ends = (
-        ts.concatenate_states(as_states(*(pair[idx] for pair in pairs))) for idx in (0, 1)
-    )
-
-    with pytest.raises(ValueError, match="atoms 0 and 1 coincide in system 2 of band 1"):
-        interpolate_path(starts, ends, 3, interpolation="idpp")
-
-
-def test_interpolate_path_idpp_rejects_non_finite_bands(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A relaxation that diverges raises instead of returning NaN positions."""
-    # Without the check for coinciding atoms, swapping atoms give NaN forces
-    monkeypatch.setattr(neb, "coinciding_atoms", lambda _state: None)
-    start = Atoms("HeAr", positions=[[4, 5, 5], [6, 5, 5]], cell=[10, 10, 10])
-    end = Atoms("HeAr", positions=[[6, 5, 5], [4, 5, 5]], cell=[10, 10, 10])
-
-    with pytest.raises(ValueError, match="relaxation of band 0 diverged"):
-        interpolate_path(*as_states(start, end), 3, interpolation="idpp")
-
-
-# Bands of 140, 140 and 105 pairs: together, the first two, the last two, or alone
-@pytest.mark.parametrize(
-    ("max_pairs", "groups"),
-    [
-        (neb._IDPP_MAX_PAIRS, [[0, 1, 2]]),
-        (280, [[0, 1], [2]]),
-        (245, [[0], [1, 2]]),
-        (1, [[0], [1], [2]]),
-    ],
-)
-def test_interpolate_path_idpp_relaxes_batched_bands_alone(
-    max_pairs: int, groups: list[list[int]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Bands of different sizes reach the same IDPP band in one batch as alone, also
-    when the batch is relaxed in groups of bands."""
-    monkeypatch.setattr(neb, "_IDPP_MAX_PAIRS", max_pairs)
-    relaxed_groups = []
-    relax = neb._relaxed_on_idpp
-
-    def recording_relax(
-        bands: ts.SimState, band_indices: list[int], **kwargs: Any
-    ) -> torch.Tensor:
-        relaxed_groups.append(band_indices)
-        return relax(bands, band_indices, **kwargs)
-
-    monkeypatch.setattr(neb, "_relaxed_on_idpp", recording_relax)
-    pairs = [rotated_ethane(), rotated_ethane(), vacancy_hop()[:2]]
-    for start, end in pairs:
-        start.pbc = end.pbc = True  # one periodicity for the whole batch
-    starts, ends = (
-        ts.concatenate_states(as_states(*(pair[idx] for pair in pairs))) for idx in (0, 1)
-    )
-
-    batched = interpolate_path(starts, ends, 3, interpolation="idpp")
-
-    assert relaxed_groups == groups
-    alone = [
-        interpolate_path(*as_states(start, end), 3, interpolation="idpp")
-        for start, end in pairs
+    ends = [
+        [
+            make_crystal(cell, rng.random((n_atoms, 3)))
+            for n_atoms, *cells in (
+                (5, square, skewed),
+                (1, square, square),
+                (8, skewed, skewed),
+            )
+            for cell in (cells[idx],)
+        ]
+        for idx in (0, 1)
     ]
-    torch.testing.assert_close(
-        batched.positions, torch.cat([band.positions for band in alone])
+    n_images = 2
+    bands = interpolate_path(
+        *map(ts.concatenate_states, ends), n_images, cell_deformation=True
     )
+    bands.pbc = pbc
+    model = neb._IDPPModel(bands, cell_deformation=True)
+    atoms = bands.to_atoms()
+    is_image = (
+        torch.arange(bands.n_systems, device=DEVICE) % (n_images + 2) % (n_images + 1) > 0
+    )
+    noise = torch.as_tensor(rng.normal(0, 0.3, bands.positions.shape), device=DEVICE)
+    bands.positions += noise * is_image[bands.system_idx, None]
+
+    energies, forces = model.idpp(bands)
+
+    for idx, (image, energy) in enumerate(zip(bands.to_atoms(), energies, strict=True)):
+        first = idx - idx % (n_images + 2)
+        start, end = (
+            atoms[end_idx].get_all_distances(mic=True)
+            for end_idx in (first, first + n_images + 1)
+        )
+        image.calc = IDPP(
+            start + (idx - first) / (n_images + 1) * (end - start), mic=True
+        )
+        assert energy.item() == pytest.approx(image.get_potential_energy(), rel=1e-10)
+        np.testing.assert_allclose(
+            forces[bands.system_idx == idx].cpu(),
+            image.get_forces(),
+            rtol=1e-9,
+            atol=1e-10,
+        )
 
 
-def test_interpolate_path_idpp_moves_only_the_atoms_of_images() -> None:
-    """With deforming cells, IDPP moves the atoms of images but no cell or endpoint."""
+@pytest.mark.parametrize(
+    ("max_pairs", "n_bands_together"), [(10_000_000, [3]), (600, [2, 1]), (1, [1, 1, 1])]
+)
+def test_idpp_interpolation_matches_ase(
+    max_pairs: int, n_bands_together: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each band of a batch takes the same FIRE steps as ASE's idpp_interpolate and stops
+    once it converges, however many are relaxed together."""
+    monkeypatch.setattr(neb, "_IDPP_MAX_PAIRS", max_pairs)
+    model_class, n_bands = neb._IDPPModel, []
+
+    def recording_model(bands: ts.SimState, **kwargs: Any) -> ModelInterface:
+        n_bands.append(bands.n_groups)
+        return model_class(bands, **kwargs)
+
+    monkeypatch.setattr(neb, "_IDPPModel", recording_model)
+    pairs = [
+        # Its forces rise above the tolerance again while the last band is relaxed
+        swapped_neighbors(2, seed=5, fixed=[]),
+        rotated_ethane(),
+        swapped_neighbors(1, seed=0, fixed=[3]),
+    ]
+
+    bands = interpolate_path(*as_bands(*pairs), 4, interpolation="idpp")
+
+    assert n_bands == n_bands_together
+    for band_idx, (start, end) in enumerate(pairs):
+        images = [start.copy() for _ in range(5)] + [end.copy()]
+        ase_band = ASENEB(images, k=0.1, method="improvedtangent")
+        ase_band.interpolate(mic=True)
+        # ASE's default optimizer is MDMin, which TorchSim doesn't have
+        idpp_interpolate(ase_band, optimizer=FIRE, mic=True, traj=None, log=None)
+        # The final endpoint doesn't move, and may be another periodic image of it
+        expected = np.concatenate([image.positions for image in images[:-1]])
+        positions = bands[bands.group_idx == band_idx].positions[: len(expected)]
+        np.testing.assert_allclose(positions.cpu(), expected, rtol=0, atol=1e-10)
+
+
+def test_idpp_interpolation_of_deforming_cells() -> None:
+    """IDPP keeps atoms apart, wherever they are in the cells, which it doesn't change."""
     start, end = rotated_ethane()
     end.set_cell(end.cell.array * [1.1, 1.0, 0.95], scale_atoms=True)
-    for atoms in (start, end):
-        atoms.pbc = True  # needed by cell_deformation
-    ends = as_states(start, end)
-
-    linear = interpolate_path(*ends, 3, cell_deformation=True)
-    idpp = interpolate_path(*ends, 3, cell_deformation=True, interpolation="idpp")
-
-    torch.testing.assert_close(idpp.cell, linear.cell)
-    is_endpoint = torch.tensor([1, 0, 0, 0, 1], dtype=torch.bool, device=DEVICE)
-    atom_is_endpoint = is_endpoint[idpp.system_idx]
-    torch.testing.assert_close(
-        idpp.positions[atom_is_endpoint], linear.positions[atom_is_endpoint]
+    linear, idpp = (
+        interpolate_path(
+            *as_bands((start, end)), 5, cell_deformation=True, interpolation=interpolation
+        )
+        for interpolation in ("linear", "idpp")
     )
-    moved = (idpp.positions - linear.positions).norm(dim=1)
-    assert moved[~atom_is_endpoint].max() > 0.1
+    for atoms in (start, end):
+        atoms.set_scaled_positions(atoms.get_scaled_positions(wrap=False) + 0.3)
+    shifted = interpolate_path(
+        *as_bands((start, end)), 5, cell_deformation=True, interpolation="idpp"
+    )
+
+    linear_distance, idpp_distance = (
+        neb._IDPPModel(bands, cell_deformation=True).shortest_distance
+        for bands in (linear, idpp)
+    )
+    assert linear_distance.min() < 0.7
+    assert idpp_distance.min() > 1.03  # C-H bonds have 1.04 Å in the final cell
+    torch.testing.assert_close(idpp.cell, linear.cell, rtol=0, atol=0)
+    for system in (0, 6):
+        is_end = idpp.system_idx == system
+        torch.testing.assert_close(idpp.positions[is_end], linear.positions[is_end])
+    shift = 0.3 * idpp.cell.sum(dim=2)[idpp.system_idx]
+    torch.testing.assert_close(
+        shifted.positions, idpp.positions + shift, rtol=0, atol=1e-10
+    )
+
+
+def test_idpp_interpolation_rejects_coinciding_atoms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Atoms that trade places meet in the middle image. The error names their band among
+    all, even if bands are relaxed one by one."""
+    monkeypatch.setattr(neb, "_IDPP_MAX_PAIRS", 1)
+    start = Atoms("He2", [[4, 5, 5], [6, 5.005, 5]], cell=[10, 10, 10], pbc=True)
+    end = Atoms("He2", [[6, 5, 5], [4, 5.005, 5]], cell=[10, 10, 10], pbc=True)
+    ends = [
+        state.to(dtype=torch.float32)
+        for state in as_bands(rotated_ethane(), (start, end))
+    ]
+    with pytest.raises(ValueError, match=r"Atoms of bands \[1\] \(nearly\) coincide"):
+        interpolate_path(*ends, 3, interpolation="idpp")
 
 
 def test_run_neb_starts_from_the_idpp_band(lj_model: LennardJonesModel) -> None:
     """run_neb passes interpolation on to interpolate_path."""
-    start, end = rotated_ethane()
-
+    ends = as_bands(rotated_ethane())
     with pytest.warns(UserWarning, match="maximum number of steps"):
-        result = run_neb(
-            start, end, lj_model, n_images=3, interpolation="idpp", max_steps=0
-        )
-
-    expected = interpolate_path(*as_states(start, end), 3, interpolation="idpp")
+        result = run_neb(*ends, lj_model, n_images=3, interpolation="idpp", max_steps=0)
+    expected = interpolate_path(*ends, 3, remove_translation=True, interpolation="idpp")
     torch.testing.assert_close(result.positions, expected.positions)
