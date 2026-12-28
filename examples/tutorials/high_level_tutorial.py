@@ -1,7 +1,8 @@
 # %%
 # /// script
 # dependencies = [
-#     "torch_sim_atomistic[mace, io]"
+#     "torch_sim_atomistic[mace, io]",
+#     "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python"
 # ]
 # ///
 
@@ -43,10 +44,10 @@ potential. First, let's set up our model and create an atomic structure:
 
 # %%
 import functools
-import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import matterviz as mv
 import torch_sim as ts
 import torch
 from ase.build import bulk
@@ -75,13 +76,11 @@ the simulation:
 """
 
 # %% Run NVT simulation at 2000K
-SMOKE_TEST = os.getenv("CI") is not None  # shortens runs in CI
-n_steps = 20 if SMOKE_TEST else 50
 final_state = ts.integrate(
     system=cu_atoms,  # Input atomic system
     model=lj_model,  # Energy/force model
     integrator=ts.Integrator.nvt_langevin,  # Integrator to use
-    n_steps=n_steps,  # Number of MD steps
+    n_steps=100,  # Number of MD steps
     temperature=2000,  # Target temperature (K)
     timestep=0.002,  # Integration timestep (ps)
 )
@@ -100,7 +99,7 @@ from torch_sim.recording import every, frames, in_memory, quantities as qty, to_
 # %% The remaining examples reuse the NVT settings from above
 nvt_kwargs: dict[str, Any] = dict(
     integrator=ts.Integrator.nvt_langevin,
-    n_steps=n_steps,
+    n_steps=100,
     temperature=2000,
     timestep=0.002,
 )
@@ -119,6 +118,7 @@ Use `every` to sample quantities at different step intervals. The [recording tut
 
 # %%
 trajectory_file = "lj_trajectory.h5"
+cu_crystal = cu_atoms.repeat(3)
 samples = (
     frames(every=10),
     every(10, qty.potential_energy),
@@ -126,7 +126,7 @@ samples = (
 )
 
 final_state = ts.integrate(
-    system=cu_atoms,
+    system=cu_crystal,
     model=lj_model,
     trajectory=to_file(trajectory_file, *samples),
     **nvt_kwargs,
@@ -147,11 +147,20 @@ with ts.TorchSimTrajectory(trajectory_file) as traj:
     potential_energies = traj.get_array(qty.potential_energy.name)
     final_energy = potential_energies[-1].item()
 
-    # Get the final atomic configuration
-    final_atoms = traj.get_atoms(-1)
+    # Get the atomic configurations
+    all_atoms = [traj.get_atoms(idx) for idx in range(len(traj))]
 
 print(f"Final potential energy: {final_energy:.6f} eV")
 print(f"Shape of kinetic energy array: {kinetic_energies.shape}")
+
+# Play the trajectory next to its potential energy
+mv.trajectory(
+    [
+        {"structure": atoms, "energy": energy.item()}
+        for atoms, energy in zip(all_atoms, potential_energies, strict=True)
+    ],
+    show_bonds="never",
+)
 
 
 # %% [markdown]
@@ -190,9 +199,8 @@ potentials that benefit from GPU acceleration:
 
 # %% Create multiple systems to simulate
 fe_atoms = bulk("Fe", "bcc", a=2.87, cubic=True)
-supercell = [2, 1, 1] if SMOKE_TEST else [2, 2, 2]  # smaller supercells in CI
-fe_atoms_supercell = fe_atoms.repeat(supercell)
-cu_atoms_supercell = cu_atoms.repeat(supercell)
+fe_atoms_supercell = fe_atoms.repeat((2, 1, 1))
+cu_atoms_supercell = cu_atoms.repeat((2, 1, 1))
 
 # Pack them into a list
 systems = [cu_atoms, fe_atoms, cu_atoms_supercell, fe_atoms_supercell]
@@ -289,7 +297,7 @@ final_state = ts.optimize(
     system=systems,
     model=mace_model,
     optimizer=ts.Optimizer.fire,
-    max_steps=20 if SMOKE_TEST else 10_000,
+    max_steps=500,
     cell_filter=ts.CellFilter.unit,
 )
 
@@ -328,7 +336,7 @@ final_state = ts.optimize(
     model=mace_model,
     optimizer=ts.Optimizer.fire,
     convergence_fn=default_energy_convergence,
-    max_steps=20 if SMOKE_TEST else 100,
+    max_steps=100,
     cell_filter=ts.CellFilter.unit,
 )
 
@@ -353,7 +361,7 @@ final_state = ts.optimize(
     model=mace_model,
     optimizer=ts.Optimizer.fire,
     convergence_fn=force_convergence_fn,  # Custom convergence function
-    max_steps=40 if SMOKE_TEST else 10_000,
+    max_steps=500,
     cell_filter=ts.CellFilter.unit,
 )
 
@@ -391,7 +399,7 @@ with ThreadPoolExecutor(max_workers=1) as pool:
         system=systems,
         model=mace_model,
         optimizer=ts.Optimizer.fire,
-        max_steps=20 if SMOKE_TEST else 10_000,
+        max_steps=500,
         cell_filter=ts.CellFilter.unit,
         stop_when={
             "collapsed": lambda state: state.volume / state.n_atoms_per_system < 5,
@@ -426,7 +434,7 @@ final_state = ts.optimize(
     system=systems,
     model=mace_model,
     optimizer=(ts.fire_init, careful_fire_step),
-    max_steps=20 if SMOKE_TEST else 10_000,
+    max_steps=500,
 )
 
 

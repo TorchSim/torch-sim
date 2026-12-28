@@ -1,7 +1,8 @@
 # %%
 # /// script
 # dependencies = [
-#     "torch_sim_atomistic[mace, io, symmetry]"
+#     "torch_sim_atomistic[mace, io, symmetry]",
+#     "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python",
 # ]
 # ///
 
@@ -23,8 +24,8 @@ fixed with constraints. For a one-call interface with automatic convergence chec
 
 # %%
 import itertools
-import os
 
+import matterviz as mv
 import numpy as np
 import torch
 from ase.build import bulk, fcc111
@@ -40,10 +41,7 @@ from torch_sim.units import UnitConversion
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 dtype = torch.float32
-
-# Keep CI runs short
-SMOKE_TEST = os.getenv("CI") is not None
-n_steps = 10 if SMOKE_TEST else 500
+n_steps = 60
 
 
 # %% [markdown]
@@ -110,9 +108,9 @@ print(f"Max force: {initial_max_force:.4f} -> {state.forces.abs().max():.4f} eV/
 ## Batched FIRE with MACE
 
 Next we switch to the MACE-MPA-0 foundation model and relax three perturbed crystals
-(silicon, copper and iron) at once. A small helper creates fresh perturbed copies of
-these structures so each optimizer below starts from a comparable point. We also define
-helpers to print per-system energies and pressures before and after each relaxation.
+(silicon, copper and iron) at once. The fixed seed gives every optimizer below the same
+starting structures. Their lattice constants are off equilibrium, which only matters once
+the cell relaxes too.
 """
 
 # %%
@@ -133,60 +131,38 @@ model = MaceModel(
 
 
 def perturbed_state(noise: float = 0.2) -> ts.SimState:
-    """Batch perturbed 2x2x2 supercells of diamond Si, FCC Cu and BCC Fe.
-
-    The fixed seed gives every optimizer the same starting structures, and the lattice
-    constants are off equilibrium to give the cell filters work. CI keeps Si to a
-    single 8-atom cell.
-    """
+    """Batch perturbed 8-atom cells of diamond Si, FCC Cu and BCC Fe."""
     rng = np.random.default_rng(seed=0)
     atoms_list = [
-        bulk("Si", "diamond", a=5.21, cubic=True).repeat(1 if SMOKE_TEST else 2),
-        bulk("Cu", "fcc", a=3.85).repeat((2, 2, 2)),
-        bulk("Fe", "bcc", a=2.95).repeat((2, 2, 2)),
+        bulk("Si", "diamond", a=5.21, cubic=True),
+        bulk("Cu", "fcc", a=3.85).repeat(2),
+        bulk("Fe", "bcc", a=2.95).repeat(2),
     ]
     for atoms in atoms_list:
         atoms.positions += noise * rng.standard_normal(atoms.positions.shape)
     return ts.io.atoms_to_state(atoms_list, device=device, dtype=dtype)
 
 
-def energies(energy: torch.Tensor) -> list[float]:
-    """Per-system energies in eV, rounded for printing."""
-    return [round(val, 4) for val in energy.tolist()]
+def relax(init_fn, step_fn, **init_kwargs) -> list[ts.OptimState]:
+    """Relax the perturbed crystals and return the states of all steps."""
+    state = init_fn(state=perturbed_state(), model=model, **init_kwargs)
+    history = [state.clone()]
+    for _step in range(n_steps):
+        state = step_fn(state=state, model=model)
+        history.append(state.clone())
+    return history
 
 
-def pressures(stress: torch.Tensor) -> list[float]:
-    """Per-system pressures in GPa from a stack of 3x3 stress tensors."""
-    pressure = -torch.diagonal(stress, dim1=-2, dim2=-1).sum(dim=-1) / 3
-    return [
-        round(val, 4) for val in (pressure * UnitConversion.eV_per_Ang3_to_GPa).tolist()
-    ]
+def pressures(state: ts.SimState) -> torch.Tensor:
+    """Pressure of each system in GPa."""
+    trace = state.stress.diagonal(dim1=1, dim2=2).sum(dim=1)
+    return -trace / 3 * UnitConversion.eV_per_Ang3_to_GPa
 
 
-def print_relaxation(
-    initial_results: dict[str, torch.Tensor], state: ts.SimState
-) -> None:
-    """Print per-system energies and pressures before and after a relaxation."""
-    print(
-        f"Energies: {energies(initial_results['energy'])} -> {energies(state.energy)} eV"
-    )
-    print(
-        f"Pressures: {pressures(initial_results['stress'])} -> {pressures(state.stress)} GPa"
-    )
-
-
-# %%
-state = perturbed_state()
-print(f"Atoms per system: {state.n_atoms_per_system.tolist()}")
-initial_results = model(state)
-
-state = ts.fire_init(state=state, model=model)
-for step in range(n_steps):
-    if step % 100 == 0:
-        print(f"Step {step}: energies {energies(state.energy)} eV")
-    state = ts.fire_step(state=state, model=model)
-
-print_relaxation(initial_results, state)
+fire = relax(ts.fire_init, ts.fire_step)
+print("Energies (eV)")
+for step in (0, 10, 20, 40, n_steps):
+    print(f"Step {step:3}: {np.round(fire[step].energy.tolist(), 3)}")
 
 
 # %% [markdown]
@@ -198,16 +174,69 @@ simple and robust but usually needs more steps than FIRE or the quasi-Newton met
 """
 
 # %%
-state = perturbed_state()
-initial_results = model(state)
+gradient_descent = relax(ts.gradient_descent_init, ts.gradient_descent_step, pos_lr=0.01)
 
-state = ts.gradient_descent_init(state=state, model=model, pos_lr=0.01)
-for step in range(n_steps):
-    if step % 100 == 0:
-        print(f"Step {step}: energies {energies(state.energy)} eV")
-    state = ts.gradient_descent_step(state=state, model=model)
 
-print_relaxation(initial_results, state)
+# %% [markdown]
+"""
+## L-BFGS
+
+L-BFGS is a quasi-Newton method that approximates the inverse Hessian from the last
+`max_history` steps. Setting `alpha=70.0` and `step_size=1.0` fixes the initial inverse
+Hessian guess to `1/alpha`, matching ASE's `LBFGS(alpha=70.0, damping=1.0)`.
+"""
+
+# %%
+lbfgs = relax(ts.lbfgs_init, ts.lbfgs_step, alpha=70.0, step_size=1.0, max_history=100)
+
+
+# %% [markdown]
+"""
+## BFGS
+
+BFGS keeps a full (3N x 3N) Hessian approximation per system instead of a short step
+history. That costs more memory than L-BFGS but can converge in fewer steps for small
+systems. `alpha` sets the initial Hessian stiffness in eV/Å^2.
+"""
+
+# %%
+bfgs = relax(ts.bfgs_init, ts.bfgs_step, alpha=70.0)
+
+
+# %% [markdown]
+"""
+The largest force on any silicon atom shows how fast each optimizer converges:
+"""
+
+
+# %%
+def plot_steps(curves, y_label: str, **y_axis):
+    """Plot values recorded at every step."""
+    series = [
+        {
+            "x": list(range(len(values))),
+            "y": values,
+            "label": label,
+            "markers": "line",
+        }
+        for label, values in curves.items()
+    ]
+    return mv.scatter_plot(
+        series, x_axis={"label": "Step"}, y_axis={"label": y_label, **y_axis}
+    )
+
+
+histories = {
+    "FIRE": fire,
+    "Gradient descent": gradient_descent,
+    "L-BFGS": lbfgs,
+    "BFGS": bfgs,
+}
+max_forces = {
+    name: [ts.system_wise_max_force(state)[0].item() for state in history]
+    for name, history in histories.items()
+}
+plot_steps(max_forces, "Largest force (eV/Å)", scale_type="log")
 
 
 # %% [markdown]
@@ -222,44 +251,6 @@ freedom scaled by `cell_factor` (default: number of atoms per system).
 `"hydrostatic"` (isotropic scaling only), `"constant_volume"` or `"fixed"`. Like
 `cell_filter`, it can take one value per system. With gradient descent, the cell gets
 its own learning rate `cell_lr`.
-"""
-
-# %%
-state = perturbed_state()
-initial_results = model(state)
-
-state = ts.gradient_descent_init(
-    state=state, model=model, pos_lr=0.01, cell_lr=0.1, cell_filter=ts.CellFilter.unit
-)
-for step in range(n_steps):
-    if step % 100 == 0:
-        print(f"Step {step}: pressures {pressures(state.stress)} GPa")
-    state = ts.gradient_descent_step(state=state, model=model)
-
-print_relaxation(initial_results, state)
-
-
-# %% [markdown]
-"""
-The same unit cell filter works with FIRE:
-"""
-
-# %%
-state = perturbed_state()
-initial_results = model(state)
-
-state = ts.fire_init(state=state, model=model, cell_filter=ts.CellFilter.unit)
-for step in range(n_steps):
-    if step % 100 == 0:
-        print(f"Step {step}: pressures {pressures(state.stress)} GPa")
-    state = ts.fire_step(state=state, model=model)
-
-print_relaxation(initial_results, state)
-
-
-# %% [markdown]
-"""
-## Frechet Cell Filter
 
 `ts.CellFilter.frechet` parametrizes the cell through the matrix logarithm of the
 deformation gradient, matching ASE's `FrechetCellFilter`. It handles large cell
@@ -267,62 +258,40 @@ deformations well, which makes it the usual choice for full cell relaxations.
 """
 
 # %%
-state = perturbed_state()
-initial_results = model(state)
-
-state = ts.fire_init(state=state, model=model, cell_filter=ts.CellFilter.frechet)
-for step in range(n_steps):
-    if step % 100 == 0:
-        print(f"Step {step}: pressures {pressures(state.stress)} GPa")
-    state = ts.fire_step(state=state, model=model)
-
-print_relaxation(initial_results, state)
-
-
-# %% [markdown]
-"""
-## L-BFGS
-
-L-BFGS is a quasi-Newton method that approximates the inverse Hessian from the last
-`max_history` steps. Setting `alpha=70.0` and `step_size=1.0` fixes the initial inverse
-Hessian guess to `1/alpha`, matching ASE's `LBFGS(alpha=70.0, damping=1.0)`.
-"""
-
-# %%
-state = perturbed_state()
-initial_results = model(state)
-
-state = ts.lbfgs_init(
-    state=state, model=model, alpha=70.0, step_size=1.0, max_history=100
+gradient_descent_cell = relax(
+    ts.gradient_descent_init,
+    ts.gradient_descent_step,
+    pos_lr=0.01,
+    cell_lr=0.1,
+    cell_filter=ts.CellFilter.unit,
 )
-for step in range(n_steps):
-    if step % 100 == 0:
-        print(f"Step {step}: energies {energies(state.energy)} eV")
-    state = ts.lbfgs_step(state=state, model=model)
+fire_cell = relax(ts.fire_init, ts.fire_step, cell_filter=ts.CellFilter.unit)
+fire_frechet = relax(ts.fire_init, ts.fire_step, cell_filter=ts.CellFilter.frechet)
 
-print_relaxation(initial_results, state)
+histories = {
+    "FIRE, fixed cell": fire,
+    "FIRE, unit cell filter": fire_cell,
+    "FIRE, Frechet cell filter": fire_frechet,
+    "Gradient descent, unit cell filter": gradient_descent_cell,
+}
+silicon_pressures = {
+    name: [pressures(state)[0].item() for state in history]
+    for name, history in histories.items()
+}
+plot_steps(silicon_pressures, "Pressure of silicon (GPa)")
 
 
 # %% [markdown]
 """
-## BFGS
-
-BFGS keeps a full (3N x 3N) Hessian approximation per system instead of a short step
-history. That costs more memory than L-BFGS but can converge in fewer steps for small
-systems. `alpha` sets the initial Hessian stiffness in eV/Å^2.
+Play the relaxation to watch the perturbed silicon crystal order and expand:
 """
 
 # %%
-state = perturbed_state()
-initial_results = model(state)
-
-state = ts.bfgs_init(state=state, model=model, alpha=70.0)
-for step in range(n_steps):
-    if step % 100 == 0:
-        print(f"Step {step}: energies {energies(state.energy)} eV")
-    state = ts.bfgs_step(state=state, model=model)
-
-print_relaxation(initial_results, state)
+frames = [
+    {"structure": state[0].to_atoms()[0], "energy": state.energy[0].item()}
+    for state in fire_frechet
+]
+mv.trajectory(frames)
 
 
 # %% [markdown]
@@ -380,10 +349,10 @@ for _step in range(n_steps):
 for name, data, energy in zip(
     ("Free", "Symmetric"),
     get_symmetry_datasets(state, symprec=1e-3),
-    energies(state.energy),
+    state.energy.tolist(),
     strict=True,
 ):
-    print(f"{name}: space group {data.number}, energy {energy} eV")
+    print(f"{name}: space group {data.number}, energy {energy:.4f} eV")
 
 
 # %% [markdown]

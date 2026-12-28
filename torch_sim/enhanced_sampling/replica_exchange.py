@@ -189,7 +189,8 @@ def _replica_temperatures(kT: Any, state: SimState) -> torch.Tensor:
     return kT
 
 
-@dcite("10.1016/S0009-2614(99)01123-9")
+@dcite("10.1016/S0009-2614(99)01123-9", "Replica exchange MD")
+@dcite("10.1111/rssb.12464", "Alternating even and odd exchanges")
 def _exchange[T: MDState](
     state: T,
     kT: torch.Tensor,

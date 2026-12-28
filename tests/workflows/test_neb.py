@@ -47,6 +47,8 @@ class DoubleWellModel(ModelInterface):
     have different barriers whatever their group or batch position.
     """
 
+    conserves_momentum = False  # an external potential
+
     def __init__(self) -> None:
         super().__init__()
         self._device, self._dtype = DEVICE, DTYPE
@@ -484,6 +486,31 @@ def test_run_neb_matches_ase_for_a_periodic_vacancy_hop(
     assert barrier.item() == pytest.approx(0.0825, abs=1e-4)
 
 
+@pytest.mark.parametrize("pbc", [True, [True, True, False]])
+def test_run_neb_ignores_drift_between_endpoints(
+    lj_model: LennardJonesModel, *, pbc: bool | list[bool]
+) -> None:
+    """A rigid shift of the final endpoint costs no energy, so it changes nothing."""
+    start = bulk("Ar", "fcc", a=5.26, cubic=True).repeat((2, 2, 2))
+    start.pbc = pbc
+    end = start.copy()
+    end.positions[1] = start.positions[0]
+    start, end = start[1:], end[1:]
+    drifted = end.copy()
+    drifted.positions += [0.3, -5.2, 0.4]  # the second one is almost half the cell
+    drifted.wrap()
+
+    expected, result = (
+        run_neb(start, final, lj_model, n_images=3, climb=True, max_steps=20)
+        for final in (end, drifted)
+    )
+
+    torch.testing.assert_close(result.positions, expected.positions, rtol=0, atol=1e-10)
+    torch.testing.assert_close(result.energy, expected.energy, rtol=0, atol=1e-12)
+    net_translation = result[4].positions.mean(dim=0) - result[0].positions.mean(dim=0)
+    assert net_translation.abs().max() < 1e-13
+
+
 @pytest.mark.parametrize("optimizer", [ts.Optimizer.fire, ts.Optimizer.gradient_descent])
 def test_run_neb_starts_from_relaxed_endpoints(optimizer: ts.Optimizer) -> None:
     """Endpoints relaxed with ts.optimize start the bands like plain SimStates."""
@@ -674,6 +701,13 @@ def test_run_neb_reports_every_image(tmp_path: Path) -> None:
             assert len(traj) == 5
 
 
+def external_model_with_stress() -> DoubleWellModel:
+    """An external potential that claims to compute stress."""
+    model = DoubleWellModel()
+    model._compute_stress = True
+    return model
+
+
 def forceless_model() -> DoubleWellModel:
     model = DoubleWellModel()
     model._compute_forces = False
@@ -694,6 +728,10 @@ def forceless_model() -> DoubleWellModel:
         ({"force_tol": float("nan")}, "force_tol must be finite and positive"),
         ({"force_tol": float("inf")}, "force_tol must be finite and positive"),
         ({"cell_deformation": True}, "model that computes stress"),
+        (
+            {"cell_deformation": True, "model": external_model_with_stress()},
+            "external potential",
+        ),
         *(
             ({"cell_deformation": True, name: 0.1}, name)
             for name in ("cell_factor", "cell_strain", "frechet_method")

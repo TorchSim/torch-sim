@@ -411,7 +411,11 @@ def npt_langevin_step(
     )
 
 
-@dcite("10.1063/1.4901303", path="torch_sim.integrators.npt:npt_langevin_step")
+@dcite(
+    "10.1063/1.4901303",
+    "Langevin NPT",
+    path="torch_sim.integrators.npt:npt_langevin_step",
+)
 def _npt_langevin_step[State: NPTLangevinState](
     state: State,
     model: ModelInterface,
@@ -619,9 +623,9 @@ def npt_nose_hoover_init(
     )
 
 
-@dcite("10.1080/00268979600100761")
-@dcite("10.1063/1.467468")
-@dcite("10.1088/0305-4470/39/19/S18")
+@dcite("10.1080/00268979600100761", "Reversible Nosé-Hoover integrators")
+@dcite("10.1063/1.467468", "Martyna-Tobias-Klein barostat")
+@dcite("10.1088/0305-4470/39/19/S18", "Measure-preserving NPT integrator")
 def npt_nose_hoover_step(
     state: NPTNoseHooverState,
     model: ModelInterface,
@@ -1135,8 +1139,8 @@ def _crescale_step(
     return _vrescale_update(state, tau, kT, dt / 2)
 
 
-@dcite("10.1063/5.0020514")
-@dcite("10.3390/app12031139")
+@dcite("10.1063/5.0020514", "Stochastic cell rescaling")
+@dcite("10.3390/app12031139", "Anisotropic stochastic cell rescaling")
 def npt_crescale_triclinic_step(
     state: NPTCRescaleState,
     model: ModelInterface,
@@ -1229,8 +1233,8 @@ def npt_crescale_triclinic_step(
     )
 
 
-@dcite("10.1063/5.0020514")
-@dcite("10.3390/app12031139")
+@dcite("10.1063/5.0020514", "Stochastic cell rescaling")
+@dcite("10.3390/app12031139", "Anisotropic stochastic cell rescaling")
 def npt_crescale_triclinic_average_step(
     state: NPTCRescaleState,
     model: ModelInterface,
@@ -1260,7 +1264,7 @@ def npt_crescale_triclinic_average_step(
     )
 
 
-@dcite("10.1063/5.0020514")
+@dcite("10.1063/5.0020514", "Stochastic cell rescaling")
 def npt_crescale_isotropic_step(
     state: NPTCRescaleState,
     model: ModelInterface,

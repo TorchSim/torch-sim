@@ -126,8 +126,20 @@ mv.scatter_plot(
 """
 Pressure favors the denser CsCl structure. It lowers the enthalpy of that structure and
 the barrier to reach it. With this model, both structures are about equally stable at
-15 GPa.
+15 GPa. Play the images of the band at this pressure to watch the cell transform:
+"""
 
+# %%
+start = n_images + 2
+band = bands[start : 2 * start]
+frames = [
+    {"structure": atoms.repeat(3), "enthalpy": enthalpy}
+    for atoms, enthalpy in zip(band.to_atoms(), profiles[1].tolist(), strict=True)
+]
+mv.trajectory(frames, fps=3)
+
+# %% [markdown]
+"""
 Two things to keep in mind:
 
 * **The cells decide the path.** Other choices of cell vectors can describe a different

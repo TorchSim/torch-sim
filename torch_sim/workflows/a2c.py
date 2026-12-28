@@ -1,4 +1,7 @@
-"""Generate random packed structures, and crystallize subcells of amorphous ones."""
+"""Generate random packed structures, and crystallize subcells of amorphous ones.
+
+Ported from https://github.com/jax-md/jax-md/tree/main/jax_md/a2c.
+"""
 
 # ruff: noqa: T201
 import itertools
@@ -11,6 +14,7 @@ from pymatgen.core import Composition, Element, Species
 
 import torch_sim as ts
 from torch_sim import transforms
+from torch_sim._duecredit import dcite
 from torch_sim.models.interface import ModelInterface
 from torch_sim.models.soft_sphere import SoftSphereModel, SoftSphereMultiModel
 from torch_sim.optimizers import FireState
@@ -115,6 +119,7 @@ def get_diameter_matrix(
     )
 
 
+@dcite("10.48550/arXiv.1912.04232", "JAX MD, which this is ported from")
 def random_packed_structure(
     composition: Composition,
     cell: torch.Tensor,
@@ -354,6 +359,8 @@ def valid_subcell(
     return True
 
 
+@dcite("10.1038/s43588-024-00752-y", "Amorphous-to-crystalline (a2c) workflow")
+@dcite("10.48550/arXiv.1912.04232", "JAX MD, which this is ported from")
 def get_subcells_to_crystallize(
     fractional_positions: torch.Tensor,
     species: list[str],

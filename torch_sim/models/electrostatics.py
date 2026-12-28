@@ -232,6 +232,7 @@ def _shortest_lattice_vector(
     return vector_1.norm(dim=-1)
 
 
+@dcite("10.1063/1.479595", "Yeh-Berkowitz slab correction")
 def _pad_slabs(
     state: SimState,
     cell: torch.Tensor,
@@ -647,6 +648,7 @@ class PMEModel(ModelInterface):
     """
 
     @dcite("10.1063/1.464397", description="Darden et al. PME method")
+    @dcite("10.1063/1.470117", "Smooth PME with B-splines")
     def __init__(
         self,
         cutoff: float = 10.0,

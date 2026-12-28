@@ -78,8 +78,8 @@ class D3DispersionModel(ModelInterface):
         results = model(sim_state)
     """
 
-    @dcite("10.1063/1.3382344")
-    @dcite("10.1002/jcc.21759")
+    @dcite("10.1063/1.3382344", "DFT-D3 dispersion correction")
+    @dcite("10.1002/jcc.21759", "Becke-Johnson damping of DFT-D3")
     def __init__(
         self,
         a1: float,

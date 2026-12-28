@@ -83,7 +83,8 @@ def nvt_langevin_init(
     return _init_md_state(MDState, state, model, kT)
 
 
-@dcite("10.1098/rspa.2016.0138")
+@dcite("10.1098/rspa.2016.0138", "BAOAB Langevin integrator")
+@dcite("10.1093/amrx/abs010", "BAOAB splitting")
 def nvt_langevin_step[T: MDState](
     state: T,
     model: ModelInterface,
@@ -226,7 +227,7 @@ def nvt_nose_hoover_init(
     )
 
 
-@dcite("10.1080/00268979600100761")
+@dcite("10.1080/00268979600100761", "Reversible Nosé-Hoover integrators")
 def nvt_nose_hoover_step(
     state: NVTNoseHooverState,
     model: ModelInterface,
@@ -388,7 +389,7 @@ def nvt_vrescale_init(
     return _init_md_state(NVTVRescaleState, state, model, kT)
 
 
-@dcite("10.1063/1.2408420")
+@dcite("10.1063/1.2408420", "Stochastic velocity rescaling")
 def nvt_vrescale_step(
     state: NVTVRescaleState,
     model: ModelInterface,

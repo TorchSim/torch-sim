@@ -2,6 +2,7 @@
 # /// script
 # dependencies = [
 #     "torch_sim_atomistic[io]",
+#     "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python",
 # ]
 # ///
 
@@ -26,6 +27,7 @@ For transitions between crystal structures, where the cell changes too, see the
 """
 
 # %%
+import matterviz as mv
 import numpy as np
 import torch
 from ase.build import bulk
@@ -132,22 +134,42 @@ are below `force_tol` once a band has converged.
 
 # %%
 energies = bands.energy.view(len(lattice_constants), n_images + 2)
-barriers = energies.max(dim=1).values - energies[:, 0]
-for lattice_constant, barrier, profile in zip(
-    lattice_constants, barriers, energies - energies[:, :1], strict=True
-):
-    print(
-        f"a = {lattice_constant} A: barrier {barrier:.4f} eV, "
-        f"profile {np.round(profile.tolist(), 4)}"
-    )
+profiles = 1000 * (energies - energies[:, :1])  # meV
+barriers = profiles.max(dim=1).values
 max_force = ts.system_wise_max_force(bands).max()
-print(f"largest NEB force: {max_force:.4f} eV/A")
+print(f"Largest NEB force: {max_force:.4f} eV/Å")
+
+mv.scatter_plot(
+    [
+        {
+            "x": list(range(n_images + 2)),
+            "y": profile.tolist(),
+            "label": f"a = {lattice_constant} Å, barrier {barrier:.0f} meV",
+            "markers": "line+points",
+        }
+        for lattice_constant, barrier, profile in zip(
+            lattice_constants, barriers, profiles, strict=True
+        )
+    ],
+    x_axis={"label": "Image"},
+    y_axis={"label": "Energy (meV)"},
+)
 
 # %% [markdown]
 """
 The barrier grows as the lattice shrinks, since the hopping atom squeezes between its
-neighbors at the saddle point.
+neighbors at the saddle point. Play the images of the first band to watch it hop:
 """
+
+# %%
+first_band = bands[: n_images + 2]
+frames = [
+    {"structure": atoms, "energy": energy}
+    for atoms, energy in zip(
+        first_band.to_atoms(), first_band.energy.tolist(), strict=True
+    )
+]
+mv.trajectory(frames, show_bonds="never", fps=3)
 
 # %%
 assert (barriers.diff() < 0).all()

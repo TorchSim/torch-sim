@@ -4,11 +4,12 @@ import math
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 import torch
 from ase import Atoms
+from ase.build import bulk
 
 import torch_sim as ts
 from tests.conftest import DEVICE
@@ -151,7 +152,10 @@ def test_offset_switching(crystal: ts.SimState, *, reverse: bool) -> None:
     """A constant shift is recovered with either direction and a nonlinear schedule."""
     frequencies = crystal.positions.new_tensor([0.3, 0.5])
     batch, _ = _replicas(crystal, frequencies, 3)
-    target = EinsteinModel(batch, frequencies.repeat(3), reference_energy=0.75)
+    # like any real crystal, the target may drift at no cost in energy
+    target = EinsteinModel(
+        batch, frequencies.repeat(3), reference_energy=0.75, free_translation=True
+    )
     switch = partial(
         run_switching_from_einstein, crystal, target, temperature=300, n_trajectories=3
     )
@@ -194,7 +198,8 @@ def test_equilibrium_windows(crystal: ts.SimState, *, parallel: bool) -> None:
         n_equilibration_steps=2,
         run_parallel=parallel,
     )
-    target = EinsteinModel(batch, 0.4, reference_energy=-1.25)
+    model = partial(EinsteinModel, batch, free_translation=True)
+    target = model(0.4, reference_energy=-1.25)
     result = integrate(target)
     torch.testing.assert_close(
         result.mean_energy_difference, torch.full_like(grid, -1.25), rtol=0, atol=3e-16
@@ -203,7 +208,7 @@ def test_equilibrium_windows(crystal: ts.SimState, *, parallel: bool) -> None:
         result.free_energy, target.free_energy(300)[0], rtol=0, atol=5e-16
     )
     # A changing derivative catches accidentally averaging equilibration samples.
-    reference, target = EinsteinModel(batch, 0.4), EinsteinModel(batch, 0.8)
+    reference, target = model(0.4), model(0.8)
     state = reference.sample(batch, 300)
     means = []
     for window in grid.split(batch.n_systems):
@@ -214,6 +219,69 @@ def test_equilibrium_windows(crystal: ts.SimState, *, parallel: bool) -> None:
     assert torch.equal(integrate(target).mean_energy_difference, torch.cat(means))
     with pytest.raises(ValueError, match="strictly increase"):
         integrate(target, lambdas=grid.flip(0))
+
+
+def test_harmonic_limit() -> None:
+    """Cold crystals with two masses in a skewed cell match their exact vibrations.
+
+    The integral over positions factorizes into the Hessian's modes and the translation
+    of all atoms through the cell, along a coordinate normalized over the atoms.
+    """
+    atoms = bulk("Ar", a=5.4).repeat(2)
+    atoms.symbols = "ArKr" * 4
+    state = ts.initialize_state(atoms, dtype=torch.float64, device=DEVICE)
+    model = LennardJonesModel(
+        sigma=3.405, epsilon=0.0104, cutoff=4.5, dtype=state.dtype, device=DEVICE
+    )
+    n_coords = 3 * state.n_atoms
+    shifts = 1e-3 * torch.eye(n_coords, dtype=state.dtype, device=DEVICE).view(-1, 3)
+    forces = []
+    for shift in (shifts, -shifts):
+        batch = ts.concatenate_states([state] * n_coords)
+        batch.positions = batch.positions + shift
+        forces.append(model(batch)["forces"].view(n_coords, n_coords))
+    hessian = (forces[1] - forces[0]) / 2e-3
+    modes = torch.linalg.eigvalsh(hessian)[3:]
+
+    thermal = MetalUnits.temperature  # at 1 K
+    hbar = 6.626070040e-34 / (2 * math.pi * 1.6021766208e-19 * 1e-12) * MetalUnits.time
+    log_z = (
+        1.5 * (state.masses * thermal / (2 * math.pi * hbar**2)).log().sum()
+        + 0.5 * (2 * math.pi * thermal / modes).log().sum()
+        + state.volume.log()
+        + 1.5 * math.log(state.n_atoms)
+    )
+    expected = model(state)["energy"] / thermal - log_z
+
+    springs = hessian.diagonal().view(-1, 3).mean(dim=1) * torch.linspace(
+        0.7, 1.4, state.n_atoms, dtype=state.dtype, device=DEVICE
+    )
+    options: dict[str, Any] = {
+        "temperature": 1,
+        "frequencies": (springs / state.masses).sqrt(),
+        "timestep": 0.01,
+        "n_equilibration_steps": 200,
+    }
+    state.seed(0)
+    switched = run_switching_from_einstein(
+        state, model, n_trajectories=32, n_steps=200, **options
+    )
+    integrated = run_thermodynamic_integration_from_einstein(
+        state,
+        model,
+        lambdas=torch.linspace(0, 1, 9),
+        n_steps=600,
+        run_parallel=True,
+        **options,
+    )
+    for result in (
+        switched.free_energy,
+        switched.reverse_free_energy,
+        integrated.free_energy,
+    ):
+        assert result is not None
+        # results spread by up to 0.3 kT, and the volume alone contributes 5.8 kT
+        torch.testing.assert_close(result / thermal, expected[0], rtol=0, atol=1)
 
 
 def test_frequency_estimate(crystal: ts.SimState) -> None:

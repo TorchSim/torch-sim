@@ -2,7 +2,7 @@
 # /// script
 # dependencies = [
 #     "torch_sim_atomistic[mace, io]",
-#     "matbench-discovery>=1.3.1",
+#     "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python"
 # ]
 # ///
 
@@ -17,14 +17,13 @@ This tutorial combines TorchSim's low-level building blocks into two common work
    systems leave the batch and new ones take their place.
 2. Computing the elastic tensor and derived moduli of a relaxed crystal.
 
-Both use a MACE foundation model. When the `CI` environment variable is set, the
-tutorial runs a reduced smoke test on CPU with tiny structures.
+Both use a MACE foundation model.
 """
 
 # %%
-import os
 import time
 
+import matterviz as mv
 import numpy as np
 import torch
 from ase.build import bulk
@@ -34,10 +33,7 @@ import torch_sim as ts
 from torch_sim.models.mace import MaceModel
 
 
-SMOKE_TEST = os.getenv("CI") is not None
-device = torch.device(
-    "cpu" if SMOKE_TEST else ("cuda" if torch.cuda.is_available() else "cpu")
-)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 dtype = torch.float32
 print(f"Running on {device}")
 
@@ -67,21 +63,13 @@ def rattled(atoms):
 
 # %% [markdown]
 """
-Outside of CI we relax 100 initial structures from the WBM dataset (via
-`matbench-discovery`). The smoke test uses one rattled Al cell and one rattled Fe
-supercell.
+We relax rattled crystals of ten elements. For a larger set, load for example the
+initial structures of the WBM dataset with the `matbench-discovery` package.
 """
 
 # %%
-if SMOKE_TEST:
-    ase_atoms_list = [
-        rattled(bulk("Al", "fcc", a=4.05)),
-        rattled(bulk("Fe", "bcc", a=2.86).repeat((2, 2, 2))),
-    ]
-else:
-    from matbench_discovery.data import DataFiles, ase_atoms_from_zip
-
-    ase_atoms_list = ase_atoms_from_zip(DataFiles.wbm_initial_atoms.path, limit=100)
+symbols = ("Al", "Cu", "Ni", "Ag", "Fe", "W", "Mo", "Si", "Ge", "Mg")
+ase_atoms_list = [rattled(bulk(symbol, cubic=symbol != "Mg")) for symbol in symbols]
 
 print(f"Relaxing {len(ase_atoms_list):,} structures")
 
@@ -148,7 +136,7 @@ model = MaceModel(
     enable_cueq=False,
 )
 
-struct = bulk("Cu", "fcc", a=3.58, cubic=True).repeat(1 if SMOKE_TEST else 2)
+struct = bulk("Cu", "fcc", a=3.58, cubic=True)
 
 # %%
 fmax = 1e-3
@@ -189,9 +177,13 @@ elastic_tensors = ts.elastic.calc_elastic_tensor(
 )
 elastic_tensor = elastic_tensors[0] * unit_conv.eV_per_Ang3_to_GPa
 
-print("Elastic tensor (GPa):")
-print(
-    "\n".join("  ".join(f"{val:10.4f}" for val in row) for row in elastic_tensor.tolist())
+voigt_labels = ["xx", "yy", "zz", "yz", "xz", "xy"]
+mv.heatmap_matrix(
+    x_items=voigt_labels,
+    y_items=voigt_labels,
+    values=elastic_tensor.round(decimals=1).tolist(),
+    show_values=True,
+    color_bar={"title": "Elastic constant (GPa)"},
 )
 
 # %% [markdown]

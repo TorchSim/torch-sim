@@ -1,10 +1,12 @@
 """Analytic oscillator tests including finite periodic domains."""
 
 import math
+from itertools import product
 
 import pytest
 import torch
 from ase import Atoms
+from torch.nn.functional import pad
 
 import torch_sim as ts
 from torch_sim.constraints import FixAtoms
@@ -110,6 +112,95 @@ def test_einstein_free_energy_and_sampling(sites: ts.SimState, *, periodic: bool
     assert not torch.equal(sample.positions[:2], sample.positions[2:])
     assert torch.equal(state.positions, model.sites)
     assert bool(((sample.positions - state.positions).abs() < 0.1).all()) == periodic
+
+
+@pytest.mark.parametrize("skew", [0.0, 2.0])
+def test_free_translation(sites: ts.SimState, skew: float) -> None:
+    """Rigid drift and rewrapping cost nothing, and the volume enters the free energy."""
+    sites.cell[0, 0, 1] = skew
+    state = ts.concatenate_states([sites, sites])
+    frequencies = state.positions.new_tensor([1, 2, 1, 2])
+    model = EinsteinModel(state, frequencies, free_translation=True)
+    assert model.conserves_momentum
+    assert not EinsteinModel(state, frequencies).conserves_momentum
+    # a relative displacement of 0.3 Å along y stretches springs of 1 and 8 in series
+    state.positions[3, 1] += 0.3
+    state.positions[2:] += state.positions.new_tensor([4.9, -7.0, 23.0])
+    state.positions[2] += state.row_vector_cell[1, 1]
+    state.positions.requires_grad_()
+    result = model(state)
+    expected = state.positions.new_tensor([0, 0.5 * 8 / 9 * 0.3**2])
+    torch.testing.assert_close(result["energy"], expected, atol=1e-14, rtol=0)
+    (gradient,) = torch.autograd.grad(result["energy"].sum(), state.positions)
+    torch.testing.assert_close(result["forces"], -gradient, atol=1e-14, rtol=0)
+    assert result["forces"].view(2, 2, 3).sum(1).abs().max() < 1e-14
+
+    # Two atoms: free motion through the volume times one relative oscillator.
+    thermal = 300 * MetalUnits.temperature
+    hbar = 6.626070040e-34 / (2 * math.pi * 1.6021766208e-19 * 1e-12) * MetalUnits.time
+    momenta = sum(1.5 * math.log(m * thermal / (2 * math.pi * hbar**2)) for m in (1, 2))
+    relative = 1.5 * math.log(2 * math.pi * thermal / (8 / 9))
+    exact = -thermal * (math.log(1000) + momenta + relative)
+    torch.testing.assert_close(
+        model.free_energy(300), state.positions.new_full((2,), exact), atol=1e-13, rtol=0
+    )
+    # samples are spread evenly over the cell
+    batch = ts.concatenate_states([sites] * 2000)
+    batch.seed(0)
+    reference = EinsteinModel(batch, 1, free_translation=True)
+    sample = reference.sample(batch, 300)
+    shifts = (sample.positions - batch.positions)[::2] @ torch.linalg.inv(sites.cell[0]).T
+    phases = torch.exp(2j * math.pi * shifts)
+    assert phases.mean(dim=0).abs().max() < 0.1  # 1 if samples stayed at their sites
+    with pytest.raises(ValueError, match="freely translating"):
+        EinsteinModel(sites, 0.01, free_translation=True).free_energy(300)
+    sites.pbc[0, 0] = False
+    with pytest.raises(ValueError, match="fully periodic"):
+        EinsteinModel(sites, 1, free_translation=True)
+
+
+@pytest.mark.parametrize("skew", [0.0, 2.0])
+@pytest.mark.parametrize(
+    ("springs", "offsets"),
+    [
+        ((1, 1, 1), (0, 0, 1)),
+        ((1, 4, 1), (0, 0, 2)),
+        ((1, 5, 2), (2, 0, 4)),
+        ((2,), (0,)),
+    ],
+    ids=str,
+)
+def test_translation_across_images(
+    springs: tuple[int, ...], offsets: tuple[int, ...], skew: float
+) -> None:
+    """Energies are the lowest of all images as the first atom crosses the cell, unless
+    several atoms are half a cell from the others at once."""
+    n_atoms, cell = len(springs), 10 * torch.eye(3, dtype=torch.float64)
+    cell[0, 1] = skew
+    state = ts.SimState(
+        positions=torch.zeros(n_atoms, 3, dtype=torch.float64),
+        masses=torch.tensor(springs, dtype=torch.float64),
+        cell=cell[None],
+        pbc=True,
+        atomic_numbers=torch.ones(n_atoms, dtype=torch.int),
+    )
+    batch = ts.concatenate_states([state] * 201)
+    model = EinsteinModel(batch, 1, free_translation=True)
+    shifts = torch.tensor([offsets, offsets[::-1], offsets], dtype=torch.float64).T
+    shifts = shifts.repeat(201, 1, 1)
+    # along the body diagonal, so the atom crosses all faces
+    shifts[:, 0] += torch.linspace(0, 1, 201, dtype=torch.float64)[:, None] * cell.sum(1)
+    generator = torch.Generator().manual_seed(0)
+    vectors = torch.randint(-2, 3, shifts.shape, generator=generator).to(cell) @ cell.T
+    batch.positions = (shifts + vectors).flatten(0, 1)
+    # only images relative to the first atom matter
+    images = torch.tensor(list(product((-1, 0, 1), repeat=3 * n_atoms - 3)))
+    images = pad(images.reshape(len(images), n_atoms - 1, 3), (0, 0, 1, 0))
+    relative = shifts[:, None] + images.to(cell) @ cell.T
+    weights = state.masses / state.masses.sum()
+    relative = relative - torch.einsum("a,bvac->bvc", weights, relative)[:, :, None]
+    lowest = 0.5 * (relative.square().sum(-1) @ state.masses).amin(dim=1)
+    torch.testing.assert_close(model(batch)["energy"], lowest, atol=1e-11, rtol=0)
 
 
 @pytest.mark.parametrize("frequency", [0.0, -1.0, math.nan, math.inf, torch.ones(3)])
