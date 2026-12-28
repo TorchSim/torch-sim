@@ -60,6 +60,7 @@ _SETTINGS = (
 # In a model's process, its model and the event that stops its caller's run
 _model: ModelInterface | None = None
 _stop: Event | None = None
+_CLOSED = "The model's process was closed"
 
 
 class _Stopped(RuntimeError):  # noqa: N818
@@ -69,7 +70,7 @@ class _Stopped(RuntimeError):  # noqa: N818
 def _check_stop() -> None:
     """Stop the run in a model's process once its caller says so (a no-op elsewhere)."""
     if _stop is not None and _stop.is_set():
-        raise _Stopped("The model's process was closed during the run")
+        raise _Stopped(_CLOSED)
 
 
 class _HostPickler(pickle.Pickler):
@@ -217,7 +218,13 @@ class ProcessModel(ModelInterface):
             "enabled": torch.is_autocast_enabled(device_type),
         }
         modes = torch.is_grad_enabled(), torch.is_inference_mode_enabled(), autocast
-        return self._pool.submit(_work, _dumps((job, args, modes)))
+        work = _dumps((job, args, modes))
+        try:
+            return self._pool.submit(_work, work)
+        except RuntimeError as error:
+            if self._stop.is_set():  # maybe between two jobs of a run
+                raise _Stopped(_CLOSED) from error
+            raise
 
     def _run_job(self, job: Callable[..., Any], args: tuple[Any, ...]) -> Any:
         """The result of ``job(model, *args)``, run in the model's process."""
