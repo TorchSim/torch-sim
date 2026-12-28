@@ -163,7 +163,7 @@ def interpolate_path(
     n_images: int,
     *,
     cell_deformation: bool = False,
-    remove_translation: bool | None = None,
+    remove_translation: bool = False,
 ) -> SimState:
     """Linearly interpolate NEB bands between batched endpoints.
 
@@ -176,10 +176,10 @@ def interpolate_path(
         cell_deformation (bool): Whether to also interpolate the cells, whose lattice
             vectors must correspond one by one. Atoms then follow straight lines in
             fractional coordinates. Defaults to False, which needs equal cells.
-        remove_translation (bool | None): Whether to shift ``final`` to remove the net
-            translation of the atoms, unless the system has ``FixAtoms``. It bends the
-            path and costs no energy, except in an external potential. Defaults to
-            ``cell_deformation``.
+        remove_translation (bool): Whether to shift ``final`` to remove the net
+            translation of the atoms, unless the system has ``FixAtoms``. It costs no
+            energy but bends the path. ``cell_deformation`` always does. Defaults to
+            False, as an external potential depends on it.
 
     Returns:
         SimState: Bands of ``n_images + 2`` consecutive systems each, one
@@ -194,13 +194,13 @@ def interpolate_path(
     if isinstance(n_images, bool) or not isinstance(n_images, int) or n_images < 1:
         raise ValueError(f"n_images must be a positive integer, got {n_images!r}")
 
-    if remove_translation is None:
-        remove_translation = cell_deformation
     system_idx, n_bands = initial.system_idx, initial.n_systems
     fixed_atoms = [
         con.atom_idx for con in initial.constraints if isinstance(con, FixAtoms)
     ]
-    can_translate = torch.full((n_bands,), remove_translation, device=initial.device)
+    can_translate = torch.full(
+        (n_bands,), remove_translation or cell_deformation, device=initial.device
+    )
     for atom_idx in fixed_atoms:
         can_translate[system_idx[atom_idx]] = False
     cell, start = initial.cell, initial.positions
@@ -586,8 +586,8 @@ def run_neb(  # noqa: C901
             pressure, climbs to the saddle point.
         cell_deformation (bool): Whether the cells deform along the bands, following
             G-SSNEB, see :func:`cell_deformation_neb_forces`. Needs fully periodic
-            systems and a model that computes stress. Atoms under ``FixAtoms`` keep their
-            fractional coordinates. Defaults to False.
+            systems and a model that computes stress and has no external potential. Atoms
+            under ``FixAtoms`` keep their fractional coordinates. Defaults to False.
         external_pressure (float | torch.Tensor): External pressure in bar, for all bands
             or one value per band, which needs ``cell_deformation``. Relax the endpoints
             at the same pressure. Defaults to 0.
@@ -625,6 +625,11 @@ def run_neb(  # noqa: C901
             raise ValueError(f"cell_deformation=True does not support {unsupported}.")
         if not model.compute_stress:
             raise ValueError("cell_deformation=True needs a model that computes stress.")
+        if not model.conserves_momentum:
+            raise ValueError(
+                "cell_deformation=True moves atoms with the cell, so it doesn't support "
+                "an external potential (model.conserves_momentum=False)."
+            )
     trajectory = optimize_kwargs.get("trajectory")
     if isinstance(trajectory, Recording) and trajectory.mode == "a":
         raise ValueError(
