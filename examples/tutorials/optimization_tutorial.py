@@ -41,7 +41,7 @@ from torch_sim.units import UnitConversion
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 dtype = torch.float32
-n_steps = 100
+n_steps = 60
 
 
 # %% [markdown]
@@ -161,7 +161,7 @@ def pressures(state: ts.SimState) -> torch.Tensor:
 
 fire = relax(ts.fire_init, ts.fire_step)
 print("Energies (eV)")
-for step in (0, 10, 20, 50, n_steps):
+for step in (0, 10, 20, 40, n_steps):
     print(f"Step {step:3}: {np.round(fire[step].energy.tolist(), 3)}")
 
 

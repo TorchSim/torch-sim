@@ -80,7 +80,7 @@ final_state = ts.integrate(
     system=cu_atoms,  # Input atomic system
     model=lj_model,  # Energy/force model
     integrator=ts.Integrator.nvt_langevin,  # Integrator to use
-    n_steps=200,  # Number of MD steps
+    n_steps=100,  # Number of MD steps
     temperature=2000,  # Target temperature (K)
     timestep=0.002,  # Integration timestep (ps)
 )
@@ -99,7 +99,7 @@ from torch_sim.recording import every, frames, in_memory, quantities as qty, to_
 # %% The remaining examples reuse the NVT settings from above
 nvt_kwargs: dict[str, Any] = dict(
     integrator=ts.Integrator.nvt_langevin,
-    n_steps=200,
+    n_steps=100,
     temperature=2000,
     timestep=0.002,
 )

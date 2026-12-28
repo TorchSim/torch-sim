@@ -154,7 +154,7 @@ state = ts.io.atoms_to_state(si_dc, device=device, dtype=dtype)
 
 kT = torch.tensor(1000 * Units.temperature, device=device, dtype=dtype)  # 1000 K
 dt = torch.tensor(0.002 * Units.time, device=device, dtype=dtype)  # 2 fs
-n_steps = 500  # 1 ps
+n_steps = 300  # 0.6 ps
 
 state.seed(1)
 state = ts.nve_init(state=state, model=mace_model, kT=kT)
@@ -241,7 +241,7 @@ state.seed(1)
 state = ts.npt_nose_hoover_init(state=state, model=mace_model_stress, kT=kT, dt=dt)
 
 pressures, lattice_constants = [], []
-for _step in range(1_000):
+for _step in range(500):
     pressure = ts.calc_pressure(state.stress, kinetic_energy(state), state.volume)
     pressures.append(to_gpa * pressure.item())
     lattice_constants.append(state.cell[0, 0, 0].item())
@@ -249,7 +249,7 @@ for _step in range(1_000):
         state, mace_model_stress, dt=dt, kT=kT, external_pressure=target_pressure
     )
 
-print(f"Mean pressure in the second half: {np.mean(pressures[500:]):.2f} GPa")
+print(f"Mean pressure in the second half: {np.mean(pressures[250:]):.2f} GPa")
 plots = {
     "Pressure": plot_over_time({"P": pressures}, "P (GPa)", timestep=0.001),
     "Lattice constant": plot_over_time({"a": lattice_constants}, "a (Å)", timestep=0.001),
@@ -302,7 +302,7 @@ vacf_calc = VelocityAutoCorrelation(
 )
 samples = every(correlation_dt, per_system(vacf_calc, name="vacf", stateful=True))
 with to_file("vacf_example.h5", frames(every=100), samples).open() as record:
-    for step in range(15_000):
+    for step in range(7_500):
         state = ts.nve_step(state=state, model=vacf_lj_model, dt=dt)
         record(state, step)
 
@@ -344,8 +344,8 @@ liquid = ts.io.atoms_to_state(
 )
 save_frames = to_file("liquid_ar.h5", frames(every=10, include_final=False))
 for integrator, n_steps, trajectory in (
-    (ts.Integrator.nvt_langevin, 2_500, None),
-    (ts.Integrator.nve, 5_000, save_frames),
+    (ts.Integrator.nvt_langevin, 1_500, None),
+    (ts.Integrator.nve, 3_000, save_frames),
 ):
     liquid = ts.integrate(
         liquid,

@@ -136,7 +136,7 @@ def species_sigma(diameter: torch.Tensor) -> torch.Tensor:
 N = 128
 N_2 = N // 2
 species = torch.tensor([0] * (N_2) + [1] * (N_2), dtype=torch.long)
-simulation_steps = 1000
+simulation_steps = 500
 packing_fraction = 0.98
 
 
@@ -145,6 +145,7 @@ def relax(
     diameter: torch.Tensor,
     positions: torch.Tensor,
     n_steps: int,
+    pos_lr: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Relax a bubble raft with gradient descent, return box size, energy, positions."""
     box_size = box_size_at_packing_fraction(diameter, packing_fraction)
@@ -162,7 +163,7 @@ def relax(
         pbc=True,
         atomic_numbers=species,
     )
-    state = gradient_descent_init(state, model, pos_lr=0.1)
+    state = gradient_descent_init(state, model, pos_lr=pos_lr)
     for _ in range(n_steps):
         state = gradient_descent_step(state, model)
     return box_size, model(state)["energy"], state.positions
@@ -175,7 +176,7 @@ def simulation(
     box_size = box_size_at_packing_fraction(diameter, packing_fraction)
     positions = torch.rand(N, 3) * box_size
     positions[:, 2] = 0  # the raft is two-dimensional
-    return relax(diameter, positions, simulation_steps)
+    return relax(diameter, positions, simulation_steps, pos_lr=0.2)
 
 
 # %% [markdown]
@@ -194,7 +195,7 @@ mv.widget_grid(rafts, n_cols=2)
 ## Forward simulation for different diameters and seeds.
 """
 # %%
-diameters = torch.linspace(0.4, 1.0, 7)
+diameters = torch.linspace(0.4, 1.0, 5)
 seeds = torch.arange(1, 4)
 box_size_tensor = torch.zeros(len(diameters), len(seeds))
 raft_energy_tensor = torch.zeros(len(diameters), len(seeds))
@@ -220,7 +221,7 @@ for i, d in enumerate(diameters):
         color=f"rgb({red}, 0, {255 - red})",
         width=130,
     )
-mv.widget_grid(rafts, n_cols=4)
+mv.widget_grid(rafts, n_cols=5)
 
 # %% [markdown]
 """
@@ -234,7 +235,7 @@ def short_simulation(
     diameter: torch.Tensor, R: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     diameter = diameter.requires_grad_(True)
-    _, energy, _ = relax(diameter, R, short_simulation_steps)
+    _, energy, _ = relax(diameter, R, short_simulation_steps, pos_lr=0.1)
     (dU_dd,) = torch.autograd.grad(energy, diameter, create_graph=True)
     return energy, dU_dd
 

@@ -144,7 +144,7 @@ initial_atoms = hybrid_state.to_atoms()[0]
 unswapped = torch.arange(hybrid_state.n_atoms, device=hybrid_state.device)
 accepted_steps = []
 energies = []
-for step in range(1000):
+for step in range(500):
     if step % 10 == 0:  # Attempt swap Monte Carlo move
         hybrid_state = ts.swap_mc_step(state=hybrid_state, model=mace_model, kT=kT)
         if (hybrid_state.last_permutation != unswapped).any():
@@ -156,10 +156,10 @@ for step in range(1000):
 
     energies.append(hybrid_state.energy.item())
 
-print(f"Accepted {len(accepted_steps)} of 100 swaps")
+print(f"Accepted {len(accepted_steps)} of 50 swaps")
 mv.scatter_plot(
     [
-        {"x": list(range(1000)), "y": energies, "label": "MD", "markers": "line"},
+        {"x": list(range(500)), "y": energies, "label": "MD", "markers": "line"},
         {
             "x": accepted_steps,
             "y": [energies[step] for step in accepted_steps],
