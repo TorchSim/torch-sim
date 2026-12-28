@@ -31,6 +31,7 @@ from mace.calculators.foundations_models import mace_mp
 
 import torch_sim as ts
 from torch_sim.models.mace import MaceModel
+from torch_sim.recording import frames, to_file
 
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -101,10 +102,26 @@ relaxed = ts.optimize(
     steps_between_swaps=10,
     max_steps=1000,
     batching=batching,
+    trajectory=to_file("relaxations.h5", frames(every=1)),
 )
 total_time = time.perf_counter() - start_time
 print(f"Relaxed {relaxed.n_systems} structures in {total_time:.2f} s")
 print(f"Average time per structure: {total_time / relaxed.n_systems:.2f} s")
+
+# %% [markdown]
+"""
+The recorded file holds a trajectory for every structure, each as long as its relaxation
+took. Play three of them:
+"""
+
+# %%
+viewers = {}
+with ts.BatchTrajectory("relaxations.h5") as batch:
+    for symbol in ("Si", "Mg", "Fe"):
+        traj = batch[symbols.index(symbol)]
+        path = [traj.get_atoms(idx) for idx in range(len(traj))]
+        viewers[f"{symbol}: {len(path) - 1} steps"] = mv.trajectory(path)
+mv.widget_grid(viewers)
 
 
 # %% [markdown]

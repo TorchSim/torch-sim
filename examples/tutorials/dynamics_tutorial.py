@@ -342,9 +342,10 @@ from torch_sim.properties.structure import (
 liquid = ts.io.atoms_to_state(
     bulk("Ar", "fcc", a=5.8, cubic=True).repeat(3), device=device, dtype=vacf_dtype
 )
+save_melting = to_file("melting_ar.h5", frames(every=30))
 save_frames = to_file("liquid_ar.h5", frames(every=10, include_final=False))
 for integrator, n_steps, trajectory in (
-    (ts.Integrator.nvt_langevin, 1_500, None),
+    (ts.Integrator.nvt_langevin, 1_500, save_melting),
     (ts.Integrator.nve, 3_000, save_frames),
 ):
     liquid = ts.integrate(
@@ -356,6 +357,16 @@ for integrator, n_steps, trajectory in (
         timestep=0.004,  # ps
         trajectory=trajectory,
     )
+
+# %% [markdown]
+"""
+Play the first run to watch the crystal melt:
+"""
+
+# %%
+with ts.TorchSimTrajectory("melting_ar.h5") as traj:
+    melting = [traj.get_atoms(idx) for idx in range(len(traj))]
+mv.trajectory(melting, show_bonds="never")
 
 # %% [markdown]
 """

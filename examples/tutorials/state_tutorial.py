@@ -1,7 +1,8 @@
 # %%
 # /// script
 # dependencies = [
-#     "torch_sim_atomistic[mace, io]"
+#     "torch_sim_atomistic[mace, io]",
+#     "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python",
 # ]
 # ///
 
@@ -40,6 +41,7 @@ can take in pymatgen Structure, PhonopyAtoms, or other SimStates and convert the
 """
 
 # %%
+import matterviz as mv
 import torch
 import torch_sim as ts
 from ase.build import bulk
@@ -218,6 +220,16 @@ print(f"First structure has formula: {structures[0].formula}")
 phonopy_atoms = multi_state.to_phonopy()
 print(f"Converted to {len(phonopy_atoms)} PhonopyAtoms objects")
 print(f"First PhonopyAtoms object has chemical symbols: {phonopy_atoms[0].symbols}")
+
+
+# %% [markdown]
+"""
+`matterviz` draws any of these formats. Here are the three systems of the batch:
+"""
+
+# %%
+viewers = {atoms.get_chemical_formula(): mv.structure(atoms) for atoms in atoms_list}
+mv.widget_grid(viewers)
 
 
 # %% [markdown]
