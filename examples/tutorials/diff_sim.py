@@ -16,7 +16,6 @@ and perform meta-optimization to find the optimal diameter.
 """
 
 # %%
-import os
 import matterviz as mv
 import torch
 from torch_sim.state import SimState
@@ -137,8 +136,7 @@ def species_sigma(diameter: torch.Tensor) -> torch.Tensor:
 N = 128
 N_2 = N // 2
 species = torch.tensor([0] * (N_2) + [1] * (N_2), dtype=torch.long)
-SMOKE_TEST = os.getenv("CI") is not None  # shortens all runs in CI
-simulation_steps = 30 if SMOKE_TEST else 1000
+simulation_steps = 1000
 packing_fraction = 0.98
 
 
@@ -196,8 +194,8 @@ mv.widget_grid(rafts, n_cols=2)
 ## Forward simulation for different diameters and seeds.
 """
 # %%
-diameters = torch.linspace(0.4, 1.0, 4 if SMOKE_TEST else 10)
-seeds = torch.arange(1, 3 if SMOKE_TEST else 6)
+diameters = torch.linspace(0.4, 1.0, 7)
+seeds = torch.arange(1, 4)
 box_size_tensor = torch.zeros(len(diameters), len(seeds))
 raft_energy_tensor = torch.zeros(len(diameters), len(seeds))
 bubble_positions_tensor = torch.zeros(len(diameters), len(seeds), N, 3)
@@ -222,7 +220,7 @@ for i, d in enumerate(diameters):
         color=f"rgb({red}, 0, {255 - red})",
         width=130,
     )
-mv.widget_grid(rafts, n_cols=5)
+mv.widget_grid(rafts, n_cols=4)
 
 # %% [markdown]
 """

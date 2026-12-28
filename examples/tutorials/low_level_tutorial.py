@@ -34,13 +34,10 @@ state.
 """
 
 # %%
-import os
-
 from ase.build import bulk
 import torch
 import torch_sim as ts
 
-SMOKE_TEST = os.getenv("CI") is not None  # shortens runs in CI
 torch.manual_seed(0)  # for reproducible random displacements and momenta
 
 si_dc = bulk("Si", "diamond", a=5.43, cubic=True).repeat((2, 2, 2))
@@ -152,7 +149,7 @@ high-level API.
 """
 
 # %%
-for step in range(5 if SMOKE_TEST else 20):
+for step in range(20):
     state = ts.fire_step(state=state, model=model)
     print(f"{step=}: Total energy: {state.energy} eV")
 
@@ -169,7 +166,7 @@ state = ts.fire_init(
     state=state, model=model, dt_start=0.02, dt_max=0.1, cell_filter=ts.CellFilter.unit
 )
 
-for step in range(2 if SMOKE_TEST else 5):
+for step in range(5):
     state = ts.fire_step(state=state, model=model)
 
 
@@ -207,7 +204,7 @@ simulation is so short.
 state = ts.initialize_state(atoms_list, device=device, dtype=dtype)
 state = ts.nvt_langevin_init(state=state, model=model, kT=kT)
 
-for step in range(5 if SMOKE_TEST else 30):
+for step in range(30):
     current_kT = kT * (1 + step / 30)
     state = ts.nvt_langevin_step(
         state=state, model=model, dt=dt, kT=current_kT, gamma=gamma

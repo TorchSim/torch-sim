@@ -21,7 +21,6 @@ Before diving into autobatching, let's understand how memory usage is estimated:
 
 # %%
 import copy
-import os
 
 import torch
 import torch_sim as ts
@@ -30,7 +29,6 @@ from ase.build import bulk
 
 
 torch.manual_seed(0)  # for reproducible random displacements and momenta
-SMOKE_TEST = os.getenv("CI") is not None
 
 # batch five 16-atom fcc Cu supercells, we choose a small number for fast testing but
 # this can be as large as you want
@@ -127,7 +125,7 @@ relaxed = ts.optimize(
     mace_model,
     optimizer=ts.Optimizer.fire,
     batching=policy,
-    max_steps=10 if SMOKE_TEST else 100,
+    max_steps=100,
 )
 assert relaxed.n_systems == state.n_systems
 
@@ -150,7 +148,7 @@ for chunk in batched(structures, 3):
         mace_model,
         optimizer=ts.Optimizer.fire,
         batching=policy,
-        max_steps=10 if SMOKE_TEST else 100,
+        max_steps=100,
     )
     n_relaxed += relaxed_chunk.n_systems  # save this chunk's results here
 assert n_relaxed == 6
@@ -199,7 +197,7 @@ md_state = ts.integrate(
     state,
     replicas,
     integrator=ts.Integrator.nvt_langevin,
-    n_steps=5 if SMOKE_TEST else 100,
+    n_steps=100,
     temperature=300,
     timestep=0.002,
     batching=policy,
@@ -208,7 +206,7 @@ relaxed_state = ts.optimize(
     state,
     replicas,
     optimizer=ts.Optimizer.fire,
-    max_steps=10 if SMOKE_TEST else 1_000,
+    max_steps=1_000,
     batching=policy,
 )
 print(f"Relaxed {relaxed_state.n_systems} systems with {len(replicas)} replicas")
