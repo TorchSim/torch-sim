@@ -157,6 +157,7 @@ class EinsteinModel(ModelInterface):
         """Return potential energy per system and optionally the forces."""
         self._check_layout(state)
         displacement = state.positions - self.sites
+        springs = self.spring_constants
         if self.conserves_momentum:
             # Drift must not change the images. Which ones to use has no gradient.
             fractional = self._dual[self.system_idx] @ displacement.detach()[..., None]
@@ -165,23 +166,34 @@ class EinsteinModel(ModelInterface):
             )
             drift = (self._basis @ drift[..., None]).squeeze(-1)
             displacement = displacement - drift[self.system_idx]
-        if self._lengths is not None:
-            images = (displacement * self._inverse_lengths).round()
-            displacement = displacement - images * self._lengths
-        else:
-            displacement = _wrap_displacements(
-                displacement, self.system_idx, self._basis, self._dual, self._shifts
-            )
-        springs = self.spring_constants
+        displacement = self._wrap(displacement)
         if self.conserves_momentum:
-            weighted = self._sum(springs[:, None] * displacement)
-            center = weighted / self._sum(springs)[:, None]
-            displacement = displacement - center[self.system_idx]
+            # Keep energies continuous as an atom crosses the cell by using its image
+            # nearest to the mean of the others. Any image fits an atom on its own.
+            total = self._sum(springs)[self.system_idx]
+            others = (total - springs).clamp_min(torch.finfo(self.dtype).eps * total)
+            relative = self._center(displacement.detach()) * (total / others)[:, None]
+            displacement = self._center(displacement + self._wrap(relative) - relative)
         atomic = 0.5 * springs * displacement.square().sum(-1)
         output = {"energy": self.reference_energy + self._sum(atomic)}
         if self.compute_forces:
             output["forces"] = -springs[:, None] * displacement
         return output
+
+    def _wrap(self, displacement: torch.Tensor) -> torch.Tensor:
+        """Shortest periodic images of atomic displacements."""
+        if self._lengths is not None:
+            images = (displacement * self._inverse_lengths).round()
+            return displacement - images * self._lengths
+        return _wrap_displacements(
+            displacement, self.system_idx, self._basis, self._dual, self._shifts
+        )
+
+    def _center(self, displacement: torch.Tensor) -> torch.Tensor:
+        """Subtract each system's spring-weighted mean displacement."""
+        springs = self.spring_constants
+        mean = self._sum(springs[:, None] * displacement) / self._sum(springs)[:, None]
+        return displacement - mean[self.system_idx]
 
     def _sum(self, values: torch.Tensor) -> torch.Tensor:
         """Sum atomic values within each system."""

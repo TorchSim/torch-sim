@@ -157,23 +157,41 @@ def test_free_translation(sites: ts.SimState, skew: float) -> None:
         EinsteinModel(sites, 1, free_translation=True)
 
 
+@pytest.mark.parametrize("skew", [0.0, 2.0])
 @pytest.mark.parametrize(
-    ("offsets", "expected"), [((0, 5, 1), 7), ((5, 1, -1), 28 / 3)], ids=str
+    ("springs", "offsets"),
+    [
+        ((1, 1, 1), (0, 0, 1)),
+        ((1, 4, 1), (0, 0, 2)),
+        ((5, 1, 2), (1, 0, -1)),
+        ((2,), (0,)),
+    ],
+    ids=str,
 )
-def test_translation_across_images(offsets: tuple[int, ...], expected: float) -> None:
-    """Energies stay continuous as any one atom moves past half the cell."""
+def test_translation_across_images(
+    springs: tuple[int, ...], offsets: tuple[int, ...], skew: float
+) -> None:
+    """Energies are the lowest of all images as the first atom crosses the cell."""
+    n_atoms, cell = len(springs), 10 * torch.eye(3, dtype=torch.float64)
+    cell[0, 1] = skew
     state = ts.SimState(
-        positions=torch.zeros(3, 3, dtype=torch.float64),
-        masses=torch.ones(3, dtype=torch.float64),
-        cell=10 * torch.eye(3, dtype=torch.float64)[None],
+        positions=torch.zeros(n_atoms, 3, dtype=torch.float64),
+        masses=torch.tensor(springs, dtype=torch.float64),
+        cell=cell[None],
         pbc=True,
-        atomic_numbers=torch.ones(3, dtype=torch.int),
+        atomic_numbers=torch.ones(n_atoms, dtype=torch.int),
     )
-    model = EinsteinModel(state, 1, free_translation=True)
-    for shift in (-1e-9, 1e-9):
-        state.positions[:, 0] = torch.tensor(offsets)
-        state.positions[offsets.index(5), 0] += shift
-        assert model(state)["energy"].item() == pytest.approx(expected, abs=1e-7)
+    batch = ts.concatenate_states([state] * 201)
+    model = EinsteinModel(batch, 1, free_translation=True)
+    shifts = torch.tensor(offsets, dtype=torch.float64).repeat(201, 1)
+    shifts[:, 0] += torch.linspace(0, 10, 201, dtype=torch.float64)
+    batch.positions[:, 0] = shifts.flatten()
+    images = torch.cartesian_prod(*[torch.tensor([-10, 0, 10])] * n_atoms)
+    images = shifts[:, None] + images.view(-1, n_atoms)
+    weights = state.masses / state.masses.sum()
+    relative = images - (images @ weights)[..., None]
+    lowest = 0.5 * (relative.square() @ state.masses).amin(dim=1)
+    torch.testing.assert_close(model(batch)["energy"], lowest, atol=1e-12, rtol=0)
 
 
 @pytest.mark.parametrize("frequency", [0.0, -1.0, math.nan, math.inf, torch.ones(3)])
