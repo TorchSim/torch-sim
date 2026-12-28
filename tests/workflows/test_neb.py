@@ -1216,6 +1216,26 @@ def test_run_neb_finds_the_saddle_of_a_cell_deformation(
     assert 0 < cell_forces.norm(dim=2).max() < 1e-4
 
 
+def test_run_neb_keeps_endpoints_of_external_potentials(
+    smooth_lj_model: PairPotentialModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where the energy depends on it, the net translation stays, even as cells deform."""
+    initial = make_crystal(np.diag([4.0, 4.0, 4.0]), BCT_BASIS)
+    final = make_crystal(np.diag([4.0, 4.0, 4.4]), np.add(BCT_BASIS, 0.1))
+    centered = final.positions - final.positions[0]
+    for conserves_momentum, expected in ((True, centered), (False, final.positions)):
+        monkeypatch.setattr(smooth_lj_model, "conserves_momentum", conserves_momentum)
+        bands = run_neb(
+            initial,
+            final,
+            smooth_lj_model,
+            n_images=1,
+            cell_deformation=True,
+            force_tol=1e3,  # converged from the start
+        )
+        torch.testing.assert_close(bands[2].positions, expected, rtol=0, atol=1e-12)
+
+
 def test_run_neb_batches_cell_deformations(
     smooth_lj_model: PairPotentialModel,
 ) -> None:

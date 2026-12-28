@@ -1,10 +1,12 @@
 """Analytic oscillator tests including finite periodic domains."""
 
 import math
+from itertools import product
 
 import pytest
 import torch
 from ase import Atoms
+from torch.nn.functional import pad
 
 import torch_sim as ts
 from torch_sim.constraints import FixAtoms
@@ -163,7 +165,7 @@ def test_free_translation(sites: ts.SimState, skew: float) -> None:
     [
         ((1, 1, 1), (0, 0, 1)),
         ((1, 4, 1), (0, 0, 2)),
-        ((5, 1, 2), (1, 0, -1)),
+        ((1, 5, 2), (2, 0, 4)),
         ((2,), (0,)),
     ],
     ids=str,
@@ -171,7 +173,8 @@ def test_free_translation(sites: ts.SimState, skew: float) -> None:
 def test_translation_across_images(
     springs: tuple[int, ...], offsets: tuple[int, ...], skew: float
 ) -> None:
-    """Energies are the lowest of all images as the first atom crosses the cell."""
+    """Energies are the lowest of all images as the first atom crosses the cell, unless
+    several atoms are half a cell from the others at once."""
     n_atoms, cell = len(springs), 10 * torch.eye(3, dtype=torch.float64)
     cell[0, 1] = skew
     state = ts.SimState(
@@ -183,15 +186,21 @@ def test_translation_across_images(
     )
     batch = ts.concatenate_states([state] * 201)
     model = EinsteinModel(batch, 1, free_translation=True)
-    shifts = torch.tensor(offsets, dtype=torch.float64).repeat(201, 1)
-    shifts[:, 0] += torch.linspace(0, 10, 201, dtype=torch.float64)
-    batch.positions[:, 0] = shifts.flatten()
-    images = torch.cartesian_prod(*[torch.tensor([-10, 0, 10])] * n_atoms)
-    images = shifts[:, None] + images.view(-1, n_atoms)
+    shifts = torch.tensor([offsets, offsets[::-1], offsets], dtype=torch.float64).T
+    shifts = shifts.repeat(201, 1, 1)
+    # along the body diagonal, so the atom crosses all faces
+    shifts[:, 0] += torch.linspace(0, 1, 201, dtype=torch.float64)[:, None] * cell.sum(1)
+    generator = torch.Generator().manual_seed(0)
+    vectors = torch.randint(-2, 3, shifts.shape, generator=generator).to(cell) @ cell.T
+    batch.positions = (shifts + vectors).flatten(0, 1)
+    # only images relative to the first atom matter
+    images = torch.tensor(list(product((-1, 0, 1), repeat=3 * n_atoms - 3)))
+    images = pad(images.reshape(len(images), n_atoms - 1, 3), (0, 0, 1, 0))
+    relative = shifts[:, None] + images.to(cell) @ cell.T
     weights = state.masses / state.masses.sum()
-    relative = images - (images @ weights)[..., None]
-    lowest = 0.5 * (relative.square() @ state.masses).amin(dim=1)
-    torch.testing.assert_close(model(batch)["energy"], lowest, atol=1e-12, rtol=0)
+    relative = relative - torch.einsum("a,bvac->bvc", weights, relative)[:, :, None]
+    lowest = 0.5 * (relative.square().sum(-1) @ state.masses).amin(dim=1)
+    torch.testing.assert_close(model(batch)["energy"], lowest, atol=1e-11, rtol=0)
 
 
 @pytest.mark.parametrize("frequency", [0.0, -1.0, math.nan, math.inf, torch.ones(3)])

@@ -162,7 +162,10 @@ class EinsteinModel(ModelInterface):
             # Drift must not change the images. Which ones to use has no gradient.
             fractional = self._dual[self.system_idx] @ displacement.detach()[..., None]
             drift = _mean_translation(
-                fractional.squeeze(-1), self.system_idx, len(self.cell)
+                fractional.squeeze(-1),
+                self.system_idx,
+                len(self.cell),
+                weights=springs[:, None],
             )
             drift = (self._basis @ drift[..., None]).squeeze(-1)
             displacement = displacement - drift[self.system_idx]

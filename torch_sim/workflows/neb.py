@@ -163,7 +163,7 @@ def interpolate_path(
     n_images: int,
     *,
     cell_deformation: bool = False,
-    remove_translation: bool = False,
+    remove_translation: bool | None = None,
 ) -> SimState:
     """Linearly interpolate NEB bands between batched endpoints.
 
@@ -176,10 +176,10 @@ def interpolate_path(
         cell_deformation (bool): Whether to also interpolate the cells, whose lattice
             vectors must correspond one by one. Atoms then follow straight lines in
             fractional coordinates. Defaults to False, which needs equal cells.
-        remove_translation (bool): Whether to shift ``final`` to remove the net
-            translation of the atoms, unless the system has ``FixAtoms``. It costs no
-            energy but bends the path. ``cell_deformation`` always does. Defaults to
-            False, as an external potential depends on it.
+        remove_translation (bool | None): Whether to shift ``final`` to remove the net
+            translation of the atoms, unless the system has ``FixAtoms``. It bends the
+            path and costs no energy, except in an external potential. Defaults to
+            ``cell_deformation``.
 
     Returns:
         SimState: Bands of ``n_images + 2`` consecutive systems each, one
@@ -194,13 +194,13 @@ def interpolate_path(
     if isinstance(n_images, bool) or not isinstance(n_images, int) or n_images < 1:
         raise ValueError(f"n_images must be a positive integer, got {n_images!r}")
 
+    if remove_translation is None:
+        remove_translation = cell_deformation
     system_idx, n_bands = initial.system_idx, initial.n_systems
     fixed_atoms = [
         con.atom_idx for con in initial.constraints if isinstance(con, FixAtoms)
     ]
-    can_translate = torch.full(
-        (n_bands,), remove_translation or cell_deformation, device=initial.device
-    )
+    can_translate = torch.full((n_bands,), remove_translation, device=initial.device)
     for atom_idx in fixed_atoms:
         can_translate[system_idx[atom_idx]] = False
     cell, start = initial.cell, initial.positions

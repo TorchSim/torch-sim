@@ -1020,13 +1020,16 @@ def safe_mask(
 
 
 def _mean_translation(
-    fractional: torch.Tensor, system_idx: torch.Tensor, n_systems: int
+    fractional: torch.Tensor,
+    system_idx: torch.Tensor,
+    n_systems: int,
+    weights: torch.Tensor | float = 1.0,
 ) -> torch.Tensor:
     """Circular mean of each system's fractional displacements, whatever their images."""
     angles = 2 * torch.pi * fractional
     return torch.atan2(
-        _sum_per_system(angles.sin(), system_idx, n_systems),
-        _sum_per_system(angles.cos(), system_idx, n_systems),
+        _sum_per_system(weights * angles.sin(), system_idx, n_systems),
+        _sum_per_system(weights * angles.cos(), system_idx, n_systems),
     ) / (2 * torch.pi)
 
 
