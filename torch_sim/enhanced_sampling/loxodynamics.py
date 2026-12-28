@@ -450,7 +450,6 @@ def _check_stiffness(
         )
 
 
-@dcite("10.1038/s41467-026-69586-8", "Loxodynamics")
 def run_loxodynamics(
     system: StateLike,
     model: ModelInterface,
@@ -536,6 +535,7 @@ def run_loxodynamics(
     )
 
 
+@dcite("10.1038/s41467-026-69586-8", "Loxodynamics")
 def _run(  # noqa: C901, PLR0915
     system: StateLike | LoxodynamicsResult,
     model: ModelInterface,

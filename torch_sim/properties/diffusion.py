@@ -100,12 +100,17 @@ def msd_from_trajectory(
         system_idx = torch.zeros(part.shape[1], dtype=torch.long)
         return unwrap_positions(part.double(), cells, system_idx, pbc=pbc)
 
+    masses = trajectory.get_array("masses")
+    # Per-frame weights would shift all atoms when a mass changes and none moves
+    masses = torch.as_tensor(masses[frames][0] if len(masses) > 1 else masses[0]).double()
     center = torch.zeros(len(positions), 1, 3, dtype=torch.float64)
-    if not (positions == positions[:1]).all(dim=2).all(dim=0).any():
-        masses = torch.as_tensor(trajectory.get_array("masses"))[0].double()
-        weights = (masses / masses.sum()).split(chunk_size)
-        for weight, part in zip(weights, parts, strict=True):
-            center += (weight @ unwrap(part))[:, None]
+    weights = (masses / masses.sum()).split(chunk_size)
+    for weight, part in zip(weights, parts, strict=True):
+        path = unwrap(part)
+        if ((path - path[:1]).abs().amax(dim=(0, 2)) < 1e-4).any():  # an atom is fixed
+            center.zero_()
+            break
+        center += (weight @ path)[:, None]
     return torch.cat(
         [mean_squared_displacement(unwrap(part) - center, max_lag) for part in parts]
     )

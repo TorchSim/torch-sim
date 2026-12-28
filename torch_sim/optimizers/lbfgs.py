@@ -35,7 +35,6 @@ def _per_system_vdot(
     return ((a * b).sum(dim=-1) * mask.float()).sum(dim=-1)
 
 
-@dcite("10.1007/BF01589116", "L-BFGS")
 def lbfgs_init(
     state: SimState,
     model: "ModelInterface",
@@ -138,6 +137,7 @@ def lbfgs_init(
     )
 
 
+@dcite("10.1007/BF01589116", "L-BFGS")
 def lbfgs_step(  # noqa: PLR0915
     state: "LBFGSState | CellLBFGSState", model: "ModelInterface"
 ) -> "LBFGSState | CellLBFGSState":

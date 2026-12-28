@@ -32,7 +32,6 @@ if TYPE_CHECKING:
 BFGS_EPS = 1e-7  # eps kept same as ASE's BFGS.
 
 
-@dcite("10.1007/978-0-387-40065-5", "BFGS")
 def bfgs_init(
     state: SimState,
     model: "ModelInterface",
@@ -93,6 +92,7 @@ def bfgs_init(
     )
 
 
+@dcite("10.1007/978-0-387-40065-5", "BFGS")
 def bfgs_step(  # noqa: PLR0915
     state: "BFGSState | CellBFGSState",
     model: "ModelInterface",

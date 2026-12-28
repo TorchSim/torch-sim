@@ -88,7 +88,11 @@ class LogFermiWallModel(_BiasModel):
     _default_label = SystemExtras.LOG_FERMI_WALL_ENERGY.value
     conserves_momentum = False
 
-    @dcite("10.1021/acs.jctc.9b00143", "log-Fermi wall potential")
+    @dcite(
+        "10.1021/acs.jctc.9b00143",
+        "log-Fermi wall potential",
+        path="torch_sim.enhanced_sampling.metadynamics:LogFermiWallModel",
+    )
     def __init__(
         self,
         radius: float | Sequence[float] | torch.Tensor,
@@ -242,7 +246,11 @@ class RMSDBiasModel(_BiasModel):
     refs: torch.Tensor | None
     _layout: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
 
-    @dcite("10.1021/acs.jctc.9b00143", "RMSD metadynamics")
+    @dcite(
+        "10.1021/acs.jctc.9b00143",
+        "RMSD metadynamics",
+        path="torch_sim.enhanced_sampling.metadynamics:RMSDBiasModel",
+    )
     def __init__(
         self,
         k_push: float | Sequence[float] | torch.Tensor,
