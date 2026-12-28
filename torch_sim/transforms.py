@@ -1,5 +1,6 @@
 """Coordinate transformations and periodic boundary conditions."""
 
+import math
 from collections.abc import Callable
 from functools import wraps
 from typing import Any
@@ -292,7 +293,7 @@ def _wrap_displacements(
     shifts: torch.Tensor | None,
 ) -> torch.Tensor:
     """Apply one precomputed periodic geometry to each system."""
-    flat = dr.reshape(len(dr), -1, 3)
+    flat = dr.reshape(len(dr), math.prod(dr.shape[1:-1]), 3)
     images = (flat @ dual.mT[system_idx]).round()
     wrapped = flat - images @ basis.mT[system_idx]
     if shifts is None:

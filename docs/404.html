@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en">
+  <title>Page not found - TorchSim</title>
+  <script>
+    // The docs moved here from torchsim.github.io/torch-sim
+    const path = location.pathname.replace(/^\/torch-sim\/*/, `/`)
+    if (path !== location.pathname) location.replace(path + location.search + location.hash)
+  </script>
+  <p>Page not found. Go to the <a href="/">TorchSim docs</a>.</p>
+</html>

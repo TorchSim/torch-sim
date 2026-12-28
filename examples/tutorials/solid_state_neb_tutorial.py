@@ -28,7 +28,7 @@ from mace.calculators.foundations_models import mace_mp
 
 import torch_sim as ts
 from torch_sim.models.mace import MaceModel
-from torch_sim.workflows.neb import run_neb
+from torch_sim.workflows.neb import interpolate_path, run_neb
 
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -80,11 +80,10 @@ applies to the forces on atoms and cells.
 
 # %%
 n_images = 5
+bands = interpolate_path(rock_salt, cscl, n_images, cell_deformation=True)
 bands = run_neb(
-    rock_salt,
-    cscl,
+    bands,
     model,
-    n_images=n_images,
     climb=True,
     cell_deformation=True,
     external_pressure=pressures,

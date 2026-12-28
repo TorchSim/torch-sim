@@ -35,7 +35,7 @@ from ase.build import bulk
 import torch_sim as ts
 from torch_sim.constraints import FixAtoms
 from torch_sim.models.lennard_jones import LennardJonesModel
-from torch_sim.workflows.neb import run_neb
+from torch_sim.workflows.neb import interpolate_path, run_neb
 
 
 # the cutoff lies between the fifth and sixth neighbor shells of all three lattices
@@ -47,7 +47,7 @@ model = LennardJonesModel(sigma=3.405, epsilon=0.0104, cutoff=8.8, dtype=torch.f
 
 Each endpoint pair is a 2x2x2 supercell of fcc argon with one atom removed. In the
 final state, a nearest neighbor has hopped into the vacancy. We pick the neighbor
-across the cell boundary: `run_neb` interpolates with the minimum-image convention, so
+across the cell boundary: `interpolate_path` works with the minimum-image convention, so
 the hop goes through the boundary instead of across the whole cell.
 
 Bands can shift as a whole in a periodic cell, so we fix the atom farthest from the
@@ -85,8 +85,8 @@ initial, final = (
 
 # %% [markdown]
 """
-NEB needs relaxed endpoints. The output of `ts.optimize` goes into `run_neb` as is, at
-fixed cell since NEB keeps the cell fixed.
+NEB needs relaxed endpoints. We relax them at fixed cell, since NEB keeps the cell fixed.
+The output of `ts.optimize` goes into `interpolate_path` as is.
 """
 
 # %%
@@ -104,26 +104,22 @@ initial, final = (
 """
 ## Running the bands
 
-`run_neb` builds the bands with `interpolate_path` and optimizes them with
-`ts.optimize`. Each band holds `n_images + 2` systems, the endpoints included, which
-stay fixed. Further keyword arguments go to `ts.optimize`. Here, a batch limit with
-room for two bands shows the batching: the third band starts when the first one has
-converged.
+`interpolate_path` builds one band per pair of endpoints. Each holds `n_images + 2`
+systems, the endpoints included, which stay fixed. If straight lines between the endpoints
+push atoms together, pass `interpolation="idpp"` to start from bands that keep them apart.
+
+`run_neb` optimizes the bands with `ts.optimize`, which gets all further keyword arguments.
+Here, a batch limit with room for two bands shows the batching: the third band starts when
+the first one has converged. `run_neb` also takes its own results, for example to continue
+with a tighter `force_tol`.
 """
 
 # %%
 n_images = 5
 n_atoms_per_band = initial.n_atoms // initial.n_systems * (n_images + 2)
 batching = ts.Batching(max_atoms=2 * n_atoms_per_band)
-bands = run_neb(
-    initial,
-    final,
-    model,
-    n_images=n_images,
-    climb=True,
-    force_tol=0.01,
-    batching=batching,
-)
+bands = interpolate_path(initial, final, n_images)
+bands = run_neb(bands, model, climb=True, force_tol=0.01, batching=batching)
 
 # %% [markdown]
 """

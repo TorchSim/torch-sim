@@ -645,11 +645,11 @@ def test_closing_a_model_ends_its_run_in_another_thread() -> None:
         while not (closed._pool._pending_work_items or run.done()):
             time.sleep(0.01)
         closed.close()
-        with pytest.raises(RuntimeError, match="closed during the run"):
+        with pytest.raises(RuntimeError, match=r"^The model's process was closed$"):
             run.result()
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
-    with pytest.raises(RuntimeError, match="after shutdown"):
+    with pytest.raises(RuntimeError, match=r"^The model's process was closed$"):
         closed(state)
     with pytest.raises(RuntimeError, match="only be shared between processes"):
         copy.deepcopy(closed)

@@ -442,7 +442,7 @@ def test_minimum_image_displacement(
 
 @pytest.mark.parametrize("periodic", [False, True])
 def test_minimum_image_displacement_batched(*, periodic: bool) -> None:
-    """Different boxes, half-box ties and pair dimensions follow the single-cell MIC."""
+    """Any box, half-box ties and pair dimensions follow the single-cell MIC."""
     cells = torch.stack([torch.eye(3) * side for side in (3, 4, 2)]).double()
     cells[2, 0, 1] = 7  # the same lattice as 1, but not reduced
     dr = cells.new_tensor(
@@ -452,8 +452,15 @@ def test_minimum_image_displacement_batched(*, periodic: bool) -> None:
             [[0, 0, 2.2], [1.47, 0.98, 0]],
         ]
     )
+    # Enough tilted boxes to need every combination of neighboring images
+    generator = torch.Generator().manual_seed(0)
+    tilts = torch.randn(100, 3, 3, dtype=DTYPE, generator=generator)
+    cells = torch.cat([cells, 3 * torch.eye(3) + tilts])
+    random_dr = 5 * torch.randn(len(cells), 100, 3, dtype=DTYPE, generator=generator)
+    random_dr[:3, :2] = dr
+    dr = random_dr
     result = tst.minimum_image_displacement_batched(
-        dr, cells, torch.arange(3), pbc=periodic
+        dr, cells, torch.arange(len(cells)), pbc=periodic
     )
     expected = torch.stack(
         [
@@ -461,7 +468,7 @@ def test_minimum_image_displacement_batched(*, periodic: bool) -> None:
             for disp, cell in zip(dr, cells, strict=True)
         ]
     )
-    torch.testing.assert_close(result, expected, rtol=0, atol=1e-15)
+    torch.testing.assert_close(result, expected, rtol=0, atol=1e-14)
     if periodic:
         torch.testing.assert_close(
             result[2, 1], dr.new_tensor([-0.53, 0.98, 0]), rtol=0, atol=1e-15

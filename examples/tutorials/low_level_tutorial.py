@@ -1,7 +1,8 @@
 # %%
 # /// script
 # dependencies = [
-#     "torch_sim_atomistic[mace, io]"
+#     "torch_sim_atomistic[mace, io]",
+#     "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python",
 # ]
 # ///
 
@@ -35,6 +36,7 @@ state.
 
 # %%
 from ase.build import bulk
+import matterviz as mv
 import torch
 import torch_sim as ts
 
@@ -149,9 +151,33 @@ high-level API.
 """
 
 # %%
+relaxation = [state]
 for step in range(20):
     state = ts.fire_step(state=state, model=model)
+    relaxation.append(state.clone())
     print(f"{step=}: Total energy: {state.energy} eV")
+
+
+# %% [markdown]
+"""
+Both systems relax together in one batch. Play them to see the forces, drawn as arrows,
+shrink:
+"""
+
+# %%
+viewers = {}
+for system_idx, atoms in enumerate(atoms_list):
+    systems = [step_state[system_idx] for step_state in relaxation]
+    frames = [
+        {
+            "structure": system.to_atoms()[0],
+            "energy": system.energy.item(),
+            "forces": system.forces.cpu().numpy(),
+        }
+        for system in systems
+    ]
+    viewers[atoms.get_chemical_formula()] = mv.trajectory(frames, show_bonds="never")
+mv.widget_grid(viewers, n_cols=2)
 
 
 # %% [markdown]

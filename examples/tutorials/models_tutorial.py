@@ -1,7 +1,8 @@
 # %%
 # /// script
 # dependencies = [
-#     "torch_sim_atomistic[mace, io]"
+#     "torch_sim_atomistic[mace, io]",
+#     "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python",
 # ]
 # ///
 
@@ -28,6 +29,7 @@ from the four-atom conventional cell, with a lattice constant of 5.26 Å.
 # %%
 import itertools
 
+import matterviz as mv
 import numpy as np
 import torch
 from ase.build import bulk
@@ -206,6 +208,19 @@ wrong_energy = batched_model(wrong_state)["energy"]
 print(
     f"Energies without the transpose: {[round(e, 4) for e in wrong_energy.tolist()]} eV"
 )
+
+# %% [markdown]
+"""
+With the wrong cell, the crystal no longer fits together across the cell's faces, where
+atoms lose neighbors or come too close:
+"""
+
+# %%
+viewers = {
+    "Correct cell": mv.structure(state[1].to_atoms()[0]),
+    "Without the transpose": mv.structure(wrong_state[1].to_atoms()[0]),
+}
+mv.widget_grid(viewers, n_cols=2)
 
 # %% [markdown]
 """

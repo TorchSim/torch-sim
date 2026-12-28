@@ -102,6 +102,7 @@ latex_elements = {
 }
 language = "en"
 html_static_path = ["_static"]
+html_extra_path = ["404.html"]
 suppress_warnings = ["etoc.toctree"]
 
 # autodoc options

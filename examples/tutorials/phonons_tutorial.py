@@ -25,6 +25,7 @@ The band structure needs `seekpath` and the plot needs `matterviz`.
 import matterviz as mv
 import numpy as np
 import torch
+from ase import Atoms
 from ase.build import bulk
 from mace.calculators.foundations_models import mace_mp
 from phonopy import Phonopy
@@ -166,6 +167,35 @@ print(f"Number of bands: {len(frequencies[0][0])}")
 
 # %%
 mv.bands_and_dos(ph.band_structure, dos)
+
+
+# %% [markdown]
+"""
+Each point of the band structure is a pattern in which the atoms vibrate. Phonopy
+displaces a supercell along such a mode at a given phase, so a full turn of the phase
+makes an animation. In the lowest mode at X, planes of atoms slide sideways past each
+other. In the highest mode at Γ, the two atoms of each primitive cell move against each
+other.
+"""
+
+# %%
+phases = np.linspace(0, 360, 24, endpoint=False)
+# 2x2x2 cubic supercell in terms of the primitive vectors
+cubic_cell = 2 * np.array([[-1, 1, 1], [1, -1, 1], [1, 1, -1]])
+modes = {"Lowest mode at X": ([0.5, 0, 0.5], 0), "Highest mode at Γ": ([0, 0, 0], 5)}
+animations = {}
+for name, (q_point, band_idx) in modes.items():
+    settings = [[q_point, band_idx, 6, phase] for phase in phases]
+    ph.run_modulations(cubic_cell, settings)
+    displacements, supercell = ph.get_modulations_and_supercell()
+    # keep atoms off the faces of the cell, which they would cross while vibrating
+    center = supercell.positions + supercell.cell.sum(axis=0) / 16
+    animation = [
+        Atoms(supercell.symbols, center + step.real, cell=supercell.cell, pbc=True)
+        for step in displacements
+    ]
+    animations[name] = mv.trajectory(animation, fps=12)
+mv.widget_grid(animations, n_cols=2)
 
 
 # %% [markdown]

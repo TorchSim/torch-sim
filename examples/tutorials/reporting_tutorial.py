@@ -1,7 +1,8 @@
 # %%
 # /// script
 # dependencies = [
-#     "torch_sim_atomistic[mace, io]"
+#     "torch_sim_atomistic[mace, io]",
+#     "matterviz @ git+https://github.com/janosh/matterviz#subdirectory=extensions/python",
 # ]
 # ///
 
@@ -30,6 +31,7 @@ arrays of data. This is the operation that all other functionality is built on.
 
 # %%
 import ase.io
+import matterviz as mv
 import torch
 import torch_sim as ts
 
@@ -159,23 +161,42 @@ With one filename for several systems, all of them share a file, which is over a
 """
 
 # %%
-batch_state = ts.initialize_state(
-    [bulk("Si", "diamond", a=5.43)] * 3, state.device, state.dtype
+argon_model = LennardJonesModel(
+    sigma=3.405, epsilon=0.0104, cutoff=7.9, device=state.device, dtype=state.dtype
 )
+argon = bulk("Ar", "fcc", a=5.8, cubic=True).repeat(2)
+batch_state = ts.initialize_state([argon] * 3, state.device, state.dtype)
+batch_state.seed(42)
+target_temperatures = [10, 60, 200]  # K
 ts.integrate(
     batch_state,
-    lj_model,
+    argon_model,
     integrator=ts.Integrator.nvt_langevin,
-    temperature=[100, 200, 300],
-    timestep=0.001,
-    n_steps=20,
-    trajectory=to_file("all.h5", structures, thermo),
+    temperature=target_temperatures,
+    timestep=0.004,
+    n_steps=1000,
+    trajectory=to_file("all.h5", frames(every=25), every(250, qty.temperature)),
 )
 with ts.BatchTrajectory("all.h5") as batch:
     for steps, values in batch.get_series(qty.temperature.name):
         print(steps.tolist(), values.flatten().tolist())
     print(batch[2])
-    print(batch[2].get_atoms(-1))
+    trajectories = [
+        [batch[idx].get_atoms(frame) for frame in range(len(batch[idx]))]
+        for idx in range(3)
+    ]
+
+# %% [markdown]
+"""
+Play the three systems side by side:
+"""
+
+# %%
+viewers = {
+    f"{temperature} K": mv.trajectory(atoms_list, show_bonds="never")
+    for temperature, atoms_list in zip(target_temperatures, trajectories, strict=True)
+}
+mv.widget_grid(viewers)
 
 # %% [markdown]
 """
