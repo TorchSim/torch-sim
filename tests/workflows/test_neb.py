@@ -27,6 +27,7 @@ from torch_sim.models.interface import ModelInterface
 from torch_sim.models.lennard_jones import LennardJonesModel, lennard_jones_pair
 from torch_sim.models.pair_potential import PairPotentialModel
 from torch_sim.recording import frames, to_file
+from torch_sim.typing import StateLike
 from torch_sim.workflows import neb
 from torch_sim.workflows.neb import (
     cell_deformation_neb_forces,
@@ -69,6 +70,27 @@ class DoubleWellModel(ModelInterface):
         }
 
 
+def relax_band(
+    initial: StateLike,
+    final: StateLike,
+    model: ModelInterface,
+    *,
+    n_images: int,
+    interpolation: Any = "linear",
+    **kwargs: Any,
+) -> ts.OptimState:
+    """Interpolate bands and relax them with run_neb."""
+    bands = interpolate_path(
+        ts.initialize_state(initial, model.device, model.dtype),
+        ts.initialize_state(final, model.device, model.dtype),
+        n_images,
+        cell_deformation=kwargs.get("cell_deformation", False),
+        remove_translation=model.conserves_momentum,
+        interpolation=interpolation,
+    )
+    return run_neb(bands, model, **kwargs)
+
+
 def make_state(
     positions: list[list[float]],
     atomic_number: int = 10,
@@ -109,7 +131,7 @@ def test_interpolate_path_builds_one_group_per_band() -> None:
     for end in (initial, final):  # images are copies, which can't share a stream
         end.seed(0)
 
-    bands = interpolate_path(initial, final, n_images=2)
+    bands = interpolate_path(initial, final, n_images=2, remove_translation=False)
 
     assert bands._rng_streams is None
     assert bands.group_idx.tolist() == [0] * 4 + [1] * 4
@@ -176,7 +198,7 @@ def test_interpolate_path_minimum_image(
         for pos in (initial_pos, final_pos)
     ]
 
-    bands = interpolate_path(*ends, n_images=1)
+    bands = interpolate_path(*ends, n_images=1, remove_translation=False)
 
     expected, _ = find_mic(final_pos - initial_pos, cell_array, pbc=pbc)
     positions = bands.positions.cpu().numpy()
@@ -322,7 +344,7 @@ def test_neb_forces_match_ase_per_band(*, climb: bool) -> None:
 def test_neb_forces_climb_only_last_of_tied_images() -> None:
     """Of two images tied for the highest energy, only the last one climbs, as in ASE."""
     initial, final = endpoints(10)
-    bands = interpolate_path(initial, final, n_images=2)
+    bands = interpolate_path(initial, final, n_images=2, remove_translation=False)
     energy = torch.tensor([0.0, 1.0, 1.0, 0.0], device=DEVICE, dtype=DTYPE)
     forces = torch.tensor(
         [[0.0, 0, 0], [0.3, 0.1, 0], [-0.3, 0.1, 0], [0, 0, 0]],
@@ -359,7 +381,7 @@ def test_run_neb_finds_the_saddle_of_every_band() -> None:
     atomic_numbers = (8, 10, 13)
     initial, final = endpoints(*atomic_numbers)
 
-    result = run_neb(
+    result = relax_band(
         initial, final, DoubleWellModel(), n_images=5, climb=True, force_tol=1e-6
     )
 
@@ -374,6 +396,69 @@ def test_run_neb_finds_the_saddle_of_every_band() -> None:
     assert torch.equal(result[[0, 7, 14]].positions, initial.positions)
     assert torch.equal(result[[6, 13, 20]].positions, final.positions)
     assert ts.system_wise_max_force(result).max() < 1e-6
+
+
+def test_run_neb_continues_bands_of_different_lengths() -> None:
+    """Bands with their own numbers of images first converge without a climbing image,
+    then one of each climbs to the saddle."""
+    model = DoubleWellModel()
+    bands = ts.concatenate_states(
+        [
+            interpolate_path(*endpoints(number), n_images, remove_translation=False)
+            for number, n_images in ((8, 3), (10, 6))
+        ]
+    )
+
+    settled = run_neb(bands, model, force_tol=0.01)
+    result = run_neb(settled, model, climb=True, force_tol=1e-6)
+
+    assert torch.bincount(result.group_idx).tolist() == [5, 8]
+    for band_idx, barrier in enumerate((0.8, 1.0)):
+        in_band = result.group_idx == band_idx
+        assert settled.energy[in_band].max() < barrier + 1e-3
+        assert result.energy[in_band].max().item() == pytest.approx(barrier, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("name", "index", "value", "cell_deformation", "match"),
+    [
+        (
+            "group_idx",
+            slice(None),
+            torch.arange(3),
+            False,
+            r"Bands \[0, 1, 2\] have no image",
+        ),
+        ("system_idx", 3, 2, False, "same atoms"),
+        ("atomic_numbers", 3, 36, False, "same atoms"),
+        ("pbc", 1, False, False, "same atoms and PBC"),
+        ("cell", (1, 0, 0), 9.1, False, "different cells"),
+        ("positions", (3, 0), -4.8, False, r"bands \[0\] jump to another periodic"),
+        ("positions", (3, 0), -4.8, True, r"bands \[0\] jump to another periodic"),
+        ("cell", (slice(None), 1, 0), 0.1, True, "upper triangular"),
+    ],
+)
+def test_run_neb_rejects_malformed_bands(
+    name: str,
+    index: Any,
+    value: Any,
+    match: str,
+    lj_model: LennardJonesModel,
+    *,
+    cell_deformation: bool,
+) -> None:
+    """Bands of the user's own need matching images without jumps across the cell."""
+    initial, final = (
+        make_state([[0, 0, 0], [x_pos, 0, 0]], 18, pbc=True, cell_length=9)
+        for x_pos in (4.0, 4.4)
+    )
+    bands = interpolate_path(initial, final, 1, cell_deformation=cell_deformation)
+    assert run_neb(bands, lj_model, force_tol=10).n_groups == 1
+    values = getattr(bands, name).clone()
+    values[index] = value
+    setattr(bands, name, values)
+    with pytest.raises(ValueError, match=match):
+        run_neb(bands, lj_model, cell_deformation=cell_deformation)
 
 
 class ModelCalculator(Calculator):
@@ -417,7 +502,7 @@ def test_run_neb_matches_ase_neb_with_fire() -> None:
     initial, final = endpoints(8, 13)
     n_images, fmax = 4, 1e-3
 
-    result = run_neb(
+    result = relax_band(
         initial, final, DoubleWellModel(), n_images=n_images, climb=True, force_tol=fmax
     )
 
@@ -452,7 +537,7 @@ def test_run_neb_matches_ase_for_a_periodic_vacancy_hop(
         atoms.set_constraint(ASEFixAtoms(fixed))
     n_images, fmax, steps = 3, 0.01, 60
 
-    result = run_neb(
+    result = relax_band(
         start,
         end,
         lj_model,
@@ -490,7 +575,7 @@ def test_run_neb_ignores_drift_between_endpoints(
     drifted.wrap()
 
     expected, result = (
-        run_neb(start, final, lj_model, n_images=3, climb=True, max_steps=20)
+        relax_band(start, final, lj_model, n_images=3, climb=True, max_steps=20)
         for final in (end, drifted)
     )
 
@@ -529,9 +614,9 @@ def test_run_neb_starts_from_relaxed_endpoints(optimizer: ts.Optimizer) -> None:
     ]
     kwargs: dict[str, Any] = {"n_images": 3, "climb": True, "force_tol": 1e-3}
 
-    result = run_neb(relaxed[0], relaxed[1], model, **kwargs)
+    result = relax_band(relaxed[0], relaxed[1], model, **kwargs)
 
-    expected = run_neb(plain[0], plain[1], model, **kwargs)
+    expected = relax_band(plain[0], plain[1], model, **kwargs)
     assert torch.equal(result.positions, expected.positions)
 
 
@@ -545,7 +630,7 @@ def test_run_neb_batches_bands_one_after_another() -> None:
     progress = io.StringIO()
     two_bands_at_a_time = ts.Batching(max_atoms=12)
 
-    in_turn = run_neb(
+    in_turn = relax_band(
         *endpoints(*atomic_numbers),
         model,
         batching=two_bands_at_a_time,
@@ -555,7 +640,7 @@ def test_run_neb_batches_bands_one_after_another() -> None:
 
     # bands share no arithmetic, so neither batching nor order changes a bit
     for band_idx, atomic_number in enumerate(atomic_numbers):
-        alone = run_neb(*endpoints(atomic_number), model, **kwargs)
+        alone = relax_band(*endpoints(atomic_number), model, **kwargs)
         band = in_turn[list(range(6 * band_idx, 6 * band_idx + 6))]
         assert torch.equal(band.positions, alone.positions), atomic_number
     # counts each of the 30 systems once, not every step a band's endpoints converge
@@ -572,7 +657,7 @@ def test_run_neb_probes_a_model_once(simulated_gpu: SimulatedGpu) -> None:
     policy, model = ts.Batching(metric="n_atoms"), DoubleWellModel()
     for idx in range(2):
         simulated_gpu.tried.clear()
-        run_neb(*endpoints(8, 10), model, n_images=2, force_tol=0.1, batching=policy)
+        relax_band(*endpoints(8, 10), model, n_images=2, force_tol=0.1, batching=policy)
         assert bool(simulated_gpu.tried) == (idx == 0)
 
 
@@ -581,8 +666,8 @@ def test_run_neb_freezes_converged_bands() -> None:
     change its result, and without climbing its images share the path evenly."""
     model = DoubleWellModel()
     kwargs: dict[str, Any] = {"n_images": 4, "force_tol": 1e-3, "spring_constant": 1.0}
-    alone = run_neb(*endpoints(5), model, **kwargs)
-    batched = run_neb(*endpoints(5, 15), model, **kwargs)
+    alone = relax_band(*endpoints(5), model, **kwargs)
+    batched = relax_band(*endpoints(5, 15), model, **kwargs)
 
     torch.testing.assert_close(batched[:6].positions, alone.positions, rtol=0, atol=1e-14)
     segments = (alone.positions[1:] - alone.positions[:-1]).norm(dim=1)
@@ -606,7 +691,7 @@ def test_run_neb_keeps_fixed_atoms_and_endpoints(optimizer_kwargs: dict) -> None
     initial = make_state([[0.0, 0.3, 0.0], [-1.0, 0.0, 0.0]], constraints=fixed)
     final = make_state([[0.0, 0.3, 0.0], [1.0, 0.0, 0.0]], constraints=fixed)
 
-    result = run_neb(
+    result = relax_band(
         initial,
         final,
         DoubleWellModel(),
@@ -631,7 +716,7 @@ def test_optimize_counts_groups_and_systems_that_ran_out_of_steps() -> None:
     with pytest.warns(
         UserWarning, match=r"^1 of 2 optimizer groups reached the maximum number"
     ):
-        run_neb(
+        relax_band(
             *endpoints(5, 20),
             model,
             n_images=3,
@@ -677,7 +762,7 @@ def test_run_neb_reports_every_image(tmp_path: Path) -> None:
     filenames = [tmp_path / f"image_{idx}.h5" for idx in range(5)]
 
     with pytest.warns(UserWarning, match="reached the maximum number of steps"):
-        run_neb(
+        relax_band(
             *endpoints(10),
             DoubleWellModel(),
             n_images=3,
@@ -753,7 +838,7 @@ def test_run_neb_rejects_unsupported_settings(kwargs: dict, match: str) -> None:
     defaults: dict[str, Any] = {"initial": initial, "final": final}
     defaults["model"] = DoubleWellModel()
     with pytest.raises(ValueError, match=match):
-        run_neb(**(defaults | kwargs), n_images=1)
+        relax_band(**(defaults | kwargs), n_images=1)
 
 
 def make_crystal(
@@ -1198,7 +1283,7 @@ def test_run_neb_finds_the_saddle_of_a_cell_deformation(
     pressure, lattice_constant, barrier = fcc_to_fcc
     initial, final = fcc_to_fcc_endpoints(lattice_constant, cell_name)
     # an even number of images, so none starts at the saddle by symmetry
-    result = run_neb(
+    result = relax_band(
         initial,
         final,
         smooth_lj_model,
@@ -1252,12 +1337,14 @@ def test_run_neb_batches_cell_deformations(
 
     alone = ts.concatenate_states(
         [
-            run_neb(*ends, **{key: val[idx] for key, val in per_band.items()}, **kwargs)
+            relax_band(
+                *ends, **{key: val[idx] for key, val in per_band.items()}, **kwargs
+            )
             for idx, ends in enumerate(pairs)
         ]
     )
     for batching in (None, ts.Batching(max_atoms=20)):
-        batched = run_neb(initial, final, batching=batching, **per_band, **kwargs)
+        batched = relax_band(initial, final, batching=batching, **per_band, **kwargs)
         # batched linear algebra may round differently
         for name in ("cell", "positions"):
             torch.testing.assert_close(
@@ -1300,7 +1387,7 @@ def test_run_neb_evaluates_endpoints_once(
     ends = [ts.concatenate_states(list(states)) for states in zip(*pairs, strict=True)]
 
     with pytest.warns(UserWarning, match="reached the maximum number of steps"):
-        result = run_neb(
+        result = relax_band(
             *ends,
             model,
             n_images=3,
@@ -1330,7 +1417,7 @@ def test_run_neb_rejects_models_with_fixed_batches(
     monkeypatch.setattr(smooth_lj_model, "requires_fixed_batch", True, raising=False)
     initial, final = fcc_to_fcc_endpoints(3.87, "doubled")
     with pytest.raises(ValueError, match="which PairPotentialModel doesn't support"):
-        run_neb(initial, final, smooth_lj_model, n_images=1, cell_deformation=True)
+        relax_band(initial, final, smooth_lj_model, n_images=1, cell_deformation=True)
 
 
 def test_run_neb_splits_calls_that_run_out_of_memory(
@@ -1342,7 +1429,7 @@ def test_run_neb_splits_calls_that_run_out_of_memory(
     initial, final = (ts.concatenate_states([state] * 4) for state in sheared)
     kwargs: dict[str, Any] = {"n_images": 3, "climb": True, "cell_deformation": True}
     kwargs |= {"model": smooth_lj_model, "force_tol": 1e-3, "max_steps": 1000}
-    expected = run_neb(initial, final, **kwargs)
+    expected = relax_band(initial, final, **kwargs)
     forward = smooth_lj_model.forward
     n_evaluated: list[int] = []
 
@@ -1354,7 +1441,7 @@ def test_run_neb_splits_calls_that_run_out_of_memory(
 
     monkeypatch.setattr(smooth_lj_model, "forward", limited_forward)
     with pytest.warns(UserWarning, match="ran out of memory"):
-        result = run_neb(initial, final, **kwargs)
+        result = relax_band(initial, final, **kwargs)
 
     assert n_evaluated[0] == 20
     assert set(n_evaluated[1:]) <= {3, 6}  # movable images of one or two bands
@@ -1393,7 +1480,7 @@ def test_run_neb_drops_autograd_graphs(*, cell_deformation: bool) -> None:
         final = initial.clone()
         final.positions[0, 2] += 0.2
     with pytest.warns(UserWarning, match="reached the maximum number of steps"):
-        result = run_neb(
+        result = relax_band(
             initial,
             final,
             model,
@@ -1440,7 +1527,7 @@ def test_run_neb_applies_pressure_like_a_model_that_includes_it() -> None:
 
     with pytest.warns(UserWarning, match="reached the maximum number of steps"):
         result, expected = (
-            run_neb(
+            relax_band(
                 *ends, neb_model, external_pressure=pressure / BAR, max_steps=20, **kwargs
             )
             for neb_model, pressure in ((model, pressures), (enthalpy_model, 0.0))
@@ -1470,8 +1557,16 @@ def test_run_neb_results_keep_their_pressure(
     kwargs: dict[str, Any] = {"model": smooth_lj_model, "n_images": 2, "force_tol": 1e-3}
     kwargs |= {"cell_deformation": True}
 
-    result = run_neb(initial, final, external_pressure=pressure / BAR, **kwargs)
-    chained = run_neb(result[0], final, external_pressure=pressure / BAR, **kwargs)
+    result = relax_band(initial, final, external_pressure=pressure / BAR, **kwargs)
+    chained = relax_band(result[0], final, external_pressure=pressure / BAR, **kwargs)
+    with pytest.warns(UserWarning, match="maximum number of steps"):
+        continued = run_neb(
+            result,
+            smooth_lj_model,
+            cell_deformation=True,
+            external_pressure=pressure / BAR,
+            max_steps=0,
+        )
     relaxed = ts.optimize(
         result[1],
         smooth_lj_model,
@@ -1480,10 +1575,17 @@ def test_run_neb_results_keep_their_pressure(
     )
 
     torch.testing.assert_close(chained.energy, result.energy, rtol=0, atol=1e-10)
+    for name in ("energy", "cell", "cell_forces"):
+        expected = getattr(result, name)
+        torch.testing.assert_close(getattr(continued, name), expected, rtol=0, atol=1e-15)
     target = -pressure * torch.eye(3, device=DEVICE, dtype=DTYPE)
     torch.testing.assert_close(relaxed.stress[0], target, rtol=0, atol=1e-5)
     with pytest.raises(ValueError, match=r"relaxed at \[80108\.8\d+\] bar, not at"):
-        run_neb(result[0], final, **kwargs)
+        relax_band(result[0], final, **kwargs)
+    squeezed = result[0].clone()
+    squeezed.pressure.mul_(2)
+    with pytest.raises(ValueError, match="relaxed at different pressures"):
+        interpolate_path(result[0], squeezed, n_images=1, cell_deformation=True)
 
 
 def test_run_neb_couples_atoms_and_cell(smooth_lj_model: PairPotentialModel) -> None:
@@ -1507,7 +1609,7 @@ def test_run_neb_couples_atoms_and_cell(smooth_lj_model: PairPotentialModel) -> 
     )
     kwargs: dict[str, Any] = {"n_images": 1, "climb": True, "force_tol": fmax}
 
-    result = run_neb(initial, final, smooth_lj_model, cell_deformation=True, **kwargs)
+    result = relax_band(initial, final, smooth_lj_model, cell_deformation=True, **kwargs)
 
     climber = result[1]
     assert not torch.allclose(climber.cell, result[0].cell, rtol=1e-3)
@@ -1517,7 +1619,7 @@ def test_run_neb_couples_atoms_and_cell(smooth_lj_model: PairPotentialModel) -> 
     cell_force = climber.volume * output["stress"][0] / strain_scale
     assert cell_force.norm(dim=1).max() < 2 * fmax
     final.set_cell(initial.cell, scale_atoms=True)
-    fixed_cell = run_neb(initial, final, smooth_lj_model, **kwargs)
+    fixed_cell = relax_band(initial, final, smooth_lj_model, **kwargs)
     barrier, fixed_barrier = (
         (state.energy[1] - state.energy[0]).item() for state in (result, fixed_cell)
     )
@@ -1537,7 +1639,7 @@ def test_run_neb_keeps_fractional_coordinates_of_fixed_atoms(
         state.constraints = [FixAtoms(atom_idx=[3])]
 
     with pytest.warns(UserWarning, match="reached the maximum number of steps"):
-        result = run_neb(
+        result = relax_band(
             initial,
             final,
             smooth_lj_model,
@@ -1677,7 +1779,9 @@ def test_idpp_interpolation_matches_ase(
         swapped_neighbors(1, seed=0, fixed=[3]),
     ]
 
-    bands = interpolate_path(*as_bands(*pairs), 4, interpolation="idpp")
+    bands = interpolate_path(
+        *as_bands(*pairs), 4, remove_translation=False, interpolation="idpp"
+    )
 
     assert n_bands == n_bands_together
     for band_idx, (start, end) in enumerate(pairs):
@@ -1758,7 +1862,7 @@ def test_idpp_interpolation_of_colliding_atoms(
     assert (across.positions[1::2] == 9).all()
     shortest = neb._IDPPModel(bands, cell_deformation=cell_deformation).shortest_distance
     assert shortest[n_images + 2 :].min() > 2.3
-    relaxed = run_neb(
+    relaxed = relax_band(
         *as_bands((crystal, swapped)),
         lj_model,
         n_images=n_images,
@@ -1786,6 +1890,8 @@ def test_run_neb_starts_from_the_idpp_band(lj_model: LennardJonesModel) -> None:
     """run_neb passes interpolation on to interpolate_path."""
     ends = as_bands(rotated_ethane())
     with pytest.warns(UserWarning, match="maximum number of steps"):
-        result = run_neb(*ends, lj_model, n_images=3, interpolation="idpp", max_steps=0)
-    expected = interpolate_path(*ends, 3, remove_translation=True, interpolation="idpp")
+        result = relax_band(
+            *ends, lj_model, n_images=3, interpolation="idpp", max_steps=0
+        )
+    expected = interpolate_path(*ends, 3, interpolation="idpp")
     torch.testing.assert_close(result.positions, expected.positions)
