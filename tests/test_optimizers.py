@@ -22,6 +22,7 @@ from torch_sim.optimizers.cell_filters import (
     CellOptimState,
     _frechet_cell_forces,
 )
+from torch_sim.optimizers.lbfgs import _apply_inverse_hessian
 from torch_sim.state import SimState
 
 
@@ -334,6 +335,31 @@ def test_fire_group_attributes_roundtrip_through_split_groups(
     )
 
 
+@pytest.mark.parametrize("dtype", [DTYPE, torch.float32, torch.float16, torch.bfloat16])
+def test_lbfgs_matches_dense_inverse_hessian(dtype: torch.dtype) -> None:
+    """Compare against dense BFGS across a block boundary and a skipped pair."""
+    atoms = Atoms("Ar", positions=[[0.1, 0.2, 0.3]])
+    state = ts.lbfgs_init(ts.io.atoms_to_state(atoms, DEVICE, DTYPE), AtomwiseWellModel())
+    s = state.positions.new_zeros(35, 3)
+    y = torch.zeros_like(s)
+    # Pair 33 has negative curvature
+    s[[0, 32, 33, 34]] = s.new_tensor([[1, 0, 1], [1, 1, 0], [0, 1, 0], [2, 1, 0]])
+    y[[0, 32, 33, 34]] = y.new_tensor([[2, 1, 1], [0, 2, 1], [1, -1, 0], [1, 3, 1]])
+    state.s_history = s[None, :, None, :]
+    state.y_history = y[None, :, None, :]
+
+    eye = torch.eye(3, dtype=DTYPE, device=DEVICE)
+    h = eye * (s[-1] @ y[-1]) / (y[-1] @ y[-1])
+    for i in (0, 32, 34):
+        rho = 1 / (s[i] @ y[i])
+        v = eye - rho * torch.outer(s[i], y[i])
+        h = v @ h @ v.T + rho * torch.outer(s[i], s[i])
+    state = state.to(dtype=dtype)
+    expected = h @ state.forces[0].to(h)
+    result = _apply_inverse_hessian(state, state.forces, state.energy.new_zeros(1))
+    torch.testing.assert_close(result[0], expected.to(result))
+
+
 def test_lbfgs_skips_negative_curvature_pairs(lj_model: ModelInterface) -> None:
     """L-BFGS relaxes an expanded Ar13 cluster through negative curvature like FIRE."""
     cluster = Icosahedron("Ar", 2, latticeconstant=1.15 * 5.26)
@@ -558,6 +584,9 @@ def test_lbfgs_concatenated_mid_run_histories_stay_consistent(
         alone = ts.lbfgs_step(state=alone, model=lj_model)
     large = ts.lbfgs_step(state=large, model=lj_model)
     merged = ts.concatenate_states([alone, large])
+    for history in (merged.s_history, merged.y_history):
+        assert not history[0, :, alone.n_atoms : -3].count_nonzero()
+        assert not history[1, :-1].count_nonzero()
     for _ in range(3):
         alone = ts.lbfgs_step(state=alone, model=lj_model)
         large = ts.lbfgs_step(state=large, model=lj_model)
