@@ -37,10 +37,11 @@ def _apply_inverse_hessian(
     state: LBFGSState, gradient: torch.Tensor, min_step: torch.Tensor
 ) -> torch.Tensor:
     """Apply the L-BFGS two-loop recursion in blocks of consecutive history pairs."""
-    dynamic = state.alpha.isnan()
-    gamma = state.alpha.masked_fill(dynamic, 1).reciprocal()
     # Triangular solves require at least float32
     dtype = torch.promote_types(gradient.dtype, torch.float32)
+    dynamic = state.alpha.isnan()
+    gamma = state.alpha.to(dtype).masked_fill(dynamic, 1).reciprocal()
+    curvature_eps = max(state.curvature_eps, torch.finfo(dtype).eps)
     q = gradient.flatten(1).unsqueeze(-1).to(dtype)
     history = state.s_history.shape[1]
     blocks = []
@@ -51,12 +52,15 @@ def _apply_inverse_hessian(
         s = state.s_history[:, start:stop].flatten(2).to(dtype)
         y = state.y_history[:, start:stop].flatten(2).to(dtype)
         r = s @ y.mT
-        ys = r.diagonal(dim1=-2, dim2=-1)
+        # A float32 matrix product can give orthogonal pairs positive curvature
+        ys = (
+            torch.linalg.vecdot(s, y)
+            if dtype == torch.float32
+            else r.diagonal(dim1=-2, dim2=-1)
+        )
         s_norm = torch.linalg.vector_norm(s, dim=-1)
         y_norm = torch.linalg.vector_norm(y, dim=-1)
-        valid = (ys > state.curvature_eps * y_norm * s_norm) & (
-            s_norm > min_step[:, None]
-        )
+        valid = (ys > curvature_eps * y_norm * s_norm) & (s_norm > min_step[:, None])
         if stop == history:
             gamma = torch.where(
                 dynamic & valid[:, -1], ys[:, -1] / y_norm[:, -1].square(), gamma
@@ -117,8 +121,7 @@ def lbfgs_init(
             a scalar or one value per system.
         max_history: Number of (s, y) pairs retained for the two-loop recursion.
         curvature_eps: History pairs with curvature ⟨y, s⟩ / (|y||s|) at or below this are
-            skipped, so the inverse Hessian estimate stays positive definite and
-            every step points downhill.
+            skipped. The cutoff is at least machine epsilon in the solve dtype.
         cell_filter: Cell filter, or one per system (None for position-only
             optimization)
         **filter_kwargs: Cell filter settings, see
@@ -264,7 +267,7 @@ def lbfgs_step(  # noqa: PLR0915
         state.max_step / (sys_max + eps),
         torch.ones_like(sys_max),
     )  # [S]
-    step = scale.view(-1, 1, 1) * step  # [S, M_ext, 3]
+    step = (scale.view(-1, 1, 1) * step).to(state.dtype)  # [S, M_ext, 3]
     step_positions = step[:, :max_atoms][state.system_idx, atom_idx]  # [N, 3]
 
     if is_cell_state:
