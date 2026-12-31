@@ -133,10 +133,8 @@ class BFGSState(OptimState):
 class LBFGSState(OptimState):
     """State for batched L-BFGS minimization (no line search).
 
-    Stores the state needed to run a batched Limited-memory BFGS optimizer that
-    uses a fixed step size and the classical two-loop recursion to compute
-    approximate inverse-Hessian-vector products. All tensors are batched across
-    systems via `system_idx`.
+    History pairs are ordered from oldest to newest. Missing steps and atoms
+    are zero-padded, so they contribute nothing to the history dot products.
 
     Attributes:
         s_history: Displacement history [n_systems, h, max_atoms, 3] per-system.

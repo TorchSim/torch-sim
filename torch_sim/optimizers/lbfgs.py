@@ -28,11 +28,61 @@ if TYPE_CHECKING:
     from torch_sim.models.interface import ModelInterface
 
 
-def _per_system_vdot(
-    a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor
+# Limit the size of each triangular solve
+_HISTORY_BLOCK_SIZE = 32
+
+
+@dcite("10.1007/BF01582063", "Compact representation of the L-BFGS inverse Hessian")
+def _apply_inverse_hessian(
+    state: LBFGSState, gradient: torch.Tensor, min_step: torch.Tensor
 ) -> torch.Tensor:
-    """Per-system dot product of [S, M, 3] tensors over the valid [S, M] mask."""
-    return ((a * b).sum(dim=-1) * mask.float()).sum(dim=-1)
+    """Apply the L-BFGS two-loop recursion in blocks of consecutive history pairs."""
+    # Triangular solves require at least float32
+    dtype = torch.promote_types(gradient.dtype, torch.float32)
+    dynamic = state.alpha.isnan()
+    gamma = state.alpha.to(dtype).masked_fill(dynamic, 1).reciprocal()
+    curvature_eps = max(state.curvature_eps, torch.finfo(dtype).eps)
+    q = gradient.flatten(1).unsqueeze(-1).to(dtype)
+    history = state.s_history.shape[1]
+    blocks = []
+
+    # Newest block first, oldest pair first within each block
+    for stop in range(history, 0, -_HISTORY_BLOCK_SIZE):
+        start = max(0, stop - _HISTORY_BLOCK_SIZE)
+        s = state.s_history[:, start:stop].flatten(2).to(dtype)
+        y = state.y_history[:, start:stop].flatten(2).to(dtype)
+        r = s @ y.mT
+        # A float32 matrix product can give orthogonal pairs positive curvature
+        ys = (
+            torch.linalg.vecdot(s, y)
+            if dtype == torch.float32
+            else r.diagonal(dim1=-2, dim2=-1)
+        )
+        s_norm = torch.linalg.vector_norm(s, dim=-1)
+        y_norm = torch.linalg.vector_norm(y, dim=-1)
+        valid = (ys > curvature_eps * y_norm * s_norm) & (s_norm > min_step[:, None])
+        if stop == history:
+            gamma = torch.where(
+                dynamic & valid[:, -1], ys[:, -1] / y_norm[:, -1].square(), gamma
+            )
+
+        # Give valid pairs unit curvature and skipped pairs zero weight
+        scale = ys.masked_fill(~valid, torch.inf).rsqrt().unsqueeze(-1)
+        r.mul_(scale).mul_(scale.mT)
+        alpha = torch.linalg.solve_triangular(
+            r, scale * (s @ q), upper=True, unitriangular=True
+        )
+        q = torch.baddbmm(q, y.mT, scale * alpha, alpha=-1)
+        blocks.append((s, y, r, scale, alpha))
+
+    # Reuse the transpose for the second pass
+    z = gamma[:, None, None] * q
+    for s, y, r, scale, alpha in reversed(blocks):
+        coeff = torch.linalg.solve_triangular(
+            r.mT, alpha - scale * (y @ z), upper=False, unitriangular=True
+        )
+        z = torch.baddbmm(z, s.mT, scale * coeff)
+    return z.view_as(gradient)
 
 
 def lbfgs_init(
@@ -71,8 +121,7 @@ def lbfgs_init(
             a scalar or one value per system.
         max_history: Number of (s, y) pairs retained for the two-loop recursion.
         curvature_eps: History pairs with curvature ⟨y, s⟩ / (|y||s|) at or below this are
-            skipped, so the inverse Hessian estimate stays positive definite and
-            every step points downhill.
+            skipped. The cutoff is at least machine epsilon in the solve dtype.
         cell_filter: Cell filter, or one per system (None for position-only
             optimization)
         **filter_kwargs: Cell filter settings, see
@@ -141,9 +190,9 @@ def lbfgs_init(
 def lbfgs_step(  # noqa: PLR0915
     state: "LBFGSState | CellLBFGSState", model: "ModelInterface"
 ) -> "LBFGSState | CellLBFGSState":
-    r"""Advance one L-BFGS iteration using the two-loop recursion.
+    r"""Advance one L-BFGS iteration using the compact inverse Hessian.
 
-    Computes the search direction via the two-loop recursion, applies a
+    Computes the search direction from the stored curvature pairs, applies a
     fixed step with optional per-system capping, evaluates new forces and
     energy, and appends the new (s, y) pair to the limited-memory history. The
     settings are those stored on the state by ``lbfgs_init``.
@@ -175,8 +224,9 @@ def lbfgs_step(  # noqa: PLR0915
 
     References:
         - Nocedal & Wright, Numerical Optimization (L-BFGS two-loop recursion).
+        - Byrd, Nocedal & Schnabel (1994), doi:10.1007/BF01582063.
     """
-    device, dtype = model.device, model.dtype
+    dtype = model.dtype
     eps = 1e-8 if dtype == torch.float32 else 1e-16
     n_systems = state.n_systems  # S
     is_cell_state = isinstance(state, CellLBFGSState)
@@ -193,12 +243,6 @@ def lbfgs_step(  # noqa: PLR0915
         padded[state.system_idx, atom_idx] = atom_values
         return padded
 
-    # Valid atom mask for per-system operations, extended by the cell DOFs: [S, M_ext]
-    ext_mask = torch.arange(max_atoms, device=device)[None] < counts[:, None]
-    if is_cell_state:
-        cell_mask = torch.ones((n_systems, 3), device=device, dtype=torch.bool)
-        ext_mask = torch.cat([ext_mask, cell_mask], dim=1)
-
     # Gradient (= -forces) in the extended per-system format [S, M_ext, 3]
     if is_cell_state:
         forces_scaled = state.deform_grad_forces()  # [N, 3]
@@ -207,70 +251,23 @@ def lbfgs_step(  # noqa: PLR0915
     else:
         g = pad(-state.forces)
 
-    # Two-loop recursion to compute search direction d = -H_k g_k
-    cur_history_len = state.s_history.shape[1]  # H
-    q = g.clone()  # [S, M_ext, 3]
-    alphas: list[torch.Tensor] = []  # list of [S] tensors
-    rhos: list[torch.Tensor] = []  # list of [S] tensors, 0 for skipped pairs
-
     # Shorter steps are round-off of the positions, so their curvature means nothing
-    largest_position = pad(state.positions).abs().amax(dim=(1, 2))  # [S]
-    min_step = 4 * torch.finfo(dtype).eps * largest_position  # [S]
-
-    # First loop (from newest to oldest)
-    for i in range(cur_history_len - 1, -1, -1):
-        s_i = state.s_history[:, i]  # [S, M_ext, 3]
-        y_i = state.y_history[:, i]  # [S, M_ext, 3]
-        ys = _per_system_vdot(y_i, s_i, ext_mask)  # [S]
-        y_norm, s_norm = (
-            _per_system_vdot(vec, vec, ext_mask).sqrt() for vec in (y_i, s_i)
-        )  # [S]
-        # relative to |y||s|, as ⟨y, s⟩ of good pairs also vanishes at the minimum
-        is_valid = ys > state.curvature_eps * y_norm * s_norm
-        is_valid &= s_norm > min_step
-        rho = torch.where(is_valid, 1.0 / ys, torch.zeros_like(ys))  # [S]
-        alpha = rho * _per_system_vdot(s_i, q, ext_mask)  # [S]
-        alphas.append(alpha)
-        rhos.append(rho)
-        q = q - alpha.view(-1, 1, 1) * y_i  # [S, M_ext, 3]
-
-    # Initial H0 scaling: gamma = (s^T y)/(y^T y) from the last pair, if its
-    # curvature is positive
-    if cur_history_len > 0:
-        y_last = state.y_history[:, -1]  # [S, M_ext, 3]
-        yy = _per_system_vdot(y_last, y_last, ext_mask)  # [S]
-        rho = rhos[0]  # 1 / ⟨y, s⟩ of the last pair, or 0
-        gamma_dynamic = torch.where(rho > 0, 1.0 / (rho * yy), torch.ones_like(yy))
-    else:
-        gamma_dynamic = torch.ones((n_systems,), device=device, dtype=dtype)  # [S]
-
-    # Fixed gamma (ASE style: 1/alpha) unless H0 is dynamic
-    # Mask before division so the unused branch has a finite backward pass.
-    dynamic = state.alpha.isnan()
-    gamma = torch.where(
-        dynamic, gamma_dynamic, state.alpha.masked_fill(dynamic, 1).reciprocal()
-    )
-    z = gamma.view(-1, 1, 1) * q  # [S, M_ext, 3]
-
-    # Second loop (from oldest to newest)
-    for i in range(cur_history_len):
-        s_i = state.s_history[:, i]  # [S, M_ext, 3]
-        y_i = state.y_history[:, i]  # [S, M_ext, 3]
-        beta = rhos[cur_history_len - 1 - i] * _per_system_vdot(y_i, z, ext_mask)
-        coeff = (alphas[cur_history_len - 1 - i] - beta).view(-1, 1, 1)  # [S, 1, 1]
-        z = z + s_i * coeff  # [S, M_ext, 3]
+    largest_position = pad(state.positions).abs().amax(dim=(1, 2))
+    min_step = 4 * torch.finfo(dtype).eps * largest_position
+    with torch.autocast(device_type=g.device.type, enabled=False):
+        z = _apply_inverse_hessian(state, g, min_step)
 
     # Step along the search direction d = -z, scaled by step_size and capped at
     # max_step over each system's valid atoms/DOFs
     step = state.step_size.view(-1, 1, 1) * -z  # [S, M_ext, 3]
-    step_norms = torch.linalg.norm(step, dim=-1) * ext_mask.float()  # [S, M_ext]
+    step_norms = torch.linalg.norm(step, dim=-1)  # [S, M_ext]
     sys_max = step_norms.max(dim=1).values  # [S]
     scale = torch.where(
         sys_max > state.max_step,
         state.max_step / (sys_max + eps),
         torch.ones_like(sys_max),
     )  # [S]
-    step = scale.view(-1, 1, 1) * step  # [S, M_ext, 3]
+    step = (scale.view(-1, 1, 1) * step).to(state.dtype)  # [S, M_ext, 3]
     step_positions = step[:, :max_atoms][state.system_idx, atom_idx]  # [N, 3]
 
     if is_cell_state:
@@ -311,11 +308,8 @@ def lbfgs_step(  # noqa: PLR0915
         s_new = torch.cat([s_new, s_new_cell], dim=1)  # [S, M_ext, 3]
         y_new = torch.cat([y_new, y_new_cell], dim=1)  # [S, M_ext, 3]
 
-    # Like ASE, every pair enters the history. Pairs without positive curvature
-    # are skipped in the two-loop recursion by zeroing rho.
-    n_drop = max(
-        cur_history_len + 1 - state.max_history, 0
-    )  # oldest pairs beyond the limit
+    # Keep skipped pairs in the history
+    n_drop = max(state.s_history.shape[1] + 1 - state.max_history, 0)
     state.s_history = torch.cat([state.s_history, s_new.unsqueeze(1)], dim=1)[
         :, n_drop:
     ].detach()  # [S, H, M_ext, 3]
